@@ -25,7 +25,7 @@ your Noop deployment.
    The install lines also start the guest as a per-account background service (systemd user unit, launchd agent, or
    a hidden process from the account's Run key on Windows; no admin rights). `noop guest install` / `uninstall` add or
    remove it by hand, and `noop guest run` runs it in the foreground instead. Install and log in to `claude` (or
-   `codex`) in that account first: the guest runs tasks with the machine's own login.
+   `codex`, or `opencode auth login`) in that account first: the guest runs tasks with the machine's own login.
 3. An idle guest asks for work every 5 minutes (`GUEST_IDLE_MS`), so an assigned task can wait up to that long to
    start. A revoked guest stops for good instead of retrying.
    The token lives in `NOOP_GUEST_HOME` (default `~/.noop-guest`). Each person/OS account on a shared machine uses its
@@ -47,5 +47,5 @@ the tasks assigned to it and send back results that are reviewed anyway.
 ## Safety on the guest machine
 The cloned repository is untrusted. The agent runs without the repo's project settings, hooks or MCP servers (Claude:
 `--setting-sources user --strict-mcp-config`, no Bash/WebFetch/WebSearch; Codex: `workspace-write` sandbox with network
-off), so a hostile repo can't execute commands or reach other machines. Only `https://` repos are cloned. Result text
+off; OpenCode: `OPENCODE_DISABLE_PROJECT_CONFIG=1` and every tool denied but reading and editing files), so a hostile repo can't execute commands or reach other machines. Only `https://` repos are cloned. Result text
 and patches have terminal control characters stripped before they're stored or printed on the primary.

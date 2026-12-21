@@ -117,7 +117,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
           manifest: { display_information: { name: "Noop" } },
         },
       },
-      options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+      options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"]], autonomy: ["onboarding", "assisted", "autonomous"] },
     };
 
     // yesterday and today in the main chat
@@ -156,7 +156,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
       active,
       recent: tasks.filter((t) => t.state === "done").sort((a, b) => String(b.updated).localeCompare(String(a.updated))),
       decisions: cards.filter((c) => c.open).map(({ id, kind, question, held, task }) => ({ id, kind, question, held, ...(task ? { task } : {}) })),
-      hosts: [host("studio", "macos", "arm64", ["claude", "codex"], true), host("linux-box", "linux", "x64", ["claude", "codex"], false)],
+      hosts: [host("studio", "macos", "arm64", ["claude", "codex", "opencode"], true), host("linux-box", "linux", "x64", ["claude", "codex"], false)],
       hub: { online: true, seen: iso(0) },
     };
   }

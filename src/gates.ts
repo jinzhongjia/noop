@@ -64,3 +64,17 @@ function denied(cfg: Cfg, override: boolean, defaults = DEFAULT_GATES): string[]
 export function claudeDisallowed(cfg: Cfg, override = false): string[] {
   return denied(cfg, override);
 }
+
+/** The same gates as OpenCode `permission.shell` rules. OpenCode has no --disallowedTools; a `deny` pattern in its
+ *  config refuses the command even under `--auto`, and like Claude it checks each subcommand of `cd x && git push …`
+ *  on its own (both verified with opencode 2.5.1). A legacy `prefix:*` rule is the glob `prefix*`; Claude's `*` is
+ *  already a wildcard. `"*": "allow"` comes first so the denies, listed after it, win. Non-Bash rules have no OpenCode
+ *  equivalent and are left out. */
+export function opencodeShellRules(rules: string[]): Record<string, "allow" | "deny"> {
+  const out: Record<string, "allow" | "deny"> = { "*": "allow" };
+  for (const r of rules) {
+    const m = r.match(/^Bash\((.+)\)$/);
+    if (m) out[m[1]!.replace(/:\*$/, "*")] = "deny";
+  }
+  return out;
+}

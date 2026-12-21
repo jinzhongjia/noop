@@ -1,19 +1,20 @@
-// Builds the prompt for an agent, runs Claude Code / Codex headless, parses the structured result.
+// Builds the prompt for an agent, runs Claude Code / Codex / OpenCode headless, parses the structured result.
 import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
 import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
+import { opencodeMessage, opencodeMessages, opencodeStep, opencodeTurnError } from "./opencode-output";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   type Cfg, type PlanItem, HOME_DIR, L, P, ROOT, agentActivity, agentName, precedents, readPolicies, readMemory, readIf, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
-import { claudeDisallowed } from "./gates";
+import { claudeDisallowed, opencodeShellRules } from "./gates";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
-import { claudeMcpConfig, codexMcpLaunch, mcpServers, usableMcp, withOAuth } from "../app/mcp-servers";
+import { claudeMcpConfig, codexMcpLaunch, mcpServers, opencodeMcpLaunch, usableMcp, withOAuth } from "../app/mcp-servers";
 import { accountEnv, claudeAuthArgs, onAccounts } from "./accounts";
 import { sharedSecrets } from "./secrets";
 
@@ -207,6 +208,14 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     cmd.push(...mcpArgs);
     return [...cmd, "-"];
   }
+  if (cli === "opencode") {
+    // --standalone: private server (not the user's shared one); --archived keeps scripted sessions out of their lists;
+    // --auto approves permissions not explicitly denied (required headless). The prompt arrives on stdin.
+    const cmd = ["opencode", "run", "--standalone", "--archived", "--auto", "--format", "json"];
+    if (c.model) cmd.push("-m", c.model);
+    cmd.push(...mcpArgs);
+    return cmd;
+  }
   throw new Error(`unknown cli ${cli}`);
 }
 
@@ -247,12 +256,72 @@ export function codexSkillNames(cwd: string, codexHome = process.env.CODEX_HOME 
   return names;
 }
 
-/** The model a CLI is started with: an explicit `--model`/`-m`, else Codex's own config default. */
-export function startModel(cli: string, cmd: string[], codexHome?: string): string | undefined {
-  codexHome ??= process.env.CODEX_HOME ?? join(homedir(), ".codex");
+/** Drop JSONC comments and trailing commas without touching string contents. */
+function stripJsonc(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]!;
+    if (c === '"') {
+      out += c;
+      for (i++; i < raw.length; i++) {
+        const s = raw[i]!;
+        out += s;
+        if (s === "\\" && i + 1 < raw.length) out += raw[++i]!;
+        else if (s === '"') break;
+      }
+    } else if (c === "/" && raw[i + 1] === "/") {
+      while (i < raw.length && raw[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && raw[i + 1] === "*") {
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
+      i++;
+    } else out += c;
+  }
+  const noComments = out;
+  out = "";
+  for (let i = 0; i < noComments.length; i++) {
+    const c = noComments[i]!;
+    if (c === '"') {
+      out += c;
+      for (i++; i < noComments.length; i++) {
+        const s = noComments[i]!;
+        out += s;
+        if (s === "\\" && i + 1 < noComments.length) out += noComments[++i]!;
+        else if (s === '"') break;
+      }
+      continue;
+    }
+    if (c === ",") {
+      let j = i + 1;
+      while (j < noComments.length && /\s/.test(noComments[j]!)) j++;
+      if (noComments[j] === "}" || noComments[j] === "]") continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+/** The model a CLI is started with: an explicit `--model`/`-m`, else Codex's or OpenCode's own config default. */
+export function startModel(cli: string, cmd: string[], codexHome?: string, opencodeDir?: string): string | undefined {
   const i = cmd.findIndex((c) => c === "--model" || c === "-m");
   if (i >= 0 && cmd[i + 1]) return cmd[i + 1];
-  if (cli === "codex") return readIf(join(codexHome, "config.toml"), 100000).match(/^\s*model\s*=\s*"([^"]+)"/m)?.[1];
+  if (cli === "codex") {
+    const home = codexHome ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
+    return readIf(join(home, "config.toml"), 100000).match(/^\s*model\s*=\s*"([^"]+)"/m)?.[1];
+  }
+  if (cli === "opencode") {
+    // the third argument doubles as the config dir for a caller that has one (like codexHome for Codex)
+    const dir = opencodeDir ?? codexHome ?? process.env.OPENCODE_CONFIG_DIR ?? join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode");
+    let model: string | undefined;
+    for (const name of ["opencode.json", "opencode.jsonc"]) { // jsonc is loaded after json and overrides it
+      try {
+        const m = JSON.parse(stripJsonc(readFileSync(join(dir, name), "utf8")))?.model;
+        if (typeof m === "string" && m.trim()) model = m.trim();
+      } catch {}
+    }
+    return model;
+  }
   return undefined;
 }
 
@@ -325,6 +394,7 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
   const list = sharedMcp(cfg, env);
   if (!list.length) return { args: [], env: {} };
   if (cli === "codex") return codexMcpLaunch(list, env);
+  if (cli === "opencode") return opencodeMcpLaunch(list, env);
   const dir = join(HOME_DIR, "run");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   // a file left by a daemon that died mid-run: older than any run can last
@@ -334,11 +404,22 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
   return { args: ["--mcp-config", file], env: {}, file };
 }
 
+/** An OpenCode run's environment: its one `OPENCODE_CONFIG_CONTENT` document carries the shared MCP servers and the
+ *  gates as shell `deny` rules (Claude gets the same list as --disallowedTools). A custom command opts out, as it
+ *  does for Claude. */
+export function opencodeEnv(cfg: Cfg, gateOverride = false, env: Record<string, string> = {}): Record<string, string> {
+  if (Array.isArray(cfg.clis?.opencode?.command)) return env;
+  let doc: Record<string, unknown> = {};
+  try { doc = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}"); } catch {}
+  return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...doc, permission: { shell: opencodeShellRules(claudeDisallowed(cfg, gateOverride)) } }) };
+}
+
 /** `retryEmpty` is internal: an empty completion gets exactly one rerun (see the end of the function). */
 export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
   extraEnv: Record<string, string> = {}, retryEmpty = true): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
+  if (cli === "opencode") mcp.env = opencodeEnv(cfg, gateOverride, mcp.env);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
@@ -351,7 +432,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
     // NOOP_MODEL: the run's model, for signatures the agent's commands add (`noop slack reply`)
-    env: { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "0", NOOP_MODEL: startModel(cli, cmd, extraEnv.CODEX_HOME) ?? "", ...mcp.env, ...extraEnv, HUB_DATA: ROOT },
+    env: { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "0", NOOP_MODEL: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined) ?? "", ...mcp.env, ...extraEnv, HUB_DATA: ROOT },
   });
   input.done();
   if (mcp.file) void proc.exited.finally(() => { try { rmSync(mcp.file!, { force: true }); } catch {} });
@@ -364,8 +445,9 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
 
   // what the agent is doing: every chunk of output is a sign of life; Claude streams also name each step
   const codexJson = cli === "codex" && cmd.includes("--json");
-  const json = cmd.includes("stream-json") || codexJson;
-  const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, extraEnv.CODEX_HOME), plan: undefined as PlanItem[] | undefined };
+  const opencodeJson = cli === "opencode" && cmd.includes("--format") && cmd.includes("json");
+  const json = cmd.includes("stream-json") || codexJson || opencodeJson;
+  const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined), plan: undefined as PlanItem[] | undefined };
   const inFlight = new Map<string, string>(); // tool_use id → tool name, until its result comes back
   let resultText: string | undefined, assistantText = "", turnErrors = "", seenTurnError = "";
   let promptBlocked = false;
@@ -397,6 +479,19 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
       // empty run can still be retried, but put them in the text classify reads.
       const failure = codexTurnError(e);
       if (failure && failure !== seenTurnError) { seenTurnError = failure; turnErrors += `ERROR: ${failure}\n`; }
+      return line;
+    }
+    if (opencodeJson) {
+      const text = opencodeMessage(e);
+      if (text !== undefined) assistantText += text + "\n\n";
+      // OpenCode exits 0 on failure too: the error event is the only place a quota wall or auth failure appears
+      const failure = opencodeTurnError(e);
+      if (failure && failure !== seenTurnError) { seenTurnError = failure; turnErrors += `ERROR: ${failure}\n`; }
+      const step = opencodeStep(e);
+      if (step) {
+        act.step = toolStep(step.name, step.input); act.steps++;
+        if (/^(todowrite|todo)$/i.test(step.name) && step.input?.todos) act.plan = planOf(step.input) ?? act.plan;
+      }
       return line;
     }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
@@ -578,29 +673,33 @@ function repairJson(json: string): string {
 
 /** The models that route each owner message, fastest first: a choice made within seconds, not a judgement.
  * `[router] cli/model` in config.toml puts one first; the others are fallbacks when its CLI is missing or fails. */
-const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }];
+const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }, { cli: "opencode", model: "" }];
 
 /** One quick structured call for routing (the fastest model available); null when none answered.
  * Uses `onAccounts` so shared keys (Settings → Claude) and account failover apply here just as in chat and judge. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const own = cfg.router?.cli === "claude" || cfg.router?.cli === "codex" ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
+  const own = cfg.router?.cli === "claude" || cfg.router?.cli === "codex" || cfg.router?.cli === "opencode" ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
   let log = "";
   let result: any = null;
   for (const r of [...own, ...ROUTERS.filter((x) => x.cli !== own[0]?.cli)]) {
     if (!Bun.which(r.cli)) continue;
-    const model = r.model || (r.cli === "claude" ? "claude-haiku-5-5" : "gpt-6-luna");
+    const model = r.model || (r.cli === "claude" ? "claude-haiku-5-5" : r.cli === "codex" ? "gpt-6-luna" : "");
     result = await onAccounts(cfg, r.cli, async (a) => {
       const env = accountEnv(a);
       const cmd = r.cli === "claude"
         ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : []), ...claudeAuthArgs(env)]
-        : ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), "-c", 'model_reasoning_effort="low"', "-"];
+        : r.cli === "codex"
+          ? ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), "-c", 'model_reasoning_effort="low"', "-"]
+          // no read-only sandbox in OpenCode: the built-in plan agent is read-only
+          : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
       const input = promptStdin(prompt);
       const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
       const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.router?.timeout_seconds ?? 45) * 1000);
-      const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      const [raw, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
       await proc.exited;
       clearTimeout(timer);
+      const out = r.cli === "opencode" ? opencodeMessages(raw) : raw;
       log += `${r.cli}/${a.name} ${model}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
       const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
       try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
@@ -617,25 +716,28 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
  * returned nothing and each card reached the owner as a judge "error" (D-J0079 onward, 2026-11-27). When every account
  * of the configured CLI fails or hits quota, it falls back to another installed CLI rather than dropping the ruling. */
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const primary = cfg.judge?.cli === "codex" ? "codex" : "claude";
-  const fallbacks = ["claude", "codex"].filter((c) => c !== primary && Bun.which(c));
+  const primary = cfg.judge?.cli === "codex" ? "codex" : cfg.judge?.cli === "opencode" ? "opencode" : "claude";
+  const fallbacks = ["claude", "codex", "opencode"].filter((c) => c !== primary && Bun.which(c));
   const clis = Bun.which(primary) || !fallbacks.length ? [primary, ...fallbacks] : fallbacks;
   let log = "";
   let result: any = null;
   for (const cli of clis) {
     result = await onAccounts(cfg, cli, async (a) => {
       const env = accountEnv(a);
-      const model = cli === primary && cfg.judge?.model ? cfg.judge.model : "claude-opus-5-5";
+      const model = cli === primary && cfg.judge?.model ? cfg.judge.model : cli === "claude" ? "claude-opus-5-5" : "";
       const cmd = cli === "claude"
         ? ["claude", "-p", "--output-format", "text", "--model", model, "--tools", "", ...claudeAuthArgs(env)]
-        : ["codex", "exec", "--skip-git-repo-check", "-"];
+        : cli === "codex"
+          ? ["codex", "exec", "--skip-git-repo-check", "-"]
+          : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
       const input = promptStdin(prompt);
       const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
       const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
-      const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      const [raw, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
       await proc.exited;
       clearTimeout(timer);
+      const out = cli === "opencode" ? opencodeMessages(raw) : raw;
       log += `${cli}/${a.name}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
       const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
       try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }

@@ -1,5 +1,5 @@
 // MCP servers the owner shares with every machine (settings `mcp_servers`, kept in the data repo's settings.json).
-// Pure: the app edits them, the server validates them, the runner hands them to Claude Code and Codex.
+// Pure: the app edits them, the server validates them, the runner hands them to Claude Code, Codex and OpenCode.
 //
 // The data repo syncs through the cloud, so it never holds a secret. A value that needs one (an API key in `env`,
 // an Authorization header) names an environment variable instead, `${GITHUB_TOKEN}`, and each machine fills it from
@@ -135,6 +135,19 @@ export function claudeMcpConfig(list: McpServer[], env?: Record<string, string |
     ? { type: "http", url: f(s.url!), ...(Object.keys(s.headers ?? {}).length ? { headers: map(s.headers) } : {}) }
     : { type: "stdio", command: f(s.command!), args: (s.args ?? []).map(f), ...(Object.keys(s.env ?? {}).length ? { env: map(s.env) } : {}) }]));
   return JSON.stringify({ mcpServers: servers });
+}
+
+/** OpenCode's `OPENCODE_CONFIG_CONTENT` and the environment it must be started with. OpenCode expands `{env:NAME}`
+ *  inside its config document, so a value naming a variable is written as a reference and its real value goes in
+ *  `env` (never in the JSON text, which the agent's config may log). Plain values stay inline. */
+export function opencodeMcpLaunch(list: McpServer[], env: Record<string, string | undefined>): { args: string[]; env: Record<string, string> } {
+  const out: Record<string, string> = {};
+  const ref = (v: string) => v.replace(VAR, (_, k) => { out[k] = env[k] ?? ""; return `{env:${k}}`; });
+  const map = (m: Record<string, string> | undefined) => Object.fromEntries(Object.entries(m ?? {}).map(([k, v]) => [k, ref(v)]));
+  const servers = Object.fromEntries(list.map((s) => [s.name, s.type === "http"
+    ? { type: "remote", url: ref(s.url!), ...(Object.keys(s.headers ?? {}).length ? { headers: map(s.headers) } : {}) }
+    : { type: "local", command: [ref(s.command!), ...(s.args ?? []).map(ref)], ...(Object.keys(s.env ?? {}).length ? { environment: map(s.env) } : {}) }]));
+  return { args: [], env: { ...out, OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp: servers }) } };
 }
 
 const toml = (v: string) => JSON.stringify(v); // a TOML basic string has JSON's escapes

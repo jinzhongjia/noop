@@ -339,8 +339,8 @@ export function allowedClis(meta: Record<string, string>, cfg: Cfg): string[] {
   if (meta.cli && meta.cli !== "auto") return [meta.cli];
   const per = cfg.clis?.agents?.[meta.agent || "lead"];
   if (Array.isArray(per) && per.length) return per;
-  if (meta.cli_hint === "claude" || meta.cli_hint === "codex") return [meta.cli_hint];
-  return ["claude", "codex"];
+  if (meta.cli_hint === "claude" || meta.cli_hint === "codex" || meta.cli_hint === "opencode") return [meta.cli_hint];
+  return ["claude", "codex", "opencode"];
 }
 
 /** What the planner may write back about the CLI: only a `cli_hint`, and only when the task is not pinned and its
@@ -349,15 +349,15 @@ export function allowedClis(meta: Record<string, string>, cfg: Cfg): string[] {
  *  would narrow allowedClis to a CLI nobody can run, and the task would sit in the inbox forever. */
 export function cliHintPatch(meta: Record<string, string>, per: unknown, suggestion: unknown, available: string[]): Record<string, string> {
   const pinned = meta.cli && meta.cli !== "auto";
-  const hint = suggestion === "claude" || suggestion === "codex" ? suggestion : "";
+  const hint = suggestion === "claude" || suggestion === "codex" || suggestion === "opencode" ? suggestion : "";
   if (pinned || (Array.isArray(per) && per.length) || !hint || !available.includes(hint)) return {};
   return { cli_hint: hint };
 }
 
-/** The agent CLIs Noop can run tasks with; the default is Claude, then Codex. */
-export const AGENT_CLIS = ["claude", "codex"];
+/** The agent CLIs Noop can run tasks with; the default is Claude, then Codex, then OpenCode. */
+export const AGENT_CLIS = ["claude", "codex", "opencode"];
 /** How a CLI is called in the app and in notices. */
-export const cliName = (cli: string) => (cli === "claude" ? "Claude" : cli === "codex" ? "Codex" : cli);
+export const cliName = (cli: string) => (cli === "claude" ? "Claude" : cli === "codex" ? "Codex" : cli === "opencode" ? "OpenCode" : cli);
 
 /** The agent CLIs installed on at least one of these hosts, read from their `cli:*` caps. */
 export function fleetClis(caps: string[][]): string[] {

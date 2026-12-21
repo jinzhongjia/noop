@@ -2,14 +2,15 @@
 // It stores only its own guest token (no HUB_TOKEN, no DATA mirror, no memory, no GitHub credentials of ours) in
 // NOOP_GUEST_HOME (default ~/.noop-guest). Each OS account / person on a shared machine uses its own home, so several
 // people's guests on one device never see each other. Tasks run in a fresh scratch folder with this machine's own
-// claude/codex login; the answer (text + `git diff`) goes back as an untrusted result the primary reviews.
-//   noop guest join <url> <code>   ·   noop guest run [--cli claude|codex] [--once]   ·   noop guest install | uninstall
+// claude/codex/opencode login; the answer (text + `git diff`) goes back as an untrusted result the primary reviews.
+//   noop guest join <url> <code>   ·   noop guest run [--cli claude|codex|opencode] [--once]   ·   noop guest install | uninstall
 // Primary (machine key): noop guest invite <label> · noop guest list · noop guest assign <G-id> <T-id> [title] [-b body] [--repo url] · noop guest results · noop guest revoke <G-id>
 import { $ } from "bun";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { GUEST_IDLE_MS } from "../cloud/src/budget";
+import { opencodeMessages, opencodeTurnError } from "./opencode-output";
 
 const HOME = () => process.env.NOOP_GUEST_HOME || join(homedir(), ".noop-guest");
 type GuestCfg = { url: string; id: string; token: string };
@@ -35,8 +36,19 @@ export function guestPrompt(t: { id: string; title: string; body: string; repo?:
  *  never load (they run shell commands), and the agent gets no shell or network so it can't reach other machines. */
 export function guestCommand(cli: string): string[] {
   if (cli === "codex") return ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=false", "-"];
+  if (cli === "opencode") return ["opencode", "run", "--standalone", "--archived", "--auto", "--format", "json"];
   return ["claude", "-p", "--output-format", "text", "--permission-mode", "acceptEdits", "--setting-sources", "user", "--strict-mcp-config",
     "--disallowedTools", "Bash", "WebFetch", "WebSearch", "--"];
+}
+
+/** OpenCode has no sandbox flag: its config does the same job. Project config (`opencode.json`, `.opencode/` with its
+ *  plugins, agents and MCP servers) is switched off, and every tool is denied except reading and editing files, so the
+ *  model never sees a shell, web fetch or MCP tool (verified with opencode 2.5.1). */
+export const GUEST_OPENCODE_TOOLS = ["read", "edit", "write", "apply_patch", "glob", "grep", "list", "todowrite"];
+export function guestEnv(cli: string): Record<string, string> {
+  if (cli !== "opencode") return {};
+  const permission = { "*": "deny", ...Object.fromEntries(GUEST_OPENCODE_TOOLS.map((t) => [t, "allow"])) };
+  return { OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission }) };
 }
 
 class Revoked extends Error {}
@@ -59,9 +71,12 @@ async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
       cwd = join(dir, "repo");
     }
     const cmd = guestCommand(cli);
-    const p = Bun.spawn(cmd, { cwd, stdin: new Blob([guestPrompt(t)]), stdout: "pipe", stderr: "pipe" });
-    const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-    ok = (await p.exited) === 0;
+    const p = Bun.spawn(cmd, { cwd, stdin: new Blob([guestPrompt(t)]), stdout: "pipe", stderr: "pipe", env: { ...process.env, ...guestEnv(cli) } });
+    const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+    const out = cli === "opencode" ? opencodeMessages(raw) : raw;
+    // OpenCode still exits 0 on a provider/auth error: detect the error event too
+    const failed = cli === "opencode" && raw.split("\n").some((line) => { try { return !!opencodeTurnError(JSON.parse(line)); } catch { return false; } });
+    ok = (await p.exited) === 0 && !failed;
     text = (out || err).slice(-200_000);
     if (t.repo) patch = Bun.spawnSync(["git", "diff"], { cwd }).stdout.toString().slice(0, 50_000);
   } catch (e) { text = String((e as Error).message ?? e); }
@@ -170,8 +185,10 @@ export async function guestCmd(rest: string[], loadCfg: () => any) {
   }
 }
 
-/** The guest runs tasks with this machine's own model login: claude when it is installed, else codex. */
-function defaultCli() { return Bun.which("claude") || !Bun.which("codex") ? "claude" : "codex"; }
+/** The guest runs tasks with this machine's own model login: claude when it is installed, else codex, else opencode. */
+function defaultCli() {
+  return Bun.which("claude") ? "claude" : Bun.which("codex") ? "codex" : Bun.which("opencode") ? "opencode" : "claude";
+}
 
 // ------------------------------------------------------------------ guest service
 // Per OS account, like the guest home: each person's guest starts at their own login and never needs admin rights.

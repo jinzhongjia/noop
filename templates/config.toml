@@ -34,7 +34,8 @@ stale_repo_days = 7                   # target/ of repos (and, on macOS, Xcode D
 
 [clis]
 # Which CLI runs a task, strongest first: a `cli` pinned on the task (`noop add --cli …`, a routine's cli) > the
-# owner's per-member config below (Settings → Members) > the planner's per-task suggestion > either, Claude first.
+# owner's per-member config below (Settings → Members) > the planner's per-task suggestion > any, Claude first,
+# then Codex, then OpenCode.
 # Claude Opus = challenging work (development, debugging, architecture, UI, judge, learning, evolution).
 # Codex (ChatGPT) = routine work. The planner only suggests, so it can never override a member pinned here.
 timeout_minutes = 90
@@ -47,6 +48,10 @@ permission_mode = "bypassPermissions" # hard gates still apply via --disallowedT
 model = "claude-opus-5-5"
 [clis.codex]
 # model = "gpt-5.5-codex"
+[clis.opencode]
+# OpenCode v2 (`opencode run --standalone --format json`). Sign in on each machine with `opencode auth login`.
+# Without a model it uses the one in ~/.config/opencode/opencode.json. Gates apply as shell deny rules.
+# model = "opencode-go/deepseek-v4.1-flash"   # provider/model, as `opencode models` lists them
 
 [autonomy]
 level = "onboarding"                  # onboarding → assisted → autonomous. Only the owner changes this

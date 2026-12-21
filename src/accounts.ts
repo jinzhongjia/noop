@@ -1,4 +1,4 @@
-// Multi-account rotation for Claude Code / Codex + remote-assisted login via Slack/Discord.
+// Multi-account rotation for Claude Code / Codex / OpenCode + remote-assisted login via Slack/Discord.
 // Accounts are per machine (credentials never enter the shared data repo):
 //   ~/.noop/accounts/<cli>-<name>/   → CLAUDE_CONFIG_DIR or CODEX_HOME for that account
 //   ~/.noop/accounts/state.json      → cooldowns, auth status, pending logins
@@ -194,6 +194,7 @@ export function codexGatewayAuth(dir: string): string | null {
 
 function usesGateway(a: Account): boolean {
   if (a.auth) return a.auth === "api";
+  if (a.cli === "opencode") return false;
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   if (a.cli === "claude") return !!gatewayAuth(dir);
   if (a.cli === "codex") return !!codexGatewayAuth(dir);
@@ -202,8 +203,9 @@ function usesGateway(a: Account): boolean {
 
 /** When the CLI's login was last written: a new login (another account) changes it. */
 function credStamp(a: Account): number {
-  const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
-  const f = join(dir, a.cli === "claude" ? ".credentials.json" : "auth.json");
+  // OpenCode keeps its login in ~/.local/share/opencode/auth.json, not a config directory
+  const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : a.cli === "codex" ? ".codex" : ".local/share/opencode") : a.dir;
+  const f = join(dir, a.cli === "opencode" ? "auth.json" : a.cli === "claude" ? ".credentials.json" : "auth.json");
   try { return statSync(f).mtimeMs; } catch {}
   // On macOS Claude Code keeps the default login in the Keychain, not .credentials.json: without this the stamp is
   // always 0, a stale needs_login never clears after the owner logs in again, and the fleet stays paused for good.
@@ -261,7 +263,7 @@ export function usable(a: Account): boolean {
 }
 
 /** The command that signs a CLI in on a machine, for notices. */
-export const loginHint = (cli: string) => (cli === "claude" ? "claude /login" : cli === "codex" ? "codex login" : `${cli} login`);
+export const loginHint = (cli: string) => (cli === "claude" ? "claude /login" : cli === "codex" ? "codex login" : cli === "opencode" ? "opencode auth login" : `${cli} login`);
 
 /** Pick an available (cli, account) honoring preference order. */
 export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
@@ -269,10 +271,10 @@ export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
   return null;
 }
 
-const OTHER_CLI: Record<string, string> = { claude: "codex", codex: "claude" };
+const OTHER_CLI: Record<string, string> = { claude: "codex", codex: "claude", opencode: "claude" };
 
 /** After `failed` hit a quota/login wall (or nothing in `wanted` is usable when failed is null):
- *  another usable account of the same CLI first, else the other CLI (codex <-> claude) when `crossOk` allows it. */
+ *  another usable account of the same CLI first, else the other CLI when `crossOk` allows it. */
 export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => !!Bun.which(c), crossOk: (cli: string) => boolean = () => true): Account | null {
   const same = failed ? [failed.cli] : wanted;
   const first = same.filter(installed);
@@ -334,7 +336,7 @@ export function accountEnv(a: Account): Record<string, string> {
 const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|credit balance is too low|no credits remaining|insufficient credits|purchase more credits|out of credits|\b402\b|add credits to continue|payment is past due|too many requests|\b429\b|overloaded|hit your .*limit|try again (at|in)(?! (?:a|a few|some) (?:moments?|bit|while|seconds?|minutes?)\b)/i;
 // "login reached its time limit" is Claude Code's wording for a subscription login that expired and cannot be renewed.
 // Unrecognised, it is not an auth failure: the account is never parked and chat never fails over to the next account.
-const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|no valid authentication found|please sign in|matches no signed-in account/i;
+const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|opencode auth login|provider\.auth(?:entication|orization)?\b|no valid authentication found|please sign in|matches no signed-in account/i;
 
 export type Failure = "quota" | "auth" | null;
 
@@ -435,7 +437,7 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     if (st.told !== st.cooldown_until) {
       st.told = st.cooldown_until;
       const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map((other) => `${other.cli}/${other.name}`);
-      const others = [...same, ...(cfg.clis?.preference ?? ["claude", "codex"]).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
+      const others = [...same, ...(cfg.clis?.preference ?? ["claude", "codex", "opencode"]).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
       const until = new Date(st.cooldown_until), loc = L("en-US", "zh-CN");
       // Include the date when the cooldown ends on a different day.
       const day = until.toDateString() === new Date().toDateString() ? "" : `${until.toLocaleDateString(loc, { month: "short", day: "numeric" })} `;
@@ -502,7 +504,7 @@ export async function reportNetworkBlock(cfg: Cfg, host: string) {
 }
 
 async function alertIfAllExhausted(cfg: Cfg) {
-  const clis: string[] = cfg.clis?.preference ?? ["claude", "codex"];
+  const clis: string[] = cfg.clis?.preference ?? ["claude", "codex", "opencode"];
   const installed = clis.filter((c) => Bun.which(c));
   if (pickAccount(cfg, installed)) return;
   // every account switched off is the owner's own pause, not an outage to report
@@ -525,7 +527,9 @@ async function alertIfAllExhausted(cfg: Cfg) {
 type Pending = { id: string; account: string; proc: ReturnType<typeof Bun.spawn>; started: number };
 const pending = new Map<string, Pending>();
 
-function loginCommand(a: Account): { cmd: string[]; needsCode: boolean } {
+function loginCommand(a: Account): { cmd: string[]; needsCode: boolean } | null {
+  // OpenCode has no remote/device-code login flow: `opencode auth login` is interactive on the machine.
+  if (a.cli === "opencode") return null;
   if (a.cli === "codex") return { cmd: ["codex", "login", "--device-auth"], needsCode: false };
   // claude setup-token prints an OAuth URL, waits for the pasted code, then prints a long-lived token
   return { cmd: ["claude", "setup-token"], needsCode: true };
@@ -545,18 +549,21 @@ export function loginSpawn(cli: string, cmd: string[], platform: string = proces
 
 // claudeAuthArgs only fits `claude -p`: `claude setup-token` rejects --settings and exits 1 before printing a link.
 export function loginArgv(a: Account): string[] {
-  const { cmd } = loginCommand(a);
-  return a.cli === "claude" ? cmd : [...cmd, ...claudeAuthArgs(accountEnv(a))];
+  const lc = loginCommand(a);
+  if (!lc) return [];
+  return a.cli === "claude" ? lc.cmd : [...lc.cmd, ...claudeAuthArgs(accountEnv(a))];
 }
 
 export async function startLogin(a: Account, cfg: Cfg) {
+  const lc = loginCommand(a);
+  if (!lc) return; // opencode: no assisted login; the account stays parked for `opencode auth login` on the machine
   const k = key(a);
   if ([...pending.values()].some((p) => p.account === k)) return;
   const s = load();
   const id = `L-${String(++s.seq).padStart(4, "0")}`;
   s.accounts[k] = { ...(s.accounts[k] ?? {}), login_id: id, login_tried: Date.now() };
   save(s);
-  const { needsCode } = loginCommand(a);
+  const { needsCode } = lc;
   const env = { ...process.env, ...accountEnv(a), BROWSER: "/bin/false", TERM: "xterm-256color", COLUMNS: "500" };
   const { argv, pty } = loginSpawn(a.cli, loginArgv(a));
   const dec = new TextDecoder();
@@ -649,6 +656,7 @@ function loginRetryDue(st: AState): boolean {
 /** Periodically retry logins for accounts still flagged (e.g. after an expired link). */
 export async function retryLogins(cfg: Cfg) {
   const s = load();
+  // OpenCode has no remote login flow; its parked accounts wait for `opencode auth login` on the machine.
   for (const cli of ["claude", "codex"]) for (const a of accounts(cfg, cli)) {
     const st = s.accounts[key(a)];
     if (!st?.needs_login || pending.size || !Bun.which(cli)) continue;
@@ -692,6 +700,14 @@ export function accountIdentity(a: Account, shared: Record<string, string> = cac
       const tok = JSON.parse(readFileSync(join(a.default ? join(dir, ".codex") : a.dir, "auth.json"), "utf8"))?.tokens?.id_token;
       const claims = tok ? JSON.parse(Buffer.from(String(tok).split(".")[1], "base64url").toString()) : null;
       return claims?.email || undefined;
+    } catch { return undefined; }
+  }
+  if (a.cli === "opencode") {
+    // auth.json is keyed by provider id; never return any credential values
+    try {
+      const j = JSON.parse(readFileSync(join(a.default ? join(dir, ".local/share/opencode") : a.dir, "auth.json"), "utf8"));
+      const ids = Object.keys(j && typeof j === "object" && !Array.isArray(j) ? j : {});
+      return ids.length ? ids.join(", ") : undefined;
     } catch { return undefined; }
   }
   return undefined;

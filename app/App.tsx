@@ -2817,6 +2817,9 @@ function Meter(props: { pct: number; tone?: "up" | "warn" | "danger" }) {
 }
 
 const ACCOUNT_STATE = (): Record<string, [string, "neutral" | "warn" | "danger"]> => ({ ok: [L("Available", "可用"), "neutral"], cooldown: [L("Cooling down", "冷却中"), "warn"], login: [L("Sign-in needed", "需要登录"), "danger"], off: [L("Paused", "已暂停"), "neutral"] });
+/** A CLI's display name. */
+const CLI_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex", opencode: "OpenCode" };
+const cliName = (cli: string) => CLI_NAMES[cli] ?? cli;
 /** An account's name as Settings → AI accounts shows it: the owner's label, else the built-in name. */
 const accountTitle = (a: { cli: string; name: string; label?: string }) => a.label || (a.name !== "default" && a.name !== "api" ? a.name
   : a.cli === "claude" ? (a.name === "api" ? "claude-api" : "claude") : a.cli);
@@ -2912,7 +2915,7 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
                   return (
                     <View testID={`auth-${c()}`} style={{ gap: 6, marginTop: 4 }}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                        <Text style={{ flex: 1, fontSize: 14.5, fontWeight: "600", color: colors.text }}>{c() === "claude" ? "Claude" : c() === "codex" ? "Codex" : c()}</Text>
+                        <Text style={{ flex: 1, fontSize: 14.5, fontWeight: "600", color: colors.text }}>{cliName(c())}</Text>
                         <If when={list().length > 1}>
                           <Button size="sm" variant={mode() === "auto" ? "secondary" : "ghost"} disabled={mode() === "auto"}
                             label={mode() === "auto" ? L("Auto switching", "自动切换中") : L("Switch automatically", "改回自动切换")}
@@ -4082,6 +4085,8 @@ function createSettings(hub: Hub) {
   };
   /** Every online machine's AI accounts as it last reported them (state, cooldown, which one is in use). */
   const hostAccounts = () => (hub.status()?.hosts ?? []).flatMap((h) => (h.accounts ?? []).map((a) => ({ ...a, host: h.host })));
+  /** Whether any online machine reports a CLI, in its capabilities or its accounts. */
+  const hostHasCli = (cli: string) => (hub.status()?.hosts ?? []).some((h) => (h.caps ?? []).includes(`cli:${cli}`) || (h.accounts ?? []).some((a) => a.cli === cli));
   const secretDraft = { editing: signal<string | undefined>(undefined), name: signal(""), value: signal(""), note: signal("") };
   /** Remote MCP servers signed in once for every machine (the Worker keeps and renews the tokens; none come here). */
   const oauth = signal<{ name: string; signed_in: boolean; expires_at?: number; renewable: boolean }[] | null>(null);
@@ -4108,7 +4113,7 @@ function createSettings(hub: Hub) {
     const r = await hub.api("DELETE", `/api/mcp-oauth?name=${encodeURIComponent(name)}`);
     if (r.ok && Array.isArray(r.data.servers)) { oauth.set(r.data.servers as never); toast.show(L("Signed out", "已退出登录")); }
   };
-  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, revealSecrets, hostAccounts, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
+  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, revealSecrets, hostAccounts, hostHasCli, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
 }
 type Settings = ReturnType<typeof createSettings>;
 
@@ -4147,7 +4152,7 @@ const TAB_WORDS: Record<SettingsTab, string> = {
   parallel: "machines priority tags concurrency hosts android ios 机器 优先级 标签 并发",
   commands: "slash prompts 指令 斜杠",
   mcp: "servers tools keys secrets oauth 服务 工具 密钥",
-  claude: "token api key subscription account 令牌 订阅 账号",
+  claude: "token api key subscription account codex opencode 令牌 订阅 账号",
   slack: "messages reply mentions dm token workspace 消息 回复 提及 私信 令牌 工作区",
   discord: "community server bot channels forum digest questions 社区 服务器 机器人 频道 论坛 汇总 问题",
   storage: "images media retention 图片 保留 媒体",
@@ -4666,13 +4671,14 @@ const CLAUDE_KEYS = [
   { name: "ANTHROPIC_BASE_URL", label: () => "Base URL", hint: () => L("Optional, for a gateway or proxy", "可选，用于网关或代理") },
 ];
 const ACCOUNTS_HINT = () => L(
-  "Every AI account the machines can use: Claude and Codex alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Turn off “Use this account” in its editor to pause it on every machine. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`. A task that does not ask for a CLI uses Claude accounts before Codex.",
-  "这里管理各机器能用的所有 AI 账号，Claude 与 Codex 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。在账号的编辑框里关闭「使用这个账号」可暂停它，所有机器都不再用它。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`。任务未指定 CLI 时，先用 Claude 账号，再用 Codex。",
+  "Every AI account the machines can use: Claude, Codex and OpenCode alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Turn off “Use this account” in its editor to pause it on every machine. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`, OpenCode its own `opencode auth login`. A task that does not ask for a CLI uses Claude accounts before Codex, then OpenCode.",
+  "这里管理各机器能用的所有 AI 账号，Claude、Codex 与 OpenCode 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。在账号的编辑框里关闭「使用这个账号」可暂停它，所有机器都不再用它。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`，OpenCode 使用各机器自己的 `opencode auth login`。任务未指定 CLI 时，先用 Claude 账号，再用 Codex，最后是 OpenCode。",
 );
 
 /** One row of the Accounts list. `pref` is its key in settings.json (claude_accounts): "default" / "api" for the
- *  shared CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY, a named account's lowercase name, "codex.default" for Codex. */
-type AccountRow = { pref: string; cli: "claude" | "codex"; kind: "oauth" | "api" | "login"; fallback: string; keys: string[]; prefix?: string; host?: boolean };
+ *  shared CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY, a named account's lowercase name, "codex.default" for Codex,
+ *  "opencode.default" for OpenCode. */
+type AccountRow = { pref: string; cli: "claude" | "codex" | "opencode"; kind: "oauth" | "api" | "login"; fallback: string; keys: string[]; prefix?: string; host?: boolean };
 
 /** Named Claude accounts, each stored as shared keys CLAUDE_ACCOUNT_<NAME>_TOKEN, or _API_KEY with an optional
  *  _BASE_URL (src/accounts.ts namedAccounts). Every machine can use them; the machine page picks one or Auto. */
@@ -4713,10 +4719,11 @@ function AccountRows(props: { settings: Settings }) {
     }
     rows.push(...[...named.values()].sort((a, b) => a.pref.localeCompare(b.pref)));
     rows.push({ pref: "codex.default", cli: "codex", kind: "login", fallback: "codex", keys: [] });
-    // the order machines use them in: Claude, then Codex (the CLI preference), then within each CLI
+    if (st.hostHasCli("opencode")) rows.push({ pref: "opencode.default", cli: "opencode", kind: "login", fallback: "opencode", keys: [] });
+    // the order machines use them in: Claude, then Codex, then OpenCode (the CLI preference), then within each CLI
     // src/accounts.ts byPriority: priority, then subscriptions before API keys
-    const codex = (r: AccountRow) => ({ claude: 0, codex: 1 })[r.cli], api = (r: AccountRow) => (r.kind === "api" ? 1 : 0);
-    return rows.map((r, i) => ({ r, i })).sort((x, y) => codex(x.r) - codex(y.r) || prioOf(y.r) - prioOf(x.r) || api(x.r) - api(y.r) || x.i - y.i).map((x) => x.r);
+    const order = (r: AccountRow) => ({ claude: 0, codex: 1, opencode: 2 })[r.cli], api = (r: AccountRow) => (r.kind === "api" ? 1 : 0);
+    return rows.map((r, i) => ({ r, i })).sort((x, y) => order(x.r) - order(y.r) || prioOf(y.r) - prioOf(x.r) || api(x.r) - api(y.r) || x.i - y.i).map((x) => x.r);
   };
   const shown = (r: AccountRow) => pref(r.pref).label || r.fallback;
   /** The credential (token or API key, not the host) an account uses: the plain name, else the lowest numbered one. */
@@ -4734,8 +4741,9 @@ function AccountRows(props: { settings: Settings }) {
     void st.revealSecrets(names).then((v) => { if (peeked !== stamp) return; peek.set(v); if (names.length && !Object.keys(v).length) peeked = ""; });
   });
   const peekOf = (r: AccountRow) => { const k = keyOf(r), v = k ? peek()[k] : undefined; return v ? maskSecret(v) : ""; };
-  const kindText = (r: AccountRow) => r.cli === "codex" ? L("Codex · each machine's own login", "Codex · 各机器自己的登录")
-    : r.kind === "oauth" ? L("Claude · subscription token", "Claude · 订阅令牌") : apiKindText(r);
+  const kindText = (r: AccountRow) => r.cli === "claude"
+    ? (r.kind === "oauth" ? L("Claude · subscription token", "Claude · 订阅令牌") : apiKindText(r))
+    : L(`${cliName(r.cli)} · each machine's own login`, `${cliName(r.cli)} · 各机器自己的登录`);
   /** "Claude · API Key · Host" for an API account with its own host. */
   const apiKindText = (r: AccountRow) => ["Claude", "API Key", ...(r.host ? ["Host"] : [])].join(" · ");
 
@@ -4955,8 +4963,10 @@ function AccountRows(props: { settings: Settings }) {
               </If>
             </View>
           </If>
-          <If when={cur()?.cli === "codex"}>
-            <Text style={{ fontSize: 13, color: colors.faint }}>{L("Codex signs in on each machine with `codex login`; nothing to paste here.", "Codex 在各机器上用 `codex login` 登录，这里不需要填写令牌。")}</Text>
+          <If when={cur()?.cli === "codex" || cur()?.cli === "opencode"}>
+            <Text style={{ fontSize: 13, color: colors.faint }}>{cur()?.cli === "opencode"
+              ? L("OpenCode signs in on each machine with `opencode auth login`; nothing to paste here.", "OpenCode 在各机器上用 `opencode auth login` 登录，这里不需要填写令牌。")
+              : L("Codex signs in on each machine with `codex login`; nothing to paste here.", "Codex 在各机器上用 `codex login` 登录，这里不需要填写令牌。")}</Text>
           </If>
         </If>
         <Field label={L("Priority", "优先级")} value={prio()} onChange={(v) => { prio.set(v); note.set(""); }} placeholder="0" keyboardType="number-pad" maxLength={3} testID="account-priority"

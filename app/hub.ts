@@ -371,6 +371,9 @@ const CLI_LABELS = (): Record<string, string> => ({
   "codex,claude": "Codex → Claude",
   "claude,codex": "Claude → Codex",
   codex: L("Codex only", "仅 Codex"),
+  opencode: L("OpenCode only", "仅 OpenCode"),
+  "claude,opencode": "Claude → OpenCode",
+  "opencode,claude": "OpenCode → Claude",
 });
 export const cliKey = (clis: string[]) => clis.join(",");
 export const cliLabel = (clis: string[]) => CLI_LABELS()[cliKey(clis)] ?? clis.join(" → ");
