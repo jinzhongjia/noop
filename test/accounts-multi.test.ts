@@ -111,3 +111,9 @@ test("Devin's not-signed-in and Gemini's rejected-key errors count as login fail
   expect(classify("acp: Please log in to use Devin. Use `/login` to authenticate again.")).toBe("auth");
   expect(classify("agent executor error: Error 400, Message: API key not valid. Please pass a valid API key., reason:API_KEY_INVALID")).toBe("auth");
 });
+
+test("the machine page can pin an account for every agent CLI, not only Claude and Codex", async () => {
+  const { setHostAuth } = await import("../src/server");
+  expect(await setHostAuth("box", "gemini", "auto")).toBe("cli must be one of claude, codex, agy, opencode, devin");
+  for (const cli of ["agy", "opencode", "devin"]) expect(await setHostAuth("box", cli, "bad mode!")).toBe("mode must be auto, oauth, api or an account name");
+});
