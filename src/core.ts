@@ -492,6 +492,10 @@ export function cliHintPatch(meta: Record<string, string>, per: unknown, suggest
   return { cli_hint: hint };
 }
 
+/** The CLI a community/DM watch task (Settings → Slack / Discord `cli`) runs on: "claude", "codex", or "auto" (the
+ *  member's own policy). A setting, so the owner can move the watches between models without a code change. */
+export const watchCli = (v: unknown): string => (v === "claude" || v === "codex" ? v : "auto");
+
 /** How a CLI is called in the app and in notices. */
 export const cliName = (cli: string) => CLI_NAMES[cli] ?? cli;
 const CLI_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex", opencode: "OpenCode", devin: "Devin", agy: "Antigravity" };
