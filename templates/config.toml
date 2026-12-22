@@ -62,7 +62,7 @@ model = "claude-opus-5-5"
 # Antigravity CLI (`agy acp`, accept-edits mode). Sign in on each machine with `agy login`. Without a model it uses the
 # one in ~/.gemini/antigravity-cli/settings.json. Every command and MCP call asks Noop first and is refused when it
 # breaks a gate (your own allow rules are left out for the run), with the default command only; shared MCP servers go
-# in the ACP session. Guest workers cannot use it.
+# in the ACP session. Guest workers run it as a file-tools-only custom agent (docs/guest-workers.md).
 # model = "<a model agy offers>"
 
 [autonomy]

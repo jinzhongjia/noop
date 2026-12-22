@@ -25,9 +25,10 @@ your Noop deployment.
    The install lines also start the guest as a per-account background service (systemd user unit, launchd agent, or
    a hidden process from the account's Run key on Windows; no admin rights). `noop guest install` / `uninstall` add or
    remove it by hand, and `noop guest run` runs it in the foreground instead. Install and log in to `claude` (or
-   `codex`, `opencode auth login` or `devin auth login`) in that account first: the guest runs tasks with the machine's
-   own login. Antigravity (`agy`) cannot run guest tasks: its web search runs without a permission request and no
-   setting turns it off, so it could not be kept off the network.
+   `codex`, `opencode auth login`, `devin auth login` or `agy login`) in that account first: the guest runs tasks with
+   the machine's own login. Antigravity (`agy`) runs as a `noop-guest` custom agent that Noop writes into the clone for
+   the task: it has file tools only (no shell, web search, fetch or MCP), and its PreToolUse hook refuses paths outside
+   the clone and writes to agent config. The repository's own `.agents/` and other agent config are moved aside first.
 3. An idle guest asks for work every 5 minutes (`GUEST_IDLE_MS`), so an assigned task can wait up to that long to
    start. A revoked guest stops for good instead of retrying.
    The token lives in `NOOP_GUEST_HOME` (default `~/.noop-guest`). Each person/OS account on a shared machine uses its

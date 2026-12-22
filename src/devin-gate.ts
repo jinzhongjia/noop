@@ -4,6 +4,9 @@
 //                       match prefixes, so wildcard gates like `git push * main` need this.
 //   guest <root>        a guest worker: only reading, searching and editing files inside root, never an agent config file
 //   none                no tool at all (one-shot answers)
+//   agy-guest <root>    the same guest policy as an Antigravity PreToolUse hook (src/guest.ts agyGuestAgent): its
+//                       call is `toolCall: {name, args}`, and it blocks by printing {"decision":"deny"} with exit 0.
+//                       Antigravity lets a failing hook through, so anything unexpected here prints a deny.
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { AGENT_CONFIG_ENTRIES } from "./devin-config";
@@ -36,6 +39,28 @@ export function guestRefusal(tool: string, input: any, root: string): string | n
   if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return `${raw} is outside the task folder`;
   if (write && AGENT_CONFIG_ENTRIES.includes(rel.split(sep)[0]!)) return `${raw} is an agent config file, which a guest may not write`;
   return null;
+}
+
+/** Antigravity's file tools under the names guestRefusal knows, and the path their arguments name. */
+const AGY_TOOLS: Record<string, string> = {
+  read_file: "read", view_file: "read", list_dir: "ls", grep_search: "grep", find_by_name: "find",
+  write_file: "write", write_to_file: "write", edit_file: "edit", replace_file_content: "edit", multi_replace_file_content: "edit",
+};
+export function agyGuestRefusal(toolCall: any, root: string): string | null {
+  const name = String(toolCall?.name ?? "");
+  const tool = AGY_TOOLS[name];
+  if (!tool) return `a guest may only read and edit files; ${name || "this tool"} is not allowed`;
+  const a = toolCall?.args ?? {};
+  const path = a.Path ?? a.AbsolutePath ?? a.TargetFile ?? a.SearchPath ?? a.DirectoryPath ?? a.SearchDirectory;
+  return guestRefusal(tool, path === undefined ? {} : { file_path: path }, root);
+}
+
+if (import.meta.main && process.argv[2] === "agy-guest") {
+  let why: string | null = "the call could not be read";
+  try { why = agyGuestRefusal(JSON.parse(await new Response(Bun.stdin.stream()).text())?.toolCall, process.argv[3] ?? ""); } catch {}
+  if (!process.argv[3]) why = "the guest folder is missing";
+  process.stdout.write(JSON.stringify(why ? { decision: "deny", reason: `Blocked by Noop gate: ${why}.` } : {}));
+  process.exit(0);
 }
 
 if (import.meta.main) {

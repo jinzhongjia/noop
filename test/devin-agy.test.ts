@@ -8,8 +8,8 @@ import { agyDenies, agyEvent, agyInput, agyMessages, agySettings } from "../src/
 import { allowedClis, cliName, type Cfg } from "../src/core";
 import { acpMessages, acpUpdate, parseArgs, permissionBlocked } from "../src/acp-run";
 import { devinRunConfig } from "../src/devin-config";
-import { guestRefusal } from "../src/devin-gate";
-import { GUEST_CLIS, guestCommand, holdAgentConfig } from "../src/guest";
+import { agyGuestRefusal, guestRefusal } from "../src/devin-gate";
+import { AGY_GUEST_SETTINGS, GUEST_CLIS, agyGuestAgent, guestCommand, holdAgentConfig } from "../src/guest";
 import { acpMcpServers } from "../app/mcp-servers";
 import { readAgy, readDevin } from "../src/sessions";
 import { blockedBy, bashRulePattern, subcommands, wholeCommandRegex } from "../src/gate-match";
@@ -201,7 +201,7 @@ test("devin guest policy: read and edit inside the task folder, never an agent c
     expect(guestRefusal("write", { file_path: join(root, ".devin", "config.json") }, root)).toContain("agent config");
     expect(guestRefusal("edit", { file_path: join(root, ".claude", "settings.json") }, root)).toContain("agent config");
     for (const t of ["exec", "webfetch", "web_search", "mcp__gh__x"]) expect(guestRefusal(t, {}, root)).toContain("not allowed");
-    expect(GUEST_CLIS).toEqual(["claude", "codex", "opencode", "devin"]);
+    expect(GUEST_CLIS).toEqual(["claude", "codex", "opencode", "devin", "agy"]);
     expect(guestCommand("devin", ["--config", "/c"]).slice(2)).toEqual(["--mode", "bypass", "--deny-all", "--", "devin", "--config", "/c", "acp"]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -386,4 +386,37 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(note).toBe("noted"); // the refusal went back to the agent as the next prompt
     expect(raw).toContain("blocked by Noop gate Bash(git push * main)");
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("agy guest: a noop-guest agent with file tools only, under a hook that keeps paths in the folder", () => {
+  const root = mkdtempSync(join(tmpdir(), "noop-agy-guest-"));
+  try {
+    expect(agyGuestRefusal({ name: "read_file", args: { Path: join(root, "a.txt") } }, root)).toBeNull();
+    expect(agyGuestRefusal({ name: "write_file", args: { Path: join(root, "n.md"), Content: "x" } }, root)).toBeNull();
+    expect(agyGuestRefusal({ name: "edit_file", args: { Path: join(root, "a.txt") } }, root)).toBeNull();
+    expect(agyGuestRefusal({ name: "read_file", args: { Path: "/etc/hosts" } }, root)).toContain("outside");
+    expect(agyGuestRefusal({ name: "write_file", args: { Path: join(root, ".agents", "hooks.json") } }, root)).toContain("agent config");
+    for (const name of ["search_web", "run_command", "read_url_content", "call_mcp_tool", "open_browser_url", ""])
+      expect(agyGuestRefusal({ name, args: {} }, root)).toContain("not allowed");
+    agyGuestAgent(root, "/bin/bun", "/src/devin-gate.ts");
+    const md = readFileSync(join(root, ".agents", "agents", "noop-guest", "agent.md"), "utf8");
+    expect(md).toContain("excludeDefaultComponents: true");
+    expect(md).toContain("hooks: [hooks.json]");
+    expect(md).not.toContain("search_web");
+    expect(md).not.toContain("run_command");
+    const hooks = JSON.parse(readFileSync(join(root, ".agents", "agents", "noop-guest", "hooks.json"), "utf8"));
+    expect(hooks["noop-guest-policy"].PreToolUse[0].matcher).toBe(".*");
+    expect(hooks["noop-guest-policy"].PreToolUse[0].hooks[0].command).toBe(`/bin/bun /src/devin-gate.ts agy-guest ${root}`);
+    const cmd = guestCommand("agy");
+    expect(cmd.slice(0, 3)).toEqual(["agy", "--agent", "noop-guest"]);
+    expect(JSON.parse(cmd[cmd.indexOf("--settings") + 1]!)).toEqual(AGY_GUEST_SETTINGS);
+    // the hook process: a deny decision on stdout with exit 0, and a deny for input it cannot read
+    const hook = (input: string) => Bun.spawnSync([process.execPath, join(SRC, "devin-gate.ts"), "agy-guest", root], { stdin: new Blob([input]), stdout: "pipe" });
+    const allowed = hook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: join(root, "a.txt") } } }));
+    expect([allowed.exitCode, allowed.stdout.toString()]).toEqual([0, "{}"]);
+    const denied = hook(JSON.stringify({ toolCall: { name: "search_web", args: { query: "x" } } }));
+    expect(denied.exitCode).toBe(0);
+    expect(JSON.parse(denied.stdout.toString()).decision).toBe("deny");
+    expect(JSON.parse(hook("not json").stdout.toString()).decision).toBe("deny");
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
