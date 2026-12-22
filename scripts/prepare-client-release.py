@@ -17,11 +17,15 @@ if not re.fullmatch(r'\d+\.\d+\.\d+', args.version) or args.build < 3:
 path = args.config
 config = json.loads(path.read_text())
 config.update(id='dev.noop.app', version=args.version, build=args.build)
-config['updater'].pop('github', None)
-config['updater']['url'] = 'https://noop.allsum.io/api/updates/direct/latest.json'
+# This fork's nsh.json has no updater (FORK.md): its builds must not take upstream's releases. Upstream's does.
+updater = config.get('updater')
+if updater is not None:
+    updater.pop('github', None)
+    updater['url'] = 'https://noop.allsum.io/api/updates/direct/latest.json'
 if args.channel == 'store':
     config['id'] = 'dev.huacnlee.noop'
-    config['updater']['url'] = 'https://github.com/huacnlee/noop/releases/latest/download/store-latest.json'
+    if updater is not None:
+        updater['url'] = 'https://github.com/huacnlee/noop/releases/latest/download/store-latest.json'
     # The Mac App Store takes only sandboxed apps; the direct download stays unsandboxed.
     config.setdefault('macos', {})['entitlements'] = {
         **config['macos'].get('entitlements', {}),

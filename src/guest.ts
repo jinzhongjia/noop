@@ -161,7 +161,8 @@ async function admin(cfg: any, path: string, init: RequestInit = {}) {
   return b as any;
 }
 
-const SITE = "https://huacnlee.github.io/noop";
+// where the guest install lines fetch the installer: this fork's, so a guest installs the fork (FORK.md)
+const SITE = "https://raw.githubusercontent.com/jinzhongjia/noop/main";
 
 /** What `noop guest invite` prints: one line per OS that installs Noop and joins as this guest, no login. */
 export function guestInvite(url: string, code: string): string {

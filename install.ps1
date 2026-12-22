@@ -1,6 +1,6 @@
 # Noop installer (Windows)
-#   a machine (joins your Noop):  irm https://huacnlee.github.io/noop/install.ps1 | iex
-#   a guest on a shared machine:  $env:NOOP_GUEST = "<noop-url> <code>"; irm https://huacnlee.github.io/noop/install.ps1 | iex
+#   a machine (joins your Noop):  irm https://raw.githubusercontent.com/jinzhongjia/noop/main/install.ps1 | iex
+#   a guest on a shared machine:  $env:NOOP_GUEST = "<noop-url> <code>"; irm https://raw.githubusercontent.com/jinzhongjia/noop/main/install.ps1 | iex
 #                                 (the line `noop guest invite <label>` prints; no login, no machine key)
 $ErrorActionPreference = "Stop"
 $HomeDir = if ($env:NOOP_HOME) { $env:NOOP_HOME } elseif ((Test-Path "$HOME\.agent-hub") -and -not (Test-Path "$HOME\.noop")) { "$HOME\.agent-hub" } else { "$HOME\.noop" }
@@ -39,6 +39,8 @@ if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
   if (-not (Get-Command bun -ErrorAction SilentlyContinue)) { throw "bun did not install (see $Log)" }
 } else { Run { bun upgrade } }  # an old bun cannot read a newer bun.lock
 Ok (bun --version)
+# this fork (FORK.md); $env:NOOP_REPO overrides
+$Repo = if ($env:NOOP_REPO) { $env:NOOP_REPO } else { "https://github.com/jinzhongjia/noop.git" }
 Step "Noop"
 # Rerunning updates the checkout: local edits (a medic's hotfix) are stashed, not lost, and a global
 # pull.rebase=true must not turn the fast-forward into a rebase that refuses a dirty tree.
@@ -46,7 +48,7 @@ if (Test-Path "$App\.git") {
   $dirty = & { $ErrorActionPreference = "Continue"; git -C $App status --porcelain --untracked-files=no 2>$null }
   if ($dirty) { Run { git -C $App stash push -q -m "install: local edits before update" } }
   Run { git -C $App pull -q --ff-only --no-rebase }
-} else { Run { git clone -q https://github.com/huacnlee/noop.git $App } }
+} else { Run { git clone -q $Repo $App } }
 Push-Location $App; Run { bun install --frozen-lockfile }; Pop-Location
 # the noop command: bin\noop.cmd, on the user's PATH from the next terminal on and in this one now
 $Bin = "$App\bin"

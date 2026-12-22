@@ -18,11 +18,14 @@ class ReleaseMetadataTest(unittest.TestCase):
                 config = json.loads((app / 'nsh.json').read_text())
                 self.assertEqual((config['id'], config['version'], config['build']), (app_id, '1.0.1', 3))
                 self.assertEqual(config['capabilities'], original['capabilities'])
-                self.assertEqual(config['updater']['packages'], original['updater']['packages'])
-                self.assertNotIn('github', config['updater'])
-                self.assertIn('publicKey', config['updater'])
-                endpoint = 'store-latest.json' if channel == 'store' else '/direct/latest.json'
-                self.assertTrue(config['updater']['url'].endswith(endpoint))
+                if 'updater' not in original:  # this fork's builds have no updater (FORK.md), and get none
+                    self.assertNotIn('updater', config)
+                else:
+                    self.assertEqual(config['updater']['packages'], original['updater']['packages'])
+                    self.assertNotIn('github', config['updater'])
+                    self.assertIn('publicKey', config['updater'])
+                    endpoint = 'store-latest.json' if channel == 'store' else '/direct/latest.json'
+                    self.assertTrue(config['updater']['url'].endswith(endpoint))
                 self.assertIn('"1.0.1"', (app / 'version.ts').read_text())
                 sandboxed = config.get('macos', {}).get('entitlements', {}).get('com.apple.security.app-sandbox', False)
                 self.assertEqual(sandboxed, channel == 'store')
