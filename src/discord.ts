@@ -29,6 +29,8 @@ export type DiscordRules = { enabled: boolean; guilds: DiscordGuild[]; daily_lim
 
 export const TOKEN_KEY = "DISCORD_BOT_TOKEN";
 const API = "https://discord.com/api/v10";
+/** Discord message flag: no link previews under the message. */
+export const SUPPRESS_EMBEDS = 1 << 2;
 /** GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | MESSAGE_CONTENT (1<<15) */
 export const INTENTS = (1 << 0) | (1 << 9) | (1 << 15);
 /** View Channels (1<<10) | Send Messages (1<<11) | Read Message History (1<<16) | Send Messages in Threads (1<<38) */
@@ -224,9 +226,9 @@ export function checkReply(r: ReplyReq, s: DiscordState, cfg: Cfg, today: string
   return null;
 }
 
-/** The text that goes out: the reply, then the signature; Discord caps a message at 2000 characters. */
+/** The text that goes out: the reply, then the signature on the next line (no blank line, owner 2026-12-23); Discord caps a message at 2000 characters. */
 export function replyContent(text: string, sig: string): string {
-  const tail = `\n\n-# ${sig}`; // -# = Discord's small muted text
+  const tail = `\n-# ${sig}`; // -# = Discord's small muted text
   const body = text.trim();
   return (body.length + tail.length > 2000 ? body.slice(0, 1997 - tail.length) + "…" : body) + tail;
 }
@@ -275,6 +277,7 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string, fetcher: typ
     content: replyContent(r.text, signature(cfg, process.env.NOOP_MODEL)),
     message_reference: { message_id: r.message, fail_if_not_exists: false },
     allowed_mentions: { parse: [], replied_user: true }, // never ping @everyone or roles
+    flags: SUPPRESS_EMBEDS, // links stay plain: link previews make a short reply noisy (owner, T-16637)
   }, fetcher).catch((e) => { undo(); throw e; });
   const s2 = readState();
   s2.seen[r.message] = { ...s2.seen[r.message]!, replied: String(sent.id) };
