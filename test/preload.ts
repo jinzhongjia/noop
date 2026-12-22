@@ -29,6 +29,8 @@ const W = mkdtempSync(join(tmpdir(), "hub-test-"));
 process.env.NOOP_HOME = join(W, "home");
 process.env.HUB_DATA = join(W, "data");
 process.env.HUB_SYNC = "local";
+// OpenCode keeps its sessions and logins under XDG_DATA_HOME: never read the developer's own in a test
+process.env.XDG_DATA_HOME = join(W, "xdg-data");
 
 // Core and sync refuse test imports unless this isolation setup ran first.
 (globalThis as any)[Symbol.for("noop.test.isolated")] = true;

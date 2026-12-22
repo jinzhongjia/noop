@@ -36,7 +36,7 @@
 | `src/resources.ts` | resource governor and disk cleanup |
 | `src/notify.ts`, `src/server.ts`, `src/cloud.ts` | events, local API, Worker bridge and deploy |
 | `src/medic.ts` | AI self-repair for install/update/daemon failures |
-| `src/sessions.ts` | learning the owner from local Claude/Codex history (redacted, never uploaded raw) |
+| `src/sessions.ts` | learning the owner from local Claude/Codex/OpenCode history (redacted, never uploaded raw) |
 | `src/setup.ts` | init, join, install as a service, self-update with rollback |
 | `cloud/` | the Worker: `index.ts` (routes, auth, feed), `files.ts`, `smtp.ts`, `push.ts` |
 | `app/` | the NSH client; machines download the web package from the latest release (`src/webclient.ts`), and `app/build-web.sh` builds it locally |

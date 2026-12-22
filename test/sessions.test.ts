@@ -101,7 +101,7 @@ test("collect: a session file that changes only re-sends turns newer than the la
   const dir = mkdtempSync(join(tmpdir(), "noop-learn-"));
   const f = join(dir, "claude", "-home-me-proj", "s.jsonl");
   mkdirSync(join(f, ".."), { recursive: true });
-  const cfg = { learn: { claude_dir: join(dir, "claude"), codex_dir: join(dir, "codex") } } as any;
+  const cfg = { learn: { claude_dir: join(dir, "claude"), codex_dir: join(dir, "codex"), opencode_db: join(dir, "opencode.db"), paseo_dir: join(dir, "paseo") } } as any;
   const ago = (min: number) => new Date(Date.now() - min * 60_000);
   const age = (min: number) => utimesSync(f, ago(min), ago(min));
   writeFileSync(f, JSON.stringify(claudeUser("把按钮对齐")) + "\n");

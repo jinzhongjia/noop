@@ -1,8 +1,9 @@
-// Learn the CEO: extract the owner's own words from local Claude Code / Codex session history
+// Learn the CEO: extract the owner's own words from local Claude Code / Codex / OpenCode session history
 // (instructions, corrections, vetoes, trade-offs, taste) into a redacted digest that an agent distills
 // into memory/taste.md + principles. Raw transcripts never leave this machine; only the distilled
 // principles are synced to the shared data.
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { type Cfg, P, list, readDoc, HOME_DIR } from "./core";
@@ -29,7 +30,7 @@ function hubInteractions(since: string): string {
 const STATE = join(HOME_DIR, "learn", "state.json");
 const OUT = join(HOME_DIR, "learn");
 
-type Turn = { ts: string; project: string; tool: "claude" | "codex"; text: string; prev?: string };
+type Turn = { ts: string; project: string; tool: "claude" | "codex" | "opencode"; text: string; prev?: string };
 
 // ---------------------------------------------------------------- redaction
 const SECRET = [
@@ -49,8 +50,8 @@ export function redact(s: string): string {
 }
 
 // ---------------------------------------------------------------- filters
-const FLEET_PROMPT = /^You are \*\*[^*]+\*\*, a permanent member|You are the owner's JUDGE|^\[SYSTEM NOTIFICATION|^You place tasks for an AI agent fleet|^You are the Noop MEDIC/;
-const INJECTED = /^(<environment_context>|<user_instructions>|# AGENTS\.md|<permissions instructions>|<local-command|<command-name>|<command-message>|<task-notification>|<bash-|<agent-message|Caveat:|\[Request interrupted|This session is being continued|<artifact-content-authored-by-others|<turn_aborted>|<external_codex_apps_open_page|The following is the Codex agent history)/;
+const FLEET_PROMPT = /^You are \*\*[^*]+\*\*, a permanent member|You are the owner's JUDGE|^\[SYSTEM NOTIFICATION|^You place tasks for an AI agent fleet|^You are the Noop MEDIC|^You are running on a shared test machine as a low-trust guest worker/;
+const INJECTED = /^(<environment_context>|<user_instructions>|# AGENTS\.md|<permissions instructions>|<local-command|<command-name>|<command-message>|<task-notification>|<bash-|<agent-message|Caveat:|\[Request interrupted|This session is being continued|<artifact-content-authored-by-others|<turn_aborted>|<external_codex_apps_open_page|The following is the Codex agent history|<paseo-system)/;
 
 function clean(text: string): string {
   return text
@@ -113,6 +114,56 @@ export function readCodex(file: string): Turn[] {
   return out;
 }
 
+/** OpenCode v2 keeps sessions in SQLite, not JSONL: `session_v2` rows, their `session_message`s (a user message's
+ *  words are `data.text`) and the assistant's `session_part`s of type `text`. Subagent sessions (`parent_id`) are the
+ *  model talking to itself, like Claude's sidechains. Opened read-only; a locked or newer-schema database is skipped
+ *  rather than failing the whole learn run. Returns each changed session's turns and its `time_updated`. */
+/** Sessions another agent started through Paseo (its record carries `paseo.parent-agent-id`): every "user" message in
+ *  them is the parent agent's prompt, not the owner's words. Paseo keeps one JSON record per agent. */
+export function paseoSubagentSessions(dir = join(homedir(), ".paseo", "agents")): Set<string> {
+  const ids = new Set<string>();
+  for (const f of walk(dir, /\.json$/)) {
+    try {
+      const a = JSON.parse(readFileSync(f, "utf8"));
+      const id = a?.persistence?.sessionId;
+      if (a?.labels?.["paseo.parent-agent-id"] && typeof id === "string") ids.add(id);
+    } catch {}
+  }
+  return ids;
+}
+
+export function readOpencode(db: string, seen: (id: string) => number, now = Date.now(), skip: Set<string> = new Set()): { id: string; updated: number; turns: Turn[] }[] {
+  if (!existsSync(db)) return [];
+  let d: Database;
+  try { d = new Database(db, { readonly: true }); } catch { return []; }
+  try {
+    const sessions = d.query("SELECT id, directory, time_updated AS updated FROM session_v2 WHERE parent_id IS NULL AND time_updated < ?")
+      .all(now - 10 * 60_000) as { id: string; directory: string; updated: number }[]; // skip live sessions
+    const msgs = d.query(`SELECT m.type, m.data, m.time_created AS created,
+        (SELECT group_concat(json_extract(p.data, '$.text'), char(10)) FROM session_part p WHERE p.message_id = m.id AND p.type = 'text') AS said
+      FROM session_message m WHERE m.session_id = ? AND m.type IN ('user', 'assistant') ORDER BY m.seq`);
+    const out: { id: string; updated: number; turns: Turn[] }[] = [];
+    for (const s of sessions) {
+      const since = seen(s.id);
+      if (since >= s.updated) continue;
+      if (skip.has(s.id)) { out.push({ id: s.id, updated: s.updated, turns: [] }); continue; }
+      const project = basename(s.directory || "") || "opencode";
+      const turns: Turn[] = [];
+      let lastAssistant = "", fleet = false;
+      for (const m of msgs.all(s.id) as { type: string; data: string; created: number; said: string | null }[]) {
+        if (m.type === "assistant") { if (m.said) lastAssistant = m.said; continue; }
+        let text = "";
+        try { text = String(JSON.parse(m.data)?.text ?? ""); } catch { continue; }
+        if (FLEET_PROMPT.test(text)) { fleet = true; break; } // a Noop run: nothing in it is the owner's
+        const t = m.created > since ? ownerText(text) : null;
+        if (t) turns.push({ ts: new Date(m.created).toISOString(), project, tool: "opencode", text: t, prev: redact(lastAssistant).slice(-400) });
+      }
+      out.push({ id: s.id, updated: s.updated, turns: fleet ? [] : turns });
+    }
+    return out;
+  } catch { return []; } finally { d.close(); }
+}
+
 function walk(dir: string, re: RegExp, acc: string[] = []): string[] {
   if (!existsSync(dir)) return acc;
   for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -142,6 +193,11 @@ export function collect(cfg: Cfg, opts: { full?: boolean; maxChars?: number } = 
     const t = (tool === "claude" ? readClaude(f, project) : readCodex(f)).filter((x) => !seen || Date.parse(x.ts) > seen);
     state[f] = m;
     if (t.length) { sessions++; turns.push(...t); }
+  }
+  const ocDb = (roots.opencode_db ?? join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "opencode", "opencode.db")).replace(/^~/, homedir());
+  for (const s of readOpencode(ocDb, (id) => (typeof state[`opencode:${id}`] === "number" ? state[`opencode:${id}`] : 0), Date.now(), paseoSubagentSessions(roots.paseo_dir?.replace(/^~/, homedir())))) {
+    state[`opencode:${s.id}`] = s.updated;
+    if (s.turns.length) { sessions++; turns.push(...s.turns); }
   }
   const hubSince = opts.full ? "" : (state.__hub_since as unknown as string) ?? "";
   const hub = existsSync(P("decisions")) ? hubInteractions(hubSince) : "";
