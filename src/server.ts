@@ -350,7 +350,7 @@ export function settingsView() {
       hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
       tag_glossary: TAG_GLOSSARY,
     },
-    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"], ["claude", "codex", "opencode"], ["devin"], ["claude", "devin"], ["agy"], ["claude", "agy"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+    options: { clis: [["claude", "codex", "agy", "opencode", "devin"], ["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"], ["claude", "codex", "opencode"], ["devin"], ["claude", "devin"], ["agy"], ["claude", "agy"]], autonomy: ["onboarding", "assisted", "autonomous"] },
   };
 }
 

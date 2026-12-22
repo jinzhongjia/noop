@@ -3,7 +3,7 @@
 // into memory/taste.md + principles. Raw transcripts never leave this machine; only the distilled
 // principles are synced to the shared data.
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { Database } from "bun:sqlite";
+import { Database, constants as sqlite } from "bun:sqlite";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { type Cfg, P, list, readDoc, HOME_DIR } from "./core";
@@ -140,13 +140,22 @@ export function readOpencode(db: string, seen: (id: string) => number, now = Dat
         let text = "";
         try { text = String(JSON.parse(m.data)?.text ?? ""); } catch { continue; }
         if (FLEET_PROMPT.test(text)) { fleet = true; break; } // a Noop run: nothing in it is the owner's
-        const t = m.created > since ? ownerText(text) : null;
+        // only up to the stamp read above: a turn written since then is the next run's, under the newer stamp
+        // (the two queries are separate snapshots), so it never enters two digests
+        const t = m.created > since && m.created <= s.updated ? ownerText(text) : null;
         if (t) turns.push({ ts: new Date(m.created).toISOString(), project, tool: "opencode", text: t, prev: redact(lastAssistant).slice(-400) });
       }
       out.push({ id: s.id, updated: s.updated, turns: fleet ? [] : turns });
     }
     return out;
   } catch { return []; } finally { d.close(); }
+}
+
+/** Open another CLI's live SQLite database read-only and immutable (no locks, so the CLI's own writes are never held up;
+ *  WAL mode is fine). The `file:` URI needs SQLITE_OPEN_URI: `{ readonly: true }` alone does not set it, and SQLite
+ *  builds without URI support by default (Linux) then fail to open the file. */
+export function openImmutable(path: string): Database {
+  return new Database(`file:${path.replace(/[?#%]/g, (c) => encodeURIComponent(c))}?immutable=1`, sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI);
 }
 
 /** Devin CLI keeps sessions in SQLite (`sessions.db`): `sessions` rows and their `message_nodes`, each a chat message
@@ -157,7 +166,7 @@ export function readOpencode(db: string, seen: (id: string) => number, now = Dat
 export function readDevin(db: string, seen: (id: string) => number, now = Date.now()): { id: string; updated: number; turns: Turn[] }[] {
   if (!existsSync(db)) return [];
   let d: Database;
-  try { d = new Database(`file:${db}?immutable=1`, { readonly: true }); } catch { return []; }
+  try { d = openImmutable(db); } catch { return []; }
   try {
     const sessions = d.query("SELECT id, working_directory AS dir, last_activity_at AS updated FROM sessions WHERE hidden = 0 AND last_activity_at < ?")
       .all(Math.floor((now - 10 * 60_000) / 1000)) as { id: string; dir: string; updated: number }[]; // skip live sessions
@@ -177,7 +186,7 @@ export function readDevin(db: string, seen: (id: string) => number, now = Date.n
         if (msg?.role !== "user" || msg.metadata?.is_user_input !== true) continue;
         if (first && FLEET_PROMPT.test(text)) { fleet = true; break; } // a Noop run: nothing in it is the owner's
         first = false;
-        const t = n.created > since ? ownerText(text) : null;
+        const t = n.created > since && n.created <= s.updated ? ownerText(text) : null; // up to the stamp read: see readOpencode
         if (t) turns.push({ ts: new Date(n.created * 1000).toISOString(), project, tool: "devin", text: t, prev: redact(lastAssistant).slice(-400) });
       }
       out.push({ id: s.id, updated: s.updated, turns: fleet ? [] : turns });
@@ -229,7 +238,7 @@ export function readAgyConversations(dir: string, seen: (id: string) => number, 
   const summaries = join(dir, "..", "conversation_summaries.db");
   if (existsSync(summaries)) {
     try {
-      const d = new Database(`file:${summaries}?immutable=1`, { readonly: true });
+      const d = openImmutable(summaries);
       try {
         for (const r of d.query("SELECT conversation_id AS id FROM conversation_summaries WHERE parent_conversation_id <> ''").all() as { id: string }[]) children.add(r.id);
         for (const r of d.query("SELECT conversation_id AS id FROM conversation_parents").all() as { id: string }[]) children.add(r.id);
@@ -247,7 +256,7 @@ export function readAgyConversations(dir: string, seen: (id: string) => number, 
     const since = seen(id);
     if (since >= updated) continue;
     let d: Database;
-    try { d = new Database(`file:${file}?immutable=1`, { readonly: true }); } catch { continue; }
+    try { d = openImmutable(file); } catch { continue; }
     const turns: Turn[] = [];
     let lastAssistant = "", fleet = false, first = true;
     try {
@@ -261,7 +270,7 @@ export function readAgyConversations(dir: string, seen: (id: string) => number, 
         if (first && FLEET_PROMPT.test(text)) { fleet = true; break; } // a Noop run: nothing in it is the owner's
         first = false;
         const secs = pbVarint(pbAt(b, 5, 1), 1) ?? 0;
-        if (secs * 1000 <= since) continue;
+        if (secs * 1000 <= since || secs * 1000 > updated) continue; // up to the mtime read: see readOpencode
         const t = ownerText(text);
         let ws = utf8(pbAt(b, 19, 12, 12)).replace(/^file:\/\//, "");
         try { ws = decodeURIComponent(ws); } catch {}
@@ -273,10 +282,15 @@ export function readAgyConversations(dir: string, seen: (id: string) => number, 
   return out;
 }
 
+/** Where a prompt's conversation stands for the history fallback: its file was read (or skipped for good) by
+ *  readAgyConversations, it is still live and waits for a later run, or it is gone. */
+export type AgyConversation = "collected" | "pending" | "missing";
+
 /** Antigravity's prompt history (`history.jsonl`): `display`, `timestamp` (ms), `workspace`, `conversationId`;
- *  `type: "slash_command"` lines are commands. Only a fallback for prompts whose conversation file is gone
- *  (`hasConversation`): it has no replies. Returns the turns after `since` and the newest timestamp read. */
-export function readAgy(file: string, since: number, hasConversation: (id: string) => boolean = () => false): { turns: Turn[]; last: number } {
+ *  `type: "slash_command"` lines are commands. Only a fallback for prompts whose conversation file is gone: it has no
+ *  replies. A prompt of a conversation still live stops the read there, so the cursor stays before it until that
+ *  conversation is collected or gone. Returns the turns after `since` and the timestamp read up to. */
+export function readAgy(file: string, since: number, conversation: (id: string) => AgyConversation = () => "missing"): { turns: Turn[]; last: number } {
   let raw = "";
   try { raw = readFileSync(file, "utf8"); } catch { return { turns: [], last: since }; }
   const turns: Turn[] = [];
@@ -286,8 +300,10 @@ export function readAgy(file: string, since: number, hasConversation: (id: strin
     try { e = JSON.parse(line); } catch { continue; }
     const ts = Number(e?.timestamp);
     if (!Number.isFinite(ts) || ts <= since || e.type || typeof e.display !== "string") continue;
+    const state = e.conversationId ? conversation(String(e.conversationId)) : "missing";
+    if (state === "pending") break;
     last = Math.max(last, ts);
-    if (FLEET_PROMPT.test(e.display) || (e.conversationId && hasConversation(String(e.conversationId)))) continue;
+    if (FLEET_PROMPT.test(e.display) || state === "collected") continue;
     const t = ownerText(e.display);
     if (t) turns.push({ ts: new Date(ts).toISOString(), project: basename(String(e.workspace ?? "")) || "antigravity", tool: "agy", text: t });
   }
@@ -341,7 +357,12 @@ export function collect(cfg: Cfg, opts: { full?: boolean; maxChars?: number } = 
     if (s.turns.length) { sessions++; turns.push(...s.turns); }
   }
   const agyFile = (roots.agy_history ?? join(agyRoot, "history.jsonl")).replace(/^~/, homedir());
-  const agy = readAgy(agyFile, typeof state["agy:history"] === "number" ? state["agy:history"] : 0, (id) => existsSync(join(agyDir, `${id}.db`)));
+  const agy = readAgy(agyFile, typeof state["agy:history"] === "number" ? state["agy:history"] : 0, (id) => {
+    const f = join(agyDir, `${id}.db`);
+    if (!existsSync(f)) return "missing";
+    const m = Math.max(statSync(f).mtimeMs, existsSync(`${f}-wal`) ? statSync(`${f}-wal`).mtimeMs : 0);
+    return Date.now() - m < 10 * 60_000 ? "pending" : "collected"; // live: readAgyConversations left it for later
+  });
   state["agy:history"] = agy.last;
   if (agy.turns.length) { sessions++; turns.push(...agy.turns); }
   const hubSince = opts.full ? "" : (state.__hub_since as unknown as string) ?? "";

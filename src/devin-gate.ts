@@ -7,7 +7,7 @@
 //   agy-guest <root>    the same guest policy as an Antigravity PreToolUse hook (src/guest.ts agyGuestAgent): its
 //                       call is `toolCall: {name, args}`, and it blocks by printing {"decision":"deny"} with exit 0.
 //                       Antigravity lets a failing hook through, so anything unexpected here prints a deny.
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { AGENT_CONFIG_ENTRIES } from "./devin-config";
 import { blockedBy } from "./gate-match";
@@ -17,10 +17,18 @@ const GUEST_READ = new Set(["read", "grep", "glob", "ls", "list", "find"]);
 const GUEST_WRITE = new Set(["edit", "write", "multi_edit", "multiedit"]);
 const GUEST_FREE = new Set(["todo_write", "todowrite", "todo"]);
 
-/** A path as it really is on disk, through symlinks, for a file that may not exist yet. */
+/** A path as it really is on disk, through symlinks, for a file that may not exist yet. A dangling symlink (its
+ *  target missing, so existsSync says no) is followed too: a write through it lands at its target, wherever that is. */
 function real(p: string): string {
-  let cur = p, rest: string[] = [];
-  while (!existsSync(cur) && dirname(cur) !== cur) { rest.unshift(cur.slice(dirname(cur).length + 1)); cur = dirname(cur); }
+  let cur = p, rest: string[] = [], hops = 0;
+  while (!existsSync(cur) && dirname(cur) !== cur) {
+    if (lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      if (++hops > 40) return "/"; // a link loop: outside any task folder
+      cur = resolve(dirname(cur), readlinkSync(cur));
+      continue;
+    }
+    rest.unshift(cur.slice(dirname(cur).length + 1)); cur = dirname(cur);
+  }
   try { return resolve(realpathSync(cur), ...rest); } catch { return p; }
 }
 

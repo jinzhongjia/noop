@@ -9,13 +9,13 @@ import { sharedSecrets } from "../src/security";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "noop-accts-"));
 
-test("OpenCode and Devin accounts keep their logins apart under their own XDG_DATA_HOME; Devin runs in-process", () => {
+test("OpenCode and Devin accounts keep their logins apart under their own XDG_DATA_HOME; Devin runs in-process", async () => {
   const dir = tmp();
   try {
     expect(accountEnv({ cli: "opencode", name: "work", dir })).toEqual({ XDG_DATA_HOME: dir });
     expect(accountEnv({ cli: "devin", name: "work", dir })).toEqual({ XDG_DATA_HOME: dir, NOOP_DEVIN_IN_PROCESS: "1" });
     expect(accountEnv({ cli: "devin", name: "default", dir: "", default: true })).toEqual({});
-    expect(loginArgv({ cli: "devin", name: "work", dir })).toEqual(["devin", "--process-model", "in-process", "auth", "login", "--force-manual-token-flow"]);
+    expect(await loginArgv({ cli: "devin", name: "work", dir })).toEqual(["devin", "--process-model", "in-process", "auth", "login", "--force-manual-token-flow"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -116,4 +116,26 @@ test("the machine page can pin an account for every agent CLI, not only Claude a
   const { setHostAuth } = await import("../src/server");
   expect(await setHostAuth("box", "gemini", "auto")).toBe("cli must be one of claude, codex, agy, opencode, devin");
   for (const cli of ["agy", "opencode", "devin"]) expect(await setHostAuth("box", cli, "bad mode!")).toBe("mode must be auto, oauth, api or an account name");
+});
+
+test.skipIf(process.platform === "win32")("a timed-out ACP call stops the agent too, even one that ignores SIGTERM, and its pipes close", async () => {
+  const { callDeadline } = await import("../src/runner");
+  const started = Date.now();
+  // an agent that never answers and ignores SIGTERM, with stderr inherited from acp-run as the real ones are
+  const proc = Bun.spawn([process.execPath, ACP_RUN, "--deny-all", "--", "sh", "-c", "trap '' TERM; echo started >&2; sleep 60"], { stdin: new Blob(["hi"]), stdout: "pipe", stderr: "pipe" });
+  const deadline = callDeadline(proc, 500, 5000);
+  const [, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  await proc.exited;
+  deadline.clear();
+  expect(err).toContain("started");
+  expect(Date.now() - started).toBeLessThan(8000); // SIGTERM at 0.5 s, acp-run kills the agent 3 s later
+  expect(proc.exitCode === 143 || proc.signalCode !== null).toBe(true);
+}, 20_000);
+
+test("callDeadline gives up on the pipes once SIGTERM and SIGKILL have had their grace", async () => {
+  const { callDeadline } = await import("../src/runner");
+  const sent: string[] = [];
+  const d = callDeadline({ kill: (s) => void sent.push(String(s)) }, 10, 20);
+  await d.gaveUp;
+  expect(sent).toEqual(["SIGTERM", "SIGKILL"]);
 });

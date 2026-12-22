@@ -273,7 +273,11 @@ test("learn reads Devin's sessions database and Antigravity's prompt history", (
       { display: "/model", timestamp: 2000, workspace: "/w", type: "slash_command" },
       { display: "no, keep the old icons", timestamp: 3000, workspace: "/Users/x/code/app" },
     ].map((e) => JSON.stringify(e)).join("\n") + "\n");
-    expect(readAgy(hist, 0, (id) => id === "c").turns.map((t) => t.text)).toEqual(["no, keep the old icons"]); // its conversation file has it
+    expect(readAgy(hist, 0, (id) => (id === "c" ? "collected" : "missing")).turns.map((t) => t.text)).toEqual(["no, keep the old icons"]); // its conversation file has it
+    // a live conversation holds the cursor before its prompt until it is collected or gone
+    const held = readAgy(hist, 0, (id) => (id === "c" ? "pending" : "missing"));
+    expect(held).toEqual({ turns: [], last: 0 });
+    expect(readAgy(hist, held.last, () => "missing").turns.map((t) => t.text)).toEqual(["make the sidebar collapsible", "no, keep the old icons"]);
     const a = readAgy(hist, 0);
     expect(a.turns.map((t) => [t.text, t.project, t.tool])).toEqual([["make the sidebar collapsible", "app", "agy"], ["no, keep the old icons", "app", "agy"]]);
     expect(a.last).toBe(3000);

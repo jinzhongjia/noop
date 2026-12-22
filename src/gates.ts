@@ -76,16 +76,19 @@ export type OpencodeDenies = Record<string, "deny" | Record<string, "deny">>;
 /** The gates as OpenCode `permission` entries. OpenCode has no --disallowedTools; a `deny` in its config refuses the
  *  call even under `--auto`, and like Claude it checks each subcommand of `cd x && git push …` on its own (verified
  *  with opencode 2.5.1). A bare tool (`Bash`, `WebFetch`) denies the whole tool; `Tool(pattern)` denies matching calls,
- *  a legacy `prefix:*` being the glob `prefix*`. MCP tools are `<server>_<tool>` there, so `mcp__srv` is `srv_*`.
+ *  a legacy `prefix:*` being the glob `prefix*`. MCP tools are `<server>_<tool>` there, so `mcp__srv` and
+ *  `mcp__srv__*` are `srv_*`.
  *  Only denies: an `allow` here would also lift the owner's own OpenCode rules. */
 export function opencodeDenies(rules: string[]): OpencodeDenies {
   const out: OpencodeDenies = {};
   for (const r of rules) {
-    const m = r.match(/^(mcp__[\w-]+|[A-Za-z]\w*)(?:\((.+)\))?$/s);
+    const m = r.match(/^(mcp__[\w-]+(?:__(?:[\w-]+|\*))?|mcp__\*|[A-Za-z]\w*)(?:\((.+)\))?$/s);
     if (!m) continue;
     const [, name, arg] = m as unknown as [string, string, string | undefined];
     const mcp = name.startsWith("mcp__") ? name.slice(5).split("__") : null;
-    const tool = mcp ? (mcp.length > 1 ? mcp.join("_") : `${mcp[0]}_*`) : OPENCODE_TOOLS[name] ?? name.toLowerCase();
+    // `mcp__srv` and `mcp__srv__*` are every tool of srv; a bare `mcp__*` every MCP tool, which OpenCode names
+    // `<server>_<tool>`: `*_*` (it also covers a built-in tool with `_` in its name, so it errs towards refusing)
+    const tool = mcp ? (mcp[0] === "*" ? "*_*" : mcp.length > 1 ? mcp.join("_") : `${mcp[0]}_*`) : OPENCODE_TOOLS[name] ?? name.toLowerCase();
     const cur = out[tool];
     if (cur === "deny") continue;
     if (arg === undefined) { out[tool] = "deny"; continue; }

@@ -3,7 +3,7 @@
 // NOOP_GUEST_HOME (default ~/.noop-guest). Each OS account / person on a shared machine uses its own home, so several
 // people's guests on one device never see each other. Tasks run in a fresh scratch folder with this machine's own
 // claude/codex/opencode/devin login; the answer (text + `git diff`) goes back as an untrusted result the primary reviews.
-//   noop guest join <url> <code>   ·   noop guest run [--cli claude|codex|opencode|devin] [--once]   ·   noop guest install | uninstall
+//   noop guest join <url> <code>   ·   noop guest run [--cli claude|codex|agy|opencode|devin] [--once]   ·   noop guest install [--cli …] | uninstall
 // Primary (machine key): noop guest invite <label> · noop guest list · noop guest assign <G-id> <T-id> [title] [-b body] [--repo url] · noop guest results · noop guest revoke <G-id>
 import { $ } from "bun";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -58,7 +58,7 @@ export function guestCommand(cli: string, devinConfig: string[] = []): string[] 
  *  plugins, agents and MCP servers) is switched off, and every tool is denied except reading and editing files, so the
  *  model never sees a shell, web fetch or MCP tool (verified with opencode 2.5.1). */
 export const GUEST_OPENCODE_TOOLS = ["read", "edit", "write", "apply_patch", "glob", "grep", "list", "todowrite"];
-export function guestEnv(cli: string, agents?: string[]): Record<string, string> {
+export function guestEnv(cli: string, agents?: string[] | null): Record<string, string> {
   if (cli !== "opencode") return {};
   // on every agent too: an agent's own permission in this machine's OpenCode config would otherwise win
   const permission = { "*": "deny", ...Object.fromEntries(GUEST_OPENCODE_TOOLS.map((t) => [t, "allow"])) };
@@ -119,12 +119,13 @@ async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
       if (clone.exitCode !== 0) throw new Error(`git clone failed: ${clone.stderr.toString().slice(-500)}`);
       cwd = join(dir, "repo");
     }
-    let devinConfig: string[] = [], held: { restore: () => void } | null = null;
-    if (cli === "devin" || cli === "agy") held = holdAgentConfig(cwd, join(dir, "held"));
-    if (cli === "devin") devinConfig = devinRunConfig({ kind: "guest", root: cwd }, mkdtempSync(join(tmpdir(), "noop-guest-devin-")));
-    if (cli === "agy") agyGuestAgent(cwd);
-    const cmd = guestCommand(cli, devinConfig);
+    let devinConfig: string[] = [], held: { restore: () => void } | null = null, devinDir = "";
     try {
+      // set up inside the try: a failed write still restores the held config and removes Devin's private config dir
+      if (cli === "devin" || cli === "agy") held = holdAgentConfig(cwd, join(dir, "held"));
+      if (cli === "devin") devinConfig = devinRunConfig({ kind: "guest", root: cwd }, devinDir = mkdtempSync(join(tmpdir(), "noop-guest-devin-")));
+      if (cli === "agy") agyGuestAgent(cwd);
+      const cmd = guestCommand(cli, devinConfig);
       const p = Bun.spawn(cmd, { cwd, stdin: new Blob([cli === "agy" ? agyInput(guestPrompt(t)) : guestPrompt(t)]), stdout: "pipe", stderr: "pipe", env: { ...process.env, ...guestEnv(cli, cli === "opencode" ? opencodeAgents(cwd, { ...process.env, OPENCODE_DISABLE_PROJECT_CONFIG: "1" }) : undefined) } });
       const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
       const out = cli === "opencode" ? opencodeMessages(raw) : cli === "devin" ? acpMessages(raw) : cli === "agy" ? agyMessages(raw) : raw;
@@ -137,8 +138,7 @@ async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
     } finally {
       if (cli === "agy") rmSync(join(cwd, ".agents"), { recursive: true, force: true }); // the noop-guest agent
       held?.restore();
-      const conf = devinConfig[1];
-      if (conf) rmSync(join(conf, ".."), { recursive: true, force: true });
+      if (devinDir) rmSync(devinDir, { recursive: true, force: true });
     }
     if (t.repo) patch = Bun.spawnSync(["git", "diff"], { cwd }).stdout.toString().slice(0, 50_000);
   } catch (e) { text = String((e as Error).message ?? e); }

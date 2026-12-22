@@ -6,8 +6,10 @@ const META = /[.*+?^${}()|[\]\\]/g;
 const esc = (s: string) => s.replace(META, "\\$&");
 
 /** The command pattern of a `Bash(...)` rule as a regex body matching one whole subcommand: a legacy `prefix:*` is the
- *  prefix followed by anything, a `*` elsewhere is a wildcard, anything else matches exactly. Null for other tools. */
+ *  prefix followed by anything, a `*` elsewhere is a wildcard, anything else matches exactly. A bare `Bash` denies the
+ *  whole shell, so it matches every command. Null for other tools. */
 export function bashRulePattern(rule: string): string | null {
+  if (rule === "Bash") return ".*";
   const m = rule.match(/^Bash\((.+)\)$/s);
   if (!m) return null;
   const arg = m[1]!;
@@ -15,10 +17,15 @@ export function bashRulePattern(rule: string): string | null {
   return arg.split("*").map(esc).join(".*");
 }
 
-/** A command split where a shell starts the next command: `&&`, `||`, `;`, `|`, `&` and line breaks. Quotes are not
- *  parsed, so a separator inside a quoted string splits too: that only ever adds subcommands to check. */
+/** File redirections (`>out`, `2>> log`, `&>x`, `< in`), attached or not: `git push origin main>/dev/null` pushes main.
+ *  Here-documents (`<<`) and process substitution (`<(`) are left alone. */
+const REDIRECT = /(?:\d+|&)?>>?\|?\s*[^\s;&|<>()]+|\d*(?<!<)<(?![<(])\s*[^\s;&|<>()]+/g;
+
+/** A command split where a shell starts the next command: `&&`, `||`, `;`, `|`, `&` and line breaks, with redirections
+ *  taken out. Quotes are not parsed, so a separator inside a quoted string splits too: that only ever adds subcommands
+ *  to check. */
 export function subcommands(command: string): string[] {
-  return command.replace(/\d*>&\d*-?|&>>?|\|&/g, (m) => (m === "|&" ? "|" : " ")).split(/&&|\|\||[;|&\n]/).map((s) => s.trim().replace(/^\(+\s*/, "").replace(/\s*\)+$/, ""))
+  return command.replace(/\d*>&\d*-?|&>>?|\|&/g, (m) => (m === "|&" ? "|" : m.startsWith("&>") ? " >" : " ")).replace(REDIRECT, " ").split(/&&|\|\||[;|&\n]/).map((s) => s.trim().replace(/^\(+\s*/, "").replace(/\s*\)+$/, ""))
     .map((s) => s.replace(/^(?:[A-Za-z_]\w*=\S*\s+)+/, "")) // `FOO=1 git push …` runs git push
     .filter(Boolean);
 }
@@ -36,5 +43,6 @@ export function wholeCommandRegex(rule: string): string | null {
   const p = bashRulePattern(rule);
   if (p === null) return null;
   const sep = "(?:&&|\\|\\||[;|&\\n])";
-  return `(?s)(?:.*${sep}\\s*)?(?:[A-Za-z_]\\w*=\\S*\\s+)*${p}(?:\\s*${sep}.*)?`;
+  // a redirection may follow the command, attached or not (`… main>/dev/null`)
+  return `(?s)(?:.*${sep}\\s*)?(?:[A-Za-z_]\\w*=\\S*\\s+)*${p}(?:\\s*(?:\\d+|&)?[<>].*)?(?:\\s*${sep}.*)?`;
 }

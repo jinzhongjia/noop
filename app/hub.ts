@@ -379,6 +379,7 @@ const CLI_LABELS = (): Record<string, string> => ({
   "claude,devin": "Claude → Devin",
   agy: L("Antigravity only", "仅 Antigravity"),
   "claude,agy": "Claude → Antigravity",
+  "claude,codex,agy,opencode,devin": L("All, in the default order", "全部，按默认顺序"),
 });
 export const cliKey = (clis: string[]) => clis.join(",");
 export const cliLabel = (clis: string[]) => CLI_LABELS()[cliKey(clis)] ?? clis.join(" → ");

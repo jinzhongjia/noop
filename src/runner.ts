@@ -488,7 +488,7 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
 /** An OpenCode run's environment: its one `OPENCODE_CONFIG_CONTENT` document carries the shared MCP servers and the
  *  gates as `deny` rules, on top and on each of `agents` (Claude gets the same list as --disallowedTools). A custom
  *  command opts out, as it does for Claude. */
-export function opencodeEnv(cfg: Cfg, gateOverride = false, env: Record<string, string> = {}, agents?: string[]): Record<string, string> {
+export function opencodeEnv(cfg: Cfg, gateOverride = false, env: Record<string, string> = {}, agents?: string[] | null): Record<string, string> {
   if (Array.isArray(cfg.clis?.opencode?.command)) return env;
   let doc: Record<string, unknown> = {};
   try { doc = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}"); } catch {}
@@ -779,6 +779,25 @@ const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", m
 /** A one-shot answer (router, judge) on Antigravity or Devin, which have no read-only flag: Antigravity headless
  *  without --dangerously-skip-permissions refuses every tool that needs a permission, and Devin runs under a hook
  *  that refuses every tool. Null for the other CLIs. */
+/** The deadline of a one-shot call. SIGTERM first: acp-run then stops its agent CLI, which a SIGKILL to acp-run alone
+ *  left running and holding the stderr pipe, so the reads below never ended. SIGKILL 5 s later, and 5 s after that
+ *  `gaveUp` resolves, so the caller stops waiting on pipes a stray process still holds and its fallback and cleanup run. */
+export function callDeadline(proc: { kill: (sig?: NodeJS.Signals | number) => void }, ms: number, graceMs = 5000): { gaveUp: Promise<void>; clear: () => void } {
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  let give!: () => void;
+  const gaveUp = new Promise<void>((ok) => { give = ok; });
+  timers.push(setTimeout(() => {
+    proc.kill("SIGTERM");
+    timers.push(setTimeout(() => { proc.kill("SIGKILL"); timers.push(setTimeout(give, graceMs)); }, graceMs));
+  }, ms));
+  return { gaveUp, clear: () => timers.forEach(clearTimeout) };
+}
+const readUntil = (proc: { stdout: unknown; stderr: unknown }, gaveUp: Promise<void>): Promise<[string, string]> =>
+  Promise.race([
+    Promise.all([new Response(proc.stdout as ReadableStream).text(), new Response(proc.stderr as ReadableStream).text()]),
+    gaveUp.then((): [string, string] => ["", "timed out"]),
+  ]);
+
 function oneShotAcp(cli: string, cfg: Cfg, model: string): { cmd: string[]; input: (p: string) => string; read: (raw: string) => string; dir?: string } | null {
   if (cli === "agy") return { cmd: agyPrintCommand(null, model), input: agyInput, read: agyMessages };
   if (cli !== "devin") return null;
@@ -807,10 +826,10 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
       const input = promptStdin(acp ? acp.input(prompt) : prompt);
       const proc = Bun.spawn(unshim(accountArgv(acp?.cmd ?? cmd, env)), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
-      const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.router?.timeout_seconds ?? 45) * 1000);
-      const [raw, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-      await proc.exited;
-      clearTimeout(timer);
+      const deadline = callDeadline(proc, (cfg.router?.timeout_seconds ?? 45) * 1000);
+      const [raw, err] = await readUntil(proc, deadline.gaveUp);
+      await Promise.race([proc.exited, deadline.gaveUp]);
+      deadline.clear();
       if (acp?.dir) rmSync(acp.dir, { recursive: true, force: true });
       const out = acp ? acp.read(raw) : r.cli === "opencode" ? opencodeMessages(raw) : raw;
       log += `${r.cli}/${a.name} ${model}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
@@ -847,10 +866,10 @@ export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<an
       const input = promptStdin(acp ? acp.input(prompt) : prompt);
       const proc = Bun.spawn(unshim(accountArgv(acp?.cmd ?? cmd, env)), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
-      const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
-      const [raw, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-      await proc.exited;
-      clearTimeout(timer);
+      const deadline = callDeadline(proc, (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
+      const [raw, err] = await readUntil(proc, deadline.gaveUp);
+      await Promise.race([proc.exited, deadline.gaveUp]);
+      deadline.clear();
       if (acp?.dir) rmSync(acp.dir, { recursive: true, force: true });
       const out = acp ? acp.read(raw) : cli === "opencode" ? opencodeMessages(raw) : raw;
       log += `${cli}/${a.name}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;

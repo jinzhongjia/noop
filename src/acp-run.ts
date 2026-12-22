@@ -105,8 +105,18 @@ async function main(argv: string[]) {
   try { if (opts.mcp) mcpServers = JSON.parse(readFileSync(opts.mcp, "utf8")); } catch (err) { fail(`cannot read the MCP servers: ${(err as Error).message}`); }
   if (!opts.cmd.length) fail("no agent command given");
   const prompt = await new Response(Bun.stdin.stream()).text();
-  const child = Bun.spawn(opts.cmd, { cwd: process.cwd(), stdin: "pipe", stdout: "pipe", stderr: "inherit" });
-  const stop = () => { try { child.kill(); } catch {} process.exit(143); };
+  // its own process group, so stopping it also stops what it started (a tool's shell, a language server), which would
+  // otherwise keep the inherited stderr open after the agent itself is gone
+  const group = process.platform !== "win32";
+  const child = Bun.spawn(opts.cmd, { cwd: process.cwd(), stdin: "pipe", stdout: "pipe", stderr: "inherit", detached: group });
+  const kill = (sig: NodeJS.Signals = "SIGTERM") => {
+    try { if (group && child.pid) process.kill(-child.pid, sig); else child.kill(sig); } catch { try { child.kill(sig); } catch {} }
+  };
+  // stop the agent too, by force if it ignores SIGTERM for 3 s: an agent left running holds Noop's stderr pipe open
+  const stop = () => {
+    kill();
+    void Promise.race([child.exited, Bun.sleep(3000)]).then(() => { kill("SIGKILL"); process.exit(143); });
+  };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
   let id = 0;
@@ -172,11 +182,11 @@ async function main(argv: string[]) {
       r = await call("session/prompt", { sessionId: s.sessionId, prompt: [{ type: "text", text: note }] });
     }
     emit({ type: "result", stopReason: r?.stopReason });
-    child.kill();
+    kill();
     await Promise.race([pump, Bun.sleep(2000)]);
     process.exit(r?.stopReason === "refusal" ? 1 : 0);
   } catch (err) {
-    child.kill();
+    kill();
     fail(err instanceof Error ? err.message : String(err));
   }
 }

@@ -572,32 +572,41 @@ const pending = new Map<string, Pending>();
  *  Browser and PKCE methods redirect to localhost here, and key methods would need the secret sent over chat. */
 const OPENCODE_DEVICE_METHODS = ["device", "chatgpt-headless"];
 
-/** Which OpenCode integration to sign in again, and with which device-code method: one already holding a login
- *  (`credential` rows), else the provider of the configured model. Null when none offers a device code. */
-export function opencodeLoginTarget(integrations: { id: string; methods: { type: string; id?: string }[] }[], signedIn: string[], model = ""): [string, string] | null {
-  const wanted = [...signedIn, model.split("/")[0]!].filter(Boolean);
-  for (const id of wanted) {
-    const m = integrations.find((i) => i.id === id)?.methods.find((m) => m.type === "oauth" && OPENCODE_DEVICE_METHODS.includes(m.id ?? ""));
-    if (m) return [id, m.id!];
+type OpencodeIntegration = { id: string; methods: { type: string; id?: string }[] };
+/** Which OpenCode integration to sign in again, and with which device-code method. With a configured model it is that
+ *  model's: its provider's integration (`opencode-go` models sign in through the `opencode` integration), and none when
+ *  that one has no device code, since another provider's login would not fix the failing runs. Without one, the first
+ *  integration that already holds a login (`credential` rows) and offers a device code. */
+export function opencodeLoginTarget(integrations: OpencodeIntegration[], signedIn: string[], model = "", providers: { id: string; integrationID?: string }[] = []): [string, string] | null {
+  const device = (id: string) => integrations.find((i) => i.id === id)?.methods.find((m) => m.type === "oauth" && OPENCODE_DEVICE_METHODS.includes(m.id ?? ""));
+  const provider = model.includes("/") ? model.split("/")[0]! : "";
+  if (provider) {
+    const id = providers.find((p) => p.id === provider)?.integrationID || provider;
+    const m = device(id);
+    return m ? [id, m.id!] : null;
   }
+  for (const id of signedIn) { const m = device(id); if (m) return [id, m.id!]; }
   return null;
 }
 
-/** OpenCode's integrations from its background service. A service that just started answers with an empty list
- *  while its catalogue loads, so an empty answer is asked again. */
-function opencodeIntegrations(): { id: string; methods: { type: string; id?: string }[] }[] {
+/** A list from OpenCode's background service (`opencode api <operation>`), without blocking the daemon. A service that
+ *  just started answers with an empty list while its catalogue loads, so an empty answer is asked again. */
+async function opencodeList(operation: string): Promise<any[]> {
   for (let i = 0; i < 3; i++) {
     try {
-      const r = Bun.spawnSync(["opencode", "api", "integration.list"], { stdout: "pipe", stderr: "pipe", timeout: 60_000 });
-      const list = r.exitCode === 0 ? JSON.parse(r.stdout.toString()).data ?? [] : [];
-      if (list.length) return list;
+      const p = Bun.spawn(["opencode", "api", operation], { stdout: "pipe", stderr: "ignore" });
+      const timer = setTimeout(() => p.kill(), 60_000);
+      const out = await new Response(p.stdout).text();
+      clearTimeout(timer);
+      const list = (await p.exited) === 0 ? JSON.parse(out).data ?? [] : [];
+      if (Array.isArray(list) && list.length) return list;
     } catch {}
-    Bun.sleepSync(3000);
+    await Bun.sleep(3000);
   }
   return [];
 }
 
-function loginCommand(a: Account, cfg?: Cfg): { cmd: string[]; needsCode: boolean } | null {
+async function loginCommand(a: Account, cfg?: Cfg): Promise<{ cmd: string[]; needsCode: boolean } | null> {
   // codex prints a device code: the owner enters it on any device and the CLI finishes by itself
   if (a.cli === "codex") return { cmd: ["codex", "login", "--device-auth"], needsCode: false };
   // claude setup-token prints an OAuth URL, waits for the pasted code, then prints a long-lived token
@@ -608,7 +617,9 @@ function loginCommand(a: Account, cfg?: Cfg): { cmd: string[]; needsCode: boolea
   if (a.cli === "devin") return { cmd: ["devin", ...(a.default ? [] : ["--process-model", "in-process"]), "auth", "login", "--force-manual-token-flow"], needsCode: true };
   if (a.cli === "opencode") {
     const db = a.default ? undefined : join(a.dir, "opencode", "opencode.db");
-    const t = opencodeLoginTarget(opencodeIntegrations(), opencodeCredentials(db).providers, String(cfg?.clis?.opencode?.model ?? ""));
+    const model = String(cfg?.clis?.opencode?.model ?? "");
+    const [integrations, providers] = await Promise.all([opencodeList("integration.list"), model.includes("/") ? opencodeList("provider.list") : []]);
+    const t = opencodeLoginTarget(integrations, opencodeCredentials(db).providers, model, providers);
     // another account signs in with a private server: the background one keeps the machine's own XDG_DATA_HOME
     return t ? { cmd: ["opencode", "auth", "login", t[0], "--method", t[1], ...(a.default ? [] : ["--standalone"])], needsCode: false } : null;
   }
@@ -630,20 +641,34 @@ export function loginSpawn(cli: string, cmd: string[], platform: string = proces
 }
 
 // claudeAuthArgs only fits `claude -p`: `claude setup-token` rejects --settings and exits 1 before printing a link.
-export function loginArgv(a: Account, cfg?: Cfg): string[] {
-  const lc = loginCommand(a, cfg);
+export async function loginArgv(a: Account, cfg?: Cfg): Promise<string[]> {
+  const lc = await loginCommand(a, cfg);
   if (!lc) return [];
   return a.cli === "codex" ? [...lc.cmd, ...claudeAuthArgs(accountEnv(a))] : lc.cmd;
 }
 
 /** Terminal escapes out of a login command's output. OSC sequences end in BEL or ST (ESC \): devin wraps its link
  *  in an OSC 8 hyperlink ended by ST, which an only-BEL pattern ran past, swallowing the link itself. */
-export const stripTerminal = (t: string) => t.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[a-zA-Z]|\x1b[=>]/g, "");
+export const stripTerminal = (t: string): string => t.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[a-zA-Z]|\x1b[=>]/g, "");
+/** A login command's output so far as plain text: whole escapes stripped, one still open at the end held back. */
+export const loginText = (raw: string): string => stripTerminal(raw).replace(/\x1b(?:\][^\x07\x1b]*|\[[0-9;?]*)?$/, "");
 
+const preparing = new Set<string>();
 export async function startLogin(a: Account, cfg: Cfg) {
-  const lc = loginCommand(a, cfg);
-  if (!lc) return; // no device-code sign-in (an opencode provider with keys or a browser redirect only): parked for the machine
   const k = key(a);
+  if ([...pending.values()].some((p) => p.account === k) || preparing.has(k)) return;
+  preparing.add(k);
+  let lc: Awaited<ReturnType<typeof loginCommand>>;
+  try { lc = await loginCommand(a, cfg); } finally { preparing.delete(k); }
+  if (!lc) {
+    // no device-code sign-in (an opencode provider with keys or a browser redirect only): parked for the machine. Count
+    // it as a failed attempt, so the next try waits out the backoff instead of asking OpenCode again on the next tick.
+    const st = load();
+    const prev = st.accounts[k] ?? {};
+    st.accounts[k] = { ...prev, login_tried: Date.now(), login_fails: nextLoginFails(prev.login_fails ?? 0, false) };
+    save(st);
+    return;
+  }
   if ([...pending.values()].some((p) => p.account === k)) return;
   const s = load();
   const id = `L-${String(++s.seq).padStart(4, "0")}`;
@@ -657,11 +682,14 @@ export async function startLogin(a: Account, cfg: Cfg) {
     ? Bun.spawn(argv, { env, terminal: { cols: 500, rows: 50, data: (_t, d) => void onData(dec.decode(d, { stream: true })) } })
     : Bun.spawn(argv, { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   pending.set(id, { id, account: k, proc, started: Date.now() });
-  let buf = "";
+  let buf = "", raw = "";
   let sent = false;
   const host = hostName(cfg);
   const onData = async (chunk: string) => {
-    buf += stripTerminal(chunk);
+    // strip the whole output so far: an escape split across chunks is only whole here, and one still open at the end
+    // waits for the next chunk
+    raw += chunk;
+    buf = loginText(raw);
     const url = buf.match(/https:\/\/\S+(?=\s)/)?.[0]; // whole: a link split across chunks was sent cut
     const code = buf.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/)?.[1]; // device code (codex)
     if (url && !sent && (needsCode || code || buf.length > 2000 || /enter|code/i.test(buf))) {
