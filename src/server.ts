@@ -8,7 +8,6 @@
 //   POST /api/uploads (multipart file)    → { url }   (the owner's images for a message: image/*, ≤ 10 MB)
 //   GET  /api/status                      → queue, decisions, hosts, accounts
 //   POST /api/slack/check                → Settings → Slack → Check: tokens, scopes and channels, asked of Slack
-//   POST /api/fleet/update               → every machine updates to the latest code (the Worker is deployed on its own)
 //   POST /api/media (multipart file)      → { url }   (workers upload screenshots/recordings here)
 //   GET  /media/<file>                    → attachment
 //   GET  /api/files/list?prefix=  · GET /api/files/read?path=   → read-only rules & memory (same shape as the Worker)
@@ -18,7 +17,7 @@ import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, AGENT_CLIS, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
+import { type Cfg, AGENT_CLIS, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -69,7 +68,7 @@ function pushStatus(force = false) {
 }
 type Inbound = { id: string; answer: string; source: string };
 /** Answers waiting for the daemon's next tick live on disk (primary-local, next to the feed): kept in memory, an answer
- * that came in just before a restart (self-update) was lost with no receipt, and its card stayed open. */
+ * that came in just before a restart was lost with no receipt, and its card stayed open. */
 const INBOUND = join(DATA, "..", "inbound.json");
 const queue = (items: Inbound[]) => items.length ? writeFileSync(INBOUND, JSON.stringify(items)) : rmSync(INBOUND, { force: true });
 const enqueue = (r: Inbound) => queue([...pendingInbound(), r]);
@@ -256,8 +255,6 @@ export function status() {
     decisions: list(P("decisions", "open")).map((p) => { const m = readDoc(p).meta; return { id: m.id, kind: m.kind ?? "decision", question: m.question, held: !!m.held, task: m.task }; }),
     channels_revision: JSON.stringify(channels()),
     hosts: hostViews(active, others.filter((t) => t.state === "done" || t.state === "failed")),
-    /** The owner's latest "update every machine" (each host reports its progress on it in `hosts[].update`). */
-    update: (() => { try { return { at: String(JSON.parse(readFileSync(UPDATE_REQUEST(), "utf8")).at ?? "") }; } catch { return undefined; } })(),
   };
 }
 
@@ -426,15 +423,6 @@ let opHook: ((op: any) => Promise<unknown>) | null = null;
 export const setApplyOp = (fn: (op: any) => Promise<unknown>) => { opHook = fn; };
 /** A write the cloud MCP server handed over (create/amend/cancel a task, remember, …): performed here, where the data lives. */
 export const applyOp = async (op: any) => (opHook ? opHook(op) : null);
-let updateHook: (() => Promise<number>) | null = null;
-export const setUpdateFleet = (fn: () => Promise<number>) => { updateHook = fn; };
-/** The owner asks every machine to update to the latest code. The Worker and its web client are deployed on their own. */
-export async function updateFleet(): Promise<string> {
-  if (!updateHook) return "not available";
-  const n = await updateHook();
-  appendEvent({ from: "hub", kind: "system", text: L(`Told ${n} machine(s) to update to the latest code: idle ones update now, busy ones restart after their tasks finish; the designated cloud host also redeploys.`, `已通知 ${n} 台机器更新到最新代码：空闲的马上更新，有任务在跑的等跑完再重启；指定的云端发布机器同时重新发布线上。`) });
-  return "ok";
-}
 /** The owner pins how a machine signs in to a CLI (machine page): written to fleet/auth.json, which every machine
  *  reads before picking an account, so the switch reaches it with its next pull. */
 export async function setHostAuth(host: unknown, cli: unknown, mode: unknown): Promise<string> {
@@ -603,7 +591,7 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
     port: s.port ?? 8787,
     async fetch(req, srv) {
       const url = new URL(req.url);
-      // API only: the web client is served by the Worker (`noop cloud deploy`), never by a machine
+      // API only: the web client is served by the Worker, never by a machine
       if (!auth(req)) return json({ error: "unauthorized" }, 401);
       if (url.pathname === "/api/stream" && srv.upgrade(req, { data: { status: url.searchParams.get("v") === "2" } })) return undefined as unknown as Response;
       if (url.pathname.startsWith("/media/")) {
@@ -664,7 +652,6 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         await locked(async () => { briefFeedback(agent, useful); await _commitPush(`briefing feedback ${agent}`); });
         return json({ ok: true });
       }
-      if (url.pathname === "/api/fleet/update" && req.method === "POST") return json({ ok: true, result: await updateFleet() });
       if (url.pathname === "/api/slack/check" && req.method === "POST") return json({ ok: true, check: await checkSlack(loadConfig()) });
       if (url.pathname === "/api/fleet/auth" && req.method === "POST") {
         const b = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; mode?: unknown };

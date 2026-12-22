@@ -1,7 +1,6 @@
 // Worker hardening: IP allow-list, login code format, OAuth redirect hosts, media served from the app origin.
 import { expect, test } from "bun:test";
 import { checkAllowEdit, ipAllowed, normalizeAllowList, parseAllowList } from "../cloud/src/ipallow";
-import { withAllowIps } from "../src/cloud";
 import { sharedSecrets } from "../src/security";
 import { CODE_ALPHABET, CODE_LEN, CODE_RE, newCode, normCode } from "../cloud/src/authcode";
 import { okRedirect } from "../cloud/src/mcp";
@@ -112,16 +111,6 @@ test("IP allow-list edits from the app: parse, never lock out the editor, ask be
   expect(checkAllowEdit(["203.0.113.0/24"], ctx)).toMatchObject({ ok: false, code: "machines", ips: ["198.51.100.9"] });
   expect(checkAllowEdit(["203.0.113.0/24"], { ...ctx, force: true })).toEqual({ ok: true, value: "203.0.113.0/24" });
   expect(checkAllowEdit([], ctx)).toEqual({ ok: true, value: "" }); // empty: the allow-list is off
-});
-
-test("IP allow-list edits land in config.toml's [cloud] block", () => {
-  const toml = '[fleet]\nprimary = "a"\n\n[cloud]\nurl = "https://x"\nallow_ips = "1.1.1.1"\n\n[[routine]]\nname = "r"\n';
-  expect(withAllowIps(toml, "1.1.1.1,2.2.2.2")).toBe(toml.replace('allow_ips = "1.1.1.1"', 'allow_ips = "1.1.1.1,2.2.2.2"'));
-  const noLine = '[cloud]\nurl = "https://x"\nname = "noop"\n\n[[routine]]\nname = "r"\n';
-  expect(withAllowIps(noLine, "2.2.2.2")).toBe('[cloud]\nurl = "https://x"\nname = "noop"\nallow_ips = "2.2.2.2"\n\n[[routine]]\nname = "r"\n');
-  expect(withAllowIps('[cloud]\nurl = "https://x"\n', "")).toBe('[cloud]\nurl = "https://x"\nallow_ips = ""\n');
-  expect(withAllowIps('[fleet]\nprimary = "a"\n', "2.2.2.2")).toBe('[fleet]\nprimary = "a"\n\n[cloud]\nallow_ips = "2.2.2.2"\n');
-  expect(Bun.TOML.parse(withAllowIps(noLine, "2.2.2.2"))).toMatchObject({ cloud: { allow_ips: "2.2.2.2" } });
 });
 
 test("shared config.toml: secrets that sync would upload are flagged", () => {

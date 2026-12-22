@@ -12,9 +12,6 @@ reap_after_minutes = 20               # active task on an offline host → reque
 prefer_wait_minutes = 10              # soft 'prefer' waits at most this long for an online preferred host
 # host_priority = { "my-linux-pc" = 10, "my-laptop" = -5 }  # higher-priority machines take tasks first while online with free CPU/memory; unlisted = 0
 
-[update]
-check_minutes = 30                    # self-update framework code (git ff + bun test, auto-rollback)
-
 [host]
 tick_seconds = 60
 # max_parallel = 8                    # concurrent agents; default = cores/3 (min 2), then throttled by the resource governor
@@ -106,11 +103,6 @@ quiet_hours = "23:30-08:30"           # no menus at night (tasks keep running)
 # api_key = "sk-…"
 # key_env = "OPENCODE_API_KEY"   # the variable OpenCode reads it from (OPENROUTER_API_KEY, …)
 # Listing accounts for a CLI replaces its own login; keep it with `name = "default"` and `default = true`.
-
-[medic]                               # AI self-repair (hub fix; auto on install/update/daemon failures)
-enabled = true
-push = true                           # framework fixes → branch + PR on the Noop repo
-timeout_minutes = 30
 
 [judge]
 enabled = true
@@ -205,8 +197,8 @@ weight = "heavy"
 prompt = "Deep weekly evolution: 30-day window. Re-read every agent profile and policy end to end; rewrite for clarity and remove obsolete rules (Tier 2 for removals). Propose new agents for recurring uncovered work and any framework PR."
 
 [email]                               # Used for: owner login codes on the cloud client (`to` = who may log in,
-                                      # comma-separated) and the token-changed notice. `hub cloud deploy` copies this
-                                      # section into Worker secrets — rerun it after edits.
+                                      # comma-separated) and the token-changed notice. Set these as the Worker's secrets
+                                      # (docs/deploy.md) and update them when this section changes.
                                       # No SMTP: set only `to` + `from` (an address on a Cloudflare domain with Email
                                       # Routing on; `to` must be a verified destination) → HUB_MAIL_FROM.
                                       # SMTP: also set host/user/pass → HUB_SMTP. Port 465 = implicit TLS, 587 = STARTTLS.

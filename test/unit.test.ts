@@ -4,18 +4,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, validEvery, waitProgressIsNew } from "../src/cli";
 import { matches, signature, type Cfg } from "../src/core";
-import { dirtyPaths } from "../src/setup";
 import { RUN_LIMIT, cliCommand, deadlinePrompt, parseResult, runAgent, runLimits, stripImages, planOf } from "../src/runner";
 import { shellBash } from "../src/shell";
 import { tooManyWakes } from "../src/waits";
-
-test("dirtyPaths keeps every path intact, including the first line", () => {
-  // the first line of `git status --porcelain` for an unstaged edit starts with a space
-  expect(dirtyPaths(" M src/accounts.ts\nA  src/new.ts\nR  old.ts -> new.ts\n?? docs/x.md\n")).toEqual([
-    "src/accounts.ts", "src/new.ts", "old.ts -> new.ts", "docs/x.md",
-  ]);
-  expect(dirtyPaths("")).toEqual([]);
-});
 
 test("routine schedule", () => {  const t = new Date("2026-11-02T19:05:00"); // Monday
   expect(due("15m", undefined, t)).toBe(true);
@@ -296,75 +287,6 @@ test("restart throttle: at most one voluntary restart per hour unless forced", a
   expect(restartAllowed(false, f, t + 31 * 60_000)).toBe(true);
 });
 
-test("selfUpdate defers while tasks run on this host", async () => {
-  const { selfUpdate } = await import("../src/setup");
-  expect(await selfUpdate({ busy: 2 })).toBe(false);
-});
-
-test("a blocked self-update is reported once per distinct state", async () => {
-  const { join } = await import("node:path");
-  const { updateBlocked } = await import("../src/setup");
-  const f = join(mkdtempSync(join(tmpdir(), "noop-blocked-")), "update-blocked");
-  const dirty = "local edits: src/accounts.ts (HEAD aaaa, origin bbbb)";
-  expect(updateBlocked(dirty, f)).toBe(dirty); // first sighting → the caller journals it
-  expect(updateBlocked(dirty, f)).toBeNull(); // same state every 30 min → one line, not a flood
-  expect(updateBlocked("local edits: src/accounts.ts, src/cli.ts (HEAD aaaa, origin bbbb)", f)).not.toBeNull(); // a new edit is news
-});
-
-test("a release whose tests failed here is not installed again until origin moves on", async () => {
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { updateRejected } = await import("../src/setup");
-  const f = join(mkdtempSync(join(tmpdir(), "noop-up-")), "update-rejected");
-  expect(updateRejected("1c6ae5a", f)).toBe(false); // nothing refused yet
-  writeFileSync(f, "1c6ae5a\n");
-  expect(updateRejected("1c6ae5a", f)).toBe(true); // the same bad release is skipped, no reinstall, no medic
-  expect(updateRejected("d23c0de", f)).toBe(false); // a newer release is tried again
-});
-
-test("a run refused only on timeouts is the host's load, anything else is the code", async () => {
-  const { rejectionKind } = await import("../src/setup");
-  const out = (...lines: string[]) => lines.join("\n");
-  // 2026-12-02: two timeouts under swap pressure, plus bun's "1 error" for the timed-out test's unfinished afterAll
-  const loaded = out("(fail) a fleet day stays under the free-plan target [1236835.08ms]", "  ^ this test timed out after 1200000ms.", "(fail) a work-limit run hands off [15765.93ms]", "  ^ this test timed out after 15000ms.", " 508 pass", " 2 fail", " 1 error");
-  expect(rejectionKind(0, loaded)).toEqual({ kind: "timeout", failed: 2, timedOut: 2 });
-  // one real assertion beside a timeout: the code is suspect, the medic looks
-  expect(rejectionKind(0, out("(fail) x", "  ^ this test timed out after 5000ms.", "(fail) y", "error: expect(received).toBe(expected)")).kind).toBe("failure");
-  expect(rejectionKind(0, out("(fail) y", "error: expect(received).toBe(expected)")).kind).toBe("failure");
-  expect(rejectionKind(1, loaded).kind).toBe("failure"); // bun install failed: not a load problem
-  expect(rejectionKind(0, "").kind).toBe("failure"); // no test ran at all
-});
-
-test("a release's test suite that never exits is stopped at its deadline, children included", async () => {
-  const { runWithDeadline } = await import("../src/setup");
-  // 2026-12-07: a hung `bun test` held self-update, and with it the heartbeat, for 35 h
-  const started = Date.now();
-  const hung = await runWithDeadline(["sh", "-c", "echo started; sleep 30 & wait"], tmpdir(), 300);
-  expect(hung.timedOut).toBe(true);
-  expect(hung.exitCode).not.toBe(0);
-  expect(hung.stdout).toContain("started");
-  expect(Date.now() - started).toBeLessThan(5_000);
-  const ok = await runWithDeadline(["sh", "-c", "echo done"], tmpdir(), 5_000);
-  expect(ok).toEqual({ exitCode: 0, stdout: "done\n", stderr: "", timedOut: false });
-});
-
-test("a release refused only on timeouts is retried after a cooldown", async () => {
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { updateRejected, TIMEOUT_RETRY_MS } = await import("../src/setup");
-  const f = join(mkdtempSync(join(tmpdir(), "noop-up-")), "update-rejected");
-  const now = 1_800_000_000_000;
-  writeFileSync(f, `1c6ae5a ${now} timeout\n`);
-  expect(updateRejected("1c6ae5a", f, now + TIMEOUT_RETRY_MS - 1)).toBe(true); // still cooling down
-  expect(updateRejected("1c6ae5a", f, now + TIMEOUT_RETRY_MS)).toBe(false); // load may have dropped: run the tests again
-  writeFileSync(f, `1c6ae5a ${now} failure\n`);
-  expect(updateRejected("1c6ae5a", f, now + TIMEOUT_RETRY_MS * 100)).toBe(true); // a real failure waits for the next release
-  writeFileSync(f, `1c6ae5a ${now} timeout\n`);
-  expect(updateRejected("d23c0de", f, now)).toBe(false); // a newer release is always tried
-});
-
 test("taskView shows the original ask, not daemon requeue notes", async () => {
   const { mkdtempSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
@@ -388,17 +310,6 @@ test("uploads: the real image type comes from the bytes", async () => {
   expect(sniffImage(new Uint8Array([1, 2, 3]), "image/jpg")).toBe("image/jpeg");
 });
 
-
-test("update the fleet: the owner's request reaches the hook and the feed says how many machines", async () => {
-  const { updateFleet, setUpdateFleet, setMirror } = await import("../src/server");
-  const seen: string[] = [];
-  setMirror((e) => { seen.push(e.text); });
-  expect(await updateFleet()).toBe("not available");
-  setUpdateFleet(async () => 3);
-  expect(await updateFleet()).toBe("ok");
-  expect(seen.at(-1)).toContain("已通知 3 台机器");
-  setMirror(() => {});
-});
 
 test("heartbeat carries the running code version, linked to its commit", async () => {
   const { runningRev } = await import("../src/core");
@@ -1386,80 +1297,6 @@ test("a parked run reports progress to the chat once per new summary", () => {
   expect(waitProgressIsNew({ wait_note: "old" }, { summary: "CI green, merge card next", waiting_on: "owner" })).toBe(true);
   expect(waitProgressIsNew({}, { summary: "", waiting_on: "CI" })).toBe(false);
   expect(waitProgressIsNew({}, checkpointFallback("T-1", "/tmp/r.log"))).toBe(false);
-});
-
-test("an update overrides local edits, commits and branches, keeping a copy of each", async () => {
-  const { $ } = await import("bun");
-  const { existsSync, readdirSync, readFileSync } = await import("node:fs");
-  const { join } = await import("node:path");
-  const { forceToUpstream } = await import("../src/setup");
-  const root = mkdtempSync(join(tmpdir(), "noop-force-"));
-  const origin = join(root, "origin.git"), dev = join(root, "dev"), install = join(root, "install"), backup = join(root, "backup");
-  const git = (dir: string, ...a: string[]) => $`git -c user.name=t -c user.email=t@t -c commit.gpgSign=false -c init.defaultBranch=main ${a}`.cwd(dir).quiet();
-  await $`git init -q --bare -b main ${origin}`.quiet();
-  await $`git clone -q ${origin} ${dev}`.quiet();
-  writeFileSync(join(dev, "a.ts"), "v1\n");
-  await git(dev, "add", "."); await git(dev, "commit", "-qm", "v1"); await git(dev, "push", "-q", "origin", "HEAD:main");
-  await $`git clone -q ${origin} ${install}`.quiet();
-  writeFileSync(join(dev, "a.ts"), "v2\n");
-  await git(dev, "commit", "-qam", "v2"); await git(dev, "push", "-q", "origin", "HEAD:main");
-  await git(install, "fetch", "-q");
-
-  // an uncommitted edit on main: saved as a patch, then origin wins
-  writeFileSync(join(install, "a.ts"), "hand edit\n");
-  let r = await forceToUpstream(install, null, "@{u}", backup);
-  expect(r.ok).toBe(true);
-  expect(readFileSync(join(install, "a.ts"), "utf8")).toBe("v2\n");
-  expect(r.note).toContain("a.ts");
-  expect(readFileSync(join(backup, readdirSync(backup)[0]), "utf8")).toContain("+hand edit");
-
-  // a branch with its own commit and an edit: back on main at origin, the branch keeps its commit
-  await git(install, "checkout", "-qb", "agent/x");
-  writeFileSync(join(install, "a.ts"), "branch work\n");
-  await git(install, "commit", "-qam", "branch work");
-  writeFileSync(join(install, "a.ts"), "more\n");
-  r = await forceToUpstream(install, "main", "origin/main", backup);
-  expect(r.ok).toBe(true);
-  expect((await git(install, "rev-parse", "--abbrev-ref", "HEAD")).stdout.toString().trim()).toBe("main");
-  expect(readFileSync(join(install, "a.ts"), "utf8")).toBe("v2\n");
-  expect((await git(install, "log", "-1", "--format=%s", "agent/x")).stdout.toString().trim()).toBe("branch work");
-
-  // an unpushed commit on main: kept on a noop/local-* branch
-  writeFileSync(join(install, "a.ts"), "local commit\n");
-  await git(install, "commit", "-qam", "local");
-  const sha = (await git(install, "rev-parse", "--short=7", "HEAD")).stdout.toString().trim();
-  r = await forceToUpstream(install, null, "@{u}", backup);
-  expect(r.ok).toBe(true);
-  expect(readFileSync(join(install, "a.ts"), "utf8")).toBe("v2\n");
-  expect(r.note).toContain(`noop/local-${sha}`);
-  expect(existsSync(join(install, ".git", "refs", "heads", "noop", `local-${sha}`))).toBe(true);
-
-  await git(install, "checkout", "--detach", "-q", "main");
-  writeFileSync(join(install, "a.ts"), "detached work\n");
-  await git(install, "commit", "-qam", "detached work");
-  const detached = (await git(install, "rev-parse", "HEAD")).stdout.toString().trim();
-  const short = (await git(install, "rev-parse", "--short=7", "HEAD")).stdout.toString().trim();
-  const saved = `noop/local-${short}`;
-
-  await git(install, "branch", saved, "main");
-  r = await forceToUpstream(install, "main", "origin/main", backup);
-  expect(r.ok).toBe(false);
-  expect(r.error).toContain(saved);
-  expect((await git(install, "rev-parse", "HEAD")).stdout.toString().trim()).toBe(detached);
-  expect((await git(install, "rev-parse", saved)).stdout.toString().trim()).not.toBe(detached);
-  await git(install, "branch", "-d", saved);
-
-  r = await forceToUpstream(install, "main", "origin/main", backup);
-  expect(r.ok).toBe(true);
-  expect(r.note).toContain(saved);
-  expect((await git(install, "rev-parse", saved)).stdout.toString().trim()).toBe(detached);
-  expect((await git(install, "symbolic-ref", "--short", "HEAD")).stdout.toString().trim()).toBe("main");
-  expect(readFileSync(join(install, "a.ts"), "utf8")).toBe("v2\n");
-
-  await git(install, "checkout", "--detach", "-q", detached);
-  r = await forceToUpstream(install, "main", "origin/main", backup);
-  expect(r.ok).toBe(true);
-  expect((await git(install, "rev-parse", saved)).stdout.toString().trim()).toBe(detached);
 });
 
 test("a TodoWrite list becomes the run's plan, the step in progress named by its active form", () => {

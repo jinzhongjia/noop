@@ -20,24 +20,23 @@ import { benchCmd, leaseHeld, recoverLease, resetAgents } from "./bench";
 import { allowedParallel, budget, canRunHeavy, ensureDisk, pressureOf, sample } from "./resources";
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
-import { init, install, selfUpdate, serviceState, startService, stopService } from "./setup";
+import { init, install, serviceState, startService, stopService } from "./setup";
 import { bridgeRestart, stayAwake } from "./awake";
 import { computeMetrics, evolutionMetrics } from "./metrics";
 import { writeUsageReport } from "./usage-report";
 import { checkUnrunnable, supervise } from "./supervisor";
 import { collect, LEARN_PROMPT } from "./sessions";
-import { medic } from "./medic";
 import { githubStarved } from "./github";
 import { prMergeCmd, pushCmd } from "./merge";
 import { sharedSecrets } from "./secrets";
 import { doctor, visual } from "./visual";
-import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, setUpdateFleet, onSettingsSaved, startServer, status as hubStatus } from "./server";
+import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onSettingsSaved, startServer, status as hubStatus } from "./server";
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ClaudeModel, FallbackModel, systemPrompt, dataActs, localStore, githubItem, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
-import { cloudDeploy, startCloudBridge } from "./cloud";
+import { startCloudBridge } from "./cloud";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
-import { AGENT_CLIS, CODE, L, cliName, UPDATE_REQUEST, type UpdateState, setUpdateState, updateState, allowedClis, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, unrunnableReason, runningRev, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
+import { AGENT_CLIS, CODE, L, cliName, allowedClis, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, unrunnableReason, runningRev, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
@@ -641,7 +640,7 @@ const RESTART_FLAG = () => P("..", "restart-requested");
 const inflight = new Set<Promise<unknown>>();
 const track = <T,>(p: Promise<T>) => { inflight.add(p); void p.finally(() => inflight.delete(p)).catch(() => {}); return p; };
 const LAST_RESTART = () => P("logs", "last-restart");
-/** At most one voluntary restart (self-update, `hub restart`) per hour unless forced; signals are never throttled. */
+/** At most one voluntary restart (`hub restart`) per hour unless forced; signals are never throttled. */
 export function restartAllowed(force = false, file = LAST_RESTART(), t = Date.now(), minGapMs = 60 * 60_000): boolean {
   if (force) return true;
   try { return t - Date.parse(readFileSync(file, "utf8").trim()) >= minGapMs; } catch { return true; }
@@ -655,11 +654,8 @@ async function drainAndExit(why: string, host: string) {
   try {
     mkdirSync(P("logs"), { recursive: true });
     writeFileSync(LAST_RESTART(), new Date().toISOString());
-    const u = updateState();
-    if (u?.state === "waiting") setUpdateState({ at: u.at, state: "restarting", from: u.from });
     await locked(async () => {
       await _pull();
-      if (u?.state === "waiting") heartbeat(loadConfig(), running, sample(loadConfig()));
       journal(host, `🔄 daemon ${why}: all running work finished, exiting`);
       await _commitPush(`[${host}] ${why}`, { force: true });
     });
@@ -669,51 +665,19 @@ async function drainAndExit(why: string, host: string) {
   process.exit(0);
 }
 
-const UPDATE_DONE = () => P("..", "update-handled");
-/** The owner's "update every machine": once per request, now (not at the hourly check), running work finishing
- *  first. Machines only: the Worker and its web client are deployed on their own (`noop cloud deploy`). */
-async function ownerUpdate(c: Cfg, host: string) {
-  let at = "";
-  try { at = JSON.parse(readFileSync(UPDATE_REQUEST(), "utf8")).at ?? ""; } catch { return; }
-  let done = "";
-  try { done = readFileSync(UPDATE_DONE(), "utf8").trim(); } catch {}
-  if (!at || at <= done) return;
-  writeFileSync(UPDATE_DONE(), at);
-  const from = runningRev().rev;
-  const before = from?.slice(0, 7) ?? "?";
-  // each step goes out in the heartbeat at once, so the owner watches it in Settings › 版本
-  const report = async (state: UpdateState["state"], detail?: string) => {
-    setUpdateState({ at, state, detail, from });
-    await locked(async () => { await _pull(); heartbeat(c, running, sample(c)); await _commitPush(`[${host}] update: ${state}`, { force: true }); }).catch(() => {});
-  };
-  await report("updating", L("Pulling and testing the new code", "拉取并测试新代码"));
-  const updated = await selfUpdate({ force: true }).catch(() => false);
-  if (updated) {
-    journal(host, `⬆️ updated on the owner's request (was ${before}); restarting${running ? ` after ${running} running task(s)` : ""}`);
-    await report(running ? "waiting" : "restarting", running ? L(`Restarting after ${running} running task(s) finish`, `等 ${running} 个任务跑完后重启`) : undefined);
-    void drainAndExit("self-update", host);
-    return;
-  }
-  const now7 = (Bun.spawnSync(["git", "-C", CODE, "rev-parse", "--short", "HEAD"], { stdout: "pipe" }).stdout.toString().trim()) || before;
-  const stale = now7 !== before; // the code moved but this process could not take it (failing tests, git error)
-  journal(host, stale ? `⬆️ not updated (still running ${before}; failing tests or a git error)` : `⬆️ already at ${now7}`);
-  await report(stale ? "failed" : "current", stale ? L("Local changes or failing tests, still running the old code", "有本地改动或测试没通过，仍在运行旧代码") : undefined);
-}
-
-/** What a failed run blames. No keyword matching for the task itself: when the agent could not even report a
- *  result, the medic (AI) decides whether the tooling broke. A network the model API refuses is the exception —
- *  no medic run can repair the owner's VPN, and every medic run sent to look at it dies of the same 403. */
+/** What a failed run blames. A network the model API refuses is the exception: it is the owner's VPN or proxy, not
+ *  this machine's tooling, so it is retried without blaming tooling. */
 export function failureKind(summary: string, out: string): "network" | "gateway" | "tooling" | "task" {
   if (networkBlocked(out)) return "network";
   if (!/agent returned no result block/.test(summary)) return "task";
   // The model API or its gateway answered 5xx ("a server-side issue, usually temporary", "No available accounts"):
-  // nothing on this machine is broken, and a medic sent to look at it hits the same outage. Just retry.
+  // nothing on this machine is broken. Just retry.
   const tail = out.slice(-4000);
   if (/API Error: 5\d\d\b/.test(tail) && classify(tail) === null) return "gateway";
   return "tooling";
 }
 
-/** A good report doesn't forward raw errors. Retry, call the medic for tooling problems, and only after that
+/** A good report doesn't forward raw errors. Retry, report tooling problems to the owner, and only after that
  *  tell the owner — in one plain sentence, and only for work the owner actually cares about. */
 async function handleFailure(meta: Record<string, string>, body: string, summary: string, out: string, cfg: Cfg, host: string, brief?: Brief) {
   const attempt = Number(meta.attempt ?? 1);
@@ -721,8 +685,13 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
   const blocked = kind === "network";
   const tooling = kind === "tooling";
   if (blocked) void reportNetworkBlock(cfg, host);
-  if (tooling) void medic(`Agent run for ${meta.id} on ${host} ended without a result. Decide whether the tooling (CLI, auth, environment) is at fault and fix it; ignore it if the task itself failed:\n${out.slice(-2500)}`,
-    cfg, { auto: true, kind: `tool-${meta.cli_used ?? "agent"}` });
+  if (tooling) {
+    const detail = out.slice(-300).replace(/\s+/g, " ");
+    journal(host, L(`⚠️ ${meta.id} ended without a result on ${host} (tooling issue): ${detail}`, `⚠️ ${meta.id} 在 ${host} 上没有返回结果（工具问题）：${detail}`));
+    await notify(L(`${meta.id} on ${host} ended without a result (tooling issue). Check the agent CLI (${meta.cli_used ?? "agent"}) and its login.`,
+      `${meta.id} 在 ${host} 上没有返回结果（工具问题）。请检查 agent CLI（${meta.cli_used ?? "agent"}）及其登录状态。`),
+      cfg, { kind: "notice", ref: meta.id, from: `hub@${host}` }).catch(() => {});
+  }
   if (attempt < (cfg.fleet?.max_attempts ?? 2)) {
     await locked(async () => {
       await _pull();
@@ -730,7 +699,7 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
       if (existsSync(f)) unlinkSync(f);
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, status: undefined, attempt: String(attempt + 1) },
         `${body}\n\n> Attempt ${attempt} failed: ${summary.slice(0, 300)}. Try a different approach.\n`);
-      journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : kind === "gateway" ? "model API outage" : tooling ? "tooling issue → medic" : "task failure"})`);
+      journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : kind === "gateway" ? "model API outage" : tooling ? "tooling issue" : "task failure"})`);
       await _commitPush(`[${host}] retry ${meta.id}`);
     });
     return;
@@ -1218,14 +1187,6 @@ async function daemon(cfg: Cfg) {
     }
     return "";
   });
-  setUpdateFleet(() => locked(async () => {
-    await _pull();
-    mkdirSync(P("fleet"), { recursive: true });
-    writeFileSync(UPDATE_REQUEST(), JSON.stringify({ at: now(), by: "owner" }, null, 2));
-    journal(host, "⬆️ owner asked every machine to update");
-    await _commitPush(`[${host}] update requested`);
-    return onlineHosts(cfg).length;
-  }));
   setCancelTask((tid, done) => locked(async () => {
     await _pull();
     const where = ["inbox", "waiting", "blocked", "proposed", "active"].find((d) => existsSync(P("tasks", d, `${tid}.md`)));
@@ -1358,10 +1319,10 @@ async function daemon(cfg: Cfg) {
   const awakeNote = "how" in awake ? `awake: ${awake.how}` : L(`⚠️ cannot keep this host awake: ${awake.error}`, `⚠️ 无法阻止本机睡眠：${awake.error}`);
   await locked(async () => { await _pull(); journal(host, `🟢 daemon started (${hostCaps(cfg).join(", ")}; ${awakeNote})`); await _commitPush(`[${host}] up`); });
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => void drainAndExit("stop", host));
-  // a stray rejection (a voided notify/medic) used to kill the process → systemd restart → running work requeued
+  // a stray rejection (a voided notify) used to kill the process → systemd restart → running work requeued
   process.on("unhandledRejection", (e) => console.error("unhandled rejection", e));
   process.on("uncaughtException", (e) => console.error("uncaught exception", e));
-  let lastUpdate = 0, failures = 0;
+  let failures = 0, failureNoticedAt = 0;
   for (;;) {
     const c = loadConfig();
     // restore the sleep block if its helper was killed; report only a change, never every tick
@@ -1374,19 +1335,16 @@ async function daemon(cfg: Cfg) {
       const force = readFileSync(RESTART_FLAG(), "utf8").includes("force");
       if (restartAllowed(force)) { unlinkSync(RESTART_FLAG()); void drainAndExit("restart", host); }
     }
-    if (!draining) await ownerUpdate(c, host);
     await locked(() => guardMemory(host)); // damage sync reported since the last tick; the daily memory snapshot
     if (!draining) void usageHeartbeat(c).catch(() => null);
     try { await tick(c, true); failures = 0; } catch (e) {
       console.error("tick failed", e);
-      if (++failures >= 3) void medic(`noop daemon: ${failures} consecutive tick failures on ${host}.\n${(e as Error)?.stack ?? e}`, c, { auto: true, kind: "daemon" });
-    }
-    // self-update only when idle and not restarted within the hour; otherwise check again next tick
-    if (!draining && running === 0 && restartAllowed() && Date.now() - lastUpdate > (c.update?.check_minutes ?? 30) * 60_000) {
-      lastUpdate = Date.now();
-      if (await selfUpdate({ busy: running }).catch(() => false)) {
-        journal(host, "⬆️ framework self-updated; restarting when workers finish");
-        void drainAndExit("self-update", host); // service manager restarts us on the new code
+      if (++failures >= 3 && Date.now() - failureNoticedAt > 60 * 60_000) {
+        failureNoticedAt = Date.now();
+        const detail = String((e as Error)?.stack ?? e).replace(/\s+/g, " ").slice(0, 500);
+        journal(host, L(`💥 ${failures} consecutive tick failures on ${host}: ${detail}`, `💥 ${host} 连续 ${failures} 次 tick 失败：${detail}`));
+        void notify(L(`${host} had ${failures} consecutive tick failures; check the service log on that machine.`,
+          `${host} 连续 ${failures} 次 tick 失败，请检查该机器的服务日志。`), c, { kind: "notice", from: `hub@${host}` }).catch(() => {});
       }
     }
     await nap(every);
@@ -1438,8 +1396,6 @@ async function status(cfg: Cfg, brief = false) {
   row("heartbeat", beat ? `${(stale ? C.yellow : C.green)(ago(beat.seen))}${beat.busy ? `  ${C.dim("·")} ${C.cyan(`${beat.busy} task${beat.busy === 1 ? "" : "s"} running`)}` : C.dim("  · idle")}` : C.yellow("none yet"));
   const rev = runningRev().rev;
   row("version", rev ? `${rev.slice(0, 7)}${beat?.rev && beat.rev !== rev ? C.yellow(`  (the running service reports ${beat.rev.slice(0, 7)})`) : ""}` : C.dim("unknown"));
-  const u = updateState();
-  if (u?.state && u.state !== "done") row("update", C.yellow(String(u.state)));
 
   // the server this machine actually syncs with is noop.toml's; the shared config only proposes one (adopted next tick)
   const hub = String(readHubToml().cloud?.url ?? "").replace(/\/$/, ""), shared = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -1519,15 +1475,14 @@ export function cardAge(meta: Record<string, string>, nowMs = Date.now()): strin
 const HELP = `Noop — your own AI team
 
   noop init [<hub-url>] [--token <machine-token>]   join your hub (owner email login, or a machine token); asks for the URL if not given
-  noop init --primary         the first machine, once: deploy your own Cloudflare Worker (holds the fleet data), seed ~/.noop/data
+  noop init --primary [<worker-url> --token <token>]   the primary machine: seed ~/.noop/data, or join a Worker that is already deployed
   noop install                (re)write the service definition (systemd / launchd / Task Scheduler) and start it
   noop start                  start noop in the background (installs the service the first time)
-  noop start --foreground     run in this terminal instead (Ctrl-C stops once running tasks finish)
+  noop run                    run in this terminal instead (Ctrl-C stops once running tasks finish)
+  noop start --foreground     run in this terminal instead (same as noop run)
   noop stop                   stop the background service (running tasks finish first)
   noop restart [--force]      restart once running tasks finish (picks up new code)
   noop status                 is noop healthy here: service, heartbeat, server, Cloudflare usage, machines, accounts
-  noop update                 self-update framework now (also automatic while running)
-  noop fix ["what is wrong"]  AI medic: diagnose & repair this install (auto-runs on install/update/runtime failures)
   noop doctor                 check dependencies (agents, gh, headless GUI tools)
   noop visual …               headless display for GUI testing: start/run/shot/record/input/stop
 
@@ -1570,23 +1525,17 @@ async function main() {
     case "install": return install();
     case "visual": return visual(rest);
     case "doctor": return doctor();
-    case "fix": {
-      const what = rest.join(" ") || "Run a health check (hub doctor, hub status, service logs, bun test) and fix whatever is broken.";
-      const r = await medic(what, cfg, { kind: "manual" });
-      if (!r?.fixed) process.exitCode = 1;
-      return;
-    }
     case "restart": { // restart once running tasks finish (the service manager starts the new code)
       const force = rest.includes("--force");
       writeFileSync(P("..", "restart-requested"), `${new Date().toISOString()}${force ? " force" : ""}`);
       return void console.log(force ? "noop restarts as soon as its running tasks finish"
         : "noop restarts once its running tasks finish (at most once per hour; --force to skip the limit)");
     }
-    case "update": return void console.log((await selfUpdate({ force: true })) ? "updated" : "up to date"); // asked by a person: retry even a release this host rejected
     case "start": {
       if (!rest.includes("--foreground") && !rest.includes("-f")) { if (!(await startService())) process.exitCode = 1; return; }
       return foreground(cfg);
     }
+    case "run": return foreground(cfg);
     case "daemon": return foreground(cfg); // older service definitions still run `noop daemon`
     case "stop": if (!(await stopService())) process.exitCode = 1; return;
     case "tasks": return tasks(cfg);
@@ -1702,10 +1651,6 @@ async function main() {
       const { revoked } = (await r.json()) as { revoked: number };
       return void console.log(L(`✓ Revoked ${revoked} login(s) (phones, browsers, MCP connectors). Log in again with an email code.\n  If you suspect the mailbox is compromised, change its password first, then consider rotating the machine key.`, `✓ 已撤销 ${revoked} 个登录（手机、浏览器、MCP 连接器）。需要重新用邮箱验证码登录。\n  如果怀疑邮箱被盗，先改邮箱密码，再考虑轮换机器密钥。`));
     }
-    case "cloud": {
-      if (rest[0] !== "deploy") return void console.log("usage: hub cloud deploy");
-      return void (await cloudDeploy(cfg));
-    }
     case "slack": { // noop slack thread --channel C --thread T | noop slack reply --channel C --thread T --text … (--kind fact|precedent --evidence … | --decision D-…)
       const { values: v, positionals: words } = parseArgs({ args: rest.slice(1), allowPositionals: true, options: { channel: { type: "string" }, thread: { type: "string" }, text: { type: "string" }, kind: { type: "string" }, evidence: { type: "string" }, decision: { type: "string" }, to: { type: "string" } } });
       const text = rest[0] === "send" && !v.text ? words.join(" ") : v.text;
@@ -1760,11 +1705,16 @@ async function main() {
 
 if (import.meta.main) {
   try { await main(); } catch (e) {
-    const cmd = Bun.argv[2] ?? "";
     console.error(e);
-    if (["init", "install", "update", "tick", "learn"].includes(cmd) && !process.env.HUB_NO_MEDIC) {
-      await medic(`\`hub ${Bun.argv.slice(2).join(" ")}\` failed:\n${(e as Error)?.stack ?? e}`, loadConfig(), { auto: true, kind: `cmd-${cmd}` });
-    }
+    try {
+      const cfg = loadConfig();
+      const host = hostName(cfg);
+      const args = Bun.argv.slice(2).join(" ");
+      const detail = String((e as Error)?.stack ?? e).replace(/\s+/g, " ").slice(0, 1000);
+      journal(host, L(`💥 noop ${args} failed: ${detail}`, `💥 noop ${args} 失败：${detail}`));
+      await notify(L(`noop ${args} failed on ${host}: ${detail.slice(0, 300)}`, `noop ${args} 在 ${host} 上失败：${detail.slice(0, 300)}`),
+        cfg, { kind: "notice", from: `hub@${host}` }).catch(() => {});
+    } catch (err) { console.error("could not report failure", err); }
     process.exit(1);
   }
 }

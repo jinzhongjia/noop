@@ -1,11 +1,10 @@
-// hub init / install / update — out-of-the-box setup and self-update.
+// hub init / install — out-of-the-box setup and the OS service.
 import { $ } from "bun";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, win32 } from "node:path";
-import { type Cfg, CODE, DATA, HOME_DIR, P } from "./core";
+import { CODE, DATA, HOME_DIR, P } from "./core";
 import { machineName } from "./machine";
-import { sample } from "./resources";
 
 const STATE_DIRS = [
   "tasks/proposed", "tasks/rejected", "tasks/waiting", "tasks/inbox", "tasks/active", "tasks/blocked", "tasks/failed", "tasks/done",
@@ -47,10 +46,11 @@ async function joinViaLogin(url: string, host: string): Promise<string | null> {
 }
 
 /** `hub init [<hub-url>] [--token <machine-token>]` (the default): join an existing hub as a worker and mirror its data.
- *  `hub init --primary`: the fleet's one primary: deploy your own Worker, seed templates, push them.
+ *  `hub init --primary [<worker-url> --token <machine-token>]`: the fleet's one primary: seed templates and push them,
+ *  or join a Worker that is already deployed.
  *  A host already set up as the primary (or already joined) keeps its role when init runs again. */
 export async function init(opts: { worker?: string; token?: string; primary?: boolean } = {}) {
-  const { commitPush, pull, loadConfig, hostName } = await import("./core");
+  const { commitPush, pull, loadConfig } = await import("./core");
   const { readHubToml, syncMode, writeHubToml } = await import("./sync");
   mkdirSync(DATA, { recursive: true });
   const me = machineName();
@@ -72,11 +72,11 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
     if (shown) process.stdout.write("\n");
     if (!synced) { console.error(`could not sync from ${url} (check the URL / token)`); process.exitCode = 1; return; }
     writeLocalConfig(me);
-    console.log(`✔ joined ${url}; data mirrored to ${DATA}\n  next: hub install   (runs the daemon as a service)`);
+    console.log(`✔ joined ${url}; data mirrored to ${DATA}\n  next: noop install   (runs the daemon as a service) or noop run`);
     return;
   }
-  // `init --primary <url> --token <HUB_TOKEN>`: take over a Worker that is already deployed (a new primary for an
-  // existing fleet) instead of starting without one
+  // `init --primary <url> --token <HUB_TOKEN>`: join a Worker that is already deployed (a new primary for an existing
+  // fleet)
   const adopt = opts.primary && opts.worker ? adoptedWorker(opts.worker, opts.token) : undefined;
   if (adopt === null) { process.exitCode = 1; return; }
   if (adopt) writeHubToml({ cloud: adopt.cloud, server: { token: adopt.token } });
@@ -88,7 +88,7 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
   seedTemplates();
   const cfgPath = P("config.toml");
   let cfg = readFileSync(cfgPath, "utf8");
-  if (adopt) { // record it in the shared config too, as `noop cloud deploy` does
+  if (adopt) { // record it in the shared config too
     const block = `[cloud]\nurl = "${adopt.cloud.url}"\nname = "${adopt.cloud.name}"\n`;
     cfg = /^\[cloud\]/m.test(cfg) ? cfg.replace(/^\[cloud\][^\[]*/m, `${block}\n`) : `${cfg.trimEnd()}\n\n${block}`;
     writeFileSync(cfgPath, cfg);
@@ -104,8 +104,7 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
   writeLocalConfig(me);
   // init never deploys: the Worker is its own step (docs/deploy.md), so a machine with no Worker yet keeps data local
   if (await syncMode() === "remote" && !(await commitPush(`[${me}] init`))) console.error("could not push the initial data; it will sync on the next daemon tick");
-  const next = loadConfig().cloud?.url ? "noop install   (runs the daemon as a service)" : "noop cloud deploy   (deploys your Worker and its web client: docs/deploy.md)";
-  console.log(`✔ data: ${DATA}\n  next: ${next}`);
+  console.log(`✔ data: ${DATA}\n  next: noop install   (runs the daemon as a service) or noop run`);
 }
 
 /** The [cloud] settings for a Worker that is already deployed (a new primary taking over), or null with the
@@ -113,7 +112,7 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
 export function adoptedWorker(worker: string, token?: string): { cloud: { url: string; name: string }; token: string } | null {
   const url = worker.trim().replace(/\/$/, "");
   if (!/^https?:\/\/[^/\s]+$/.test(url)) { console.error(`not a Worker address: ${worker} (e.g. https://noop.<you>.workers.dev)`); return null; }
-  if (!token?.trim()) { console.error("--token is required: the HUB_TOKEN you entered when deploying the Worker"); return null; }
+  if (!token?.trim()) { console.error("--token is required: the Worker's HUB_TOKEN"); return null; }
   const name = url.match(/^https:\/\/([a-z0-9-]+)\.[a-z0-9-]+\.workers\.dev$/i)?.[1] ?? "noop";
   return { cloud: { url, name }, token: token.trim() };
 }
@@ -121,191 +120,6 @@ export function adoptedWorker(worker: string, token?: string): { cloud: { url: s
 function writeLocalConfig(me: string) {
   if (!existsSync(P("config.local.toml")))
     writeFileSync(P("config.local.toml"), `# per-machine overrides & secrets (never synced)\n[host]\n# name = "${me}"\n# caps = []\n# max_parallel = 3\n\n[notify]\n# slack_bot_token = ""\n# discord_bot_token = ""\n`, { mode: 0o600 }); // it holds keys
-}
-
-// ------------------------------------------------------------------ self-update
-const REJECTED = () => join(HOME_DIR, "update-rejected"); // machine-local: a release this host already refused
-const BLOCKED = () => join(HOME_DIR, "update-blocked"); // machine-local: the last reason an update could not be applied
-
-/** A release whose tests failed here is not tried again until origin moves on — otherwise every check
- *  re-installs the same bad code and wakes the medic again. An explicit `hub update` still retries.
- *  Timeouts are the exception: they measure the host's load, not the code (2026-11-27: a release was refused
- *  on two timeouts under load 176, and this host then sat 8 commits behind for 29 hours because nothing
- *  retries while origin stands still). Those are retried after TIMEOUT_RETRY_MS. */
-export const TIMEOUT_RETRY_MS = 6 * 60 * 60_000;
-export function updateRejected(up: string, file = REJECTED(), now = Date.now()): boolean {
-  try {
-    const [sha, at, kind] = readFileSync(file, "utf8").trim().split(/\s+/);
-    if (sha !== up) return false;
-    return kind === "timeout" ? now - Number(at) < TIMEOUT_RETRY_MS : true;
-  } catch { return false; }
-}
-
-/** Report a blocked update once per distinct state: an uncommitted file (the medic is told to keep its fix applied
- *  locally) used to freeze self-update for days without a journal line or a medic call. Returns the text when this
- *  state is new, null when it was already reported; the caller journals the returned line. */
-export function updateBlocked(detail: string, file = BLOCKED()): string | null {
-  try { if (readFileSync(file, "utf8").trim() === detail) return null; } catch {}
-  try { mkdirSync(HOME_DIR, { recursive: true }); writeFileSync(file, detail); } catch {}
-  return detail;
-}
-
-/** Paths from `git status --porcelain` v1 output. Parse line by line, never trim the whole blob first:
- *  an unstaged entry starts with a space (` M src/x.ts`), so trimming makes slice(3) drop the path's first char. */
-export function dirtyPaths(porcelain: string): string[] {
-  return porcelain.split("\n").filter((l) => l.length > 3).map((l) => l.replace(/^.. /, ""));
-}
-
-/** Why a release was refused: a timeout depends on the host's load, a failed assertion (or a dependency install
- *  that failed) on the code. Only a run whose every failure is a timeout counts as "timeout". */
-export function rejectionKind(depsExit: number, testOutput: string): { kind: "timeout" | "failure"; failed: number; timedOut: number } {
-  const failed = (testOutput.match(/^\(fail\)/gm) ?? []).length;
-  const timedOut = (testOutput.match(/timed out after \d+ms/g) ?? []).length;
-  return { kind: depsExit === 0 && failed > 0 && timedOut >= failed ? "timeout" : "failure", failed, timedOut };
-}
-
-/** How long self-update waits for the release's test suite. The tick loop awaits self-update, so a suite that never
- *  exits stops the heartbeat and the fleet shows the machine offline (2026-12-07: a `bun test` under load 20/10 cores
- *  hung for 35 h; the host left the hosts list and its inbox stopped dispatching). Generous: a loaded Mac has needed
- *  20 min for a suite CI runs in a few. */
-export const SUITE_DEADLINE_MS = 30 * 60_000;
-
-/** Run a command to completion, or kill its whole process group once `ms` passes (caffeinate and bun test's own
- *  workers included, so nothing is left holding the code directory). */
-export async function runWithDeadline(cmd: string[], cwd: string, ms: number): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
-  const p = Bun.spawn(cmd, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32", windowsHide: true });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try { process.platform === "win32" ? p.kill("SIGKILL") : process.kill(-p.pid, "SIGKILL"); } catch { try { p.kill("SIGKILL"); } catch {} }
-  }, ms);
-  const [stdout, stderr, exitCode] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
-  clearTimeout(timer);
-  return { exitCode: timedOut ? 124 : exitCode, stdout, stderr, timedOut };
-}
-
-/** The host's load for the owner's eyes, e.g. "under load 18/8 cores, CPU 68% busy, 16% memory free". */
-function hostLoad(cfg: Cfg): string {
-  try {
-    const s = sample(cfg);
-    return `under load ${s.load1}/${s.cores} cores${s.cpuBusyPct == null ? "" : `, CPU ${s.cpuBusyPct}% busy`}, ${s.memFreePct}% memory free`;
-  } catch { return "under load"; }
-}
-
-/** Move the checkout at `dir` to `target`, whatever is in the way. Uncommitted edits (staged or not) are saved as a
- *  patch under `backupDir`; commits that `target` lacks stay reachable on a `noop/local-<sha>` branch; then
- *  `switchTo` (when set) is checked out and reset hard to `target`. `note` says what was set aside, empty when nothing. */
-export async function forceToUpstream(dir: string, switchTo: string | null, target: string, backupDir: string): Promise<{ ok: boolean; note: string; from: string; error?: string }> {
-  const g = (...a: string[]) => $`git ${a}`.cwd(dir).quiet().nothrow();
-  const notes: string[] = [];
-  const head = (await g("rev-parse", "HEAD")).stdout.toString().trim();
-  const dirty = dirtyPaths((await g("status", "--porcelain", "--untracked-files=no")).stdout.toString());
-  if (dirty.length) {
-    const patch = join(backupDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${head.slice(0, 7)}.patch`);
-    try {
-      mkdirSync(backupDir, { recursive: true });
-      writeFileSync(patch, (await g("diff", "--binary", "HEAD")).stdout);
-      notes.push(`discarded local edits ${dirty.join(", ")} (saved to ${patch})`);
-    } catch { notes.push(`discarded local edits ${dirty.join(", ")} (could not save a patch)`); }
-  }
-  const branch = (await g("rev-parse", "--abbrev-ref", "HEAD")).stdout.toString().trim();
-  if (switchTo && branch !== switchTo) {
-    if (branch === "HEAD") {
-      if ((await g("merge-base", "--is-ancestor", "HEAD", target)).exitCode !== 0) {
-        const keep = `noop/local-${(await g("rev-parse", "--short=7", "HEAD")).stdout.toString().trim()}`;
-        const existing = (await g("rev-parse", "--verify", "-q", `refs/heads/${keep}`)).stdout.toString().trim();
-        if (existing !== head && (await g("branch", keep, "HEAD")).exitCode !== 0)
-          return { ok: false, note: notes.join("; "), from: head, error: `could not save detached HEAD on ${keep}` };
-        notes.push(`kept detached commits on branch ${keep}`);
-      }
-    } else if ((await g("cherry", target, "HEAD")).stdout.toString().split("\n").some((l) => l.startsWith("+"))) {
-      notes.push(`left branch ${branch} with commits not on ${target}`);
-    }
-    const sw = await g("checkout", "-f", "-q", switchTo);
-    if (sw.exitCode !== 0) return { ok: false, note: notes.join("; "), from: head, error: (sw.stderr.toString() || sw.stdout.toString()).trim().slice(-300) };
-  }
-  if ((await g("cherry", target, "HEAD")).stdout.toString().split("\n").some((l) => l.startsWith("+"))) {
-    // local commits upstream lacks (a history rewrite already contains them as new shas, `cherry` sees through it)
-    const keep = `noop/local-${(await g("rev-parse", "--short=7", "HEAD")).stdout.toString().trim()}`;
-    await g("branch", "-f", keep, "HEAD");
-    notes.push(`kept local commits on branch ${keep}`);
-  }
-  const from = (await g("rev-parse", "HEAD")).stdout.toString().trim(); // what a failed release rolls back to
-  const reset = await g("reset", "--hard", "-q", target);
-  if (reset.exitCode !== 0) return { ok: false, note: notes.join("; "), from, error: (reset.stderr.toString() || reset.stdout.toString()).trim().slice(-300) };
-  return { ok: true, note: notes.join("; "), from };
-}
-
-/** Move framework code to origin's new commits if they pass tests, overriding local changes. Returns true if updated. */
-export async function selfUpdate(opts: { busy?: number; force?: boolean } = {}): Promise<boolean> {
-  // never swap code (and then restart) under running work: defer until this host is idle
-  if ((opts.busy ?? 0) > 0 && !opts.force) return false;
-  const g = (...a: string[]) => $`git ${a}`.cwd(CODE).quiet().nothrow();
-  if (!existsSync(join(CODE, ".git"))) return false;
-  await g("fetch", "-q", "origin");
-  // The install must track main. A task that branched inside it (e.g. an evolve PR) leaves it following that
-  // branch, which reads as "already current" forever. Go back to main; the branch keeps its commits.
-  const branch = (await g("rev-parse", "--abbrev-ref", "HEAD")).stdout.toString().trim();
-  const onOtherBranch = !!branch && branch !== "main" && (await g("rev-parse", "--verify", "-q", "origin/main")).exitCode === 0;
-  let head = (await g("rev-parse", "HEAD")).stdout.toString().trim();
-  const target = onOtherBranch ? "origin/main" : "@{u}";
-  const up = (await g("rev-parse", target)).stdout.toString().trim();
-  if (!up || (head === up && !onOtherBranch)) return false;
-  if (!opts.force && updateRejected(up)) return false; // already failed its tests here; wait for the next release
-  // Updating always wins over local changes (owner, 2026-12-02): a hand edit or a medic fix left in the install
-  // froze a host for days ("self-update blocked — local edits"). Save them first, then follow origin.
-  const forced = await forceToUpstream(CODE, onOtherBranch ? "main" : null, target, join(HOME_DIR, "update-discarded"));
-  if (!forced.ok) { // never test, report and restart on code that was not actually switched
-    if (updateBlocked(`git could not move to ${up.slice(0, 7)}: ${forced.error}`)) {
-      try {
-        const { loadConfig, hostName, journal } = await import("./core");
-        journal(hostName(loadConfig()), `⏸ self-update blocked — git could not move to ${up.slice(0, 7)}: ${forced.error}`);
-      } catch {} // a CLI run without a hub still must not fail on the notice
-    }
-    return false;
-  }
-  const prev = head;
-  head = forced.from; // a failed release rolls back to where this branch was, not to the branch it left
-  if (forced.note) {
-    try {
-      const { loadConfig, hostName, journal } = await import("./core");
-      journal(hostName(loadConfig()), `♻️ self-update ${prev.slice(0, 7)} → ${up.slice(0, 7)} overrode local changes: ${forced.note}`);
-    } catch {}
-  }
-  const deps = await $`bun install --frozen-lockfile`.cwd(CODE).quiet().nothrow();
-  // A sleeping Mac can exhaust test timeouts during maintenance wakes. Keep it awake only for validation
-  // (-s also prevents system sleep on AC); caffeinate releases its assertions and preserves the test exit code.
-  const testCmd = process.platform === "darwin" ? ["/usr/bin/caffeinate", "-is", "bun", "test"] : ["bun", "test"];
-  const test = await runWithDeadline(testCmd, CODE, SUITE_DEADLINE_MS);
-  if (deps.exitCode !== 0 || test.exitCode !== 0) {
-    await g("reset", "--hard", "-q", head); // roll back a bad release
-    await $`bun install --frozen-lockfile`.cwd(CODE).quiet().nothrow();
-    // A suite that outlived its deadline counts as a timeout: it is retried later rather than refused for good
-    const { kind, timedOut } = test.timedOut && deps.exitCode === 0
-      ? { kind: "timeout" as const, timedOut: 1 }
-      : rejectionKind(deps.exitCode, `${test.stdout}\n${test.stderr}`);
-    try { mkdirSync(HOME_DIR, { recursive: true }); writeFileSync(REJECTED(), `${up} ${Date.now()} ${kind}`); } catch {}
-    console.error(`self-update to ${up.slice(0, 7)} failed tests → rolled back to ${head.slice(0, 7)}`);
-    const { hostName, journal, loadConfig } = await import("./core");
-    const cfg = loadConfig();
-    if (kind === "timeout") {
-      // Nothing for the medic to fix: the same suite passed CI, and the timeouts measure this host, not the code
-      // (2026-12-02: a Mac with 600 MB of swap left took 20 min over the budget simulation's 2; each attempt woke
-      // the medic, which only confirmed the load). Tell the owner, who can free the machine, and retry later.
-      const what = test.timedOut ? `the test suite did not finish within ${SUITE_DEADLINE_MS / 60_000} min and was stopped` : `${timedOut} test${timedOut === 1 ? "" : "s"} timed out`;
-      try { journal(hostName(cfg), `⏳ self-update to ${up.slice(0, 7)} deferred — ${what} ${hostLoad(cfg)}, which measures this machine, not the release. Retrying in ${TIMEOUT_RETRY_MS / 3600_000} h, or run \`noop update\` once the machine is free.`); } catch {}
-      return false;
-    }
-    const { medic } = await import("./medic");
-    void medic(`self-update ${head.slice(0, 7)} → ${up.slice(0, 7)} failed (deps exit ${deps.exitCode}, tests exit ${test.exitCode}); rolled back.\n${test.stdout.toString().slice(-3000)}${test.stderr.toString().slice(-3000)}`,
-      cfg, { auto: true, kind: "update" });
-    return false;
-  }
-  seedTemplates(); // new template agents/policies appear; existing ones untouched
-  // The Worker and its web client are deployed on their own (`noop cloud deploy`, docs/deploy.md), never by an update.
-  try { unlinkSync(BLOCKED()); } catch {} // the next block is a new event, not a repeat of this one
-  console.log(`self-updated ${head.slice(0, 7)} → ${up.slice(0, 7)}`);
-  return true;
 }
 
 // ------------------------------------------------------------------ service install
@@ -319,7 +133,7 @@ const xml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;"
  *    sharing it). Closing it ended the daemon and every running agent at once (exit 0xC000013A, 2026-11-27).
  *    A headless conhost gives the same console without a window; the task stays in the logon session, so GUI work
  *    still has a desktop. Output goes to logs/daemon.log, as on macOS.
- *  - Kept alive: nothing restarted the daemon after `noop restart`, a self-update or a crash (launchd has KeepAlive,
+ *  - Kept alive: nothing restarted the daemon after `noop restart` or a crash (launchd has KeepAlive,
  *    systemd Restart=always). A time trigger from the install on repeats every minute and IgnoreNew drops the repeat
  *    while it runs. A repeat on the logon trigger only begins at the next logon: installed in a running session, the
  *    daemon exited by `noop restart` stayed down (2026-11-27). The logon trigger starts it at logon.

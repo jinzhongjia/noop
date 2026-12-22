@@ -5,7 +5,14 @@ import { join } from "node:path";
 import { okRedirect } from "../cloud/src/mcp";
 import { parseAllowList } from "../cloud/src/ipallow";
 import { type Cfg, HOME_DIR, L, P } from "./core";
-import { allowIps } from "./cloud";
+
+/** [cloud] allow_ips (a string or a list of IPs / CIDRs), normalised to a comma-separated list.
+ *  undefined when config.toml has no allow_ips at all. */
+function allowIps(cfg: Cfg): string | undefined {
+  if (!cfg.cloud || !("allow_ips" in cfg.cloud)) return undefined;
+  const v = cfg.cloud?.allow_ips;
+  return (Array.isArray(v) ? v.map(String) : String(v ?? "").split(/[\s,]+/)).map((x) => x.trim()).filter(Boolean).join(",");
+}
 
 export type Finding = { level: "ok" | "warn" | "bad"; area: "Worker" | "本机"; text: string };
 
@@ -27,7 +34,7 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
     else if (tf.status === 403 && (await tf.clone().json().catch(() => ({})) as { error?: string }).error === "ip_blocked") {
       const { ip } = await tf.json().catch(() => ({})) as { ip?: string };
       add("bad", "Worker", L(`This machine's public IP is blocked by HUB_ALLOW_IPS: ${ip}`, `本机出口 IP 被 HUB_ALLOW_IPS 挡住了：${ip}`));
-    } else if (tf.status === 404) add("bad", "Worker", L("The Worker runs old code (no 2FA): run noop cloud deploy", "Worker 运行的是旧代码（没有两步验证）：运行 noop cloud deploy"));
+    } else if (tf.status === 404) add("bad", "Worker", L("The Worker runs old code (no 2FA): redeploy the Worker", "Worker 运行的是旧代码（没有两步验证）：请重新部署 Worker"));
     else if (tf.status === 401) add("bad", "Worker", L("The Worker rejected the machine key (401): this machine's [server] token does not match the Worker's HUB_TOKEN", "机器密钥被 Worker 拒绝（401）：本机的 [server] token 和 Worker 的 HUB_TOKEN 不一致"));
     else if (!tf.ok) add("bad", "Worker", L(`Checking 2FA failed: HTTP ${tf.status}`, `查询两步验证失败：HTTP ${tf.status}`));
     else {
@@ -59,22 +66,22 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
         if (f.day === new Date().toISOString().slice(0, 10) && f.n > 0) add(f.n >= 10 ? "warn" : "ok", "Worker", L(`${f.n} failed verification(s) today (locks at 20)`, `今天验证失败 ${f.n} 次（20 次锁定）`));
       }
     }
-    // configuration that `noop cloud deploy` turns into Worker secrets
+    // configuration that belongs on the Worker
     add(owners(cfg).length ? "ok" : "bad", "Worker", owners(cfg).length ? L(`Owner email allow-list: ${owners(cfg).join(", ")}`, `owner 邮箱白名单：${owners(cfg).join(", ")}`) : L("[email] to is not configured: no owner allow-list, and login notices cannot be sent", "没有配置 [email] to：没有 owner 白名单，登录通知也发不出去"));
     add(cfg.email?.host || cfg.email?.from ? "ok" : "warn", "Worker", cfg.email?.host || cfg.email?.from ? L("Email sending is configured (codes, login notices)", "发信已配置（验证码、登录通知）") : L("Email sending is not configured: no new-login notices", "没有配置发信：收不到新登录通知"));
-    // what the Worker enforces (live) against what config.toml says the next deploy will set
+    // what the Worker enforces (live) against what config.toml says
     const allow = allowIps(cfg);
     const { nets, bad } = parseAllowList(allow ?? "");
     if (bad.length) add("bad", "Worker", L(`[cloud] allow_ips has entries that cannot be parsed: ${bad.join(" ")}`, `[cloud] allow_ips 有无法识别的项：${bad.join(" ")}`));
-    if (live === null) add("warn", "Worker", allow ? L(`The IP allow-list is not active (empty on the Worker), but [cloud] allow_ips has ${nets.length} entries: run noop cloud deploy`, `IP 白名单没有生效（Worker 上为空），但 [cloud] allow_ips 有 ${nets.length} 项：运行 noop cloud deploy`) : L("No IP allow-list: any network can reach the login page", "没有开启 IP 白名单：任何网络都能访问登录页"));
+    if (live === null) add("warn", "Worker", allow ? L(`The IP allow-list is not active (empty on the Worker), but [cloud] allow_ips has ${nets.length} entries`, `IP 白名单没有生效（Worker 上为空），但 [cloud] allow_ips 有 ${nets.length} 项`) : L("No IP allow-list: any network can reach the login page", "没有开启 IP 白名单：任何网络都能访问登录页"));
     else if (typeof live === "number") add(allow !== undefined && nets.length !== live ? "warn" : "ok", "Worker",
-      L(`IP allow-list active: ${live} entries${allow === undefined ? " (no allow_ips in config.toml, deploying will not change it)" : nets.length !== live ? `, but [cloud] allow_ips has ${nets.length}: run noop cloud deploy` : ` (${allow})`}`, `IP 白名单生效中：${live} 项${allow === undefined ? "（config.toml 里没有 allow_ips，部署不会改动它）" : nets.length !== live ? `，但 [cloud] allow_ips 有 ${nets.length} 项：运行 noop cloud deploy` : `（${allow}）`}`));
+      L(`IP allow-list active: ${live} entries${allow === undefined ? " (no allow_ips in config.toml)" : nets.length !== live ? `, but [cloud] allow_ips has ${nets.length}` : ` (${allow})`}`, `IP 白名单生效中：${live} 项${allow === undefined ? "（config.toml 里没有 allow_ips）" : nets.length !== live ? `，但 [cloud] allow_ips 有 ${nets.length} 项` : `（${allow}）`}`));
     else if (allow) add("ok", "Worker", L(`IP allow-list (config): ${allow}`, `IP 白名单（配置）：${allow}`));
   }
 
   // ---- this machine's Noop setup
   if (token.length < 32) add("bad", "本机", L("The machine key is too short (< 32 characters)", "机器密钥太短（< 32 个字符）"));
-  for (const f of [join(HOME_DIR, "noop.toml"), join(HOME_DIR, "vapid.json"), P("config.local.toml")]) {
+  for (const f of [join(HOME_DIR, "noop.toml"), P("config.local.toml")]) {
     if (!existsSync(f) || process.platform === "win32") continue;
     const mode = statSync(f).mode & 0o777;
     if (mode & 0o077) add("bad", "本机", L(`${f} has mode ${mode.toString(8)}, readable by other users: chmod 600 ${f}`, `${f} 权限是 ${mode.toString(8)}，其他用户可读：chmod 600 ${f}`));

@@ -168,8 +168,7 @@ function rosterLine(): string {
       const prof = readIf(P("agents", d.name, "profile.md"), 100000);
       const first = prof.split("\n").find((l) => l.startsWith("# ")) ?? d.name;
       return `- \`${d.name}\` ${agentName(d.name)}: ${first.replace(/^# /, "")}`;
-    }).join("\n")
-    + "\n- `medic` Qianli 千里眼 (system role, not routable): host self-repair — wakes when install, self-update or the daemon breaks, fixes it and opens a framework PR (src/medic.ts)";
+    }).join("\n");
 }
 
 /** workspace-write only covers the cwd and /tmp; agents also need project checkouts, scratch, the hub, its feed
@@ -355,7 +354,7 @@ export function agyAcpSettings(rules: string[]): Record<string, unknown> {
   return { permissions: { ...doc.permissions, allow: [] } };
 }
 
-/** The headless Antigravity command for a medic or a one-shot answer: stream-json both ways, the prompt as its input
+/** The headless Antigravity command for a one-shot answer: stream-json both ways, the prompt as its input
  *  line (agyInput). With `rules` it may use tools except those. Without, every command, file write, URL read and MCP
  *  call is denied: headless agy without --dangerously-skip-permissions still runs commands it rates safe
  *  (`echo hi > x.txt` ran, agy 1.6.1), so its own refusal is not enough. */

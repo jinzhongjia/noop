@@ -9,7 +9,7 @@ import * as sync from "./sync";
 import { recoverMemory, snapshotMemory } from "./integrity";
 import { BUILTIN_ROUTINES } from "./builtin-routines";
 
-/** Framework code (this repo, self-updating). */
+/** Framework code (this repo). */
 export const CODE = resolve(import.meta.dir, "..");
 /** Machine-local home: $NOOP_HOME, else ~/.noop if it exists, else ~/.noop (older installs) if it exists, else ~/.noop. */
 export function homeDir(): string {
@@ -56,7 +56,7 @@ export function loadConfig(): Cfg {
   // routine tweaks from the UI: { routines: { <name>: { enabled, every } } }
   for (const r of cfg.routine ?? []) Object.assign(r, ui.routines?.[r.name] ?? {});
   cfg.notify ??= {};
-  // the owner's own Cloudflare hub (hub cloud deploy) is the fixed address for clients and workers,
+  // the owner's own Cloudflare Worker is the fixed address for clients and workers,
   // overriding any legacy LAN [server].url left in config.toml from initial setup unless pinned in config.local.toml
   if (cfg.cloud?.url) {
     cfg.server ??= {};
@@ -381,7 +381,6 @@ export type HostBeat = { host: string; caps: string[]; seen: string; busy: numbe
   /** True when this host has disabled task execution; older heartbeats omit it. */ worker_disabled?: boolean;
   /** The noop code this host runs: its commit and that commit's page. */ rev?: string; rev_url?: string;
   /** Its private IPv4 address on the local network; absent when none can be found. */ lan?: string;
-  /** How this host is doing with the owner's latest "update every machine". */ update?: UpdateState;
   /** Per running task: when its agent last showed a sign of life and what it was doing. */ activity?: Record<string, Activity>;
   /** Its AI accounts: how each signs in, as whom, its state, and which one runs next (src/accounts.ts accountsInfo). */ accounts?: unknown[] };
 
@@ -394,34 +393,7 @@ export type PlanItem = { text: string; state: "done" | "active" | "todo" };
 /** This process's running agents (written by runAgent, published in the heartbeat). */
 export const agentActivity = new Map<string, Activity>();
 
-/** One host's progress on an update request (`at` names the request), shown per machine in Settings › 版本. */
-export type UpdateState = {
-  at: string; ts: string;
-  state: "updating" | "waiting" | "restarting" | "deploying" | "done" | "current" | "failed";
-  detail?: string;
-  /** The commit it ran when the update started (a restart onto another commit means it updated). */ from?: string;
-};
-const STARTED = Date.now();
-const UPDATE_STATE = () => join(HOME_DIR, "update-state.json"); // machine-local: survives the restart it reports on
-export function setUpdateState(u: Omit<UpdateState, "ts">) {
-  mkdirSync(HOME_DIR, { recursive: true });
-  writeFileSync(UPDATE_STATE(), JSON.stringify({ ...u, ts: now() }, null, 2));
-}
-/** This host's update progress; a restart that finished turns "restarting" into "done" (or "failed" on the same commit). */
-export function updateState(): UpdateState | undefined {
-  let u: UpdateState;
-  try { u = JSON.parse(readFileSync(UPDATE_STATE(), "utf8")); } catch { return undefined; }
-  // written by the process before this one: the restart it waited for has happened
-  if ((u.state === "restarting" || u.state === "waiting") && Date.parse(u.ts) < STARTED) {
-    const rev = runningRev().rev;
-    if (rev && rev !== u.from) setUpdateState({ at: u.at, state: "done", detail: rev.slice(0, 7), from: u.from });
-    else setUpdateState({ at: u.at, state: "failed", detail: L("Still on the old code after restart", "重启后仍是旧代码"), from: u.from });
-    return updateState();
-  }
-  return u;
-}
-
-/** The commit of the code this process runs (read once: an update restarts the daemon) and its GitHub page. */
+/** The commit of the code this process runs (read once) and its GitHub page. */
 let codeRev: { rev?: string; rev_url?: string } | undefined;
 export function runningRev(): { rev?: string; rev_url?: string } {
   if (codeRev) return codeRev;
@@ -430,9 +402,6 @@ export function runningRev(): { rev?: string; rev_url?: string } {
   const repo = git("remote", "get-url", "origin").match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(\.git)?$/)?.[1];
   return (codeRev = { rev, rev_url: rev && repo ? `https://github.com/${repo}/commit/${rev}` : undefined });
 }
-
-/** The owner's "update every machine" (fleet/update.json, synced): each host updates once per request. */
-export const UPDATE_REQUEST = () => P("fleet", "update.json");
 
 type Iface = { address: string; family: string | number; internal: boolean };
 /** Virtual adapters whose private addresses are not the machine's LAN address (VPN, proxy TUN, containers, VMs). */
@@ -460,7 +429,7 @@ export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), lan: lanAddress(), update: updateState(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts } satisfies HostBeat, null, 2));
+  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts } satisfies HostBeat, null, 2));
 }
 
 /** Caps of every machine that has ever written a heartbeat. Offline hosts stay listed, so a routine pinned to a
