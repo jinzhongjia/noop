@@ -8,15 +8,6 @@
   "features": [
     "websocket"
   ],
-  "updater": {
-    "url": "https://noop.allsum.io/api/updates/direct/latest.json",
-    "publicKey": "th7UtLhBOa73Bx2s+DZlmlH4EhKcxk5YLYHZQxSgb6I=",
-    "packages": {
-      "roots": [
-        "SJl1kuuXiy0WqZM03S0Q16OIGNX7e+RTI8H5Flk8JLo="
-      ]
-    }
-  },
   "appearance": "system",
   "window": {
     "backdrop": "sidebar"

@@ -1,3 +1,6 @@
+> **Fork:** this is `jinzhongjia/noop`, a long-lived fork of huacnlee/noop. Read `FORK.md` first: `main` reaches every
+> machine, and the App Store, Microsoft Store and release-signing sections below are upstream's and do not apply here.
+
 ## Workflow for Small Fixes
 
 For small fixes with clear scope and acceptance criteria, make the change directly and verify it. Do not create design documents, specs, implementation plans, or extra approval checkpoints. Use a full design and planning workflow only when the change affects architecture or public APIs, spans multiple subsystems, or has materially ambiguous requirements.

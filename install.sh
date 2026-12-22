@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Noop installer (Linux / macOS)
-#   a machine (the default; joins your Noop):  curl -fsSL https://huacnlee.github.io/noop/install.sh | bash -s -- [<noop-url>]
-#   the first machine, once (the primary):     curl -fsSL https://huacnlee.github.io/noop/install.sh | bash -s -- --primary
-#   a guest on a shared machine:               curl -fsSL https://huacnlee.github.io/noop/install.sh | bash -s -- --guest <noop-url> <code>
+#   a machine (the default; joins your Noop):  curl -fsSL https://raw.githubusercontent.com/jinzhongjia/noop/main/install.sh | bash -s -- [<noop-url>]
+#   the first machine, once (the primary):     curl -fsSL https://raw.githubusercontent.com/jinzhongjia/noop/main/install.sh | bash -s -- --primary
+#   a guest on a shared machine:               curl -fsSL https://raw.githubusercontent.com/jinzhongjia/noop/main/install.sh | bash -s -- --guest <noop-url> <code>
 #                                              (the line `noop guest invite <label>` prints; no login, no machine key)
 set -euo pipefail
 
 HOME_DIR="${NOOP_HOME:-$([ -d "$HOME/.agent-hub" ] && [ ! -d "$HOME/.noop" ] && echo "$HOME/.agent-hub" || echo "$HOME/.noop")}"
 APP="$HOME_DIR/app"
-REPO="https://github.com/huacnlee/noop.git"
+REPO="${NOOP_REPO:-https://github.com/jinzhongjia/noop.git}"  # this fork (FORK.md); NOOP_REPO overrides
 LOG="$HOME_DIR/install.log"
 mkdir -p "$HOME_DIR" && : > "$LOG"
 
