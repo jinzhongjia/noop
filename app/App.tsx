@@ -6196,6 +6196,8 @@ const DISCORD_STATE = (v: DiscordView | undefined, saved = false): { status: Ind
     default: return { status: "idle", label: L("Off", "未开启") };
   }
 };
+/** Discord's state for the phone's settings index. */
+const discordShort = (v: DiscordView | undefined) => v ? DISCORD_STATE(v).label : undefined;
 const discordError = (code?: string) =>
   code === "token_rejected" ? L("Discord rejected the token. Reset it on the Bot page and paste it again.", "Discord 拒绝了令牌，请在 Bot 页重置后重新粘贴。")
   : code === "intents" ? L("Turn on Message Content Intent on the Bot page (step 2).", "请在 Bot 页开启 Message Content Intent（第 2 步）。")
@@ -6621,6 +6623,7 @@ function PhoneSettings(props: { hub: Hub; push: Push; settings: Settings; onOpen
         {row("claude", false)}
         {row("models", false)}
         {row("slack", false, () => slackShort(eff()?.slack))}
+        {row("discord", false, () => discordShort(eff()?.discord))}
       </Section>
       <Section title={L("System", "系统")}>
         {row("storage", true, () => view() ? L(`${mediaDaysOf(view())} days`, `${mediaDaysOf(view())} 天`) : undefined)}
@@ -6744,6 +6747,9 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
       </If>
       <If when={is("slack")}>
         <SlackSettings hub={props.hub} settings={props.settings} Wrap={Section} />
+      </If>
+      <If when={is("discord")}>
+        <DiscordSettings settings={props.settings} Wrap={Section} />
       </If>
       <If when={is("storage")}>
         <Section title={L("Image retention", "图片保留")} hint={MEDIA_HINT()}>

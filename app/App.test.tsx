@@ -2717,7 +2717,7 @@ describe("phones", () => {
       await app.waitFor("id:composer");
       await app.press("id:settings-top");
       await app.waitFor("id:phone-settings");
-      for (const t of ["Notifications", "Members", "Routines", "Parallelism", "Commands", "MCP", "AI accounts", "Models & fallback", "Storage", "Version", "Rules & memory"]) expect(app.shows(`id:phone-settings >> text:${t}`)).toBe(true);
+      for (const t of ["Notifications", "Members", "Routines", "Parallelism", "Commands", "MCP", "AI accounts", "Models & fallback", "Slack", "Discord", "Storage", "Version", "Rules & memory"]) expect(app.shows(`id:phone-settings >> text:${t}`)).toBe(true);
       // The connection opens the index as a card: the server and its status.
       expect(app.shows("id:phone-settings >> id:settings-section-account >> text:****")).toBe(true);
       // The index lists sections only; their rows live on the pages they push.
@@ -3775,6 +3775,33 @@ describe("commands", () => {
     await app.waitUntil(() => puts.length === 5);
     expect(puts[4].discord.guilds[0].channels).toEqual([FORUM]);
   });
+
+  for (const platform of ["ios", "android"] as const) {
+    test(`${platform}: the phone settings open Discord, with its state on the index`, async () => {
+      const puts: any[] = [];
+      const G = "1100000000000000001", HELP = "2200000000000000001";
+      const discord = { state: "connected", bot: "noop-bot", app: "123", received: 4, replied: 1, waiting: 0, permissions: "274877991936",
+        guilds: [{ id: G, name: "NSH Community", channels: [{ id: HELP, name: "help" }, { id: "2200000000000000002", name: "general" }] }],
+        rules: { enabled: true, guilds: [{ id: G, name: "NSH Community", channels: [HELP] }], daily_limit: 20, signature: "" } };
+      const view = { current: {}, effective: { agents: [], autonomy: "onboarding", routines: [], max_parallel: 2, discord }, options: { clis: [], autonomy: [] } };
+      const app = await open("./App.tsx", { storage: { ...STORAGE, "hub.notifyAsked": "1" }, width: 390, height: 844, platform, network: {
+        ...hub([]),
+        [`GET ${URL}/api/settings`]: () => ({ body: view }),
+        [`PUT ${URL}/api/settings`]: (r: { body?: string | null }) => { puts.push(JSON.parse(r.body!)); return { body: view }; },
+        [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [{ name: "DISCORD_BOT_TOKEN", updated: "2026-12-16T00:00:00Z" }] } }),
+      } });
+      await app.waitFor("id:composer");
+      await app.press("id:settings-top");
+      await app.waitFor("id:settings-section-discord >> text:Connected");
+      await app.press("id:settings-section-discord");
+      await app.waitFor("id:phone-settings-discord >> id:discord-status");
+      await app.waitFor("text:@noop-bot · 1 server");
+      await app.waitFor(`id:discord-channel-${HELP}`);
+      await app.press("id:discord-enabled");
+      await app.waitUntil(() => puts.length === 1);
+      expect(puts[0]).toEqual({ discord: { enabled: false } });
+    });
+  }
 
   test("settings keeps a saved switch on when the cloud answers with the old effective settings", async () => {
     // through the cloud a save updates only `current`; `effective` stays as the primary last reported it
