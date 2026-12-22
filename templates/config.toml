@@ -122,10 +122,10 @@ mode = "quick"                        # quick (no account, URL changes on restar
 # name = "agent-hub"
 # hostname = "hub.example.com"
 
-[server]                              # runs on the primary; chat API for the NSH client + built-in web chat
+[server]                              # runs on the primary: the chat API only (the web client is the Worker's)
 enabled = true
 port = 8787
-host = "0.0.0.0"                      # reach it via Tailscale (MagicDNS name = hostname)
+host = "127.0.0.1"                    # this machine only; "0.0.0.0" opens it to the LAN or tailnet
 # token = "__TOKEN__"
 # url = "__URL__"
 # public_url = "https://<primary>.tailnet.ts.net/" # link used in phone push
@@ -217,7 +217,3 @@ prompt = "Deep weekly evolution: 30-day window. Re-read every agent profile and 
 # pass = ""                           # secret: put it in config.local.toml (never synced), not here
 # from = "Noop <hub@example.com>"
 
-# Optional: run automatic Worker/web deployments on a different machine from the primary.
-# That machine needs Cloudflare credentials for the existing account. Omitted = primary.
-# [cloud]
-# deploy_host = "my-macbook"

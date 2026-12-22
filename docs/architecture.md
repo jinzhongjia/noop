@@ -3,22 +3,23 @@
 ## Architecture
 
 ```
-  app (NSH: web / macOS / Linux / mobile) ── HTTPS ──┐
-                                                     ▼
+  native app (NSH: macOS / Windows / Linux / mobile) ── HTTPS ──┐
+                                                                ▼
             Owner's Cloudflare Worker + Durable Object (SQLite)
-            files + history · chat feed · inbox · status · media
-            email OTP login · Web Push
+            API · web client (static assets) · files + history · chat feed
+            inbox · status · media · email OTP login · Web Push
                 ▲                                  ▲
                 │ outbound HTTPS                   │
        primary (macOS / Linux, always on)  workers (macOS, Linux, Windows)
        routines, triage, judge, agents      claim tasks when online
 ```
 
-- Machines never accept inbound connections; they call the Worker.
+- Three parts, each deployed on its own ([deploy.md](deploy.md)): the Worker with its web client (`noop cloud deploy`, which builds `app/` for the web and deploys `cloud/`), the daemon on machines (installed from source; it self-updates its own code and never deploys the Worker), and the native clients (`nsh package`).
+- Machines never need inbound connections; they call the Worker. The primary's local API (`src/server.ts`, `:8787`) listens on `127.0.0.1` unless `[server] host` opens it, and serves no web client.
 - Shared state is a set of files. Each machine keeps a local mirror (`DATA`) so agents read and write plain Markdown; `src/sync.ts` syncs it with the Worker (`cloud/src/files.ts`).
 - Commits are compare-and-swap per path (`base_version`). A 409 means another host won; task claims rely on this, so exactly one host claims a task.
 - Every file version is kept in `history` (90 days / 20k rows, latest per path always kept) and can be reverted — this is how self-evolution edits are audited and undone.
-- The primary mirrors chat events to the Worker and long-polls its inbox (`GET /api/host/inbox?wait=25`: the Worker holds the request until something arrives) for the owner's messages, settings and MCP writes (`src/cloud.ts`).
+- The primary mirrors chat events to the Worker and takes the owner's messages, settings and MCP writes as nudges over the hibernating `/api/host/stream` WebSocket, falling back to polling `/api/host/inbox` only while the socket is down (`src/cloud.ts`).
 - Chat brain (`src/brain.ts`): every owner message that isn't a bare `D-0012 A` goes to a fast model (Claude Haiku via the local `claude` CLI, a pre-spawned warm process) that runs a short agent loop over Noop's tools (`cloud/src/tools.ts`, shared with the MCP server): answer, look up, create/amend/cancel/reprioritise/reassign tasks, answer decisions, remember, edit or delete memories. The owner's model login stays on the primary; only the message and the reply cross the Worker. Latency per message: `~/.noop/brain.jsonl`.
 
 ## Layout
@@ -37,12 +38,12 @@
 | `src/gates.ts`, `src/github.ts` | hard gates, GitHub quota etiquette |
 | `src/accounts.ts` | multiple AI accounts, quota cooldown, remote login links |
 | `src/resources.ts` | resource governor and disk cleanup |
-| `src/notify.ts`, `src/server.ts`, `src/cloud.ts` | events, local API, Worker bridge and deploy |
+| `src/notify.ts`, `src/server.ts`, `src/cloud.ts` | events, local API (127.0.0.1 by default), Worker bridge, `noop cloud deploy` |
 | `src/medic.ts` | AI self-repair for install/update/daemon failures |
 | `src/sessions.ts` | learning the owner from local Claude/Codex/OpenCode/Devin/Antigravity history (redacted, never uploaded raw) |
 | `src/setup.ts` | init, join, install as a service, self-update with rollback |
 | `cloud/` | the Worker: `index.ts` (routes, auth, feed), `files.ts`, `smtp.ts`, `push.ts` |
-| `app/` | the NSH client; machines download the web package from the latest release (`src/webclient.ts`), and `app/build-web.sh` builds it locally |
+| `app/` | the NSH client: `nsh package` builds the native apps, `app/build-web.sh` the web package the Worker serves (`app/dist/web/noop`) |
 | `templates/` | default config, agents, policies and memory seeded into a new install |
 
 Machine-local files live in `HOME_DIR` (`$NOOP_HOME`, else `~/.noop`, falling back to an existing `~/.agent-hub`): `noop.toml` (Worker URL + machine token), `sync.json`, `sync-base/` (last synced content of each file), `memory-snapshots/<day>/` (one copy of the memory files per day, newest 14 kept, never synced), `data/` (the mirror), accounts, logs.

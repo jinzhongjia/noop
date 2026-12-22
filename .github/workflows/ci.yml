@@ -11,11 +11,8 @@ jobs:
       - run: bunx tsc --noEmit
       - run: bun test
       - run: git config --global user.name ci && git config --global user.email ci@ci && ./test/e2e.sh
-  # The client's `nsh test` on the NSH that `release.yml` packages with (repository variable NSH_VERSION), so
-  # an nsh change that breaks the app shows up here instead of at release time. Same image as the release
-  # Linux job, so the runtime it builds and caches links the same glibc. Pull requests from forks do not get
-  # repository variables, so the fallback is the release NSH_VERSION is set to, not `nightly`: a broken nightly
-  # would otherwise fail every fork pull request while main stays green. Bump it with the variable.
+  # The client's `nsh test` on a pinned NSH (repository variable NSH_VERSION, else the release below), so an nsh
+  # change that breaks the app shows up here. Bump it with the variable.
   app:
     runs-on: ubuntu-24.04
     steps:

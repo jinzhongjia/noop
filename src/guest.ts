@@ -161,18 +161,14 @@ async function admin(cfg: any, path: string, init: RequestInit = {}) {
   return b as any;
 }
 
-// where the guest install lines fetch the installer: this fork's, so a guest installs the fork (FORK.md)
-const SITE = "https://raw.githubusercontent.com/jinzhongjia/noop/main";
-
-/** What `noop guest invite` prints: one line per OS that installs Noop and joins as this guest, no login. */
+/** What `noop guest invite` prints: the commands that join the guest machine, no login. Noop is installed there from
+ *  source first (docs/deploy.md, "Guest machines"): there is no installer script to pipe into a shell. */
 export function guestInvite(url: string, code: string): string {
   return [
-    "", "  on the guest machine, in the account that runs it (valid 10 minutes, once):", "",
-    "  Windows (PowerShell):",
-    `  $env:NOOP_GUEST = "${url} ${code}"; irm ${SITE}/install.ps1 | iex`, "",
-    "  macOS / Linux:",
-    `  curl -fsSL ${SITE}/install.sh | bash -s -- --guest ${url} ${code}`, "",
-    `  already has Noop:  noop guest join ${url} ${code}`, "",
+    "", "  on the guest machine, in the account that runs it (the code is valid 10 minutes, once):", "",
+    "  1. install Noop from source: docs/deploy.md, \"Guest machines\"",
+    `  2. noop guest join ${url} ${code}`,
+    "  3. noop guest install      (runs it in the background; or noop guest run in the foreground)", "",
   ].join("\n");
 }
 

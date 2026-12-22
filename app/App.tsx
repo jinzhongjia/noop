@@ -4420,7 +4420,7 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
         </Group>
         </If>
         <If when={on("version")}>
-        <Group title={L("Version", "版本")} hint={L("The code each machine runs. Updating makes every machine pull the latest code, and the primary also redeploys the server.", "每台机器运行的代码。更新会让所有机器拉取最新代码，主控机同时重新发布线上。")}>
+        <Group title={L("Version", "版本")} hint={L("The code each machine runs. Updating makes every machine pull the latest code; the server (Worker) is deployed on its own.", "每台机器运行的代码。更新会让所有机器拉取最新代码；线上服务（Worker）单独部署，不随之更新。")}>
           <VersionRows hub={props.hub} onMachine={props.onMachine} />
         </Group>
         </If>
@@ -4531,12 +4531,12 @@ const fleetRequest = signal<FleetRequest | null>(null);
 /** The 更新所有机器 line: our own request until the hub reports it, then the machines' progress. */
 const fleetLine = (hub: Hub, now = Date.now()): { text: string; busy: boolean; tone?: UpdateLine["tone"] } | null => requestLine(fleetRequest(), hub.status(), now) ?? updateSummary(hub.status(), now);
 
-/** Ask every machine to update to the latest code; the primary also redeploys the web app and the Worker. */
+/** Ask every machine to update to the latest code. The Worker and its web client are deployed on their own. */
 async function updateAllMachines(hub: Hub) {
   if (fleetLine(hub)?.busy) return;
   const r = await AlertDialog.show({
     title: L("Update all machines?", "更新所有机器？"),
-    description: L("Each machine pulls the latest code and restarts. Idle machines update now; busy ones restart when their tasks finish. The primary also redeploys the server.", "每台机器拉取最新代码后重启：空闲的马上更新，有任务在跑的等跑完再重启。主控机同时重新发布线上。"),
+    description: L("Each machine pulls the latest code and restarts. Idle machines update now; busy ones restart when their tasks finish. The server (Worker) is deployed on its own.", "每台机器拉取最新代码后重启：空闲的马上更新，有任务在跑的等跑完再重启。线上服务（Worker）单独部署，不随之更新。"),
     actions: [
       { id: "cancel", label: L("Cancel", "取消"), role: "cancel" },
       { id: "update", label: L("Update", "更新") },
@@ -6321,7 +6321,7 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
         </Section>
       </If>
       <If when={is("version")}>
-        <Section hint={L("The code each machine runs. Updating makes every machine pull the latest code, and the primary also redeploys the server.", "每台机器运行的代码。更新会让所有机器拉取最新代码，主控机同时重新发布线上。")}>
+        <Section hint={L("The code each machine runs. Updating makes every machine pull the latest code; the server (Worker) is deployed on its own.", "每台机器运行的代码。更新会让所有机器拉取最新代码；线上服务（Worker）单独部署，不随之更新。")}>
           <VersionRows hub={props.hub} onMachine={(host) => props.onOpen({ name: "host", host })} />
         </Section>
       </If>

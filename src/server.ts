@@ -1,5 +1,5 @@
-// Hub server: runs inside the primary daemon. Chat API (for the NSH client), built-in web chat (PWA), media.
-// Reach it from phone / Mac over Tailscale (`tailscale serve --bg 8787` gives HTTPS on your tailnet). No cloud.
+// Hub server: runs inside the primary daemon. The chat API and media only: the web client is the Worker's.
+// Listens on 127.0.0.1 by default; `[server] host` opens it to a LAN or tailnet (e.g. `tailscale serve --bg 8787`).
 //
 // API (Bearer token = [server].token in config.local.toml):
 //   GET  /api/feed?since=<iso>            → { events: Event[] }        chat timeline (newest last)
@@ -8,7 +8,7 @@
 //   POST /api/uploads (multipart file)    → { url }   (the owner's images for a message: image/*, ≤ 10 MB)
 //   GET  /api/status                      → queue, decisions, hosts, accounts
 //   POST /api/slack/check                → Settings → Slack → Check: tokens, scopes and channels, asked of Slack
-//   POST /api/fleet/update               → every machine updates to the latest code; the designated host redeploys the cloud
+//   POST /api/fleet/update               → every machine updates to the latest code (the Worker is deployed on its own)
 //   POST /api/media (multipart file)      → { url }   (workers upload screenshots/recordings here)
 //   GET  /media/<file>                    → attachment
 //   GET  /api/files/list?prefix=  · GET /api/files/read?path=   → read-only rules & memory (same shape as the Worker)
@@ -26,7 +26,6 @@ import { channelDigest, channelsView, parseTaskBody, taskHistory, taskInfo } fro
 import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
-import { ensureWebClient } from "./webclient";
 import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
 import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { DISCORD_PERMISSIONS, discordRules, discordStatus } from "./discord";
@@ -44,7 +43,6 @@ export type Event = {
 };
 
 export const MEDIA = join(DATA, "..", "media");
-const NSH_WEB = join(import.meta.dir, "..", "app", "dist", "web", "noop"); // built NSH web client
 const FEED_DIR = join(DATA, "..", "feed"); // primary-local (next to the data repo), append-only JSONL per day
 /** `status`: the client asked for dashboard frames (?v=2), as the web client always does. */
 type Sock = ServerWebSocket<{ status?: boolean }>;
@@ -430,7 +428,7 @@ export const setApplyOp = (fn: (op: any) => Promise<unknown>) => { opHook = fn; 
 export const applyOp = async (op: any) => (opHook ? opHook(op) : null);
 let updateHook: (() => Promise<number>) | null = null;
 export const setUpdateFleet = (fn: () => Promise<number>) => { updateHook = fn; };
-/** The owner asks every machine to update to the latest code (the designated cloud host also redeploys the Worker and the web app). */
+/** The owner asks every machine to update to the latest code. The Worker and its web client are deployed on their own. */
 export async function updateFleet(): Promise<string> {
   if (!updateHook) return "not available";
   const n = await updateHook();
@@ -587,7 +585,6 @@ export function readDataFile(path: string, root = DATA) {
 }
 
 export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
-  if (process.env.NODE_ENV !== "test") void ensureWebClient(); // served as soon as it lands
   const s = cfg.server ?? {};
   if (s.enabled === false) return;
   if (!s.token) { console.error("server: set [server].token in config.local.toml to enable the chat API"); return; }
@@ -602,20 +599,11 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
   const json = (d: unknown, status = 200) => Response.json(d, { status });
 
   const server = Bun.serve<{ status?: boolean }>({
-    hostname: s.host ?? "0.0.0.0",
+    hostname: s.host ?? "127.0.0.1", // this machine only, unless [server] host opens it
     port: s.port ?? 8787,
     async fetch(req, srv) {
       const url = new URL(req.url);
-      // The NSH client's web package (from the latest release, or `app/build-web.sh`) when present; else web/index.html.
-      if (existsSync(join(NSH_WEB, "index.html")) && !url.pathname.startsWith("/api/") && !url.pathname.startsWith("/media/")) {
-        const rel = url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname).replace(/^\/+/, "");
-        const f = join(NSH_WEB, rel);
-        if (!rel.includes("..") && existsSync(f) && statSync(f).isFile()) return new Response(Bun.file(f));
-      }
-      if (url.pathname === "/" || url.pathname === "/index.html")
-        return new Response(Bun.file(join(import.meta.dir, "..", "web", "index.html")));
-      if (url.pathname === "/manifest.webmanifest")
-        return new Response(Bun.file(join(import.meta.dir, "..", "web", "manifest.webmanifest")));
+      // API only: the web client is served by the Worker (`noop cloud deploy`), never by a machine
       if (!auth(req)) return json({ error: "unauthorized" }, 401);
       if (url.pathname === "/api/stream" && srv.upgrade(req, { data: { status: url.searchParams.get("v") === "2" } })) return undefined as unknown as Response;
       if (url.pathname.startsWith("/media/")) {

@@ -1,6 +1,5 @@
 #!/bin/sh
-# Builds the web package the hub and the Worker serve (dist/web/noop; machines download a release's
-# instead, see src/webclient.ts, and leave one built here alone), then adds what
+# Builds the web package the Worker serves (dist/web/noop; `noop cloud deploy` runs this before deploying), then adds what
 # `nsh package` has no place for: the push service worker at the site's root (its scope is the
 # whole app), a stable icon URL for notifications, and the manifest's colors (the gallery's page).
 set -e

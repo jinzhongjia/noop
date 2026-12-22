@@ -3,28 +3,14 @@
 Your own AI team, so your day can be a no-op.
 
 > [!NOTE]
-> **This is a fork.** `jinzhongjia/noop` is a fork of [huacnlee/noop](https://github.com/huacnlee/noop), maintained
-> separately. It adds OpenCode v2, Devin CLI and Antigravity CLI (`agy`) as agent CLIs next to Claude Code and Codex:
+> **This is a fork.** `jinzhongjia/noop` is a fork of [huacnlee/noop](https://github.com/huacnlee/noop), developed
+> on its own. It adds OpenCode v2, Devin CLI and Antigravity CLI (`agy`) as agent CLIs next to Claude Code and Codex:
 > tasks, MCP servers, guests, the medic, routing and review, `noop learn`, in-app sign-in, several accounts and
-> gateways. Its app builds do not update themselves from upstream's releases.
->
-> The website, app downloads, one-line installers and Deploy to Cloudflare button below are upstream's: they install
-> upstream's Noop, not this fork. To run this fork, install it from source:
->
-> ```bash
-> git clone https://github.com/jinzhongjia/noop.git ~/.noop/app
-> cd ~/.noop/app && bun install --frozen-lockfile
-> mkdir -p ~/.local/bin && ln -sf ~/.noop/app/bin/noop ~/.local/bin/noop
-> bunx wrangler login        # your own Cloudflare account (the free plan is enough)
-> noop init --primary        # on the always-on machine: deploys your Worker
-> noop install               # optional: run the daemon as a service (or `noop daemon` in the foreground)
-> ```
->
-> Issues and pull requests for this fork go to [jinzhongjia/noop](https://github.com/jinzhongjia/noop/issues).
+> gateways. It has no installer scripts and no prebuilt releases: everything is deployed from source, step by step,
+> as [docs/deploy.md](docs/deploy.md) describes. Issues and pull requests go to
+> [jinzhongjia/noop](https://github.com/jinzhongjia/noop/issues).
 
-[Website](https://huacnlee.github.io/noop/) · [Download the app](https://github.com/huacnlee/noop/releases) · [Install](#install)
-
-<img width="2000" height="1390" alt="The Noop app: the team channel with agent updates, beside lists of tasks" src="website/public/screenshot.png" />
+<img width="2000" height="1390" alt="The Noop app: the team channel with agent updates, beside lists of tasks" src="docs/screenshot.png" />
 
 Noop runs a small team of Claude Code, Codex, OpenCode, Devin and Antigravity agents on your own computers. They do your daily work, decide what they can based on how you've decided before, and only ask you when something really needs you — with a short list of options you answer in one tap.
 
@@ -33,67 +19,17 @@ Noop runs a small team of Claude Code, Codex, OpenCode, Devin and Antigravity ag
 - **Quiet** — no noise, no raw errors. You hear about results and decisions, nothing else.
 - **Yours** — runs on your machines and your own free Cloudflare account. No shared service, no one else's server; the only outside calls are anonymous usage statistics ([details](#usage-statistics)).
 
-**If this helps you, please [sponsor me](https://github.com/sponsors/huacnlee).**
+Noop was created by huacnlee: [sponsor the original author](https://github.com/sponsors/huacnlee).
 
-## Install
+## Deploy
 
-On an always-on macOS or Linux machine, once — it becomes the primary:
+Noop has three parts, each deployed on its own: the **Worker** on your Cloudflare account (the API and the web client),
+the **daemon** on your machines (one always-on primary, any number of workers and guests), and the optional **native
+clients** (macOS, Windows, Linux, iOS, Android). [docs/deploy.md](docs/deploy.md) walks through each one (in Chinese).
 
-```bash
-curl -fsSL https://huacnlee.github.io/noop/install.sh | bash -s -- --primary
-```
-
-You'll be asked to log in to your Cloudflare account once (the free plan is enough).
-
-### Or deploy to Cloudflare with one click
-
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/huacnlee/noop/tree/main/deploy/cloudflare)
-
-Prefer the Cloudflare dashboard to logging in from a terminal (for example on a headless server)? The button copies a small template to your GitHub and deploys the Noop Worker, with the web client, to your own account. When it asks, enter:
-
-- `HUB_TOKEN`: a long random string, for example from `openssl rand -hex 32`. Keep it, the primary needs it.
-- `HUB_OWNER_EMAIL`: your email address. Only this address can sign in.
-
-Then connect the primary with your Worker address and that token:
-
-```bash
-curl -fsSL https://huacnlee.github.io/noop/install.sh | bash -s -- --primary https://noop.<you>.workers.dev --token <HUB_TOKEN>
-```
-
-The button deploys the latest release. To update the Worker later, retry the latest build of the Worker in the Cloudflare dashboard, or run `bunx wrangler login` once on the primary so it redeploys the Worker on each update. Email login codes also need a sender: see [deploy/cloudflare](deploy/cloudflare/README.md#email-login-codes).
-
-On macOS, install from a terminal in your logged-in desktop session. Noop starts at login using a launchd agent and prevents idle sleep while running. Keep the primary Mac logged in and awake; sleep, logout or closing the lid pauses scheduling and chat processing until it returns. The same `--primary` command works on both platforms.
-
-Add more machines whenever you like — they help when they're online and are never waited for:
-
-```bash
-# macOS or Linux
-curl -fsSL https://huacnlee.github.io/noop/install.sh | bash
-```
-
-```powershell
-# Windows
-irm https://huacnlee.github.io/noop/install.ps1 | iex
-```
-
-## Client apps
-
-The Noop app talks to your Noop from any device. It is optional: your Noop address also works in a browser.
-
-```bash
-# macOS (Apple silicon, macOS 14+) and Linux (x86_64, GTK 4.14+, such as Ubuntu 24.04)
-curl -fsSL https://huacnlee.github.io/noop/install-client.sh | bash
-```
-
-```powershell
-# Windows
-irm https://huacnlee.github.io/noop/install-client.ps1 | iex
-```
-
-From v0.1.5 the desktop apps update themselves: when a new version has downloaded, the sidebar offers a restart. Earlier versions update by running the same command again.
-
-- **Android** (9+): download [noop-android.apk](https://github.com/huacnlee/noop/releases/latest/download/noop-android.apk) on your phone and open it.
-- **iOS** (15+): [noop-ios-unsigned.ipa](https://github.com/huacnlee/noop/releases/latest/download/noop-ios-unsigned.ipa) is not signed, so sign and install it with your own Apple ID using a tool such as Sideloadly or AltStore.
+On macOS, run the daemon in your logged-in desktop session: as a service it starts at login with a launchd agent and
+keeps the Mac from idle sleep while it runs. Keep the primary Mac logged in and awake; sleep, logout or closing the lid
+pauses scheduling and chat processing until it returns.
 
 ## Use
 
@@ -108,7 +44,6 @@ Noop counts usage with the author's own [NsMetry](https://github.com/huacnlee/ns
 - The apps send the name of each screen opened (`/chat`, `/task`, `/settings`, ...), the app version, the OS and a random install ID, in batches. No email, Noop URL, task, channel, message or file name.
 - The primary machine sends one heartbeat a day with the Noop build date, the OS family and a random install ID.
 - Your Noop Worker sends one report a day with the Noop build date, a random install ID and counts only: machines online, devices signed in during the last day per platform (iOS, Android, macOS, Windows, Linux, web) and MCP connectors. It is redeployed with every Noop update, so it also covers apps that are not updated.
-- The website counts page views.
 
 The daemon heartbeat and the Worker report can be turned off with any of these (the Worker picks it up at its next deploy, `noop cloud deploy`):
 

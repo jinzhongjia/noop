@@ -13,7 +13,6 @@ import { updateChannel } from "./channels";
 import { briefFeedback } from "./briefing";
 import { writeHubToml } from "./sync";
 import { build as telemetryBuild, telemetryEnabled } from "./telemetry";
-import { ensureWebClient } from "./webclient";
 import { checkSlack, slackStatus } from "./slack";
 import { discordStatus } from "./discord";
 import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setMirror, settingsView, status, cancelTask, setHostAuth, updateFleet } from "./server";
@@ -252,6 +251,19 @@ export async function applyAllowIps(cfg: Cfg, raw: string): Promise<string> {
   return "";
 }
 
+/** The Worker serves the web client this repository builds (app/build-web.sh, nsh package --target web) from its own
+ *  source, so it always matches the code being deployed. Returns why it failed, or "" once app/dist/web/noop is built. */
+export async function buildWebClient(): Promise<string> {
+  const nsh = process.env.NSH || "nsh";
+  if (!Bun.which(nsh)) return L(`nsh is not installed (${nsh}): the Worker serves the web client built with it. Install NSH (docs/deploy.md), or set NSH to its path, then run again: noop cloud deploy`, `没有找到 nsh（${nsh}）：Worker 提供的网页版要用它编译。先安装 NSH（见 docs/deploy.md），或用 NSH 环境变量指定路径，再运行：noop cloud deploy`);
+  console.log(L("Building the web client from this checkout…", "正在用当前代码编译网页版…"));
+  const b = Bun.spawn(["sh", join(CODE, "app", "build-web.sh")], { cwd: CODE, env: { ...process.env, NSH: nsh }, stdout: "pipe", stderr: "pipe" });
+  const [out, err] = await Promise.all([new Response(b.stdout).text(), new Response(b.stderr).text()]);
+  if ((await b.exited) !== 0 || !existsSync(join(CODE, "app", "dist", "web", "noop", "index.html")))
+    return L("Building the web client failed, the Worker was not deployed:\n", "网页版编译失败，Worker 没有部署：\n") + (err || out).slice(-1500);
+  return "";
+}
+
 /** Why the last cloudDeploy returned false (for the journal: a daemon's console is out of the owner's sight). */
 export let lastDeployError = "";
 
@@ -269,7 +281,8 @@ export async function cloudDeploy(cfg: Cfg) {
     return fail(L("Log in to your own Cloudflare account first (the free plan is enough):\n  bunx wrangler login\nThen run again: hub cloud deploy", "先登录你自己的 Cloudflare 账号（免费版即可）：\n  bunx wrangler login\n然后重新运行：hub cloud deploy"));
   }
   if (!cfg.server?.token) return fail(L("[server] token is missing, run hub init first", "缺少 [server] token，先运行 hub init"));
-  if (!(await ensureWebClient())) return fail(L("Downloading the web client failed, the Worker was not deployed. Check the network and run again: noop cloud deploy", "客户端网页下载失败，Worker 没有部署。请检查网络后重新运行：noop cloud deploy"));
+  const web = await buildWebClient();
+  if (web) return fail(web);
   const name = cfg.cloud?.name ?? "noop";
   // IP allow-list: refuse a list that doesn't parse, or that would shut out the very machine deploying it
   const allow = allowIps(cfg);
@@ -336,7 +349,7 @@ export async function cloudDeploy(cfg: Cfg) {
     const f = P("config.toml");
     let s = readFileSync(f, "utf8");
     // keep the account too: without it the primary's next redeploy (on every update) may land in another account
-    const block = `[cloud]\n${cfg.cloud?.deploy_host ? `deploy_host = ${JSON.stringify(cfg.cloud.deploy_host)}\n` : ""}url = "${url}"\nname = "${name}"\n${account ? `account = "${account}"\n` : ""}${domain ? `domain = "${domain}"\n` : ""}${allow !== undefined ? `allow_ips = "${allow}"\n` : ""}`;
+    const block = `[cloud]\nurl = "${url}"\nname = "${name}"\n${account ? `account = "${account}"\n` : ""}${domain ? `domain = "${domain}"\n` : ""}${allow !== undefined ? `allow_ips = "${allow}"\n` : ""}`;
     s = /^\[cloud\]/m.test(s) ? s.replace(/^\[cloud\][^\[]*/m, `${block}\n`) : `${s.trimEnd()}\n\n${block}`;
     writeFileSync(f, s);
     writeFileSync(P("README.md"), L(`# noop data\n\nPrivate data (kept in your own Cloudflare Worker): tasks, decisions, memory, logs.\n\n## Client\n\nAddress: **${url}**\n\nOpen it and paste the token to connect (or log in with an email code; the machine token is in ~/.noop/noop.toml on the host). This address is deployed in your own Cloudflare account and does not change.\n`, `# noop data\n\n私有数据（保存在你自己的 Cloudflare Worker 里）：任务、决策、记忆、日志。\n\n## 客户端\n\n地址：**${url}**\n\n打开后粘贴 token 连接（或用邮箱验证码登录；机器 token 在主机的 ~/.noop/noop.toml 里）。这个地址部署在你自己的 Cloudflare 账号里，固定不变。\n`));

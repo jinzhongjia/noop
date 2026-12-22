@@ -3,7 +3,7 @@ import { $ } from "bun";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, win32 } from "node:path";
-import { type Cfg, CODE, DATA, HOME_DIR, P, isCloudDeployHost } from "./core";
+import { type Cfg, CODE, DATA, HOME_DIR, P } from "./core";
 import { machineName } from "./machine";
 import { sample } from "./resources";
 
@@ -75,8 +75,8 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
     console.log(`✔ joined ${url}; data mirrored to ${DATA}\n  next: hub install   (runs the daemon as a service)`);
     return;
   }
-  // `init --primary <url> --token <HUB_TOKEN>`: adopt a Worker deployed with the Deploy to Cloudflare button
-  // (deploy/cloudflare) instead of deploying one with wrangler
+  // `init --primary <url> --token <HUB_TOKEN>`: take over a Worker that is already deployed (a new primary for an
+  // existing fleet) instead of starting without one
   const adopt = opts.primary && opts.worker ? adoptedWorker(opts.worker, opts.token) : undefined;
   if (adopt === null) { process.exitCode = 1; return; }
   if (adopt) writeHubToml({ cloud: adopt.cloud, server: { token: adopt.token } });
@@ -102,17 +102,13 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
   // the machine token is the Worker's HUB_TOKEN; it stays machine-local (noop.toml), not in the shared data
   if (!readHubToml().server?.token && !loadConfig().server?.token) writeHubToml({ server: { token: crypto.randomUUID().replace(/-/g, "") } });
   writeLocalConfig(me);
-  const c = loadConfig();
-  if ((c.fleet?.primary ?? "") === hostName(c) && !c.cloud?.url && !process.env.HUB_SYNC && !process.env.HUB_SYNC_FAKE) {
-    const { cloudDeploy } = await import("./cloud"); // the owner's own fixed endpoint on Cloudflare (free)
-    await cloudDeploy(c);
-    if (!readHubToml().cloud?.url) console.log("Worker not deployed yet; data stays local until you run: hub cloud deploy");
-  }
+  // init never deploys: the Worker is its own step (docs/deploy.md), so a machine with no Worker yet keeps data local
   if (await syncMode() === "remote" && !(await commitPush(`[${me}] init`))) console.error("could not push the initial data; it will sync on the next daemon tick");
-  console.log(`✔ data: ${DATA}\n  next: hub install   (runs the daemon as a service)`);
+  const next = loadConfig().cloud?.url ? "noop install   (runs the daemon as a service)" : "noop cloud deploy   (deploys your Worker and its web client: docs/deploy.md)";
+  console.log(`✔ data: ${DATA}\n  next: ${next}`);
 }
 
-/** The [cloud] settings for a Worker someone already deployed (the Deploy to Cloudflare button), or null with the
+/** The [cloud] settings for a Worker that is already deployed (a new primary taking over), or null with the
  *  reason printed. The Worker name is the first label of a workers.dev address; a custom domain keeps "noop". */
 export function adoptedWorker(worker: string, token?: string): { cloud: { url: string; name: string }; token: string } | null {
   const url = worker.trim().replace(/\/$/, "");
@@ -241,7 +237,7 @@ export async function forceToUpstream(dir: string, switchTo: string | null, targ
 }
 
 /** Move framework code to origin's new commits if they pass tests, overriding local changes. Returns true if updated. */
-export async function selfUpdate(opts: { busy?: number; force?: boolean; deploy?: boolean } = {}): Promise<boolean> {
+export async function selfUpdate(opts: { busy?: number; force?: boolean } = {}): Promise<boolean> {
   // never swap code (and then restart) under running work: defer until this host is idle
   if ((opts.busy ?? 0) > 0 && !opts.force) return false;
   const g = (...a: string[]) => $`git ${a}`.cwd(CODE).quiet().nothrow();
@@ -306,15 +302,7 @@ export async function selfUpdate(opts: { busy?: number; force?: boolean; deploy?
     return false;
   }
   seedTemplates(); // new template agents/policies appear; existing ones untouched
-  { // designated deployment host keeps its own Cloudflare hub in step with the code (Worker or app changed)
-    const { loadConfig } = await import("./core");
-    const c = loadConfig();
-    const changed = (await g("diff", "--name-only", head, up)).stdout.toString();
-    if (c.cloud?.url && isCloudDeployHost(c) && (opts.deploy || /^(cloud|app)\//m.test(changed))) {
-      const { cloudDeploy } = await import("./cloud");
-      await cloudDeploy(c);
-    }
-  }
+  // The Worker and its web client are deployed on their own (`noop cloud deploy`, docs/deploy.md), never by an update.
   try { unlinkSync(BLOCKED()); } catch {} // the next block is a new event, not a repeat of this one
   console.log(`self-updated ${head.slice(0, 7)} → ${up.slice(0, 7)}`);
   return true;

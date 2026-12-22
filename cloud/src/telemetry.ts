@@ -1,7 +1,6 @@
 // The Worker's daily usage report to the author's NsMetry instance (site `noop`, path `/worker`).
 //
-// The primary redeploys this Worker on every Noop update, while the apps update only when their users do: the Worker
-// reports which clients are in use even when the apps are old (and older apps send nothing themselves).
+// The Worker reports which clients are in use even when the apps are old (and older apps send nothing themselves).
 // One event a day, counts only: machines online, owner logins active in the last 24 hours by platform (from the
 // login's User-Agent), and MCP connectors. Never an email, address, session, host name, task or message.
 // Off with `[telemetry] enabled = false` (or NOOP_TELEMETRY=0 / DO_NOT_TRACK=1 on the deploying machine), which
