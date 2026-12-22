@@ -6217,6 +6217,8 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
   const openKey = (name: string) => { d.name.set(name); d.value.set(""); d.note.set(""); d.editing.set(name); };
   const signature = signal<string | undefined>(undefined);
   const saveSignature = () => { if (signature() === undefined) return; void save(patches.discord({ signature: signature()! })); signature.set(undefined); };
+  const keywords = signal<string | undefined>(undefined);
+  const saveKeywords = () => { if (keywords() === undefined) return; void save(patches.discord({ keywords: keywords()!.split(/[,，\n]/).map((k) => k.trim()).filter(Boolean) })); keywords.set(undefined); };
   const open = (url: string) => void openUrl(url).catch(() => st.error.set(L("Could not open the browser", "无法打开浏览器")));
   const invite = () => { const v = dv(); if (v?.app) open(discordInviteUrl(v.app, v.permissions)); };
   const watchedIn = (g: string) => dv()?.rules.guilds.find((x) => x.id === g)?.channels ?? [];
@@ -6357,6 +6359,22 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
               <If when={signature() !== undefined}>
                 <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
                   <Button label={L("Save", "保存")} size="sm" variant="primary" onPress={saveSignature} testID="discord-save" />
+                </View>
+              </If>
+            </View>
+            <View style={{ gap: 12, paddingHorizontal: 14, paddingVertical: 12 }}>
+              <Field
+                label={L("Follow only messages containing", "只跟进包含这些关键词的消息")}
+                value={keywords() ?? (v().rules.keywords ?? ["@NSH", "@huacnlee"]).join(", ")}
+                onChange={keywords.set}
+                onSubmit={saveKeywords}
+                placeholder={L("Empty: every message", "留空：所有消息")}
+                hint={L("Comma-separated, case-insensitive; mentions count as @name. Other messages are dropped before any AI reads them.", "用逗号分隔，不分大小写；@ 提及按 @名字 匹配。其余消息直接丢弃，不交给 AI 读取。")}
+                testID="discord-keywords"
+              />
+              <If when={keywords() !== undefined}>
+                <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                  <Button label={L("Save", "保存")} size="sm" variant="primary" onPress={saveKeywords} testID="discord-keywords-save" />
                 </View>
               </If>
             </View>

@@ -27,7 +27,7 @@ test("the bot asks for the minimum: Guilds, Guild Messages, Message Content; Vie
 test("settings keep only valid rules, never a token", () => {
   expect(discordRules({ enabled: true, token: "x", guilds: [{ id: G, channels: [CH, "bad", CH] }, { id: "nope" }], daily_limit: 500 }))
     .toEqual({ enabled: true, guilds: [{ id: G, channels: [CH] }], daily_limit: 100 });
-  expect(discordRules({}, true)).toEqual({ enabled: false, guilds: [], daily_limit: 20, signature: "" });
+  expect(discordRules({}, true)).toEqual({ enabled: false, guilds: [], daily_limit: 20, signature: "", keywords: ["@NSH", "@huacnlee"] });
 });
 
 test("a reply passes only for a watched, spooled, human message, with a cited source", () => {
@@ -64,13 +64,31 @@ test("every reply is signed, as small text, within Discord's 2000 characters", (
 
 test("only messages in watched channels, their threads and forum posts are kept; not the bot's own", () => {
   const s = st({ threads: { "300": FORUM } });
-  const m = (o: Record<string, unknown>) => ({ id: "1", guild_id: G, channel_id: CH, type: 0, author: { id: "u1", username: "ann" }, content: "q", ...o });
+  const m = (o: Record<string, unknown>) => ({ id: "1", guild_id: G, channel_id: CH, type: 0, author: { id: "u1", username: "ann" }, content: "<@9> q", mentions: [{ id: "9", username: "huacnlee" }], ...o });
   expect(classify(m({}), cfg, s)).toMatchObject({ channel: CH, parent: CH, name: "ann" });
   expect(classify(m({ channel_id: "300" }), cfg, s)).toMatchObject({ channel: "300", parent: FORUM });
   expect(classify(m({ channel_id: OTHER }), cfg, s)).toBeNull();
   expect(classify(m({ guild_id: "1999999" }), cfg, s)).toBeNull();
   expect(classify(m({ author: { id: BOT } }), cfg, s)).toBeNull();
   expect(classify(m({ type: 7 }), cfg, s)).toBeNull(); // member join
+});
+
+test("only messages containing a configured keyword (default @NSH, @huacnlee) or pinging the bot reach the spool", () => {
+  const s = st({ self: BOT, roles: { "77": "NSH", "78": "Mods" } });
+  const m = (o: Record<string, unknown>) => ({ id: "1", guild_id: G, channel_id: CH, type: 0, author: { id: "u1", username: "ann" }, content: "q", ...o });
+  expect(classify(m({}), cfg, s)).toBeNull();
+  expect(classify(m({ content: "<@2> hi", mentions: [{ id: "2", username: "bob" }] }), cfg, s)).toBeNull();
+  expect(classify(m({ content: "<@&78> hi" }), cfg, s)).toBeNull();
+  expect(classify(m({ content: "NSH is nice" }), cfg, s)).toBeNull(); // no @
+  expect(classify(m({ content: "<@9> hi", mentions: [{ id: "9", username: "HuaCnLee" }] }), cfg, s)).not.toBeNull();
+  expect(classify(m({ content: "<@!9> hi", mentions: [{ id: "9", username: "x", global_name: "Jason", member: { nick: "j" } }] }), cfg, s)).toBeNull();
+  expect(classify(m({ content: "<@&77> help" }), cfg, s)).not.toBeNull();
+  expect(classify(m({ content: "typed @nsh by hand" }), cfg, s)).not.toBeNull();
+  expect(classify(m({ content: `<@${BOT}> ?`, mentions: [{ id: BOT, username: "bot" }] }), cfg, s)).not.toBeNull();
+  const custom = (keywords: string[]) => ({ ...cfg, discord: { ...cfg.discord, keywords } });
+  expect(classify(m({ content: "how do I use DataTable" }), custom(["datatable"]), s)).not.toBeNull();
+  expect(classify(m({ content: "<@9> hi", mentions: [{ id: "9", username: "huacnlee" }] }), custom(["datatable"]), s)).toBeNull();
+  expect(classify(m({}), custom([]), s)).not.toBeNull(); // empty list keeps everything
 });
 
 test("the digest routine runs daily on the primary, only while Discord is on, and only when the spool grew", () => {
@@ -87,7 +105,7 @@ const realFetch = globalThis.fetch;
 let stop: () => void, seq = 0, nid = 500;
 const until = async (cond: () => boolean, ms = 10_000) => { for (let t = 0; t < ms; t += 20) { if (cond()) return; await Bun.sleep(20); } throw new Error("timed out"); };
 const dispatch = (t: string, d: unknown) => { for (const ws of sockets) ws.send(JSON.stringify({ op: 0, t, s: ++seq, d })); };
-const say = (channel: string, content: string, author = { id: "u7", username: "dev7" }) => { const id = String(++nid); dispatch("MESSAGE_CREATE", { id, channel_id: channel, guild_id: G, type: 0, author, content, timestamp: "2026-12-16T02:00:00Z" }); return id; };
+const say = (channel: string, content: string, author = { id: "u7", username: "dev7" }) => { const id = String(++nid); dispatch("MESSAGE_CREATE", { id, channel_id: channel, guild_id: G, type: 0, author, content: `<@9> ${content}`, mentions: [{ id: "9", username: "huacnlee" }], timestamp: "2026-12-16T02:00:00Z" }); return id; };
 const batchTask = () => { const id = readState().task; return id && existsSync(P("tasks", "inbox", `${id}.md`)) ? P("tasks", "inbox", `${id}.md`) : ""; };
 
 beforeAll(() => {

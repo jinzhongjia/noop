@@ -645,7 +645,7 @@ export const slackChannels = (text: string): string[] => [...new Set((text.toUpp
 export const slackSignature = (user?: string) => `🤖 Noop (lead) · Opus 5.5 acting for @${user || "you"}`;
 
 export type DiscordGuildRule = { id: string; name?: string; channels: string[] };
-export type DiscordRules = { enabled: boolean; guilds: DiscordGuildRule[]; daily_limit: number; signature: string };
+export type DiscordRules = { enabled: boolean; guilds: DiscordGuildRule[]; daily_limit: number; signature: string; keywords?: string[] };
 export type DiscordView = {
   state: "off" | "setup" | "connecting" | "connected" | "error";
   bot?: string; app?: string; error?: string;
