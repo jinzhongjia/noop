@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { claimAuthState, releaseAuthState, restoreAuthState } from "../src/acp-run";
 import { accountEnv, accountIdentity, classify, loginArgv } from "../src/accounts";
-import { ACP_RUN, accountArgv } from "../src/runner";
+import { accountArgv } from "../src/runner";
 import { sharedSecrets } from "../src/security";
 
+const ACP_RUN = join(import.meta.dir, "..", "src", "acp-run.ts");
 const tmp = () => mkdtempSync(join(tmpdir(), "noop-accts-"));
 
 test("OpenCode and Devin accounts keep their logins apart under their own XDG_DATA_HOME; Devin runs in-process", async () => {

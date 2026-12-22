@@ -15,6 +15,7 @@ import {
 } from "./core";
 import { claudeDisallowed, opencodeDenies } from "./gates";
 import { devinRunConfig, devinUserConfig, type DevinPolicy } from "./devin-config";
+import { selfCommand } from "./self";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
 import { acpMcpServers, claudeMcpConfig, codexMcpLaunch, mcpServers, opencodeMcpLaunch, usableMcp, withOAuth } from "../app/mcp-servers";
@@ -228,7 +229,7 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     const model = c.model ? ["--model", c.model] : [];
     const bin = cli === "devin" ? ["devin", ...post, "acp", ...model]
       : ["agy", ...model, "--settings", JSON.stringify(agyAcpSettings(claudeDisallowed(cfg, gateOverride))), ...post, "acp"];
-    return [process.execPath, ACP_RUN, "--mode", cli === "devin" ? "bypass" : "accept-edits", ...pre, "--", ...bin];
+    return selfCommand("acp-run", "--mode", cli === "devin" ? "bypass" : "accept-edits", ...pre, "--", ...bin);
   }
   throw new Error(`unknown cli ${cli}`);
 }
@@ -344,7 +345,11 @@ export function startModel(cli: string, cmd: string[], codexHome?: string, openc
   return undefined;
 }
 
-export const ACP_RUN = join(import.meta.dir, "acp-run.ts");
+/** The index of the ACP adapter in a command line (`... acp-run ...` compiled, `bun src/cli.ts acp-run ...` or
+ *  `... acp-run.ts ...` from source), or -1. */
+export function acpRunIndex(cmd: string[]): number {
+  return cmd.findIndex((c) => c === "acp-run" || c.endsWith("acp-run.ts"));
+}
 
 /** Antigravity's session-only settings for an ACP run: no `allow` rules, so every command and MCP call reaches the
  *  adapter's gate check (an owner rule allowing `git push` would otherwise answer for it), and the gates as deny
@@ -381,7 +386,7 @@ export function accountArgv(cmd: string[], env: Record<string, string | undefine
     else { try { out[s + 1] = JSON.stringify({ ...JSON.parse(out[s + 1]!), modelProvider: env.NOOP_AGY_PROVIDER }); } catch {} }
   }
   // over ACP, the sign-in is picked in the session (acp-run --auth), and put back for the owner's editor afterwards
-  const acp = out.indexOf(ACP_RUN);
+  const acp = acpRunIndex(out);
   if (env.NOOP_AGY_AUTH && acp >= 0 && bin("agy") > acp && !out.includes("--auth"))
     out.splice(acp + 1, 0, "--auth", env.NOOP_AGY_AUTH, "--auth-state", join(homedir(), ".gemini", "antigravity-cli", "cache", "acp-auth-state.json"));
   if (env.NOOP_DEVIN_IN_PROCESS && bin("devin") >= 0 && !out.includes("--process-model")) out.splice(bin("devin") + 1, 0, "--process-model", "in-process");
@@ -529,7 +534,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   // what the agent is doing: every chunk of output is a sign of life; Claude streams also name each step
   const codexJson = cli === "codex" && cmd.includes("--json");
   const opencodeJson = cli === "opencode" && cmd.includes("--format") && cmd.includes("json");
-  const acpJson = (cli === "devin" || cli === "agy") && cmd[1]?.endsWith("acp-run.ts");
+  const acpJson = (cli === "devin" || cli === "agy") && acpRunIndex(cmd) >= 0;
   const agyJson = cli === "agy" && cmd.includes("--output-format") && cmd.includes("stream-json");
   const json = cmd.includes("stream-json") || codexJson || opencodeJson || acpJson;
   const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined), plan: undefined as PlanItem[] | undefined };

@@ -12,7 +12,8 @@
     "status": "bun src/cli.ts status",
     "demo": "bun scripts/demo-server.ts",
     "check": "bunx tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "build:daemon": "bash scripts/build-daemon.sh"
   },
   "devDependencies": {
     "@types/bun": "latest",

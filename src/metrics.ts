@@ -2,6 +2,8 @@
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type Cfg, CODE, P, list, loadConfig, readDoc, hostCaps, knownHostCaps, unrunnableReason } from "./core";
+import { COMPILED } from "./self";
+import { REV } from "./version";
 import { judgeAccuracy, proposalPicks, routinesAwaitingApproval } from "./autonomy";
 import { choice } from "./decisions";
 
@@ -9,6 +11,10 @@ import { choice } from "./decisions";
 // checkout pinned 20+ commits back by local edits, so every fix merged upstream was inert there and every figure below
 // was computed by the old formula. `behind_origin` compares against the last fetched `origin/main` (no network here).
 export function codeState(root = CODE) {
+  if (COMPILED && root === CODE) {
+    const commit = REV ? REV.slice(0, 7) : null;
+    return commit ? { commit, behind_origin: null, dirty_files: 0, origin_fetched_minutes: null } : null;
+  }
   // 3 s killed plain `git rev-parse` on a loaded host (load 30+) and the empty output was reported as "no checkout"/unknown
   // drift — it also failed the provenance test well inside its 120 s guard. Leave git room; a missing repo still fails fast.
   const git = (...a: string[]) => {
@@ -28,6 +34,7 @@ export function codeState(root = CODE) {
  *  replaced menu task from being resumed. Without this number "0 commits behind" cannot be told apart from "never
  *  looked". null when the checkout has no fetch record at all (source tarball, shallow clone). */
 export function refAgeMinutes(root = CODE): number | null {
+  if (COMPILED && root === CODE) return null;
   for (const rel of [".git/FETCH_HEAD", ".git/refs/remotes/origin/main"]) {
     try { return Math.max(0, Math.round((Date.now() - statSync(join(root, rel)).mtimeMs) / 60_000)); } catch {}
   }

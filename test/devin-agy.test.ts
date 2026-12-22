@@ -14,10 +14,12 @@ import { acpMcpServers } from "../app/mcp-servers";
 import { readAgy, readAgyConversations, readDevin } from "../src/sessions";
 import { blockedBy, bashRulePattern, subcommands, wholeCommandRegex } from "../src/gate-match";
 import { DEFAULT_GATES, claudeDisallowed, devinDenies } from "../src/gates";
-import { ACP_RUN, AGY_NO_TOOLS, acpLaunch, agyPrintCommand, cliCommand, mcpLaunch, parseResult, runAgent, startModel } from "../src/runner";
+import { acpRunIndex, AGY_NO_TOOLS, acpLaunch, agyPrintCommand, cliCommand, mcpLaunch, parseResult, runAgent, startModel } from "../src/runner";
 import { shellBash } from "../src/shell";
+import { selfCommand } from "../src/self";
 
 const SRC = join(import.meta.dir, "..", "src");
+const ACP_RUN = join(SRC, "acp-run.ts");
 const result = '```json\n{"status":"done","summary":"ok"}\n```';
 const jsRe = (re: string) => new RegExp(`^${re.replace(/^\(\?s\)/, "")}$`, "s"); // agy's RE2 regexes are anchored
 
@@ -88,8 +90,10 @@ const denies = (deny: string[], command: string) => deny.some((d) => {
 
 test("agy tasks run over ACP in accept-edits mode with no allow rules and the gates as denies", () => {
   const cmd = cliCommand("agy", { clis: { agy: { model: "gemini-4-pro" } } } as Cfg, false, ["--gates", "/g.json", "--"]);
-  expect(cmd.slice(1, 6)).toEqual([ACP_RUN, "--mode", "accept-edits", "--gates", "/g.json"]);
-  expect(cmd.slice(6, 10)).toEqual(["--", "agy", "--model", "gemini-4-pro"]);
+  const acp = selfCommand("acp-run");
+  expect(cmd.slice(0, acp.length)).toEqual(acp);
+  expect(cmd.slice(acp.length, acp.length + 5)).toEqual(["--mode", "accept-edits", "--gates", "/g.json", "--"]);
+  expect(cmd.slice(acp.length + 5, acp.length + 8)).toEqual(["agy", "--model", "gemini-4-pro"]);
   expect(cmd.at(-1)).toBe("acp");
   expect(startModel("agy", cmd)).toBe("gemini-4-pro");
   const settings = JSON.parse(cmd[cmd.indexOf("--settings") + 1]!);
@@ -158,7 +162,7 @@ test("devin run configs: gates, guest and no-tools policies in a private copy of
     expect(doc.permissions.deny).toEqual(["Exec(curl)", "Exec(gh pr merge)"]);
     expect(doc.hooks.PreToolUse).toHaveLength(2);
     expect(doc.hooks.PreToolUse[1].matcher).toBe("exec");
-    expect(doc.hooks.PreToolUse[1].hooks[0].command).toContain("devin-gate.ts gates");
+    expect(doc.hooks.PreToolUse[1].hooks[0].command).toContain("devin-gate gates");
     // a guest keeps none of the machine's hooks and checks every tool
     const guest = JSON.parse(readFileSync(devinRunConfig({ kind: "guest", root: "/w" }, join(dir, "guest"), user)[1]!, "utf8"));
     expect(guest.hooks.PreToolUse).toHaveLength(1);
@@ -169,7 +173,9 @@ test("devin run configs: gates, guest and no-tools policies in a private copy of
     try {
       expect(run.args.slice(0, 1)).toEqual(["--gates"]);
       expect(run.args.slice(2, 4)).toEqual(["--", "--config"]);
-      expect(cliCommand("devin", {} as Cfg, false, run.args).slice(1)).toEqual([ACP_RUN, "--mode", "bypass", "--gates", run.args[1]!, "--", "devin", "--config", run.args[4]!, "acp"]);
+      expect(acpRunIndex(cliCommand("devin", {} as Cfg, false, run.args))).toBe(selfCommand("acp-run").length - 1);
+      expect(cliCommand("devin", {} as Cfg, false, run.args).slice(selfCommand("acp-run").length))
+        .toEqual(["--mode", "bypass", "--gates", run.args[1]!, "--", "devin", "--config", run.args[4]!, "acp"]);
     } finally { rmSync(run.dir!, { recursive: true, force: true }); }
     const none = acpLaunch("devin", {} as Cfg, false, { kind: "none" });
     try { expect(none.args[0]).toBe("--deny-all"); } finally { rmSync(none.dir!, { recursive: true, force: true }); }
@@ -207,7 +213,7 @@ test("devin guest policy: read and edit inside the task folder, never an agent c
     expect(guestRefusal("edit", { file_path: join(root, ".claude", "settings.json") }, root)).toContain("agent config");
     for (const t of ["exec", "webfetch", "web_search", "mcp__gh__x"]) expect(guestRefusal(t, {}, root)).toContain("not allowed");
     expect(GUEST_CLIS).toEqual(["claude", "codex", "opencode", "devin", "agy"]);
-    expect(guestCommand("devin", ["--config", "/c"]).slice(2)).toEqual(["--mode", "bypass", "--deny-all", "--", "devin", "--config", "/c", "acp"]);
+    expect(guestCommand("devin", ["--config", "/c"]).slice(-8)).toEqual(["--mode", "bypass", "--deny-all", "--", "devin", "--config", "/c", "acp"]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

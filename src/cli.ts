@@ -36,7 +36,10 @@ import { isWrite, runTool } from "../cloud/src/tools";
 import { startCloudBridge } from "./cloud";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
-import { AGENT_CLIS, CODE, L, cliName, allowedClis, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, unrunnableReason, runningRev, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
+import { AGENT_CLIS, L, cliName, allowedClis, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, unrunnableReason, runningRev, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
+import { acpRun } from "./acp-run";
+import { devinGate } from "./devin-gate";
+import { versionLine } from "./version";
 import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
@@ -1474,6 +1477,7 @@ export function cardAge(meta: Record<string, string>, nowMs = Date.now()): strin
 
 const HELP = `Noop — your own AI team
 
+  noop --version              print the version, commit and build time (also: noop version)
   noop init [<hub-url>] [--token <machine-token>]   join your hub (owner email login, or a machine token); asks for the URL if not given
   noop init --primary [<worker-url> --token <token>]   the primary machine: seed ~/.noop/data, or join a Worker that is already deployed
   noop install                (re)write the service definition (systemd / launchd / Task Scheduler) and start it
@@ -1509,6 +1513,9 @@ const HELP = `Noop — your own AI team
 
 async function main() {
   const [cmd, ...rest] = Bun.argv.slice(2);
+  if (cmd === "acp-run") return acpRun(rest); // hidden: internal ACP adapter, same as src/acp-run.ts
+  if (cmd === "devin-gate") return devinGate(rest); // hidden: internal Devin/Antigravity hook, same as src/devin-gate.ts
+  if (cmd === "--version" || cmd === "version") return void console.log(versionLine());
   if (cmd === "guest") return guestCmd(rest, loadConfig); // a guest machine has no hub config at all
   const cfg = loadConfig();
   setApprovalGate((src) => needsApproval(loadConfig(), src));

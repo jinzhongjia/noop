@@ -63,16 +63,16 @@ export function agyGuestRefusal(toolCall: any, root: string): string | null {
   return guestRefusal(tool, path === undefined ? {} : { file_path: path }, root);
 }
 
-if (import.meta.main && process.argv[2] === "agy-guest") {
-  let why: string | null = "the call could not be read";
-  try { why = agyGuestRefusal(JSON.parse(await new Response(Bun.stdin.stream()).text())?.toolCall, process.argv[3] ?? ""); } catch {}
-  if (!process.argv[3]) why = "the guest folder is missing";
-  process.stdout.write(JSON.stringify(why ? { decision: "deny", reason: `Blocked by Noop gate: ${why}.` } : {}));
-  process.exit(0);
-}
-
-if (import.meta.main) {
-  const [policy, arg] = process.argv.slice(2);
+/** Entry for the hidden `devin-gate` subcommand and the script's own `import.meta.main`: same stdin/stdout protocol. */
+export async function devinGate(argv: string[]): Promise<void> {
+  if (argv[0] === "agy-guest") {
+    let why: string | null = "the call could not be read";
+    try { why = agyGuestRefusal(JSON.parse(await new Response(Bun.stdin.stream()).text())?.toolCall, argv[1] ?? ""); } catch {}
+    if (!argv[1]) why = "the guest folder is missing";
+    process.stdout.write(JSON.stringify(why ? { decision: "deny", reason: `Blocked by Noop gate: ${why}.` } : {}));
+    process.exit(0);
+  }
+  const [policy, arg] = argv;
   let call: any = {};
   try { call = JSON.parse(await new Response(Bun.stdin.stream()).text()); } catch {}
   const tool = String(call?.tool_name ?? "");
@@ -92,3 +92,5 @@ if (import.meta.main) {
     process.exit(2);
   }
 }
+
+if (import.meta.main) await devinGate(process.argv.slice(2));

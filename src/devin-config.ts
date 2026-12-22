@@ -38,10 +38,12 @@ export function devinDenies(rules: string[]): string[] {
 
 const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
 
+import { selfCommand } from "./self";
+
 /** Writes the run's config into `dir` (0700, the caller removes it) and returns Devin's `--config` arguments.
  *  `bun` and `gate` are the hook's interpreter and script, for tests. */
 export function devinRunConfig(policy: DevinPolicy, dir: string, userConfig = devinConfigPath(),
-  bun = process.execPath, gate = join(import.meta.dir, "devin-gate.ts")): string[] {
+  bun = process.execPath, gate?: string): string[] {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const doc = devinUserConfig(userConfig);
   const perms = doc.permissions && typeof doc.permissions === "object" ? doc.permissions : {};
@@ -53,7 +55,11 @@ export function devinRunConfig(policy: DevinPolicy, dir: string, userConfig = de
     hookArgs = ["gates", gates];
     deny = devinDenies(policy.rules);
   } else hookArgs = policy.kind === "guest" ? ["guest", policy.root] : ["none"];
-  const hook = { matcher: policy.kind === "gates" ? "exec" : "*", hooks: [{ type: "command", command: [bun, gate, ...hookArgs].map(shellWord).join(" ") }] };
+  const generated = selfCommand("devin-gate", ...hookArgs);
+  const hookArgv = gate
+    ? [bun, gate, ...hookArgs]
+    : bun === process.execPath ? generated : [bun, ...generated.slice(1)];
+  const hook = { matcher: policy.kind === "gates" ? "exec" : "*", hooks: [{ type: "command", command: hookArgv.map(shellWord).join(" ") }] };
   const config = {
     ...doc,
     permissions: { ...perms, deny: [...(Array.isArray(perms.deny) ? perms.deny : []), ...deny] },

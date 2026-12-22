@@ -1,10 +1,12 @@
 // hub init / install — out-of-the-box setup and the OS service.
 import { $ } from "bun";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, win32 } from "node:path";
-import { CODE, DATA, HOME_DIR, P } from "./core";
+import { dirname, join, win32 } from "node:path";
+import { DATA, HOME_DIR, P } from "./core";
 import { machineName } from "./machine";
+import { selfCommand } from "./self";
+import { TEMPLATES } from "./templates";
 
 const STATE_DIRS = [
   "tasks/proposed", "tasks/rejected", "tasks/waiting", "tasks/inbox", "tasks/active", "tasks/blocked", "tasks/failed", "tasks/done",
@@ -13,14 +15,11 @@ const STATE_DIRS = [
 
 /** Copy template files that don't exist yet (never overwrite user-evolved agents/memory/policies). */
 function seedTemplates() {
-  const walk = (rel: string) => {
-    for (const e of readdirSync(join(CODE, "templates", rel), { withFileTypes: true })) {
-      const r = join(rel, e.name);
-      if (e.isDirectory()) { mkdirSync(P(r), { recursive: true }); walk(r); }
-      else if (!existsSync(P(r))) cpSync(join(CODE, "templates", r), P(r));
-    }
-  };
-  walk("");
+  for (const [rel, content] of Object.entries(TEMPLATES)) {
+    const target = P(rel);
+    mkdirSync(dirname(target), { recursive: true });
+    if (!existsSync(target)) writeFileSync(target, content);
+  }
   for (const d of STATE_DIRS) { mkdirSync(P(d), { recursive: true }); if (!readdirSync(P(d)).length) writeFileSync(P(d, ".gitkeep"), ""); }
 }
 
@@ -140,7 +139,8 @@ const xml = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;"
  *    `noop stop` disables the task so the repeat does not bring it back.
  *  - No battery or 72-hour limits (schtasks' defaults). */
 export function winTaskXml(user: string, bun: string, cli: string, log: string, windir = "C:\\Windows", now = new Date()): string {
-  const run = `--headless cmd.exe /d /c ""${bun}" "${cli}" start --foreground >> "${log}" 2>&1"`;
+  const program = cli ? `"${bun}" "${cli}"` : `"${bun}"`;
+  const run = `--headless cmd.exe /d /c "${program} start --foreground >> "${log}" 2>&1"`;
   const p = (n: number) => String(n).padStart(2, "0");
   const start = `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}T${p(now.getHours())}:${p(now.getMinutes())}:00`; // local time
   return `<?xml version="1.0" encoding="UTF-16"?>
@@ -186,7 +186,7 @@ export function writeMacAgent(home: string, data: string, bun: string, cli: stri
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>${xml(label)}</string>
-  <key>ProgramArguments</key><array><string>/usr/bin/caffeinate</string><string>-i</string><string>${xml(bun)}</string><string>${xml(cli)}</string><string>start</string><string>--foreground</string></array>
+  <key>ProgramArguments</key><array><string>/usr/bin/caffeinate</string><string>-i</string>${[bun, ...(cli ? [cli] : []), "start", "--foreground"].map((v) => `<string>${xml(v)}</string>`).join("")}</array>
   <key>EnvironmentVariables</key><dict><key>PATH</key><string>${xml(path)}</string><key>HUB_DATA</key><string>${xml(data)}</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -200,10 +200,14 @@ export function writeMacAgent(home: string, data: string, bun: string, cli: stri
 }
 
 export async function install() {
-  const bun = Bun.which("bun") ?? join(homedir(), ".bun/bin/bun");
-  const cli = join(CODE, "src", "cli.ts");
+  // Compiled: the executable itself runs `start --foreground`; from a checkout: bun runs src/cli.ts.
+  const start = selfCommand("start", "--foreground");
+  const [bun, ...startArgs] = start;
+  const cli = startArgs[0] === "start" ? "" : startArgs[0]!;
   const path = [join(homedir(), ".bun/bin"), join(homedir(), ".local/bin"), join(homedir(), ".cargo/bin"), join(homedir(), "go/bin"), join(homedir(), ".local/share/mise/shims"),
     join(homedir(), ".local/share/mise/command-wrappers/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(":");
+  const quote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
+  const execStart = start.map(quote).join(" ");
   if (process.platform === "linux") {
     const unit = join(homedir(), `.config/systemd/user/${SERVICE}.service`);
     mkdirSync(join(unit, ".."), { recursive: true });
@@ -213,7 +217,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=${bun} ${cli} start --foreground
+ExecStart=${execStart}
 Restart=always
 RestartSec=10
 # stopping lets running agents finish (the daemon drains), so a restart never throws work away.
@@ -237,7 +241,7 @@ WantedBy=default.target
   24/7:   linger enabled (runs with no one logged in). To prevent sleep on this always-on box:
           sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target`);
   } else if (process.platform === "darwin") {
-    const plist = writeMacAgent(homedir(), DATA, bun, cli, path, LABEL);
+    const plist = writeMacAgent(homedir(), DATA, bun!, cli, path, LABEL);
     await $`launchctl bootout gui/${process.getuid!()} ${plist}`.quiet().nothrow();
     await $`launchctl bootstrap gui/${process.getuid!()} ${plist}`;
     console.log(`✔ launchd agent installed: ${plist} (starts at login; the daemon blocks idle and system sleep while it runs). Keep a primary Mac logged in and awake: sleep, logout or closing the lid pauses coordination until it returns.`);
@@ -247,7 +251,7 @@ WantedBy=default.target
     const user = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}` : process.env.USERNAME ?? "";
     const file = join(HOME_DIR, "noop-task.xml");
     mkdirSync(HOME_DIR, { recursive: true });
-    writeFileSync(file, Buffer.from(`﻿${winTaskXml(user, bun, cli, log, process.env.SystemRoot ?? process.env.windir)}`, "utf16le")); // schtasks reads UTF-16
+    writeFileSync(file, Buffer.from(`﻿${winTaskXml(user, bun!, cli, log, process.env.SystemRoot ?? process.env.windir)}`, "utf16le")); // schtasks reads UTF-16
     const r = await $`schtasks /Create /F /TN ${SERVICE} /XML ${file}`.nothrow();
     if (r.exitCode !== 0) return void console.log(`✗ schtasks could not create the task: ${r.stderr.toString().trim()}`);
     await $`schtasks /Run /TN ${SERVICE}`.nothrow();

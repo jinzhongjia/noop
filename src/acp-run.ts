@@ -141,7 +141,7 @@ export function releaseAuthState(file: string, owner = String(process.pid)): voi
   });
 }
 
-async function main(argv: string[]) {
+export async function acpRun(argv: string[]) {
   const opts = parseArgs(argv);
   if (opts.auth && opts.authState) {
     claimAuthState(opts.authState, opts.auth);
@@ -249,4 +249,4 @@ async function main(argv: string[]) {
   }
 }
 
-if (import.meta.main) await main(process.argv.slice(2));
+if (import.meta.main) await acpRun(process.argv.slice(2));

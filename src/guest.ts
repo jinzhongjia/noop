@@ -14,6 +14,7 @@ import { opencodeAgents, opencodeMessages, opencodePermissionDoc, opencodeTurnEr
 import { acpMessages } from "./acp-run";
 import { agyEvent, agyInput, agyMessages } from "./agy-output";
 import { AGENT_CONFIG_ENTRIES, devinRunConfig } from "./devin-config";
+import { selfCommand } from "./self";
 
 /** The CLIs a guest can run tasks with. */
 export const GUEST_CLIS = ["claude", "codex", "opencode", "devin", "agy"];
@@ -43,7 +44,7 @@ export function guestPrompt(t: { id: string; title: string; body: string; repo?:
 export function guestCommand(cli: string, devinConfig: string[] = []): string[] {
   // Devin over ACP in bypass mode, under a run config (`devinConfig`, see guestDevin) whose hook allows only reading
   // and editing files inside the task folder; anything that still asks for a permission is refused
-  if (cli === "devin") return [process.execPath, join(import.meta.dir, "acp-run.ts"), "--mode", "bypass", "--deny-all", "--", "devin", ...devinConfig, "acp"];
+  if (cli === "devin") return selfCommand("acp-run", "--mode", "bypass", "--deny-all", "--", "devin", ...devinConfig, "acp");
   // Antigravity as the noop-guest agent agyGuestAgent writes: file tools only, under its path-checking hook. Its web
   // search asks for no permission and no setting turns it off (agy 1.6.1); an agent's `tools` list leaves it out
   if (cli === "agy") return ["agy", "--agent", AGY_GUEST_AGENT, "--input-format", "stream-json", "--output-format", "stream-json",
@@ -90,11 +91,13 @@ export const AGY_GUEST_SETTINGS = { permissions: { allow: [], deny: ["command(*)
  *  agent has only the file tools it lists, and is told the folder its tools need as absolute paths. Its hook
  *  (src/devin-gate.ts agy-guest) refuses any other tool, any path outside the folder and any agent config file.
  *  A custom agent's hooks run in an untrusted folder too (verified with agy 1.6.1). */
-export function agyGuestAgent(cwd: string, bun = process.execPath, gate = join(import.meta.dir, "devin-gate.ts")): void {
+export function agyGuestAgent(cwd: string, bun = process.execPath, gate?: string): void {
   const dir = join(cwd, ".agents", "agents", AGY_GUEST_AGENT);
   mkdirSync(dir, { recursive: true });
   const q = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
-  writeFileSync(join(dir, "hooks.json"), JSON.stringify({ "noop-guest-policy": { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: [bun, gate, "agy-guest", cwd].map(q).join(" "), timeout: 30 }] }] } }, null, 2));
+  const generated = selfCommand("devin-gate", "agy-guest", cwd);
+  const hookArgv = gate ? [bun, gate, "agy-guest", cwd] : bun === process.execPath ? generated : [bun, ...generated.slice(1)];
+  writeFileSync(join(dir, "hooks.json"), JSON.stringify({ "noop-guest-policy": { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: hookArgv.map(q).join(" "), timeout: 30 }] }] } }, null, 2));
   writeFileSync(join(dir, "agent.md"), ["---", `name: ${AGY_GUEST_AGENT}`, "description: A low-trust guest that reads and edits files in one folder.", "mainAgent: true",
     "excludeDefaultComponents: true", "tools: [view_file, write_to_file, replace_file_content, multi_replace_file_content, grep_search, list_dir, find_by_name]",
     "hooks: [hooks.json]", "---", "# System", `You are a coding agent working in the folder ${cwd}. Your tools need absolute paths inside it.`, ""].join("\n"));
@@ -261,15 +264,16 @@ export async function installGuestService(cliFlag?: string) {
   const cli = cliFlag ?? defaultCli();
   if (!GUEST_CLIS.includes(cli)) { process.exitCode = 1; return void console.log(`a guest runs tasks with ${GUEST_CLIS.join(", ")}; not ${cli}`); }
   if (!Bun.which(cli)) console.log(`! ${cli} is not installed: install it and log in, or the guest cannot run tasks`);
-  const bun = process.execPath, entry = join(import.meta.dir, "cli.ts"), home = HOME(), log = join(home, "guest.log");
-  const args = [bun, entry, "guest", "run", "--cli", cli];
+  const args = selfCommand("guest", "run", "--cli", cli);
+  const exe = args[0]!, home = HOME(), log = join(home, "guest.log");
+  const quote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
   const path = [join(homedir(), ".bun/bin"), join(homedir(), ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(":");
   mkdirSync(home, { recursive: true });
   if (process.platform === "linux") {
     const unit = join(homedir(), ".config/systemd/user/noop-guest.service");
     mkdirSync(join(unit, ".."), { recursive: true });
     // on-failure: a revoked guest exits 0 and stays stopped instead of asking the Worker again every few seconds
-    writeFileSync(unit, `[Unit]\nDescription=Noop guest worker\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=${args.join(" ")}\nRestart=on-failure\nRestartSec=60\nEnvironment=PATH=${path}\nEnvironment=NOOP_GUEST_HOME=${home}\nNice=5\n\n[Install]\nWantedBy=default.target\n`);
+    writeFileSync(unit, `[Unit]\nDescription=Noop guest worker\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=${args.map(quote).join(" ")}\nRestart=on-failure\nRestartSec=60\nEnvironment=PATH=${path}\nEnvironment=NOOP_GUEST_HOME=${home}\nNice=5\n\n[Install]\nWantedBy=default.target\n`);
     await $`systemctl --user daemon-reload`.nothrow();
     await $`systemctl --user enable --now noop-guest.service`.nothrow();
     await $`systemctl --user restart noop-guest.service`.nothrow();
@@ -298,7 +302,7 @@ export async function installGuestService(cliFlag?: string) {
     // A hidden window started from the account's Run key: no admin rights, no task name shared with other accounts.
     const vbs = join(home, "guest.vbs"), vb = (v: string) => `"${v.replace(/"/g, '""')}"`;
     // cmd /c strips one outer pair of quotes, so the whole command line gets its own pair
-    const cmd = `cmd /c ""${bun}" "${entry}" guest run --cli ${cli} >> "${log}" 2>&1"`;
+    const cmd = `cmd /c ""${exe.replace(/"/g, '""')}" ${args.slice(1).map(vb).join(" ")} >> "${log.replace(/"/g, '""')}" 2>&1"`;
     writeFileSync(vbs, `Set sh = CreateObject("WScript.Shell")\r\nsh.Environment("Process")("NOOP_GUEST_HOME") = ${vb(home)}\r\nsh.Run ${vb(cmd)}, 0, False\r\n`);
     await $`reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v NoopGuest /t REG_SZ /d ${`wscript.exe "${vbs}"`} /f`.quiet().nothrow();
     await stopWindowsGuest();

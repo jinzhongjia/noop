@@ -8,6 +8,8 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import * as sync from "./sync";
 import { recoverMemory, snapshotMemory } from "./integrity";
 import { BUILTIN_ROUTINES } from "./builtin-routines";
+import { COMPILED } from "./self";
+import { DEFAULT_REPO, REV } from "./version";
 
 /** Framework code (this repo). */
 export const CODE = resolve(import.meta.dir, "..");
@@ -397,9 +399,13 @@ export const agentActivity = new Map<string, Activity>();
 let codeRev: { rev?: string; rev_url?: string } | undefined;
 export function runningRev(): { rev?: string; rev_url?: string } {
   if (codeRev) return codeRev;
+  if (COMPILED) {
+    const rev = REV || undefined;
+    return (codeRev = { rev, rev_url: rev ? `https://github.com/${DEFAULT_REPO}/commit/${rev}` : undefined });
+  }
   const git = (...a: string[]) => { try { return Bun.spawnSync(["git", "-C", CODE, ...a], { stdout: "pipe", stderr: "ignore" }).stdout.toString().trim(); } catch { return ""; } };
-  const rev = git("rev-parse", "HEAD") || undefined;
-  const repo = git("remote", "get-url", "origin").match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(\.git)?$/)?.[1];
+  const rev = REV || git("rev-parse", "HEAD") || undefined;
+  const repo = git("remote", "get-url", "origin").match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(\.git)?$/)?.[1] ?? (rev ? DEFAULT_REPO : undefined);
   return (codeRev = { rev, rev_url: rev && repo ? `https://github.com/${repo}/commit/${rev}` : undefined });
 }
 

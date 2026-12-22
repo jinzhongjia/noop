@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { $ } from "bun";
-import { type Cfg, CODE, HOME_DIR, isPrimary } from "./core";
+import { type Cfg, HOME_DIR, isPrimary } from "./core";
+import { BUILT_AT } from "./version";
 
 /**
  * Anonymous daily heartbeat so the Noop author can count active installs.
@@ -25,10 +25,9 @@ export function telemetryEnabled(cfg: Cfg, env = process.env): boolean {
 
 const osName = () => ({ darwin: "macOS", win32: "Windows NT 10.0", linux: "Linux" } as Record<string, string>)[process.platform] ?? "Other";
 
-/** The build date of the running Noop (commit date of the install), e.g. 2026-11-26; "unknown" without git. */
+/** The build date of the running Noop (embedded at compile time, or commit date from a checkout): e.g. 2026-11-26. */
 export async function build(): Promise<string> {
-  const r = await $`git log -1 --format=%cs`.cwd(CODE).quiet().nothrow();
-  return r.exitCode === 0 ? r.stdout.toString().trim() || "unknown" : "unknown";
+  return BUILT_AT ? BUILT_AT.slice(0, 10) : "unknown";
 }
 
 /** A random id made once per install; never derived from the machine or the account. */
