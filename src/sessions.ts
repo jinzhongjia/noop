@@ -1,4 +1,4 @@
-// Learn the CEO: extract the owner's own words from local Claude Code / Codex / OpenCode session history
+// Learn the CEO: extract the owner's own words from local Claude Code / Codex / OpenCode / Devin / Antigravity session history
 // (instructions, corrections, vetoes, trade-offs, taste) into a redacted digest that an agent distills
 // into memory/taste.md + principles. Raw transcripts never leave this machine; only the distilled
 // principles are synced to the shared data.
@@ -186,10 +186,97 @@ export function readDevin(db: string, seen: (id: string) => number, now = Date.n
   } catch { return []; } finally { d.close(); }
 }
 
-/** Antigravity CLI's conversations are protobuf; its prompt history (`history.jsonl`) holds what the owner typed:
- *  `display`, `timestamp` (ms), `workspace`; `type: "slash_command"` lines are commands. Headless runs (Noop's) are
- *  not written there. Returns the turns after `since` and the newest timestamp read; no assistant context. */
-export function readAgy(file: string, since: number): { turns: Turn[]; last: number } {
+/** Length-delimited fields numbered `f` of one protobuf message (no schema: Antigravity's is not published). */
+function pbFields(b: Uint8Array, f: number): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  let p = 0;
+  const varint = () => { let r = 0, m = 1; for (;;) { if (p >= b.length) throw 0; const x = b[p++]!; r += (x & 127) * m; m *= 128; if (!(x & 128)) return r; } };
+  try {
+    while (p < b.length) {
+      const k = varint(), w = k % 8;
+      if (w === 0) varint(); else if (w === 1) p += 8; else if (w === 5) p += 4;
+      else if (w === 2) { const n = varint(); if (p + n > b.length) break; if (Math.floor(k / 8) === f) out.push(b.subarray(p, p + n)); p += n; }
+      else break;
+    }
+  } catch {}
+  return out;
+}
+const pbAt = (b: Uint8Array, ...path: number[]) => path.reduce<Uint8Array[]>((xs, f) => xs.flatMap((x) => pbFields(x, f)), [b])[0];
+function pbVarint(b: Uint8Array | undefined, f: number): number | undefined {
+  if (!b) return undefined;
+  let p = 0;
+  const varint = () => { let r = 0, m = 1; for (;;) { if (p >= b.length) throw 0; const x = b[p++]!; r += (x & 127) * m; m *= 128; if (!(x & 128)) return r; } };
+  try {
+    while (p < b.length) {
+      const k = varint(), w = k % 8;
+      if (w === 0) { const v = varint(); if (Math.floor(k / 8) === f) return v; }
+      else if (w === 1) p += 8; else if (w === 5) p += 4; else if (w === 2) p += varint(); else return undefined;
+    }
+  } catch {}
+  return undefined;
+}
+const utf8 = (b?: Uint8Array) => (b ? new TextDecoder().decode(b) : "");
+
+/** Antigravity CLI keeps each conversation, interactive or headless, in `conversations/<id>.db`: a `steps` table
+ *  whose `step_payload` is protobuf. Type 14 is what the user sent (text at 19.2, workspace URI at 19.12.12), type 15
+ *  a model turn (its reply text at 20.1); 5.1.1 is the step's time in seconds. Field numbers come from reading the
+ *  CLI's own files (1.6), so a step that does not parse is skipped. Subagent conversations (their "user" is the main
+ *  agent) are listed as children in `conversation_summaries.db` and skipped, and so are Noop's own runs, by their
+ *  first prompt. Read-only and immutable; returns each changed conversation's turns and its mtime. */
+export function readAgyConversations(dir: string, seen: (id: string) => number, now = Date.now()): { id: string; updated: number; turns: Turn[] }[] {
+  if (!existsSync(dir)) return [];
+  const children = new Set<string>();
+  const summaries = join(dir, "..", "conversation_summaries.db");
+  if (existsSync(summaries)) {
+    try {
+      const d = new Database(`file:${summaries}?immutable=1`, { readonly: true });
+      try {
+        for (const r of d.query("SELECT conversation_id AS id FROM conversation_summaries WHERE parent_conversation_id <> ''").all() as { id: string }[]) children.add(r.id);
+        for (const r of d.query("SELECT conversation_id AS id FROM conversation_parents").all() as { id: string }[]) children.add(r.id);
+      } catch {} finally { d.close(); }
+    } catch {}
+  }
+  const out: { id: string; updated: number; turns: Turn[] }[] = [];
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith(".db")) continue;
+    const id = name.slice(0, -3), file = join(dir, name);
+    if (children.has(id)) continue;
+    let updated: number;
+    try { updated = Math.max(statSync(file).mtimeMs, existsSync(file + "-wal") ? statSync(file + "-wal").mtimeMs : 0); } catch { continue; }
+    if (now - updated < 10 * 60_000) continue; // skip live conversations
+    const since = seen(id);
+    if (since >= updated) continue;
+    let d: Database;
+    try { d = new Database(`file:${file}?immutable=1`, { readonly: true }); } catch { continue; }
+    const turns: Turn[] = [];
+    let lastAssistant = "", fleet = false, first = true;
+    try {
+      for (const r of d.query("SELECT step_type AS t, step_payload AS p FROM steps ORDER BY idx").all() as { t: number; p: Uint8Array | null }[]) {
+        if (!r.p) continue;
+        const b = new Uint8Array(r.p);
+        if (r.t === 15) { const reply = utf8(pbAt(b, 20, 1)); if (reply.trim()) lastAssistant = reply; continue; }
+        if (r.t !== 14) continue;
+        const text = utf8(pbAt(b, 19, 2));
+        if (!text) continue;
+        if (first && FLEET_PROMPT.test(text)) { fleet = true; break; } // a Noop run: nothing in it is the owner's
+        first = false;
+        const secs = pbVarint(pbAt(b, 5, 1), 1) ?? 0;
+        if (secs * 1000 <= since) continue;
+        const t = ownerText(text);
+        let ws = utf8(pbAt(b, 19, 12, 12)).replace(/^file:\/\//, "");
+        try { ws = decodeURIComponent(ws); } catch {}
+        if (t) turns.push({ ts: new Date(secs * 1000 || updated).toISOString(), project: basename(ws) || "antigravity", tool: "agy", text: t, prev: redact(lastAssistant).slice(-400) });
+      }
+    } catch {} finally { d.close(); }
+    out.push({ id, updated, turns: fleet ? [] : turns });
+  }
+  return out;
+}
+
+/** Antigravity's prompt history (`history.jsonl`): `display`, `timestamp` (ms), `workspace`, `conversationId`;
+ *  `type: "slash_command"` lines are commands. Only a fallback for prompts whose conversation file is gone
+ *  (`hasConversation`): it has no replies. Returns the turns after `since` and the newest timestamp read. */
+export function readAgy(file: string, since: number, hasConversation: (id: string) => boolean = () => false): { turns: Turn[]; last: number } {
   let raw = "";
   try { raw = readFileSync(file, "utf8"); } catch { return { turns: [], last: since }; }
   const turns: Turn[] = [];
@@ -200,7 +287,7 @@ export function readAgy(file: string, since: number): { turns: Turn[]; last: num
     const ts = Number(e?.timestamp);
     if (!Number.isFinite(ts) || ts <= since || e.type || typeof e.display !== "string") continue;
     last = Math.max(last, ts);
-    if (FLEET_PROMPT.test(e.display)) continue;
+    if (FLEET_PROMPT.test(e.display) || (e.conversationId && hasConversation(String(e.conversationId)))) continue;
     const t = ownerText(e.display);
     if (t) turns.push({ ts: new Date(ts).toISOString(), project: basename(String(e.workspace ?? "")) || "antigravity", tool: "agy", text: t });
   }
@@ -247,8 +334,14 @@ export function collect(cfg: Cfg, opts: { full?: boolean; maxChars?: number } = 
     state[`devin:${s.id}`] = s.updated;
     if (s.turns.length) { sessions++; turns.push(...s.turns); }
   }
-  const agyFile = (roots.agy_history ?? join(homedir(), ".gemini", "antigravity-cli", "history.jsonl")).replace(/^~/, homedir());
-  const agy = readAgy(agyFile, typeof state["agy:history"] === "number" ? state["agy:history"] : 0);
+  const agyRoot = join(homedir(), ".gemini", "antigravity-cli");
+  const agyDir = (roots.agy_dir ?? join(agyRoot, "conversations")).replace(/^~/, homedir());
+  for (const s of readAgyConversations(agyDir, (id) => (typeof state[`agy:${id}`] === "number" ? state[`agy:${id}`] : 0))) {
+    state[`agy:${s.id}`] = s.updated;
+    if (s.turns.length) { sessions++; turns.push(...s.turns); }
+  }
+  const agyFile = (roots.agy_history ?? join(agyRoot, "history.jsonl")).replace(/^~/, homedir());
+  const agy = readAgy(agyFile, typeof state["agy:history"] === "number" ? state["agy:history"] : 0, (id) => existsSync(join(agyDir, `${id}.db`)));
   state["agy:history"] = agy.last;
   if (agy.turns.length) { sessions++; turns.push(...agy.turns); }
   const hubSince = opts.full ? "" : (state.__hub_since as unknown as string) ?? "";

@@ -1,6 +1,6 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classify, failoverAccount, loginHint } from "../src/accounts";
@@ -11,7 +11,7 @@ import { devinRunConfig } from "../src/devin-config";
 import { agyGuestRefusal, guestRefusal } from "../src/devin-gate";
 import { AGY_GUEST_SETTINGS, GUEST_CLIS, agyGuestAgent, guestCommand, holdAgentConfig } from "../src/guest";
 import { acpMcpServers } from "../app/mcp-servers";
-import { readAgy, readDevin } from "../src/sessions";
+import { readAgy, readAgyConversations, readDevin } from "../src/sessions";
 import { blockedBy, bashRulePattern, subcommands, wholeCommandRegex } from "../src/gate-match";
 import { DEFAULT_GATES, claudeDisallowed, devinDenies } from "../src/gates";
 import { ACP_RUN, AGY_NO_TOOLS, acpLaunch, agyPrintCommand, cliCommand, mcpLaunch, parseResult, runAgent, startModel } from "../src/runner";
@@ -273,6 +273,7 @@ test("learn reads Devin's sessions database and Antigravity's prompt history", (
       { display: "/model", timestamp: 2000, workspace: "/w", type: "slash_command" },
       { display: "no, keep the old icons", timestamp: 3000, workspace: "/Users/x/code/app" },
     ].map((e) => JSON.stringify(e)).join("\n") + "\n");
+    expect(readAgy(hist, 0, (id) => id === "c").turns.map((t) => t.text)).toEqual(["no, keep the old icons"]); // its conversation file has it
     const a = readAgy(hist, 0);
     expect(a.turns.map((t) => [t.text, t.project, t.tool])).toEqual([["make the sidebar collapsible", "app", "agy"], ["no, keep the old icons", "app", "agy"]]);
     expect(a.last).toBe(3000);
@@ -419,4 +420,46 @@ test("agy guest: a noop-guest agent with file tools only, under a hook that keep
     expect(JSON.parse(denied.stdout.toString()).decision).toBe("deny");
     expect(JSON.parse(hook("not json").stdout.toString()).decision).toBe("deny");
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// Minimal protobuf writer for Antigravity's conversation steps (field numbers as the 1.6 CLI writes them).
+const pbVar = (n: number) => { const o: number[] = []; do { let b = n % 128; n = Math.floor(n / 128); if (n) b |= 128; o.push(b); } while (n); return o; };
+const pbLen = (f: number, v: number[] | string) => { const b = typeof v === "string" ? [...new TextEncoder().encode(v)] : v; return [...pbVar(f * 8 + 2), ...pbVar(b.length), ...b]; };
+const pbNum = (f: number, n: number) => [...pbVar(f * 8), ...pbVar(n)];
+const agyUser = (text: string, secs: number, ws = "file:///Users/x/code/my%20app") =>
+  [...pbNum(1, 14), ...pbLen(5, pbLen(1, pbNum(1, secs))), ...pbLen(19, [...pbLen(2, text), ...pbLen(12, pbLen(12, ws))])];
+const agyReply = (text: string) => [...pbNum(1, 15), ...pbLen(20, [...pbLen(3, "thinking"), ...pbLen(1, text)])];
+
+test("learn reads Antigravity conversations: the owner's prompts with the reply before each, not Noop's or subagents'", () => {
+  const dir = mkdtempSync(join(tmpdir(), "noop-agy-conv-"));
+  try {
+    const conv = join(dir, "conversations");
+    mkdirSync(conv);
+    const write = (id: string, steps: [number, number[]][]) => {
+      const d = new Database(join(conv, `${id}.db`));
+      d.run("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, step_payload blob)");
+      steps.forEach(([t, p], i) => d.run("INSERT INTO steps VALUES (?, ?, ?)", [i, t, new Uint8Array(p)]));
+      d.close();
+    };
+    write("own", [[14, agyUser("make the sidebar collapsible", 1000)], [15, agyReply("Done, it collapses now.")], [132, [8, 132]], [14, agyUser("no, keep the old icons", 2000)], [14, [1, 2, 3]]]);
+    write("fleet", [[14, agyUser("You are running on a shared test machine as a low-trust guest worker. Task T-1", 1000)], [14, agyUser("also this", 1100)]]);
+    write("child", [[14, agyUser("search the repo for the icon set", 1000)]]);
+    const s = new Database(join(dir, "conversation_summaries.db"));
+    s.run("CREATE TABLE conversation_summaries (conversation_id text, parent_conversation_id text)");
+    s.run("INSERT INTO conversation_summaries VALUES ('own', ''), ('child', 'own')");
+    s.close();
+    const now = Date.now() + 3600_000;
+    const got = readAgyConversations(conv, () => 0, now);
+    expect(got.map((c) => c.id).sort()).toEqual(["fleet", "own"]);
+    const own = got.find((c) => c.id === "own")!;
+    expect(own.turns.map((t) => [t.text, t.prev ?? "", t.project, t.tool, t.ts])).toEqual([
+      ["make the sidebar collapsible", "", "my app", "agy", new Date(1000_000).toISOString()],
+      ["no, keep the old icons", "Done, it collapses now.", "my app", "agy", new Date(2000_000).toISOString()],
+    ]);
+    expect(got.find((c) => c.id === "fleet")!.turns).toEqual([]);
+    expect(readAgyConversations(conv, () => 1500_000, now).find((c) => c.id === "own")!.turns.map((t) => t.text)).toEqual(["no, keep the old icons"]);
+    expect(readAgyConversations(conv, (id) => got.find((c) => c.id === id)!.updated, now)).toEqual([]);
+    expect(readAgyConversations(conv, () => 0)).toEqual([]); // just written: still live
+    expect(readAgyConversations(join(dir, "missing"), () => 0)).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
