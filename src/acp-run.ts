@@ -6,13 +6,14 @@
 //   --mode      the session mode to set (Devin "bypass", Antigravity "accept-edits")
 //   --auth      the ACP auth method to pick before the session (Antigravity "oauth-personal" / "gemini-api-key")
 //   --auth-state  where the agent saves the picked method for its next start (Antigravity's acp-auth-state.json): put
-//               back as it was on exit unless another run has changed it since, so the owner's editor keeps theirs
+//               back as it was when the last overlapping run exits, unless something other than these runs changed it,
+//               so the owner's editor keeps theirs
 //   --mcp       a JSON array of ACP `McpServer`s for session/new (a 0600 file the caller removes)
 //   --gates     Claude-style gate rules: a permission request that breaks one is rejected, any other is allowed
 //   --deny-all  every permission request is rejected (one-shot answers that need no tools)
 // Output, one object per line: {type:"text",text} {type:"tool",name,input} {type:"plan",entries} {type:"thought"}
 // {type:"result",stopReason} {type:"error",message}. No hub imports.
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { blockedBy } from "./gate-match";
 
 export type AcpEvent =
@@ -31,13 +32,18 @@ export function acpUpdate(u: any): AcpEvent | null {
   }
 }
 
-/** The assistant text of a finished run's output, for one-shot callers. */
+/** The assistant text of a finished run's output, for one-shot callers, with any error after it. */
 export function acpMessages(raw: string): string {
   let text = "";
+  const errors: string[] = [];
   for (const line of raw.split("\n")) {
-    try { const e = JSON.parse(line); if (e?.type === "text") text += e.text; } catch {}
+    try {
+      const e = JSON.parse(line);
+      if (e?.type === "text") text += e.text;
+      else if (e?.type === "error" && typeof e.message === "string") errors.push(`ERROR: ${e.message}`);
+    } catch {}
   }
-  return text.trim();
+  return [text.trim(), ...errors].filter(Boolean).join("\n\n");
 }
 
 /** What a permission request asks to do, as a Claude-style rule subject: a shell command line or an MCP tool. */
@@ -75,22 +81,71 @@ export function parseArgs(argv: string[]): AcpArgs {
   return out;
 }
 
-/** Put an agent's saved auth method back after a run that picked its own: only while the file still holds what this
- *  run wrote (a run that started since has picked again, and its own exit restores it). */
-export function restoreAuthState(file: string, before: string | null, picked: string): void {
+/** Put an agent's saved auth method back after runs that picked their own: only while the file still holds what one
+ *  of them wrote (anything else is the owner's own choice since, and stays). */
+export function restoreAuthState(file: string, before: string | null, picked: string | string[]): void {
   let now: string | null = null;
   try { now = readFileSync(file, "utf8"); } catch {}
   if (now === before) return;
-  try { if (JSON.parse(now ?? "")?.methodId !== picked) return; } catch { return; }
+  const ours = Array.isArray(picked) ? picked : [picked];
+  try { if (!ours.includes(JSON.parse(now ?? "")?.methodId)) return; } catch { return; }
   try { if (before === null) unlinkSync(file); else writeFileSync(file, before); } catch {}
+}
+
+/** Runs share one saved-method file, so the first of overlapping runs keeps what it held, in a `.noop-runs` file
+ *  beside it under a lock, and only the last to exit puts it back: run A's exit must not leave run B's pick behind,
+ *  nor B's put back A's. A run that died without exiting cleanly drops out when its process is gone. */
+type AuthRuns = { before: string | null; picked: string[]; runs: Record<string, string> };
+const alive = (pid: string) => { try { process.kill(Number(pid), 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } };
+function withAuthLock<T>(file: string, fn: (sidecar: string) => T): T {
+  const lock = `${file}.noop-lock`;
+  for (let i = 0; ; i++) {
+    try { mkdirSync(lock); break; } catch {
+      try { if (i >= 100 || Date.now() - statSync(lock).mtimeMs > 10_000) { rmdirSync(lock); continue; } } catch {}
+      Bun.sleepSync(50);
+    }
+  }
+  try { return fn(`${file}.noop-runs`); } finally { try { rmdirSync(lock); } catch {} }
+}
+const readRuns = (sidecar: string): AuthRuns | null => {
+  try {
+    const r = JSON.parse(readFileSync(sidecar, "utf8")) as AuthRuns;
+    for (const pid of Object.keys(r.runs)) if (!alive(pid)) delete r.runs[pid];
+    return r;
+  } catch { return null; }
+};
+
+export function claimAuthState(file: string, picked: string, owner = String(process.pid)): void {
+  withAuthLock(file, (sidecar) => {
+    let r = readRuns(sidecar);
+    if (!r || !Object.keys(r.runs).length) {
+      if (r) restoreAuthState(file, r.before, r.picked); // runs that died since: put theirs back first
+      let before: string | null = null;
+      try { before = readFileSync(file, "utf8"); } catch {}
+      r = { before, picked: [], runs: {} };
+    }
+    r.runs[owner] = picked;
+    if (!r.picked.includes(picked)) r.picked.push(picked);
+    writeFileSync(sidecar, JSON.stringify(r), { mode: 0o600 });
+  });
+}
+
+export function releaseAuthState(file: string, owner = String(process.pid)): void {
+  withAuthLock(file, (sidecar) => {
+    const r = readRuns(sidecar);
+    if (!r) return;
+    delete r.runs[owner];
+    if (Object.keys(r.runs).length) { writeFileSync(sidecar, JSON.stringify(r), { mode: 0o600 }); return; }
+    restoreAuthState(file, r.before, r.picked);
+    try { unlinkSync(sidecar); } catch {}
+  });
 }
 
 async function main(argv: string[]) {
   const opts = parseArgs(argv);
   if (opts.auth && opts.authState) {
-    let before: string | null = null;
-    try { before = readFileSync(opts.authState, "utf8"); } catch {}
-    process.on("exit", () => restoreAuthState(opts.authState!, before, opts.auth!));
+    claimAuthState(opts.authState, opts.auth);
+    process.on("exit", () => releaseAuthState(opts.authState!));
   }
   // any line is a sign of life to Noop's stall watch; a thought is only that, so at most one every 15 s
   let last = 0;
@@ -112,11 +167,14 @@ async function main(argv: string[]) {
   const kill = (sig: NodeJS.Signals = "SIGTERM") => {
     try { if (group && child.pid) process.kill(-child.pid, sig); else child.kill(sig); } catch { try { child.kill(sig); } catch {} }
   };
-  // stop the agent too, by force if it ignores SIGTERM for 3 s: an agent left running holds Noop's stderr pipe open
-  const stop = () => {
+  // stop the agent and what it started, by force after a grace: one left running holds Noop's stderr pipe open, and
+  // Noop's timers only reach this adapter. The group can outlive the agent, so it is killed even after the agent exits.
+  const shutdown = async (graceMs: number) => {
     kill();
-    void Promise.race([child.exited, Bun.sleep(3000)]).then(() => { kill("SIGKILL"); process.exit(143); });
+    await Promise.race([child.exited, Bun.sleep(graceMs)]);
+    kill("SIGKILL");
   };
+  const stop = () => { void shutdown(3000).then(() => process.exit(143)); };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
   let id = 0;
@@ -169,7 +227,7 @@ async function main(argv: string[]) {
   try {
     const init = await call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
     if (opts.auth) {
-      if (!(init?.authMethods ?? []).some((m: any) => m?.id === opts.auth)) fail(`the agent offers no ${opts.auth} sign-in`);
+      if (!(init?.authMethods ?? []).some((m: any) => m?.id === opts.auth)) throw new Error(`the agent offers no ${opts.auth} sign-in`);
       await call("authenticate", { methodId: opts.auth });
     }
     const s = await call("session/new", { cwd: process.cwd(), mcpServers });
@@ -182,11 +240,11 @@ async function main(argv: string[]) {
       r = await call("session/prompt", { sessionId: s.sessionId, prompt: [{ type: "text", text: note }] });
     }
     emit({ type: "result", stopReason: r?.stopReason });
-    kill();
-    await Promise.race([pump, Bun.sleep(2000)]);
+    await shutdown(2000);
+    await Promise.race([pump, Bun.sleep(500)]);
     process.exit(r?.stopReason === "refusal" ? 1 : 0);
   } catch (err) {
-    kill();
+    await shutdown(2000);
     fail(err instanceof Error ? err.message : String(err));
   }
 }

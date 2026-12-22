@@ -134,7 +134,8 @@ async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
         try { const e = JSON.parse(line); return cli === "agy" ? !!agyEvent(e).error : !!opencodeTurnError(e); } catch { return false; }
       });
       ok = (await p.exited) === 0 && !failed;
-      text = (out || err).slice(-200_000);
+      // a failed run keeps stderr's diagnostic even after partial output
+      text = (ok ? out || err : [out, err.trim()].filter(Boolean).join("\n\n")).slice(-200_000);
     } finally {
       if (cli === "agy") rmSync(join(cwd, ".agents"), { recursive: true, force: true }); // the noop-guest agent
       held?.restore();

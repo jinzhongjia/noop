@@ -151,22 +151,29 @@ export function readOpencode(db: string, seen: (id: string) => number, now = Dat
   } catch { return []; } finally { d.close(); }
 }
 
-/** Open another CLI's live SQLite database read-only and immutable (no locks, so the CLI's own writes are never held up;
- *  WAL mode is fine). The `file:` URI needs SQLITE_OPEN_URI: `{ readonly: true }` alone does not set it, and SQLite
- *  builds without URI support by default (Linux) then fail to open the file. */
-export function openImmutable(path: string): Database {
-  return new Database(`file:${path.replace(/[?#%]/g, (c) => encodeURIComponent(c))}?immutable=1`, sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI);
+/** Open another CLI's live SQLite database read-only. A plain read-only connection sees what the CLI committed to its
+ *  WAL and not yet checkpointed; `immutable=1` would not, and a conversation read then would look empty and be marked
+ *  as collected. Readers do not hold up a WAL writer. Only when that fails (a directory that does not let this account
+ *  create the `-shm` file) is it opened immutable. The `file:` URI needs SQLITE_OPEN_URI: `{ readonly: true }` alone
+ *  does not set it, and SQLite builds without URI support by default (Linux) then fail to open the file. */
+export function openReadOnly(path: string): Database {
+  try {
+    const d = new Database(path, { readonly: true });
+    try { d.query("SELECT 1 FROM sqlite_master LIMIT 1").all(); return d; } catch (e) { d.close(); throw e; }
+  } catch {
+    return new Database(`file:${path.replace(/[?#%]/g, (c) => encodeURIComponent(c))}?immutable=1`, sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI);
+  }
 }
 
 /** Devin CLI keeps sessions in SQLite (`sessions.db`): `sessions` rows and their `message_nodes`, each a chat message
  *  as JSON. What the owner typed is a `user` message with `metadata.is_user_input`; other user messages are tool
  *  results and context Devin adds. Times are in seconds. Noop's own ACP runs are recorded too and are skipped by
- *  their first prompt. Read-only and immutable (the CLI may hold it in WAL mode); returns each changed session's
+ *  their first prompt. Read-only, with what is still in its WAL (the CLI may hold it in WAL mode); returns each changed session's
  *  turns and its `last_activity_at`. */
 export function readDevin(db: string, seen: (id: string) => number, now = Date.now()): { id: string; updated: number; turns: Turn[] }[] {
   if (!existsSync(db)) return [];
   let d: Database;
-  try { d = openImmutable(db); } catch { return []; }
+  try { d = openReadOnly(db); } catch { return []; }
   try {
     const sessions = d.query("SELECT id, working_directory AS dir, last_activity_at AS updated FROM sessions WHERE hidden = 0 AND last_activity_at < ?")
       .all(Math.floor((now - 10 * 60_000) / 1000)) as { id: string; dir: string; updated: number }[]; // skip live sessions
@@ -231,14 +238,14 @@ const utf8 = (b?: Uint8Array) => (b ? new TextDecoder().decode(b) : "");
  *  a model turn (its reply text at 20.1); 5.1.1 is the step's time in seconds. Field numbers come from reading the
  *  CLI's own files (1.6), so a step that does not parse is skipped. Subagent conversations (their "user" is the main
  *  agent) are listed as children in `conversation_summaries.db` and skipped, and so are Noop's own runs, by their
- *  first prompt. Read-only and immutable; returns each changed conversation's turns and its mtime. */
+ *  first prompt. Read-only, with what is still in its WAL; returns each changed conversation's turns and its mtime. */
 export function readAgyConversations(dir: string, seen: (id: string) => number, now = Date.now()): { id: string; updated: number; turns: Turn[] }[] {
   if (!existsSync(dir)) return [];
   const children = new Set<string>();
   const summaries = join(dir, "..", "conversation_summaries.db");
   if (existsSync(summaries)) {
     try {
-      const d = openImmutable(summaries);
+      const d = openReadOnly(summaries);
       try {
         for (const r of d.query("SELECT conversation_id AS id FROM conversation_summaries WHERE parent_conversation_id <> ''").all() as { id: string }[]) children.add(r.id);
         for (const r of d.query("SELECT conversation_id AS id FROM conversation_parents").all() as { id: string }[]) children.add(r.id);
@@ -256,7 +263,7 @@ export function readAgyConversations(dir: string, seen: (id: string) => number, 
     const since = seen(id);
     if (since >= updated) continue;
     let d: Database;
-    try { d = openImmutable(file); } catch { continue; }
+    try { d = openReadOnly(file); } catch { continue; }
     const turns: Turn[] = [];
     let lastAssistant = "", fleet = false, first = true;
     try {
@@ -359,8 +366,10 @@ export function collect(cfg: Cfg, opts: { full?: boolean; maxChars?: number } = 
   const agyFile = (roots.agy_history ?? join(agyRoot, "history.jsonl")).replace(/^~/, homedir());
   const agy = readAgy(agyFile, typeof state["agy:history"] === "number" ? state["agy:history"] : 0, (id) => {
     const f = join(agyDir, `${id}.db`);
-    if (!existsSync(f)) return "missing";
-    const m = Math.max(statSync(f).mtimeMs, existsSync(`${f}-wal`) ? statSync(`${f}-wal`).mtimeMs : 0);
+    // gone between checks: a vanished database is missing (its prompts come from the history), a vanished WAL waits
+    let m: number;
+    try { m = statSync(f).mtimeMs; } catch { return "missing"; }
+    try { m = Math.max(m, statSync(`${f}-wal`).mtimeMs); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") return "pending"; }
     return Date.now() - m < 10 * 60_000 ? "pending" : "collected"; // live: readAgyConversations left it for later
   });
   state["agy:history"] = agy.last;

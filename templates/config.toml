@@ -97,7 +97,7 @@ quiet_hours = "23:30-08:30"           # no menus at night (tasks keep running)
 # cli = "agy"            # one Google login per machine; more accounts are Gemini API keys
 # name = "gemini-key"
 # auth = "api"
-# api_key = "AIza…"      # this file only, never config.toml
+# api_key = "AIza…"      # config.local.toml only, never config.toml (keep it `chmod 600`; Noop creates it so)
 # base_url = "https://llm-gateway.example.com"   # optional: GOOGLE_GEMINI_BASE_URL, a gateway
 # [[accounts]]
 # cli = "opencode"

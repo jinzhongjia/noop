@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { restoreAuthState } from "../src/acp-run";
+import { claimAuthState, releaseAuthState, restoreAuthState } from "../src/acp-run";
 import { accountEnv, accountIdentity, classify, loginArgv } from "../src/accounts";
 import { ACP_RUN, accountArgv } from "../src/runner";
 import { sharedSecrets } from "../src/security";
@@ -138,4 +138,21 @@ test("callDeadline gives up on the pipes once SIGTERM and SIGKILL have had their
   const d = callDeadline({ kill: (s) => void sent.push(String(s)) }, 10, 20);
   await d.gaveUp;
   expect(sent).toEqual(["SIGTERM", "SIGKILL"]);
+});
+
+test("overlapping Antigravity runs put the owner's saved sign-in back only when the last one exits", () => {
+  const dir = tmp();
+  try {
+    const f = join(dir, "acp-auth-state.json"), owner = '{"methodId":"oauth-personal"}';
+    writeFileSync(f, owner);
+    const a = String(process.pid), b = String(process.ppid); // two live processes stand in for two runs
+    claimAuthState(f, "gemini-api-key", a); writeFileSync(f, '{"methodId":"gemini-api-key"}');
+    claimAuthState(f, "oauth-personal", b); writeFileSync(f, owner);
+    releaseAuthState(f, a);
+    expect(readFileSync(f, "utf8")).toBe(owner); // B still running: nothing restored yet
+    writeFileSync(f, '{"methodId":"gemini-api-key"}'); // B's agent saved something else of ours
+    releaseAuthState(f, b);
+    expect(readFileSync(f, "utf8")).toBe(owner); // the last exit restores what the first run found
+    expect(existsSync(`${f}.noop-runs`)).toBe(false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

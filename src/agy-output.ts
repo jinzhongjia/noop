@@ -58,15 +58,17 @@ export function agyEvent(e: any): AgyEvent {
   return {};
 }
 
-/** The final response of a finished run's output, for one-shot callers. */
+/** The final response of a finished run's output, for one-shot callers, with a failed result's error after it (as
+ *  OpenCode's are) so a quota or login failure with nothing on stderr still reads as one. */
 export function agyMessages(raw: string): string {
-  let streamed = "", result: string | undefined;
+  let streamed = "", result: string | undefined, error = "";
   for (const line of raw.split("\n")) {
     let e: any;
     try { e = JSON.parse(line); } catch { continue; }
     const ev = agyEvent(e);
     if (ev.text) streamed += ev.text;
     if (ev.result !== undefined) result = ev.result;
+    if (ev.error) error = ev.error;
   }
-  return (result ?? streamed).trim();
+  return [(result ?? streamed).trim(), error && `ERROR: ${error}`].filter(Boolean).join("\n\n");
 }

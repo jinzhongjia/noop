@@ -81,6 +81,11 @@ test("agy stream-json input and output", () => {
   expect(agyMessages(agyLines.map((l) => JSON.stringify(l)).join("\n"))).toBe(result);
 });
 
+const denies = (deny: string[], command: string) => deny.some((d) => {
+  const re = d.match(/^command\(regex:(.*)\)$/s)?.[1];
+  return !!re && new RegExp(`^${re.replace("(?s)", "")}$`, "s").test(command);
+});
+
 test("agy tasks run over ACP in accept-edits mode with no allow rules and the gates as denies", () => {
   const cmd = cliCommand("agy", { clis: { agy: { model: "gemini-4-pro" } } } as Cfg, false, ["--gates", "/g.json", "--"]);
   expect(cmd.slice(1, 6)).toEqual([ACP_RUN, "--mode", "accept-edits", "--gates", "/g.json"]);
@@ -89,11 +94,11 @@ test("agy tasks run over ACP in accept-edits mode with no allow rules and the ga
   expect(startModel("agy", cmd)).toBe("gemini-4-pro");
   const settings = JSON.parse(cmd[cmd.indexOf("--settings") + 1]!);
   expect(settings.permissions.allow).toEqual([]);
-  expect(settings.permissions.deny.some((d: string) => d.includes("gh pr merge"))).toBe(true);
+  expect(denies(settings.permissions.deny, "gh pr merge 1")).toBe(true);
   // an approved decision relaxes the approvable gates but never the always-denied ones
   const relaxed = JSON.parse((cmd2 => cmd2[cmd2.indexOf("--settings") + 1]!)(cliCommand("agy", {} as Cfg, true)));
-  expect(relaxed.permissions.deny.some((d: string) => d.includes("gh pr merge"))).toBe(false);
-  expect(relaxed.permissions.deny.some((d: string) => d.includes("gh repo delete"))).toBe(true);
+  expect(denies(relaxed.permissions.deny, "gh pr merge 1")).toBe(false);
+  expect(denies(relaxed.permissions.deny, "gh repo delete o/r")).toBe(true);
   // medic and one-shot answers: headless stream-json; without rules no tool that needs a permission runs
   expect(agyPrintCommand(null, "m")).toEqual(["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--settings", JSON.stringify(AGY_NO_TOOLS), "--model", "m", "-p", ""]);
   expect(agyPrintCommand(["Bash(pkill:*)"])).toContain("--dangerously-skip-permissions");
@@ -465,5 +470,41 @@ test("learn reads Antigravity conversations: the owner's prompts with the reply 
     expect(readAgyConversations(conv, (id) => got.find((c) => c.id === id)!.updated, now)).toEqual([]);
     expect(readAgyConversations(conv, () => 0)).toEqual([]); // just written: still live
     expect(readAgyConversations(join(dir, "missing"), () => 0)).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("gates see through quotes and only take a separate word as a redirect's fd number", () => {
+  const rules = DEFAULT_GATES;
+  const res = rules.flatMap((r) => { const w = wholeCommandRegex(r); return w ? [new RegExp(`^${w.replace("(?s)", "")}$`, "s")] : []; });
+  const cases: [string, boolean][] = [
+    ["git push origin 'main'", true], ['git push origin "main"', true], ["git push origin ma\\in", true],
+    ["cd x && git push origin 'main' 2>&1", true], ["git push origin main 2>/dev/null", true],
+    ["git push origin main2>/dev/null", false], ["git push origin main2>&1", false], ["git push origin 'main-docs'", false],
+  ];
+  for (const [c, want] of cases) {
+    expect([c, !!blockedBy(c, rules)]).toEqual([c, want]);
+    expect([c, res.some((re) => re.test(c))]).toEqual([c, want]);
+  }
+});
+
+test("one-shot output keeps Antigravity's and Devin's structured errors", () => {
+  const quota = JSON.stringify({ event: "result", result: { status: "ERROR", error: "RESOURCE_EXHAUSTED: quota" } });
+  expect(agyMessages(quota)).toBe("ERROR: RESOURCE_EXHAUSTED: quota");
+  expect(classify(agyMessages(quota))).toBe("quota");
+  expect(acpMessages('{"type":"text","text":"half"}\n{"type":"error","message":"Please log in to use Devin"}')).toBe("half\n\nERROR: Please log in to use Devin");
+});
+
+test("Devin sessions still in the WAL are read, not taken as empty", () => {
+  const dir = mkdtempSync(join(tmpdir(), "noop-wal-"));
+  try {
+    const f = join(dir, "sessions.db"), w = new Database(f);
+    w.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+    w.exec("CREATE TABLE sessions (id TEXT, working_directory TEXT, last_activity_at INTEGER, hidden INTEGER); CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY, session_id TEXT, chat_message TEXT, created_at INTEGER)");
+    w.run("INSERT INTO sessions VALUES ('s1', '/w', 1000, 0)");
+    w.run("INSERT INTO message_nodes (session_id, chat_message, created_at) VALUES ('s1', ?, 900)", [JSON.stringify({ role: "user", content: "use tabs please", metadata: { is_user_input: true } })]);
+    const got = readDevin(f, () => 0, 2_000_000);
+    w.close();
+    expect(got.map((s) => s.id)).toEqual(["s1"]);
+    expect(got[0]!.turns.length).toBeGreaterThan(0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
