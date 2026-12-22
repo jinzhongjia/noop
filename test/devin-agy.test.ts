@@ -193,9 +193,11 @@ test("Devin and Antigravity are agent CLIs with names, login hints and failover"
   expect(cliName("agy")).toBe("Antigravity");
   expect(loginHint("devin")).toBe("devin auth login");
   expect(loginHint("agy")).toBe("agy login");
-  expect(allowedClis({}, {} as Cfg)).toEqual(["claude", "codex", "opencode", "devin", "agy"]);
+  expect(allowedClis({}, {} as Cfg)).toEqual(["claude", "codex", "agy", "opencode", "devin"]);
   expect(allowedClis({ cli_hint: "agy" }, {} as Cfg)).toEqual(["agy"]);
   const claude = { cli: "claude", name: "default", default: true, dir: "" } as any;
   expect(failoverAccount({} as Cfg, claude, ["claude"], (c) => c === "claude" || c === "devin")?.cli).toBe("devin");
+  // with every CLI installed, spent Claude and Codex go to Antigravity before OpenCode and Devin
+  expect(failoverAccount({} as Cfg, claude, ["claude"], () => true, (c) => c !== "codex")?.cli).toBe("agy");
   expect(existsSync(join(SRC, "devin-gate.ts"))).toBe(true);
 });

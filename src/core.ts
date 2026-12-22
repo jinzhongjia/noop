@@ -327,8 +327,8 @@ export function unshim(cmd: string[], platform: string = process.platform, find:
   return [node, join(dir, entry), ...cmd.slice(1)];
 }
 
-/** The agent CLIs Noop can run tasks with, in the default order: Claude, Codex, OpenCode, Devin, Antigravity (`agy`). */
-export const AGENT_CLIS = ["claude", "codex", "opencode", "devin", "agy"];
+/** The agent CLIs Noop can run tasks with, in the default order: Claude, Codex, Antigravity (`agy`), OpenCode, Devin. */
+export const AGENT_CLIS = ["claude", "codex", "agy", "opencode", "devin"];
 
 /** Which CLI runs a task, strongest first:
  *  1. a CLI pinned on the task itself (`noop add --cli …`, a routine's `cli`): the owner naming one for this task;

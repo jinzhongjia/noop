@@ -248,8 +248,9 @@ test("quota/auth failover: same CLI's other account, then the other CLI, else no
   const solo = { accounts: [{ cli: "claude", name: "zz-test-a" }, { cli: "codex", name: "zz-test-c" }] } as any;
   expect(failoverAccount(solo, a, ["claude"], all)?.cli).toBe("codex"); // claude-only (owner/hard) work still falls back
   expect(failoverAccount(solo, a, ["claude"], all, (c) => c === "claude")).toBeNull(); // member config is claude-only → wait
-  // OpenCode is next after Codex: a Claude task goes there when the member allows it and Codex is not
-  expect(failoverAccount(solo, a, ["claude"], all, (c) => c !== "codex")?.cli).toBe("opencode");
+  // Antigravity is next after Codex, then OpenCode: a Claude task goes there when the member allows it and Codex is not
+  expect(failoverAccount(solo, a, ["claude"], all, (c) => c !== "codex")?.cli).toBe("agy");
+  expect(failoverAccount(solo, a, ["claude"], all, (c) => c !== "codex" && c !== "agy")?.cli).toBe("opencode");
   expect(failoverAccount(solo, a, ["claude"], (c) => c === "claude")).toBeNull(); // codex not installed → requeue
   expect(failoverAccount(solo, { cli: "codex", name: "zz-test-c", dir: "" }, ["codex", "claude"], all)?.cli).toBe("claude");
 });

@@ -4673,8 +4673,8 @@ const CLAUDE_KEYS = [
   { name: "ANTHROPIC_BASE_URL", label: () => "Base URL", hint: () => L("Optional, for a gateway or proxy", "可选，用于网关或代理") },
 ];
 const ACCOUNTS_HINT = () => L(
-  "Every AI account the machines can use: Claude, Codex, OpenCode, Devin and Antigravity alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Turn off “Use this account” in its editor to pause it on every machine. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`, OpenCode its own `opencode auth login`, Devin `devin auth login` and Antigravity `agy login`. A task that does not ask for a CLI uses Claude accounts before Codex, then OpenCode, Devin and Antigravity.",
-  "这里管理各机器能用的所有 AI 账号，Claude、Codex、OpenCode、Devin 与 Antigravity 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。在账号的编辑框里关闭「使用这个账号」可暂停它，所有机器都不再用它。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`，OpenCode 使用各机器自己的 `opencode auth login`，Devin 用 `devin auth login`，Antigravity 用 `agy login`。任务未指定 CLI 时，先用 Claude 账号，再用 Codex，然后是 OpenCode、Devin 和 Antigravity。",
+  "Every AI account the machines can use: Claude, Codex, Antigravity, OpenCode and Devin alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Turn off “Use this account” in its editor to pause it on every machine. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`, OpenCode its own `opencode auth login`, Devin `devin auth login` and Antigravity `agy login`. A task that does not ask for a CLI uses Claude accounts before Codex, then Antigravity, OpenCode and Devin.",
+  "这里管理各机器能用的所有 AI 账号，Claude、Codex、Antigravity、OpenCode 与 Devin 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。在账号的编辑框里关闭「使用这个账号」可暂停它，所有机器都不再用它。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`，OpenCode 使用各机器自己的 `opencode auth login`，Devin 用 `devin auth login`，Antigravity 用 `agy login`。任务未指定 CLI 时，先用 Claude 账号，再用 Codex，然后是 Antigravity、OpenCode 和 Devin。",
 );
 
 /** One row of the Accounts list. `pref` is its key in settings.json (claude_accounts): "default" / "api" for the
@@ -4722,11 +4722,11 @@ function AccountRows(props: { settings: Settings }) {
     rows.push(...[...named.values()].sort((a, b) => a.pref.localeCompare(b.pref)));
     rows.push({ pref: "codex.default", cli: "codex", kind: "login", fallback: "codex", keys: [] });
     // kept while its editor is open: a machine going offline mid-edit must not turn Save into "add an account"
-    for (const cli of ["opencode", "devin", "agy"] as const)
+    for (const cli of ["agy", "opencode", "devin"] as const)
       if (st.hostHasCli(cli) || editing() === `${cli}.default`) rows.push({ pref: `${cli}.default`, cli, kind: "login", fallback: cli, keys: [] });
-    // the order machines use them in: Claude, Codex, OpenCode, Devin, Antigravity (the CLI preference), then within each CLI
+    // the order machines use them in: Claude, Codex, Antigravity, OpenCode, Devin (the CLI preference), then within each CLI
     // src/accounts.ts byPriority: priority, then subscriptions before API keys
-    const order = (r: AccountRow) => ({ claude: 0, codex: 1, opencode: 2, devin: 3, agy: 4 })[r.cli], api = (r: AccountRow) => (r.kind === "api" ? 1 : 0);
+    const order = (r: AccountRow) => ({ claude: 0, codex: 1, agy: 2, opencode: 3, devin: 4 })[r.cli], api = (r: AccountRow) => (r.kind === "api" ? 1 : 0);
     return rows.map((r, i) => ({ r, i })).sort((x, y) => order(x.r) - order(y.r) || prioOf(y.r) - prioOf(x.r) || api(x.r) - api(y.r) || x.i - y.i).map((x) => x.r);
   };
   const shown = (r: AccountRow) => pref(r.pref).label || r.fallback;

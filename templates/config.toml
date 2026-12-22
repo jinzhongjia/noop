@@ -35,7 +35,7 @@ stale_repo_days = 7                   # target/ of repos (and, on macOS, Xcode D
 [clis]
 # Which CLI runs a task, strongest first: a `cli` pinned on the task (`noop add --cli …`, a routine's cli) > the
 # owner's per-member config below (Settings → Members) > the planner's per-task suggestion > any, Claude first,
-# then Codex, OpenCode, Devin and Antigravity.
+# then Codex, Antigravity, OpenCode and Devin.
 # Claude Opus = challenging work (development, debugging, architecture, UI, judge, learning, evolution).
 # Codex (ChatGPT) = routine work. The planner only suggests, so it can never override a member pinned here.
 timeout_minutes = 90
