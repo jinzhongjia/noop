@@ -1541,11 +1541,11 @@ const HELP = `Noop — your own AI team
 
   noop tasks                  the work queue, routines waiting for approval and open decisions
   noop tick                   one cycle: pull → routines → replies → judge → run tasks → push
-  noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy|exclusive] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex|opencode]
+  noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy|exclusive] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex|agy|opencode|devin]
   (-w exclusive: starts only on an idle host and nothing else starts there while it runs; -r bench: one per host, beside other tasks)
   noop bench [--max 20] -- <cmd>  run one measurement with the other agents on this host paused (resumed after)
   noop decide D-0001 "A"      answer a decision from the terminal
-  noop learn [--full] [--dry]  learn the CEO from local Claude/Codex/OpenCode sessions (digest stays local; principles go to memory)
+  noop learn [--full] [--dry]  learn the CEO from local Claude/Codex/OpenCode/Devin/Antigravity sessions (digest stays local; principles go to memory)
   noop metrics [days]         per-agent success, judge vs owner decisions (feeds self-evolution)
   noop usage                  weekly usage report (also posted every Monday by the built-in routine)
   noop agents                 list fleet members

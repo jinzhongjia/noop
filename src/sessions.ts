@@ -30,7 +30,7 @@ function hubInteractions(since: string): string {
 const STATE = join(HOME_DIR, "learn", "state.json");
 const OUT = join(HOME_DIR, "learn");
 
-type Turn = { ts: string; project: string; tool: "claude" | "codex" | "opencode"; text: string; prev?: string };
+type Turn = { ts: string; project: string; tool: "claude" | "codex" | "opencode" | "devin" | "agy"; text: string; prev?: string };
 
 // ---------------------------------------------------------------- redaction
 const SECRET = [
@@ -149,6 +149,64 @@ export function readOpencode(db: string, seen: (id: string) => number, now = Dat
   } catch { return []; } finally { d.close(); }
 }
 
+/** Devin CLI keeps sessions in SQLite (`sessions.db`): `sessions` rows and their `message_nodes`, each a chat message
+ *  as JSON. What the owner typed is a `user` message with `metadata.is_user_input`; other user messages are tool
+ *  results and context Devin adds. Times are in seconds. Noop's own ACP runs are recorded too and are skipped by
+ *  their first prompt. Read-only and immutable (the CLI may hold it in WAL mode); returns each changed session's
+ *  turns and its `last_activity_at`. */
+export function readDevin(db: string, seen: (id: string) => number, now = Date.now()): { id: string; updated: number; turns: Turn[] }[] {
+  if (!existsSync(db)) return [];
+  let d: Database;
+  try { d = new Database(`file:${db}?immutable=1`, { readonly: true }); } catch { return []; }
+  try {
+    const sessions = d.query("SELECT id, working_directory AS dir, last_activity_at AS updated FROM sessions WHERE hidden = 0 AND last_activity_at < ?")
+      .all(Math.floor((now - 10 * 60_000) / 1000)) as { id: string; dir: string; updated: number }[]; // skip live sessions
+    const nodes = d.query("SELECT chat_message AS m, created_at AS created FROM message_nodes WHERE session_id = ? ORDER BY row_id");
+    const out: { id: string; updated: number; turns: Turn[] }[] = [];
+    for (const s of sessions) {
+      const since = seen(s.id);
+      if (since >= s.updated) continue;
+      const project = basename(s.dir || "") || "devin";
+      const turns: Turn[] = [];
+      let lastAssistant = "", fleet = false, first = true;
+      for (const n of nodes.all(s.id) as { m: string; created: number }[]) {
+        let msg: any;
+        try { msg = JSON.parse(n.m); } catch { continue; }
+        const text = typeof msg?.content === "string" ? msg.content : "";
+        if (msg?.role === "assistant") { if (text.trim()) lastAssistant = text; continue; }
+        if (msg?.role !== "user" || msg.metadata?.is_user_input !== true) continue;
+        if (first && FLEET_PROMPT.test(text)) { fleet = true; break; } // a Noop run: nothing in it is the owner's
+        first = false;
+        const t = n.created > since ? ownerText(text) : null;
+        if (t) turns.push({ ts: new Date(n.created * 1000).toISOString(), project, tool: "devin", text: t, prev: redact(lastAssistant).slice(-400) });
+      }
+      out.push({ id: s.id, updated: s.updated, turns: fleet ? [] : turns });
+    }
+    return out;
+  } catch { return []; } finally { d.close(); }
+}
+
+/** Antigravity CLI's conversations are protobuf; its prompt history (`history.jsonl`) holds what the owner typed:
+ *  `display`, `timestamp` (ms), `workspace`; `type: "slash_command"` lines are commands. Headless runs (Noop's) are
+ *  not written there. Returns the turns after `since` and the newest timestamp read; no assistant context. */
+export function readAgy(file: string, since: number): { turns: Turn[]; last: number } {
+  let raw = "";
+  try { raw = readFileSync(file, "utf8"); } catch { return { turns: [], last: since }; }
+  const turns: Turn[] = [];
+  let last = since;
+  for (const line of raw.split("\n")) {
+    let e: any;
+    try { e = JSON.parse(line); } catch { continue; }
+    const ts = Number(e?.timestamp);
+    if (!Number.isFinite(ts) || ts <= since || e.type || typeof e.display !== "string") continue;
+    last = Math.max(last, ts);
+    if (FLEET_PROMPT.test(e.display)) continue;
+    const t = ownerText(e.display);
+    if (t) turns.push({ ts: new Date(ts).toISOString(), project: basename(String(e.workspace ?? "")) || "antigravity", tool: "agy", text: t });
+  }
+  return { turns, last };
+}
+
 function walk(dir: string, re: RegExp, acc: string[] = []): string[] {
   if (!existsSync(dir)) return acc;
   for (const e of readdirSync(dir, { withFileTypes: true })) {
@@ -184,6 +242,15 @@ export function collect(cfg: Cfg, opts: { full?: boolean; maxChars?: number } = 
     state[`opencode:${s.id}`] = s.updated;
     if (s.turns.length) { sessions++; turns.push(...s.turns); }
   }
+  const dvDb = (roots.devin_db ?? join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "devin", "cli", "sessions.db")).replace(/^~/, homedir());
+  for (const s of readDevin(dvDb, (id) => (typeof state[`devin:${id}`] === "number" ? state[`devin:${id}`] : 0))) {
+    state[`devin:${s.id}`] = s.updated;
+    if (s.turns.length) { sessions++; turns.push(...s.turns); }
+  }
+  const agyFile = (roots.agy_history ?? join(homedir(), ".gemini", "antigravity-cli", "history.jsonl")).replace(/^~/, homedir());
+  const agy = readAgy(agyFile, typeof state["agy:history"] === "number" ? state["agy:history"] : 0);
+  state["agy:history"] = agy.last;
+  if (agy.turns.length) { sessions++; turns.push(...agy.turns); }
   const hubSince = opts.full ? "" : (state.__hub_since as unknown as string) ?? "";
   const hub = existsSync(P("decisions")) ? hubInteractions(hubSince) : "";
   (state as any).__hub_since = new Date().toISOString();

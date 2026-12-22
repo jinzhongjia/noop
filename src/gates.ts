@@ -94,16 +94,5 @@ export function opencodeDenies(rules: string[]): OpencodeDenies {
   return out;
 }
 
-/** The gates as Devin CLI `permissions.deny` entries: `Exec(prefix)` for a legacy `prefix:*` shell gate (Devin matches
- *  whole words of a prefix and checks each subcommand) and MCP tools as they are. Devin has no wildcard inside a
- *  pattern (`Exec(git push * main)` blocks nothing), so the run's PreToolUse hook (src/devin-gate.ts) checks every
- *  shell gate as well. */
-export function devinDenies(rules: string[]): string[] {
-  const out: string[] = [];
-  for (const r of rules) {
-    const prefix = r.match(/^Bash\(([^*]+):\*\)$/)?.[1];
-    if (prefix) out.push(`Exec(${prefix})`);
-    else if (/^mcp__[\w-]+(?:__[\w-]+|__\*)?$/.test(r)) out.push(r);
-  }
-  return [...new Set(out)];
-}
+
+export { devinDenies } from "./devin-config";

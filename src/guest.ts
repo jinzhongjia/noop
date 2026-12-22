@@ -2,15 +2,21 @@
 // It stores only its own guest token (no HUB_TOKEN, no DATA mirror, no memory, no GitHub credentials of ours) in
 // NOOP_GUEST_HOME (default ~/.noop-guest). Each OS account / person on a shared machine uses its own home, so several
 // people's guests on one device never see each other. Tasks run in a fresh scratch folder with this machine's own
-// claude/codex/opencode login; the answer (text + `git diff`) goes back as an untrusted result the primary reviews.
-//   noop guest join <url> <code>   ·   noop guest run [--cli claude|codex|opencode] [--once]   ·   noop guest install | uninstall
+// claude/codex/opencode/devin login; the answer (text + `git diff`) goes back as an untrusted result the primary reviews.
+//   noop guest join <url> <code>   ·   noop guest run [--cli claude|codex|opencode|devin] [--once]   ·   noop guest install | uninstall
 // Primary (machine key): noop guest invite <label> · noop guest list · noop guest assign <G-id> <T-id> [title] [-b body] [--repo url] · noop guest results · noop guest revoke <G-id>
 import { $ } from "bun";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { GUEST_IDLE_MS } from "../cloud/src/budget";
 import { opencodeAgents, opencodeMessages, opencodePermissionDoc, opencodeTurnError } from "./opencode-output";
+import { acpMessages } from "./acp-run";
+import { AGENT_CONFIG_ENTRIES, devinRunConfig } from "./devin-config";
+
+/** The CLIs a guest can run tasks with. Antigravity is not one: its web search runs without a permission request and
+ *  no setting turns it off (agy 1.6.1), so a guest on it could not be kept off the network. */
+export const GUEST_CLIS = ["claude", "codex", "opencode", "devin"];
 
 const HOME = () => process.env.NOOP_GUEST_HOME || join(homedir(), ".noop-guest");
 type GuestCfg = { url: string; id: string; token: string };
@@ -34,7 +40,10 @@ export function guestPrompt(t: { id: string; title: string; body: string; repo?:
 
 /** The agent command for a guest task. The cloned repo is untrusted: its project settings, hooks and MCP servers must
  *  never load (they run shell commands), and the agent gets no shell or network so it can't reach other machines. */
-export function guestCommand(cli: string): string[] {
+export function guestCommand(cli: string, devinConfig: string[] = []): string[] {
+  // Devin over ACP in bypass mode, under a run config (`devinConfig`, see guestDevin) whose hook allows only reading
+  // and editing files inside the task folder; anything that still asks for a permission is refused
+  if (cli === "devin") return [process.execPath, join(import.meta.dir, "acp-run.ts"), "--mode", "bypass", "--deny-all", "--", "devin", ...devinConfig, "acp"];
   if (cli === "codex") return ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=false", "-"];
   if (cli === "opencode") return ["opencode", "run", "--standalone", "--archived", "--auto", "--format", "json"];
   return ["claude", "-p", "--output-format", "text", "--permission-mode", "acceptEdits", "--setting-sources", "user", "--strict-mcp-config",
@@ -50,6 +59,22 @@ export function guestEnv(cli: string, agents?: string[]): Record<string, string>
   // on every agent too: an agent's own permission in this machine's OpenCode config would otherwise win
   const permission = { "*": "deny", ...Object.fromEntries(GUEST_OPENCODE_TOOLS.map((t) => [t, "allow"])) };
   return { OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodePermissionDoc(permission, agents)) };
+}
+
+/** Devin loads hooks and MCP servers from the workspace (`.devin/`, `.windsurf/`, even `.claude/settings.json`) in any
+ *  folder, trusted or not, and runs them (verified with devin 3000.17). Before a Devin guest run, an untrusted clone's
+ *  agent config entries move out to `held`; `restore` puts them back before the diff is taken. */
+export function holdAgentConfig(cwd: string, held: string): { restore: () => void } {
+  const moved: string[] = [];
+  let names: string[] = [];
+  try { names = readdirSync(cwd); } catch {}
+  for (const name of names) {
+    if (name === ".git" || !AGENT_CONFIG_ENTRIES.includes(name)) continue;
+    mkdirSync(held, { recursive: true, mode: 0o700 });
+    renameSync(join(cwd, name), join(held, name));
+    moved.push(name);
+  }
+  return { restore: () => { for (const name of moved) { rmSync(join(cwd, name), { recursive: true, force: true }); renameSync(join(held, name), join(cwd, name)); } } };
 }
 
 class Revoked extends Error {}
@@ -71,14 +96,25 @@ async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
       if (clone.exitCode !== 0) throw new Error(`git clone failed: ${clone.stderr.toString().slice(-500)}`);
       cwd = join(dir, "repo");
     }
-    const cmd = guestCommand(cli);
-    const p = Bun.spawn(cmd, { cwd, stdin: new Blob([guestPrompt(t)]), stdout: "pipe", stderr: "pipe", env: { ...process.env, ...guestEnv(cli, cli === "opencode" ? opencodeAgents(cwd, { ...process.env, OPENCODE_DISABLE_PROJECT_CONFIG: "1" }) : undefined) } });
-    const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-    const out = cli === "opencode" ? opencodeMessages(raw) : raw;
-    // OpenCode still exits 0 on a provider/auth error: detect the error event too
-    const failed = cli === "opencode" && raw.split("\n").some((line) => { try { return !!opencodeTurnError(JSON.parse(line)); } catch { return false; } });
-    ok = (await p.exited) === 0 && !failed;
-    text = (out || err).slice(-200_000);
+    let devinConfig: string[] = [], held: { restore: () => void } | null = null;
+    if (cli === "devin") {
+      held = holdAgentConfig(cwd, join(dir, "held"));
+      devinConfig = devinRunConfig({ kind: "guest", root: cwd }, mkdtempSync(join(tmpdir(), "noop-guest-devin-")));
+    }
+    const cmd = guestCommand(cli, devinConfig);
+    try {
+      const p = Bun.spawn(cmd, { cwd, stdin: new Blob([guestPrompt(t)]), stdout: "pipe", stderr: "pipe", env: { ...process.env, ...guestEnv(cli, cli === "opencode" ? opencodeAgents(cwd, { ...process.env, OPENCODE_DISABLE_PROJECT_CONFIG: "1" }) : undefined) } });
+      const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+      const out = cli === "opencode" ? opencodeMessages(raw) : cli === "devin" ? acpMessages(raw) : raw;
+      // OpenCode still exits 0 on a provider/auth error: detect the error event too
+      const failed = cli === "opencode" && raw.split("\n").some((line) => { try { return !!opencodeTurnError(JSON.parse(line)); } catch { return false; } });
+      ok = (await p.exited) === 0 && !failed;
+      text = (out || err).slice(-200_000);
+    } finally {
+      held?.restore();
+      const conf = devinConfig[1];
+      if (conf) rmSync(join(conf, ".."), { recursive: true, force: true });
+    }
     if (t.repo) patch = Bun.spawnSync(["git", "diff"], { cwd }).stdout.toString().slice(0, 50_000);
   } catch (e) { text = String((e as Error).message ?? e); }
   finally { rmSync(dir, { recursive: true, force: true }); }
@@ -136,6 +172,7 @@ export async function guestCmd(rest: string[], loadCfg: () => any) {
       const c = readGuestCfg();
       if (!c) return void console.log("not joined: noop guest join <url> <code>");
       const cli = flag("--cli") ?? defaultCli(), once = a.includes("--once");
+      if (!GUEST_CLIS.includes(cli)) { process.exitCode = 1; return void console.log(`a guest runs tasks with ${GUEST_CLIS.join(", ")}; not ${cli}`); }
       console.log(`guest ${c.id} on ${c.url}, running tasks with ${cli}`);
       for (;;) {
         let did = false;
@@ -186,9 +223,9 @@ export async function guestCmd(rest: string[], loadCfg: () => any) {
   }
 }
 
-/** The guest runs tasks with this machine's own model login: claude when it is installed, else codex, else opencode. */
+/** The guest runs tasks with this machine's own model login: the first of GUEST_CLIS installed, else claude. */
 function defaultCli() {
-  return Bun.which("claude") ? "claude" : Bun.which("codex") ? "codex" : Bun.which("opencode") ? "opencode" : "claude";
+  return GUEST_CLIS.find((c) => Bun.which(c)) ?? "claude";
 }
 
 // ------------------------------------------------------------------ guest service
@@ -199,6 +236,7 @@ const GUEST_LABEL = "dev.noop.guest";
 export async function installGuestService(cliFlag?: string) {
   if (!readGuestCfg()) { process.exitCode = 1; return void console.log("not joined: noop guest join <url> <code>"); }
   const cli = cliFlag ?? defaultCli();
+  if (!GUEST_CLIS.includes(cli)) { process.exitCode = 1; return void console.log(`a guest runs tasks with ${GUEST_CLIS.join(", ")}; not ${cli}`); }
   if (!Bun.which(cli)) console.log(`! ${cli} is not installed: install it and log in, or the guest cannot run tasks`);
   const bun = process.execPath, entry = join(import.meta.dir, "cli.ts"), home = HOME(), log = join(home, "guest.log");
   const args = [bun, entry, "guest", "run", "--cli", cli];

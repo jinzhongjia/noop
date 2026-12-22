@@ -56,12 +56,13 @@ model = "claude-opus-5-5"
 [clis.devin]
 # Devin CLI, over ACP (`devin acp` in bypass mode). Sign in on each machine with `devin auth login`. Without a model it
 # uses agent.model in ~/.config/devin/config.json. Gates apply through a private copy of that file (deny rules and a
-# PreToolUse hook), with the default command only. Shared MCP servers are not passed to Devin yet.
+# PreToolUse hook), with the default command only; shared MCP servers go in the ACP session.
 # model = "opus"                               # a name `devin models` lists
 [clis.agy]
-# Antigravity CLI (`agy`, stream-json). Sign in on each machine with `agy login`. Without a model it uses the one in
-# ~/.gemini/antigravity-cli/settings.json. Gates apply as session-only `--settings` deny regexes, with the default
-# command only. Shared MCP servers are not passed to Antigravity yet.
+# Antigravity CLI (`agy acp`, accept-edits mode). Sign in on each machine with `agy login`. Without a model it uses the
+# one in ~/.gemini/antigravity-cli/settings.json. Every command and MCP call asks Noop first and is refused when it
+# breaks a gate (your own allow rules are left out for the run), with the default command only; shared MCP servers go
+# in the ACP session. Guest workers cannot use it.
 # model = "<a model agy offers>"
 
 [autonomy]

@@ -150,6 +150,15 @@ export function opencodeMcpLaunch(list: McpServer[], env: Record<string, string 
   return { args: [], env: { ...out, OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp: servers }) } };
 }
 
+/** The ACP `mcpServers` of a session (Devin and Antigravity take them in session/new), values filled in. The list is
+ *  written to a private 0600 file the run removes, never to the command line. */
+export function acpMcpServers(list: McpServer[], env: Record<string, string | undefined>): unknown[] {
+  const pairs = (m: Record<string, string> | undefined) => Object.entries(m ?? {}).map(([name, v]) => ({ name, value: fill(v, env) }));
+  return list.map((s) => s.type === "http"
+    ? { type: "http", name: s.name, url: fill(s.url!, env), headers: pairs(s.headers) }
+    : { name: s.name, command: fill(s.command!, env), args: (s.args ?? []).map((a) => fill(a, env)), env: pairs(s.env) });
+}
+
 const toml = (v: string) => JSON.stringify(v); // a TOML basic string has JSON's escapes
 const tomlTable = (m: Record<string, string>) => `{${Object.entries(m).map(([k, v]) => `${toml(k)}=${toml(v)}`).join(",")}}`;
 const hasVar = (v: string) => /\$\{[A-Za-z_]\w*\}/.test(v);
