@@ -350,7 +350,7 @@ export function settingsView() {
       hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
       tag_glossary: TAG_GLOSSARY,
     },
-    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"], ["claude", "codex", "opencode"]], autonomy: ["onboarding", "assisted", "autonomous"] },
   };
 }
 
@@ -441,7 +441,8 @@ export async function updateFleet(): Promise<string> {
  *  reads before picking an account, so the switch reaches it with its next pull. */
 export async function setHostAuth(host: unknown, cli: unknown, mode: unknown): Promise<string> {
   if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host)) return "host required";
-  if (cli !== "claude" && cli !== "codex" && cli !== "opencode") return "cli must be claude, codex or opencode";
+  // OpenCode has one login per machine, its own: there is no sign-in to pin
+  if (cli !== "claude" && cli !== "codex") return "cli must be claude or codex";
   if (!validMode(mode)) return "mode must be auto, oauth, api or an account name";
   await locked(async () => {
     await _pull().catch(() => {});

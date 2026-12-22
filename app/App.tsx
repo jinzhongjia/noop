@@ -4719,7 +4719,8 @@ function AccountRows(props: { settings: Settings }) {
     }
     rows.push(...[...named.values()].sort((a, b) => a.pref.localeCompare(b.pref)));
     rows.push({ pref: "codex.default", cli: "codex", kind: "login", fallback: "codex", keys: [] });
-    if (st.hostHasCli("opencode")) rows.push({ pref: "opencode.default", cli: "opencode", kind: "login", fallback: "opencode", keys: [] });
+    // kept while its editor is open: a machine going offline mid-edit must not turn Save into "add an account"
+    if (st.hostHasCli("opencode") || editing() === "opencode.default") rows.push({ pref: "opencode.default", cli: "opencode", kind: "login", fallback: "opencode", keys: [] });
     // the order machines use them in: Claude, then Codex, then OpenCode (the CLI preference), then within each CLI
     // src/accounts.ts byPriority: priority, then subscriptions before API keys
     const order = (r: AccountRow) => ({ claude: 0, codex: 1, opencode: 2 })[r.cli], api = (r: AccountRow) => (r.kind === "api" ? 1 : 0);

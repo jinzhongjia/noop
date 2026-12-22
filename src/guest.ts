@@ -10,7 +10,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { GUEST_IDLE_MS } from "../cloud/src/budget";
-import { opencodeMessages, opencodeTurnError } from "./opencode-output";
+import { opencodeAgents, opencodeMessages, opencodePermissionDoc, opencodeTurnError } from "./opencode-output";
 
 const HOME = () => process.env.NOOP_GUEST_HOME || join(homedir(), ".noop-guest");
 type GuestCfg = { url: string; id: string; token: string };
@@ -45,10 +45,11 @@ export function guestCommand(cli: string): string[] {
  *  plugins, agents and MCP servers) is switched off, and every tool is denied except reading and editing files, so the
  *  model never sees a shell, web fetch or MCP tool (verified with opencode 2.5.1). */
 export const GUEST_OPENCODE_TOOLS = ["read", "edit", "write", "apply_patch", "glob", "grep", "list", "todowrite"];
-export function guestEnv(cli: string): Record<string, string> {
+export function guestEnv(cli: string, agents?: string[]): Record<string, string> {
   if (cli !== "opencode") return {};
+  // on every agent too: an agent's own permission in this machine's OpenCode config would otherwise win
   const permission = { "*": "deny", ...Object.fromEntries(GUEST_OPENCODE_TOOLS.map((t) => [t, "allow"])) };
-  return { OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission }) };
+  return { OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodePermissionDoc(permission, agents)) };
 }
 
 class Revoked extends Error {}
@@ -71,7 +72,7 @@ async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
       cwd = join(dir, "repo");
     }
     const cmd = guestCommand(cli);
-    const p = Bun.spawn(cmd, { cwd, stdin: new Blob([guestPrompt(t)]), stdout: "pipe", stderr: "pipe", env: { ...process.env, ...guestEnv(cli) } });
+    const p = Bun.spawn(cmd, { cwd, stdin: new Blob([guestPrompt(t)]), stdout: "pipe", stderr: "pipe", env: { ...process.env, ...guestEnv(cli, cli === "opencode" ? opencodeAgents(cwd, { ...process.env, OPENCODE_DISABLE_PROJECT_CONFIG: "1" }) : undefined) } });
     const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
     const out = cli === "opencode" ? opencodeMessages(raw) : raw;
     // OpenCode still exits 0 on a provider/auth error: detect the error event too

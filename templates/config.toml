@@ -50,7 +50,8 @@ model = "claude-opus-5-5"
 # model = "gpt-5.5-codex"
 [clis.opencode]
 # OpenCode v2 (`opencode run --standalone --format json`). Sign in on each machine with `opencode auth login`.
-# Without a model it uses the one in ~/.config/opencode/opencode.json. Gates apply as shell deny rules.
+# Without a model it uses the one in ~/.config/opencode/opencode.json. Gates apply as deny rules on every agent,
+# with the default command only: a custom `command` runs without them, as for Claude.
 # model = "opencode-go/deepseek-v4.1-flash"   # provider/model, as `opencode models` lists them
 
 [autonomy]

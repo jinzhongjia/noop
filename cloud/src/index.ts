@@ -1033,7 +1033,7 @@ export class Hub extends DurableObject<Env> {
     if (p === "/api/fleet/auth" && m === "POST") { // owner: pin how one machine signs in to a CLI; the primary writes fleet/auth.json
       if (who === "machine") return json({ error: "forbidden" }, 403);
       const { host, cli, mode } = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; mode?: unknown };
-      if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host) || (cli !== "claude" && cli !== "codex" && cli !== "opencode") || typeof mode !== "string" || !/^[\w.-]{1,40}$/.test(mode)) return json({ error: "host, cli and mode required" }, 400);
+      if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host) || (cli !== "claude" && cli !== "codex") || typeof mode !== "string" || !/^[\w.-]{1,40}$/.test(mode)) return json({ error: "host, cli and mode required" }, 400);
       this.toInbox({ type: "auth", host, cli, mode });
       return json({ ok: true });
     }

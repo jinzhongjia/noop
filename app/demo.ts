@@ -117,7 +117,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
           manifest: { display_information: { name: "Noop" } },
         },
       },
-      options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+      options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"], ["claude", "codex", "opencode"]], autonomy: ["onboarding", "assisted", "autonomous"] },
     };
 
     // yesterday and today in the main chat

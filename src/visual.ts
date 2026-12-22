@@ -152,6 +152,7 @@ export async function doctor() {
     console.log(`${ok ? "✔" : "✘"} ${b.padEnd(12)} ${why}`);
   }
   console.log(`visual backend: ${backendFor()}`);
-  if (missing.length && process.platform === "linux" && Bun.which("pacman"))
-    console.log(`\ninstall:  sudo pacman -S --needed ${missing.filter((m) => !["claude", "codex", "opencode", "bun"].includes(m)).map((m) => m === "Xvfb" ? "xorg-server-xvfb" : m === "script" ? "util-linux" : m === "gh" ? "github-cli" : m).join(" ")}`);
+  const pkgs = missing.filter((m) => !["claude", "codex", "opencode", "bun"].includes(m));
+  if (pkgs.length && process.platform === "linux" && Bun.which("pacman"))
+    console.log(`\ninstall:  sudo pacman -S --needed ${pkgs.map((m) => m === "Xvfb" ? "xorg-server-xvfb" : m === "script" ? "util-linux" : m === "gh" ? "github-cli" : m).join(" ")}`);
 }

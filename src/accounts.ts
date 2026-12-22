@@ -2,6 +2,7 @@
 // Accounts are per machine (credentials never enter the shared data repo):
 //   ~/.noop/accounts/<cli>-<name>/   → CLAUDE_CONFIG_DIR or CODEX_HOME for that account
 //   ~/.noop/accounts/state.json      → cooldowns, auth status, pending logins
+import { Database } from "bun:sqlite";
 import { existsSync, statSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -201,11 +202,24 @@ function usesGateway(a: Account): boolean {
   return false;
 }
 
+/** OpenCode v2 keeps its logins in its SQLite database (`credential` rows), not in a file: when one was last written,
+ *  and the providers signed in (`integration_id`; `mcp_*` rows are MCP sign-ins). Never reads `value`, the secret. */
+export function opencodeCredentials(db = join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "opencode", "opencode.db")): { stamp: number; providers: string[] } {
+  if (!existsSync(db)) return { stamp: 0, providers: [] };
+  let d: Database | undefined;
+  try {
+    d = new Database(db, { readonly: true });
+    const rows = d.query("SELECT integration_id AS id, active, time_updated AS at FROM credential").all() as { id: string | null; active: number | null; at: number }[];
+    const providers = [...new Set(rows.filter((r) => r.active && r.id && !r.id.startsWith("mcp_")).map((r) => r.id!))].sort();
+    return { stamp: Math.max(0, ...rows.map((r) => r.at)), providers };
+  } catch { return { stamp: 0, providers: [] }; } finally { d?.close(); }
+}
+
 /** When the CLI's login was last written: a new login (another account) changes it. */
 function credStamp(a: Account): number {
-  // OpenCode keeps its login in ~/.local/share/opencode/auth.json, not a config directory
-  const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : a.cli === "codex" ? ".codex" : ".local/share/opencode") : a.dir;
-  const f = join(dir, a.cli === "opencode" ? "auth.json" : a.cli === "claude" ? ".credentials.json" : "auth.json");
+  if (a.cli === "opencode") return opencodeCredentials().stamp;
+  const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
+  const f = join(dir, a.cli === "claude" ? ".credentials.json" : "auth.json");
   try { return statSync(f).mtimeMs; } catch {}
   // On macOS Claude Code keeps the default login in the Keychain, not .credentials.json: without this the stamp is
   // always 0, a stale needs_login never clears after the owner logs in again, and the fleet stays paused for good.
@@ -271,7 +285,8 @@ export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
   return null;
 }
 
-const OTHER_CLI: Record<string, string> = { claude: "codex", codex: "claude", opencode: "claude" };
+/** Where a CLI's work goes when all its accounts are spent, in order. */
+const OTHER_CLI: Record<string, string[]> = { claude: ["codex", "opencode"], codex: ["claude", "opencode"], opencode: ["claude", "codex"] };
 
 /** After `failed` hit a quota/login wall (or nothing in `wanted` is usable when failed is null):
  *  another usable account of the same CLI first, else the other CLI when `crossOk` allows it. */
@@ -279,7 +294,7 @@ export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string
   const same = failed ? [failed.cli] : wanted;
   const first = same.filter(installed);
   for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a) && !(failed && key(a) === key(failed))) return a;
-  const others = [...new Set(same.map((c) => OTHER_CLI[c]).filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)))];
+  const others = [...new Set(same.flatMap((c) => OTHER_CLI[c] ?? []).filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)))];
   return pickAccount(cfg, others);
 }
 
@@ -459,7 +474,7 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     if (st.told !== `gateway:${day}`) {
       st.told = `gateway:${day}`;
       journal(host, `${key(a)} gateway auth failed → cooldown 1h (no OAuth login for gateway accounts)`);
-      const other = cliName(OTHER_CLI[a.cli] ?? "claude");
+      const other = cliName(OTHER_CLI[a.cli]?.[0] ?? "claude");
       const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)" : "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)";
       void notify([L(`${cliName(a.cli)} (${host}) authenticates through an API gateway and the gateway rejected the token. Tasks go to ${other} for now. No login link will be sent: replace the token in ${where}.`,
         `${cliName(a.cli)}（${host}）使用 API 网关鉴权，网关拒绝了令牌，任务暂时交给 ${other}。这里不适用 OAuth 登录，不会再发登录链接；请更换 ${where} 里的令牌。`)].join("\n"), cfg, { kind: "notice" });
@@ -702,14 +717,7 @@ export function accountIdentity(a: Account, shared: Record<string, string> = cac
       return claims?.email || undefined;
     } catch { return undefined; }
   }
-  if (a.cli === "opencode") {
-    // auth.json is keyed by provider id; never return any credential values
-    try {
-      const j = JSON.parse(readFileSync(join(a.default ? join(dir, ".local/share/opencode") : a.dir, "auth.json"), "utf8"));
-      const ids = Object.keys(j && typeof j === "object" && !Array.isArray(j) ? j : {});
-      return ids.length ? ids.join(", ") : undefined;
-    } catch { return undefined; }
-  }
+  if (a.cli === "opencode") return opencodeCredentials().providers.join(", ") || undefined; // provider ids, never a secret
   return undefined;
 }
 

@@ -1,3 +1,5 @@
+// OpenCode v2: its `run --format json` stream, and the config document Noop hands it (OPENCODE_CONFIG_CONTENT).
+// No hub imports: the guest uses it too.
 /** Read only completed assistant text events; tool output never appears here. */
 export function opencodeMessage(event: any): string | undefined {
   if (event?.type === "text" && typeof event.part?.text === "string") return event.part.text;
@@ -9,10 +11,10 @@ export function opencodeTurnError(event: any): string | undefined {
   if (event?.type !== "error") return undefined;
   const err = event.error;
   if (typeof err === "string") return err.trim() || undefined;
+  // both: the type (`provider.auth`) is what classify can rely on, the message is what a person reads
   const message = typeof err?.message === "string" ? err.message.trim() : "";
-  if (message) return message;
   const type = typeof err?.type === "string" ? err.type.trim() : "";
-  return type || undefined;
+  return [type, message].filter(Boolean).join(": ") || undefined;
 }
 
 /** A tool call event as a step for the run activity, plus its input for TodoWrite-style plan updates. */
@@ -34,4 +36,23 @@ export function opencodeMessages(raw: string): string {
       return [`ERROR: ${failure}`];
     } catch { return []; }
   }).join("\n\n");
+}
+
+/** OpenCode's built-in agents. A run starts on `build` and its `subagent` calls run on others. An agent's own
+ *  `permission` overrides the top-level one (verified with 2.5.1: `agent.build.permission.shell: "allow"` in a user's
+ *  config ran a command the top-level rules denied), so Noop's rules go on every agent as well as on top; being the
+ *  last config document, they win over the user's and the project's. */
+export const OPENCODE_AGENTS = ["build", "plan", "general", "explore"];
+export function opencodePermissionDoc(permission: Record<string, unknown>, agents: string[] = OPENCODE_AGENTS) {
+  return { permission, agent: Object.fromEntries([...new Set([...OPENCODE_AGENTS, ...agents])].map((a) => [a, { permission }])) };
+}
+
+/** Every agent OpenCode would offer in `cwd` (the built-ins plus the user's and the project's own), so none of them
+ *  escapes the rules above. About a second; the built-ins when it fails or OpenCode is missing. */
+export function opencodeAgents(cwd: string, env: Record<string, string | undefined> = process.env): string[] {
+  try {
+    const p = Bun.spawnSync(["opencode", "debug", "agents", "--standalone"], { cwd, env: env as Record<string, string>, stdout: "pipe", stderr: "ignore", timeout: 15_000 });
+    const ids = (JSON.parse(p.stdout.toString()) as { id?: unknown }[]).map((a) => a?.id).filter((id): id is string => typeof id === "string" && !!id);
+    return [...new Set([...OPENCODE_AGENTS, ...ids])];
+  } catch { return OPENCODE_AGENTS; }
 }

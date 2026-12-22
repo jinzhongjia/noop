@@ -4,10 +4,10 @@
 // "something's wrong → ask AI to fix it" integration.
 import { $ } from "bun";
 import { codexMessages } from "./codex-output";
-import { opencodeMessages } from "./opencode-output";
-import { opencodeShellRules } from "./gates";
+import { opencodeAgents, opencodeMessages, opencodePermissionDoc } from "./opencode-output";
+import { opencodeDenies } from "./gates";
 
-/** What the medic may never run, whichever CLI it is (OpenCode gets them as shell deny rules). */
+/** What the medic may never run, whichever CLI it is (OpenCode gets them as deny rules). */
 const MEDIC_GATES = ["Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(rm -rf /:*)", "Bash(rm -rf ~:*)"];
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { arch, homedir, platform, release } from "node:os";
@@ -76,7 +76,7 @@ export async function medic(problem: string, cfg: Cfg, opts: { auto?: boolean; k
       : ["opencode", "run", "--standalone", "--archived", "--auto", "--format", "json"];
   console.error(`🩺 medic (${cli}) is looking at: ${problem.split("\n")[0].slice(0, 120)}`);
   const input = promptStdin(prompt);
-  const p = Bun.spawn(unshim(cmd), { cwd: CODE, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, HUB_NO_MEDIC: "1", ...(cli === "opencode" ? { OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { shell: opencodeShellRules(MEDIC_GATES) } }) } : {}) } });
+  const p = Bun.spawn(unshim(cmd), { cwd: CODE, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, HUB_NO_MEDIC: "1", ...(cli === "opencode" ? { OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodePermissionDoc(opencodeDenies(MEDIC_GATES), opencodeAgents(CODE))) } : {}) } });
   input.done();
   const timer = setTimeout(() => p.kill(), (cfg.medic?.timeout_minutes ?? 30) * 60_000);
   const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);

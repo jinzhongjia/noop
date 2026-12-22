@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { accounts, classify, failoverAccount, loginHint, pendingLoginIds, startLogin } from "../src/accounts";
 import { allowedClis, cliHintPatch, fleetClis, type Cfg, type PlanItem } from "../src/core";
 import { guestCommand, guestEnv } from "../src/guest";
-import { opencodeShellRules } from "../src/gates";
-import { opencodeMessage, opencodeMessages, opencodeStep, opencodeTurnError } from "../src/opencode-output";
+import { opencodeDenies } from "../src/gates";
+import { OPENCODE_AGENTS, opencodeMessage, opencodeMessages, opencodeStep, opencodeTurnError } from "../src/opencode-output";
 import { cliCommand, mcpLaunch, opencodeEnv, parseResult, planOf, runAgent, startModel } from "../src/runner";
 import { shellBash } from "../src/shell";
 
@@ -24,7 +24,7 @@ test("opencode output: assistant text, error events and tool steps", () => {
   expect(opencodeMessage(sample.text)).toBe("DONE");
   expect(opencodeMessage(sample.tool)).toBeUndefined();
   expect(opencodeMessage(sample.error)).toBeUndefined();
-  expect(opencodeTurnError(sample.error)).toBe("Model unavailable: nope/bad");
+  expect(opencodeTurnError(sample.error)).toBe("provider.no-route: Model unavailable: nope/bad");
   expect(opencodeTurnError({ type: "error", error: "boom" })).toBe("boom");
   expect(opencodeTurnError({ type: "error", error: { type: "provider.auth" } })).toBe("provider.auth");
   expect(opencodeTurnError(sample.text)).toBeUndefined();
@@ -37,7 +37,7 @@ test("opencodeMessages joins text events, keeps tool output out, dedupes repeate
   expect(opencodeMessages(raw)).toBe(result);
   expect(parseResult(opencodeMessages(raw))).toEqual({ status: "done", summary: "ok" });
   const err = JSON.stringify(sample.error);
-  expect(opencodeMessages(`${err}\n${err}`)).toBe("ERROR: Model unavailable: nope/bad");
+  expect(opencodeMessages(`${err}\n${err}`)).toBe("ERROR: provider.no-route: Model unavailable: nope/bad");
   expect(opencodeMessages("not json\n" + lines([sample.tool]))).toBe("");
 });
 
@@ -45,6 +45,8 @@ test("opencode errors reach classify (auth by type, quota by message)", () => {
   expect(classify(opencodeMessages(lines([{ type: "error", error: { type: "provider.auth" } }])))).toBe("auth");
   expect(classify(opencodeMessages(lines([{ type: "error", error: { type: "provider.quota", message: "rate limit exceeded" } }])))).toBe("quota");
   expect(classify(opencodeMessages(lines([{ type: "error", error: { type: "provider.no-route", message: "Model unavailable: nope/bad" } }])))).toBeNull();
+  // the type is kept beside a message that says nothing about signing in
+  expect(classify(opencodeMessages(lines([{ type: "error", error: { type: "provider.auth", message: "Request failed" } }])))).toBe("auth");
 });
 
 test("cliCommand for opencode is standalone, archived, auto-approved JSON output on stdin", () => {
@@ -125,7 +127,7 @@ test("runAgent parses opencode JSON lines and keeps error events in the result t
     const bad = lines([sample.error]);
     const badCfg = { clis: { opencode: { command: [shellBash(), "-c", 'printf "%s\\n" "$2"', "--format", "json", bad] } } } as unknown as Cfg;
     const out = await runAgent("opencode", "", dir, badCfg, join(dir, "bad.log"));
-    expect(out).toContain("ERROR: Model unavailable: nope/bad");
+    expect(out).toContain("ERROR: provider.no-route: Model unavailable: nope/bad");
     expect(classify(out)).toBeNull();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -139,10 +141,14 @@ test("plan items still parse from todo tool input", () => {
   expect(plan).toEqual([{ text: "a", state: "done" }, { text: "b", state: "active" }]);
 });
 
-test("gates become OpenCode shell deny rules after a catch-all allow", () => {
-  const rules = opencodeShellRules(["Bash(gh pr merge:*)", "Bash(git push * main)", "WebFetch"]);
-  expect(Object.keys(rules)[0]).toBe("*");
-  expect(rules).toEqual({ "*": "allow", "gh pr merge*": "deny", "git push * main": "deny" });
+test("gates become OpenCode deny rules: bare tools, patterns, other tools and MCP servers", () => {
+  expect(opencodeDenies(["Bash(gh pr merge:*)", "Bash(git push * main)", "WebFetch", "Edit(/etc/**)", "mcp__github", "mcp__slack__post", "not a rule!"])).toEqual({
+    shell: { "gh pr merge*": "deny", "git push * main": "deny" }, webfetch: "deny", edit: { "/etc/**": "deny" }, "github_*": "deny", slack_post: "deny",
+  });
+  // a bare Bash in the owner's list blocks the whole shell, whatever patterns came before or after it
+  expect(opencodeDenies(["Bash(gh secret:*)", "Bash", "Bash(rm -rf /:*)"]).shell).toBe("deny");
+  // only denies: an allow would lift the owner's own OpenCode rules
+  expect(JSON.stringify(opencodeDenies(["Bash(x:*)", "Read"]))).not.toContain("allow");
 });
 
 test("opencodeEnv keeps the MCP servers and adds the gates; an approved decision relaxes approvable ones", () => {
@@ -153,6 +159,10 @@ test("opencodeEnv keeps the MCP servers and adds the gates; an approved decision
   expect(doc.mcp.gh.url).toBe("https://x");
   expect(doc.permission.shell["gh pr merge*"]).toBe("deny");
   expect(doc.permission.shell["gh secret*"]).toBe("deny");
+  // on every agent too, including ones only this machine defines: an agent's own permission beats the top level
+  expect(Object.keys(doc.agent)).toEqual([...OPENCODE_AGENTS]);
+  expect(doc.agent.build.permission).toEqual(doc.permission);
+  expect(Object.keys(JSON.parse(opencodeEnv({} as Cfg, false, {}, ["build", "reviewer"]).OPENCODE_CONFIG_CONTENT!).agent)).toEqual([...OPENCODE_AGENTS, "reviewer"]);
   const relaxed = JSON.parse(opencodeEnv({} as Cfg, true).OPENCODE_CONFIG_CONTENT!).permission.shell;
   expect(relaxed["gh pr merge*"]).toBeUndefined();
   expect(relaxed["gh secret*"]).toBe("deny");
@@ -168,4 +178,27 @@ test("guest opencode runs without project config, shell, web or MCP tools", () =
   expect(p.edit).toBe("allow");
   expect(p.shell).toBeUndefined();
   expect(p.webfetch).toBeUndefined();
+  const doc = JSON.parse(guestEnv("opencode", ["build", "mine"]).OPENCODE_CONFIG_CONTENT!);
+  expect(doc.agent.mine.permission).toEqual(p);
+  expect(doc.agent.general.permission["*"]).toBe("deny");
+});
+
+test("opencodeCredentials reads OpenCode v2's credential rows: newest write and signed-in providers, no secrets", async () => {
+  const { opencodeCredentials } = await import("../src/accounts");
+  const { Database } = await import("bun:sqlite");
+  const db = join(mkdtempSync(join(tmpdir(), "noop-oc-cred-")), "opencode.db");
+  const d = new Database(db);
+  d.run("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL, value TEXT NOT NULL, active INTEGER, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)");
+  for (const [id, integ, active, at] of [["a", "opencode", 1, 100], ["b", "anthropic", 1, 300], ["c", "opencode", 0, 200], ["d", "mcp_abc", 1, 400], ["e", "openai", 0, 50]] as const)
+    d.run("INSERT INTO credential VALUES (?, ?, 'Default', 'sk-secret-value', ?, 0, ?)", [id, integ, active, at]);
+  d.close();
+  const c = opencodeCredentials(db);
+  expect(c).toEqual({ stamp: 400, providers: ["anthropic", "opencode"] });
+  expect(JSON.stringify(c)).not.toContain("secret");
+  expect(opencodeCredentials("/nonexistent/opencode.db")).toEqual({ stamp: 0, providers: [] });
+});
+
+test("opencodeAgents falls back to the built-in agents when OpenCode cannot be asked", async () => {
+  const { opencodeAgents } = await import("../src/opencode-output");
+  expect(opencodeAgents(tmpdir(), { PATH: "/nonexistent" })).toEqual(OPENCODE_AGENTS);
 });

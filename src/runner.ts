@@ -4,14 +4,14 @@ import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
-import { opencodeMessage, opencodeMessages, opencodeStep, opencodeTurnError } from "./opencode-output";
+import { opencodeAgents, opencodeMessage, opencodeMessages, opencodePermissionDoc, opencodeStep, opencodeTurnError } from "./opencode-output";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   type Cfg, type PlanItem, HOME_DIR, L, P, ROOT, agentActivity, agentName, precedents, readPolicies, readMemory, readIf, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
-import { claudeDisallowed, opencodeShellRules } from "./gates";
+import { claudeDisallowed, opencodeDenies } from "./gates";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
 import { claudeMcpConfig, codexMcpLaunch, mcpServers, opencodeMcpLaunch, usableMcp, withOAuth } from "../app/mcp-servers";
@@ -405,13 +405,13 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
 }
 
 /** An OpenCode run's environment: its one `OPENCODE_CONFIG_CONTENT` document carries the shared MCP servers and the
- *  gates as shell `deny` rules (Claude gets the same list as --disallowedTools). A custom command opts out, as it
- *  does for Claude. */
-export function opencodeEnv(cfg: Cfg, gateOverride = false, env: Record<string, string> = {}): Record<string, string> {
+ *  gates as `deny` rules, on top and on each of `agents` (Claude gets the same list as --disallowedTools). A custom
+ *  command opts out, as it does for Claude. */
+export function opencodeEnv(cfg: Cfg, gateOverride = false, env: Record<string, string> = {}, agents?: string[]): Record<string, string> {
   if (Array.isArray(cfg.clis?.opencode?.command)) return env;
   let doc: Record<string, unknown> = {};
   try { doc = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}"); } catch {}
-  return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...doc, permission: { shell: opencodeShellRules(claudeDisallowed(cfg, gateOverride)) } }) };
+  return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...doc, ...opencodePermissionDoc(opencodeDenies(claudeDisallowed(cfg, gateOverride)), agents) }) };
 }
 
 /** `retryEmpty` is internal: an empty completion gets exactly one rerun (see the end of the function). */
@@ -419,10 +419,11 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   extraEnv: Record<string, string> = {}, retryEmpty = true): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
-  if (cli === "opencode") mcp.env = opencodeEnv(cfg, gateOverride, mcp.env);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
+  if (cli === "opencode" && !Array.isArray(cfg.clis?.opencode?.command))
+    mcp.env = opencodeEnv(cfg, gateOverride, mcp.env, opencodeAgents(existsSync(dir) ? dir : ROOT, { ...process.env, ...mcp.env, ...extraEnv }));
   // before the spawn: a throw after it would leave the agent running with no timeout, stall watch or drained pipes
   mkdirSync(P("logs", "runs"), { recursive: true });
   // a measurement holds this host (src/bench.ts): a new agent would run unpaused through it, so start after it

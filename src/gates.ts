@@ -65,16 +65,31 @@ export function claudeDisallowed(cfg: Cfg, override = false): string[] {
   return denied(cfg, override);
 }
 
-/** The same gates as OpenCode `permission.shell` rules. OpenCode has no --disallowedTools; a `deny` pattern in its
- *  config refuses the command even under `--auto`, and like Claude it checks each subcommand of `cd x && git push …`
- *  on its own (both verified with opencode 2.5.1). A legacy `prefix:*` rule is the glob `prefix*`; Claude's `*` is
- *  already a wildcard. `"*": "allow"` comes first so the denies, listed after it, win. Non-Bash rules have no OpenCode
- *  equivalent and are left out. */
-export function opencodeShellRules(rules: string[]): Record<string, "allow" | "deny"> {
-  const out: Record<string, "allow" | "deny"> = { "*": "allow" };
+/** Claude Code tool names as OpenCode v2 names them (its tools in 2.5.1: shell, read, write, edit, glob, grep,
+ *  webfetch, websearch, subagent, skill, question). A name missing here is lower-cased, which is OpenCode's own style. */
+const OPENCODE_TOOLS: Record<string, string> = {
+  Bash: "shell", Read: "read", Write: "write", Edit: "edit", MultiEdit: "edit", NotebookEdit: "edit", Glob: "glob", Grep: "grep",
+  WebFetch: "webfetch", WebSearch: "websearch", Task: "subagent", Agent: "subagent", Skill: "skill",
+};
+export type OpencodeDenies = Record<string, "deny" | Record<string, "deny">>;
+
+/** The gates as OpenCode `permission` entries. OpenCode has no --disallowedTools; a `deny` in its config refuses the
+ *  call even under `--auto`, and like Claude it checks each subcommand of `cd x && git push …` on its own (verified
+ *  with opencode 2.5.1). A bare tool (`Bash`, `WebFetch`) denies the whole tool; `Tool(pattern)` denies matching calls,
+ *  a legacy `prefix:*` being the glob `prefix*`. MCP tools are `<server>_<tool>` there, so `mcp__srv` is `srv_*`.
+ *  Only denies: an `allow` here would also lift the owner's own OpenCode rules. */
+export function opencodeDenies(rules: string[]): OpencodeDenies {
+  const out: OpencodeDenies = {};
   for (const r of rules) {
-    const m = r.match(/^Bash\((.+)\)$/);
-    if (m) out[m[1]!.replace(/:\*$/, "*")] = "deny";
+    const m = r.match(/^(mcp__[\w-]+|[A-Za-z]\w*)(?:\((.+)\))?$/s);
+    if (!m) continue;
+    const [, name, arg] = m as unknown as [string, string, string | undefined];
+    const mcp = name.startsWith("mcp__") ? name.slice(5).split("__") : null;
+    const tool = mcp ? (mcp.length > 1 ? mcp.join("_") : `${mcp[0]}_*`) : OPENCODE_TOOLS[name] ?? name.toLowerCase();
+    const cur = out[tool];
+    if (cur === "deny") continue;
+    if (arg === undefined) { out[tool] = "deny"; continue; }
+    out[tool] = { ...(cur ?? {}), [arg.replace(/:\*$/, "*")]: "deny" };
   }
   return out;
 }
