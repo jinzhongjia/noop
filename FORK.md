@@ -5,26 +5,37 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 
 ## How it is maintained
 
-- **`main` is the release channel.** Machines installed from this repository self-update from its `origin/main`
-  (`src/setup.ts` `selfUpdate`: fetch, test, hard reset), so whatever lands on `main` reaches every machine. Run
-  `bunx tsc --noEmit`, `bun test` and `bash test/e2e.sh` before every push.
-- **Deploying** is three separate steps, written out in [docs/deploy.md](docs/deploy.md): the Worker with its web
-  client (`noop cloud deploy`), the daemon (from source), the native clients (`nsh package`). There are no installer
-  scripts, no Deploy to Cloudflare template, no project website and no release CI.
+- **`main` is the release channel.** Run `bunx tsc --noEmit`, `bun test` and `bash test/e2e.sh` before every push.
+  Machines do not self-update: update one by replacing its binary and running `noop restart`.
+- **Deploying** is three independent parts, written out in [docs/deploy.md](docs/deploy.md): the standalone Worker
+  with its web client (`sh app/build-web.sh`, then `cd cloud && bunx wrangler deploy`, secrets with
+  `wrangler secret put`), the daemon (a single binary built with `scripts/build-daemon.sh`), and the native clients
+  (`nsh package app`). There are no installer scripts, no Deploy to Cloudflare template, no project website and no
+  release CI.
+- The Worker's IP allow-list (`HUB_ALLOW_IPS`) is set only with `wrangler secret put HUB_ALLOW_IPS` and a redeploy;
+  it is read-only in the apps. The Worker generates and stores its own VAPID keys when the `HUB_VAPID_*` secrets are
+  unset.
 - The Cloudflare free-plan budget in `AGENTS.md` still applies.
 
 ## What differs from upstream
 
 - OpenCode v2, Devin CLI and Antigravity CLI (`agy`) as agent CLIs, after Claude and Codex: tasks, MCP, guests,
-  medic, router and judge, `noop learn`, sign-in links, several accounts and gateways, account pins.
-- The Worker serves the web client built from this repository (`noop cloud deploy` runs `app/build-web.sh`); nothing
-  is downloaded from a release. Machines never deploy the Worker: not on self-update, not on the owner's "update every
-  machine", not on `noop init --primary`.
+  router and judge, `noop learn`, sign-in links, several accounts and gateways, account pins.
+- Split into independent parts. The Worker is standalone: it serves the web client built from this repository
+  (`sh app/build-web.sh`) and its own deployment, deployed only with `wrangler deploy`; nothing is downloaded from a
+  release. **No machine deploys the Worker**: not on `noop init`, not from the CLI or the apps. The daemon is a single
+  compiled binary (`src/self.ts`, `src/version.ts`, `scripts/build-daemon.sh`) containing its runtime, templates and
+  hidden subcommands; target machines need no source checkout or Bun.
+- **Removed:** the old Worker deploy command, `noop cloud` (its `deploy` subcommand used to build and deploy the
+  Worker), daemon self-update
+  (`src/setup.ts` `selfUpdate`), the medic repair (`src/medic.ts`), the fleet "update every machine" action, and the
+  `allow_ips` / `/api/fleet/update` paths. Guest invites print commands to run after installing the daemon binary,
+  not a piped installer.
 - The primary's local API listens on `127.0.0.1` by default and serves no web client.
 - App builds have no `updater` (`nsh.json`), and the Worker has no `/api/updates/*` redirect: clients are rebuilt,
   not updated in place.
-- Removed: `install.sh`, `install.ps1`, `install-client.*`, `deploy/cloudflare`, `website/`, `release.yml`,
-  `website.yml`. Guest invites print commands to run after a source install, not a piped installer.
+- Removed upstream files: the shell/PowerShell/client installer scripts, `deploy/cloudflare`, `website/`,
+  `release.yml`, `website.yml`.
 
 ## Still tied to upstream
 

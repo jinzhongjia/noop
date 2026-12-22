@@ -14,7 +14,7 @@
        routines, triage, judge, agents      claim tasks when online
 ```
 
-- Three parts, each deployed on its own ([deploy.md](deploy.md)): the Worker with its web client (`noop cloud deploy`, which builds `app/` for the web and deploys `cloud/`), the daemon on machines (installed from source; it self-updates its own code and never deploys the Worker), and the native clients (`nsh package`).
+- Three independent parts, each deployed on its own ([deploy.md](deploy.md)): the standalone Worker on Cloudflare with its web client (built by `sh app/build-web.sh` and deployed with `cd cloud && bunx wrangler deploy`; no machine ever deploys the Worker), the daemon on machines (one self-contained binary built by `scripts/build-daemon.sh`, updated by replacing the binary and running `noop restart`, never auto-updated), and the native clients (`nsh package app`).
 - Machines never need inbound connections; they call the Worker. The primary's local API (`src/server.ts`, `:8787`) listens on `127.0.0.1` unless `[server] host` opens it, and serves no web client.
 - Shared state is a set of files. Each machine keeps a local mirror (`DATA`) so agents read and write plain Markdown; `src/sync.ts` syncs it with the Worker (`cloud/src/files.ts`).
 - Commits are compare-and-swap per path (`base_version`). A 409 means another host won; task claims rely on this, so exactly one host claims a task.
@@ -33,17 +33,17 @@
 | `src/runner.ts` | prompt building and running Claude Code / Codex / OpenCode (v2) / Devin / Antigravity |
 | `src/acp-run.ts` | Devin and Antigravity over ACP as JSON lines: MCP servers, permission requests checked against the gates |
 | `src/devin-config.ts`, `src/devin-gate.ts` | a Devin run's private config and its PreToolUse hook (gates, guest, no tools) |
-| `src/agy-output.ts`, `src/gate-match.ts` | Antigravity stream-json (medic, one-shot answers) and deny rules; gate rules as regexes |
+| `src/agy-output.ts`, `src/gate-match.ts` | Antigravity stream-json parsing and deny rules; gate rules as regexes |
 | `src/decisions.ts`, `src/autonomy.ts` | the judge, proposals, graduated autonomy |
 | `src/gates.ts`, `src/github.ts` | hard gates, GitHub quota etiquette |
 | `src/accounts.ts` | multiple AI accounts, quota cooldown, remote login links |
 | `src/resources.ts` | resource governor and disk cleanup |
-| `src/notify.ts`, `src/server.ts`, `src/cloud.ts` | events, local API (127.0.0.1 by default), Worker bridge, `noop cloud deploy` |
-| `src/medic.ts` | AI self-repair for install/update/daemon failures |
+| `src/notify.ts`, `src/server.ts`, `src/cloud.ts` | events, local API (127.0.0.1 by default), Worker bridge |
 | `src/sessions.ts` | learning the owner from local Claude/Codex/OpenCode/Devin/Antigravity history (redacted, never uploaded raw) |
-| `src/setup.ts` | init, join, install as a service, self-update with rollback |
+| `src/setup.ts` | init, join, install as a service |
+| `src/self.ts`, `src/version.ts`, `scripts/build-daemon.sh` | single-binary dispatch, version/build identity, daemon build script (`dist/daemon/noop-<os>-<arch>`) |
 | `cloud/` | the Worker: `index.ts` (routes, auth, feed), `files.ts`, `smtp.ts`, `push.ts` |
-| `app/` | the NSH client: `nsh package` builds the native apps, `app/build-web.sh` the web package the Worker serves (`app/dist/web/noop`) |
+| `app/` | the NSH client: `nsh package app` builds the native apps, `sh app/build-web.sh` the web package the Worker serves (`app/dist/web/noop`) |
 | `templates/` | default config, agents, policies and memory seeded into a new install |
 
 Machine-local files live in `HOME_DIR` (`$NOOP_HOME`, else `~/.noop`, falling back to an existing `~/.agent-hub`): `noop.toml` (Worker URL + machine token), `sync.json`, `sync-base/` (last synced content of each file), `memory-snapshots/<day>/` (one copy of the memory files per day, newest 14 kept, never synced), `data/` (the mirror), accounts, logs.
@@ -69,4 +69,4 @@ Auth: the machine token (hosts) or an owner session from email login (clients). 
 - The lead agent owns every task and decides how much process it needs; other roles are spawned as parallel sub-agents.
 - Hard gates (`src/gates.ts`) are enforced through Claude Code's `--disallowedTools`, not model judgment: merge, approve, release, publish, force-push, pushing to main, repo/secret admin, GitHub REST loops. Running one requires an owner decision, which unlocks the approvable gates (merge, approve, release, publish, push) for that task only; repo deletion, secrets, `rm -rf /` or `~` and `[gates] extra` stay blocked.
 - Anything posted outside Noop carries the agent's signature.
-- Failures are retried; tooling problems go to the medic; the owner is told only about failures of work they asked for, in one plain sentence.
+- Failures are retried; the owner is told only about failures of work they asked for, in one plain sentence.

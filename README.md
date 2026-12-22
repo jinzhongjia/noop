@@ -5,10 +5,10 @@ Your own AI team, so your day can be a no-op.
 > [!NOTE]
 > **This is a fork.** `jinzhongjia/noop` is a fork of [huacnlee/noop](https://github.com/huacnlee/noop), developed
 > on its own. It adds OpenCode v2, Devin CLI and Antigravity CLI (`agy`) as agent CLIs next to Claude Code and Codex:
-> tasks, MCP servers, guests, the medic, routing and review, `noop learn`, in-app sign-in, several accounts and
-> gateways. It has no installer scripts and no prebuilt releases: everything is deployed from source, step by step,
-> as [docs/deploy.md](docs/deploy.md) describes. Issues and pull requests go to
-> [jinzhongjia/noop](https://github.com/jinzhongjia/noop/issues).
+> tasks, MCP servers, guests, routing and review, `noop learn`, in-app sign-in, several accounts and
+> gateways. It has no installer scripts and no prebuilt releases: the Worker, the daemon binary and the native
+> clients are each deployed from source, step by step, as [docs/deploy.md](docs/deploy.md) describes. Issues and pull
+> requests go to [jinzhongjia/noop](https://github.com/jinzhongjia/noop/issues).
 
 <img width="2000" height="1390" alt="The Noop app: the team channel with agent updates, beside lists of tasks" src="docs/screenshot.png" />
 
@@ -23,9 +23,10 @@ Noop was created by huacnlee: [sponsor the original author](https://github.com/s
 
 ## Deploy
 
-Noop has three parts, each deployed on its own: the **Worker** on your Cloudflare account (the API and the web client),
-the **daemon** on your machines (one always-on primary, any number of workers and guests), and the optional **native
-clients** (macOS, Windows, Linux, iOS, Android). [docs/deploy.md](docs/deploy.md) walks through each one (in Chinese).
+Noop has three independent parts, each deployed on its own: the **Worker** on your Cloudflare account (the API and
+the web client), the **daemon** on your machines (one always-on primary, any number of workers and guests, shipped as
+one self-contained binary), and the optional **native clients** (macOS, Windows, Linux, iOS, Android). See
+[docs/deploy.md](docs/deploy.md) for the exact commands (in Chinese).
 
 On macOS, run the daemon in your logged-in desktop session: as a service it starts at login with a launchd agent and
 keeps the Mac from idle sleep while it runs. Keep the primary Mac logged in and awake; sleep, logout or closing the lid
@@ -43,9 +44,9 @@ Noop counts usage with the author's own [NsMetry](https://github.com/huacnlee/ns
 
 - The apps send the name of each screen opened (`/chat`, `/task`, `/settings`, ...), the app version, the OS and a random install ID, in batches. No email, Noop URL, task, channel, message or file name.
 - The primary machine sends one heartbeat a day with the Noop build date, the OS family and a random install ID.
-- Your Noop Worker sends one report a day with the Noop build date, a random install ID and counts only: machines online, devices signed in during the last day per platform (iOS, Android, macOS, Windows, Linux, web) and MCP connectors. It is redeployed with every Noop update, so it also covers apps that are not updated.
+- Your Noop Worker sends one report a day with the Noop build date, a random install ID and counts only: machines online, devices signed in during the last day per platform (iOS, Android, macOS, Windows, Linux, web) and MCP connectors. It is sent by the deployed Worker with every redeploy, so it also covers apps that are not updated.
 
-The daemon heartbeat and the Worker report can be turned off with any of these (the Worker picks it up at its next deploy, `noop cloud deploy`):
+The daemon heartbeat can be turned off with either of these:
 
 ```toml
 # config.toml
@@ -55,6 +56,12 @@ enabled = false
 
 ```sh
 export NOOP_TELEMETRY=0   # or DO_NOT_TRACK=1
+```
+
+The Worker report is turned off on the Worker itself, from `cloud/`:
+
+```sh
+bunx wrangler secret put HUB_TELEMETRY   # enter: off
 ```
 
 ## License

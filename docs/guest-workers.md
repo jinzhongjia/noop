@@ -16,9 +16,11 @@ your Noop deployment.
 ## Set up
 1. On the primary (or any trusted machine): `noop guest invite "shared-win-1"` prints a one-time join code valid for
    10 minutes, with the commands to run on the guest machine.
-2. On the shared machine, in the account that will run it: install Noop from source ([deploy.md](deploy.md), section
-   6, "访客机器"; there is no installer script), then join as the guest, with no owner login and no machine key:
-   `noop guest join <url> <code>`.
+2. On the shared machine, in the account that will run it: install the Noop daemon binary (build it with
+   `bash scripts/build-daemon.sh`, copy the binary for this OS/arch to `~/.local/bin/noop` and `chmod +x`; see
+   [deploy.md](deploy.md), part 2, "访客机器（guest）"; there is no installer script and no source checkout is needed),
+   then join as the guest, with no owner login and no machine key: `noop guest join <url> <code>`.
+   To update a guest, replace the binary and run `noop guest install` again to restart its service.
 
    `noop guest install` starts the guest as a per-account background service (systemd user unit, launchd agent, or
    a hidden process from the account's Run key on Windows; no admin rights), `noop guest uninstall` removes it, and

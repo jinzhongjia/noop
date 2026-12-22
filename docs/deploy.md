@@ -1,28 +1,25 @@
 # 部署
 
-Noop 由三部分组成，各自单独部署，没有一键安装脚本：
+Noop 由三个相互独立的部分组成，没有一键部署脚本，也没有 `curl | sh` 安装命令：
 
 | 组成 | 代码 | 怎么部署 |
 |---|---|---|
-| **Worker**：API 和网页版 GUI | `cloud/`，网页版由 `app/` 编译 | 第 3 步：`noop cloud deploy` |
-| **守护进程**：主机（primary）、工作机、访客 | `src/` | 第 2、5、6 步：从源码安装 |
-| **原生 GUI 客户端**：DMG 等安装包 | `app/` | 第 7 步：`nsh package` |
+| **Cloudflare Worker（API + 网页面板）** | `cloud/`，网页版由 `app/` 编译 | 第 1 部分：`sh app/build-web.sh` + `bunx wrangler deploy` |
+| **本地守护进程（primary + worker，单一二进制）** | `src/`，由 `scripts/build-daemon.sh` 编译 | 第 2 部分：复制二进制并运行 |
+| **原生 GUI 客户端（可选）** | `app/` | 第 3 部分：`nsh package app` |
 
-外部依赖：Cloudflare 账号（免费版就够）、至少一个 agent CLI（claude、codex、opencode、devin、agy）并已登录，以及可选的发验证码用的邮箱。
+这三部分各自部署、互不代管：**没有任何机器（包括守护进程）会部署 Worker**；守护进程也不会自动更新。客户端和网页面板使用同一个 Worker API：客户端只需要 Worker 地址，不直接依赖主机。
 
-顺序：先装主机（第 2 步），再部署 Worker（第 3 步），绑定两步验证（第 4 步），然后启动守护进程（第 5 步）。工作机、访客和客户端可以之后再加。
+外部依赖：Cloudflare 账号（免费版就够）；构建用的机器需要 [Bun](https://bun.sh)；运行守护进程的机器需要 `git` 和至少一个已登录的 agent CLI（claude、codex、opencode、devin、agy），不需要 Bun。
 
-## 1. 准备
+## 1. Cloudflare Worker（API + Web 面板）
 
-所有机器都需要：
+Worker 负责 API、Durable Object（SQLite）存储、邮件登录和 Web Push，同时把 `app/` 编译出的网页版作为静态资源提供。
 
-- `git`
-- [Bun](https://bun.sh)，比如 `brew install oven-sh/bun/bun`
+### 准备
 
-部署 Worker 的那台机器（一般就是主机），以及构建原生客户端的机器，还需要：
-
-- **NSH** v0.10.0：从 [longbridge/nsh 的 Release](https://github.com/longbridge/nsh/releases/tag/v0.10.0) 下载，并核对校验和。
-  macOS（Apple 芯片）：
+- **Bun**，比如 `brew install oven-sh/bun/bun`。
+- **NSH** v0.10.0 和 `nsh-web` 运行时：从 [longbridge/nsh 的 Release](https://github.com/longbridge/nsh/releases/tag/v0.10.0) 下载，并核对校验和。macOS（Apple 芯片）：
 
   ```bash
   mkdir -p ~/.local/nsh && cd ~/.local/nsh
@@ -33,8 +30,7 @@ Noop 由三部分组成，各自单独部署，没有一键安装脚本：
   nsh --version
   ```
 
-- **编译网页版要用的 Rust 工具**：这个 App 用了 NSH 的额外模块，网页版的运行时只能从源码编译，不能用预编译的。
-  `wasm-bindgen-cli` 的版本必须和 NSH v0.10.0 锁定的一致：
+- **编译网页版要用的 Rust 工具**：这个 App 用了 NSH 的额外模块，网页版的运行时只能从源码编译，不能用预编译的。`wasm-bindgen-cli` 的版本必须和 NSH v0.10.0 锁定的一致：
 
   ```bash
   rustup target add wasm32-unknown-unknown
@@ -45,132 +41,245 @@ Noop 由三部分组成，各自单独部署，没有一键安装脚本：
 
 - **wrangler**：不用单独安装，用 `bunx wrangler` 运行。
 
-## 2. 安装主机
+### 编译网页并部署
 
-主机是一台常开的 macOS 或 Linux 机器，整个系统只能有一台。
-
-```bash
-git clone https://github.com/jinzhongjia/noop.git ~/.noop/app
-cd ~/.noop/app && git log --oneline -1          # 确认装的是哪个提交
-bun install --frozen-lockfile
-mkdir -p ~/.local/bin && ln -sf ~/.noop/app/bin/noop ~/.local/bin/noop   # ~/.local/bin 要在 PATH 里
-noop init --primary
-```
-
-`noop init --primary` 只做本机初始化：写入默认配置、策略和记忆，生成机器令牌（也就是 Worker 的 `HUB_TOKEN`）。它**不会**部署 Worker，在部署之前，数据只保存在本地。
-
-数据在 `~/.noop/data`：
-
-- `config.toml`：共享配置，会同步到所有机器；
-- `config.local.toml`：本机配置和密钥，不会同步。
-
-如果是给已有的 Worker 换一台新主机，就用 `noop init --primary <Worker 地址> --token <HUB_TOKEN>`，不要再走第 3 步。
-
-## 3. 部署 Worker（API 和网页版 GUI）
-
-先在共享配置 `~/.noop/data/config.toml` 里填好邮箱，用来发登录验证码。两种方式选一种：
-
-```toml
-[email]
-to = "you@example.com"           # 谁可以登录（多个用逗号隔开）
-# 方式一：Cloudflare Email Routing，不用 SMTP
-from = "noop@example.com"        # 你在 Cloudflare 上开了 Email Routing 的域名下的地址；to 必须是已验证的收件地址
-# 方式二：SMTP（密码放在 config.local.toml 里，别放这里）
-# host = "smtp.example.com"
-# port = 465
-# user = "..."
-```
-
-不配置邮箱也能用：验证码不发邮件，改在机器上用 `noop login` 查看。
-
-然后部署：
+在仓库根目录运行：
 
 ```bash
-bunx wrangler login     # 登录你自己的 Cloudflare 账号，只需要一次
-noop cloud deploy
+sh app/build-web.sh          # 从当前代码编译网页版，输出到 app/dist/web/noop
+cd cloud
+bunx wrangler login          # 登录你自己的 Cloudflare 账号，只需要一次
+bunx wrangler deploy         # 部署 cloud/，同时上传 app/dist/web/noop 作为静态资源
 ```
 
-`noop cloud deploy` 会依次做这些事：
+如果账号还没有 `workers.dev` 子域名，`wrangler deploy` 会提示你注册一次。部署成功后会打印 Worker 地址，类似 `https://noop.<你的账号>.workers.dev`，浏览器打开它就是网页面板。
 
-1. 运行 `app/build-web.sh`，用 `nsh package --target web` **从当前代码编译网页版**，输出到 `app/dist/web/noop`。
-2. 用 `bunx wrangler deploy` 部署 `cloud/`，网页版作为静态资源一起上传。如果账号还没有 workers.dev 子域名，会提示你注册一次。
-3. 写入 Worker 的密钥：`HUB_TOKEN`、邮箱、推送密钥对、语言、统计开关、IP 白名单。推送密钥对只生成一次，保存在 `~/.noop/vapid.json`。
-4. 把 Worker 地址写进 `noop.toml` 和共享配置。
+### 设置密钥
 
-Worker 地址类似 `https://noop.<你>.workers.dev`，浏览器打开它就是网页版。
+所有密钥都在 `cloud/` 目录下用 `wrangler secret put` 写入，每个密钥单独执行一次。设置或修改后重新运行 `bunx wrangler deploy` 让部署生效。
 
-**之后什么时候要重新部署**：Worker 不会自动更新，机器的自动更新也不会碰它。改了 `cloud/` 或 `app/` 的代码，或者改了 `[email]`、`[cloud]` 配置之后，都要在这台机器上重新运行 `noop cloud deploy`。
-
-## 4. 两步验证和登录
-
-登录必须有两步验证。先在主机上绑定：
+**必需：**
 
 ```bash
-noop 2fa setup          # 用验证器 App（1Password、Google Authenticator 等）扫码，再输入 6 位数字确认
-noop 2fa status
+cd cloud
+openssl rand -hex 32                         # 生成 HUB_TOKEN，复制输出
+bunx wrangler secret put HUB_TOKEN           # 机器（fleet）凭证；主机 init 和 API 验证都用它
+bunx wrangler secret put HUB_OWNER_EMAIL     # 允许登录的邮箱，多个用逗号分隔，例如 you@example.com
 ```
 
-登录 App 或网页版时要填三样：Worker 地址、`[email] to` 里的邮箱、邮件里的验证码，再加上验证器里的 6 位数字。没配置邮箱的话，验证码在主机上用 `noop login` 查看。
+- `HUB_TOKEN`：机器凭证，`noop init --primary ... --token <HUB_TOKEN>` 和各机器的 `--token` 都用它。不要在客户端里填，也不要提交到仓库。
+- `HUB_OWNER_EMAIL`：主人登录邮箱白名单（逗号分隔）。只有这些邮箱能请求登录验证码；两步验证（2FA）绑定前任何人都无法登录。
 
-## 5. 启动守护进程
+**可选：**
 
-二选一：
+- 邮件发送（二选一）：
+  - **SMTP**：设置 `HUB_SMTP`，值是单行 JSON：`{"host":"smtp.example.com","port":465,"secure":true,"user":"...","pass":"...","from":"noop@example.com"}`（`secure` 为 465 端口隐式 TLS 时为 `true`；587 用 STARTTLS 时为 `false`）。
+    ```bash
+    bunx wrangler secret put HUB_SMTP
+    ```
+  - **Cloudflare Email Routing**：在 Cloudflare 上为一个域名开启 Email Routing，并验证 `HUB_OWNER_EMAIL` 里的收件地址；然后设置该域名下的发件地址 `HUB_MAIL_FROM`（`wrangler.toml` 里已经有 `send_email` 绑定）：
+    ```bash
+    bunx wrangler secret put HUB_MAIL_FROM     # 例如 noop@example.com
+    ```
+
+  两种都不配置也能用：验证码不会发邮件，改为在主机终端运行 `noop login` 查看（先在 App 或网页里输入邮箱并点发送验证码，再在主机运行 `noop login`）。
+
+- `HUB_ALLOW_IPS`：来源 IP 白名单（IP 或 CIDR，逗号或空格分隔）。设置后其他人访问 Worker（包括静态资源）都会得到 403，页面会显示当前网络的出口 IP。它**只能在 Worker 部署侧修改**：网页面板和客户端的白名单是只读的，修改方法只有 `bunx wrangler secret put HUB_ALLOW_IPS`，然后重新部署。手机流量常用会变化的 IPv6，可以写 `/64` 网段。
+  ```bash
+  bunx wrangler secret put HUB_ALLOW_IPS       # 例如 203.0.113.7, 2001:db8::/32
+  bunx wrangler deploy
+  ```
+- `HUB_LANG`：界面语言，设为 `en` 用英文，否则默认简体中文。
+- `HUB_TELEMETRY`：设为 `off` 关闭每日使用统计上报。
+- `HUB_VAPID_PUBLIC` / `HUB_VAPID_PRIVATE`：Web Push 密钥对，**可选**。不设置时 Worker 会自动生成一对密钥并持久化在 Durable Object 里，之后一直复用；如果显式设置了这两个密钥，则以配置的为准。一般不用手动设置。
+- 其他来自 `cloud/wrangler.toml` 和 `cloud/src/index.ts` 的 `Env` 的可选项：`HUB_MOVED_TO`（把 Worker 迁移到新地址时，旧地址转发所有请求到新 Worker）、`HUB_DAILY_WRITE_BUDGET`（部署级别的 SQLite 行数写入限制/节流）、`NOOP_BUILD`（使用统计里报告的构建日期，未设置时显示 `unknown`，可在 `wrangler.toml` 的 `[vars]` 里配置）。
+
+### 更新 Worker
+
+Worker 不会自动更新。改了 `cloud/` 或 `app/` 的代码，或者增删、修改了密钥，在部署机重新执行：
 
 ```bash
-noop daemon             # 前台运行，Ctrl+C 停止，适合先观察
-noop install            # 注册成系统服务（macOS 用 launchd，Linux 用 systemd 用户服务），开机自启
-noop status             # 查看状态
-noop stop               # 停止服务
+cd /path/to/noop
+sh app/build-web.sh
+cd cloud
+bunx wrangler deploy
 ```
 
-主机的本地 API 监听 `127.0.0.1:8787`，只有本机能访问。要开放给局域网或 tailnet，在 `[server]` 里设置 `host = "0.0.0.0"`。
+Durable Object 里的数据（聊天、文件、任务、登录会话等）保存在 Cloudflare 账号里，重新部署不会清空。
 
-**自动更新**：守护进程空闲时，会定期拉取安装目录的 `origin/main`（`[update] check_minutes`，默认 30 分钟）。它会跑测试，通过后切换到新代码并重启，失败就回滚。它只更新机器上的代码，不部署 Worker。
+## 2. 本地守护进程（primary + worker，单一二进制）
 
-## 6. 工作机和访客
+守护进程是一个自包含的单一可执行文件：运行时、模板和内部子命令都打进同一个二进制，目标机器不需要源码目录，也不需要安装 Bun。
 
-**工作机**（macOS、Linux、Windows）：只领任务、跑任务。安装方式和第 2 步一样，只是 `init` 时填 Worker 地址：
+### 构建
+
+在仓库根目录：
 
 ```bash
-git clone https://github.com/jinzhongjia/noop.git ~/.noop/app
-cd ~/.noop/app && bun install --frozen-lockfile
-mkdir -p ~/.local/bin && ln -sf ~/.noop/app/bin/noop ~/.local/bin/noop
-noop init https://noop.<你>.workers.dev   # 按提示输入邮箱、邮件验证码和两步验证码，换取这台机器的令牌
+bun install
+bash scripts/build-daemon.sh        # 或者：bun run build:daemon
+```
+
+脚本用 `bun build --compile` 构建全部目标，输出在 `dist/daemon/`：
+
+- `noop-darwin-arm64`、`noop-darwin-x64`
+- `noop-linux-x64`、`noop-linux-arm64`
+- `noop-windows-x64.exe`
+
+版本号默认取 `git describe --tags --always`，也可以作为参数传入：`bash scripts/build-daemon.sh v1.2.3`。`noop --version` 会打印版本、提交和构建时间。
+
+### 安装二进制
+
+把对应平台的二进制复制到目标机器，例如：
+
+```bash
+mkdir -p ~/.local/bin
+cp dist/daemon/noop-darwin-arm64 ~/.local/bin/noop   # 换成你的系统和架构
+chmod +x ~/.local/bin/noop                            # ~/.local/bin 需要在 PATH 里
+```
+
+macOS 上如果二进制是从网络下载的，可能带隔离属性，需要去掉：
+
+```bash
+xattr -d com.apple.quarantine ~/.local/bin/noop
+```
+
+Windows 上把 `noop-windows-x64.exe` 复制为 `noop.exe`，并把所在目录加入 PATH。
+
+确认版本：
+
+```bash
+noop --version
+```
+
+**运行环境依赖：**
+
+- `git`：用于数据同步、任务仓库克隆等。
+- 你想使用的 agent CLI（`claude`、`codex`、`opencode`、`devin`、`agy` 中的任意一个或多个），并已在运行守护进程的账号里登录。
+- 不需要 Bun（只有从源码运行或自行构建时才需要）。
+
+### 主机（primary）
+
+主机是一台常开的 macOS 或 Linux 机器，整个系统只能有一台。它负责定时任务、调度、聊天处理和对接 Worker。
+
+```bash
+noop init --primary https://noop.<你>.workers.dev --token <HUB_TOKEN>
+noop 2fa setup
+noop 2fa confirm <6 位数字>
 noop install
 ```
 
-Windows 上用 `bin\noop.cmd`，把 `%USERPROFILE%\.noop\app\bin` 加进 PATH。
+- `noop init --primary <Worker 地址> --token <HUB_TOKEN>`：写入本机连接 Worker 的 `[cloud]` 设置和机器令牌，初始化共享数据 `~/.noop/data`（`config.toml` 会同步到所有机器，`config.local.toml` 只留在本机），并推送初始数据。Worker 必须先完成第 1 部分并设置好 `HUB_TOKEN`。
+- `noop 2fa setup`：用验证器 App（1Password、Google Authenticator 等）扫描二维码或手动输入密钥，然后输入验证器上的 6 位数字确认。非交互环境（不是 TTY）下按提示运行 `noop 2fa confirm <6 位数字>`。登录必须有两步验证，绑定之前任何人都无法登录。
+- `noop install`：把守护进程注册成系统服务并启动（macOS 用 launchd，Linux 用 systemd 用户服务，Windows 用计划任务），开机/登录自启。也可以前台运行：`noop run`（Ctrl+C 停止，正在运行的任务会先跑完）。
 
-**访客机器**：别人的共享机器，只跑不受信任的小任务（见 [guest-workers.md](guest-workers.md)）。先在主机上运行 `noop guest invite <名字>` 拿到加入码，然后在访客机器上：
+其他常用命令：
 
 ```bash
-git clone https://github.com/jinzhongjia/noop.git ~/.noop/app
-cd ~/.noop/app && bun install --frozen-lockfile
-mkdir -p ~/.local/bin && ln -sf ~/.noop/app/bin/noop ~/.local/bin/noop
-noop guest join https://noop.<你>.workers.dev <加入码>   # 10 分钟内有效，只能用一次
-noop guest install      # 后台运行；或者 noop guest run 前台运行
+noop start              # 后台启动（第一次会自动安装服务）
+noop stop               # 停止服务（正在运行的任务先结束）
+noop restart            # 等正在运行的任务结束后重启，用来加载新代码/新二进制
+noop status             # 查看本机服务、心跳、同步、Cloudflare 用量、机器和账号状态
+noop doctor             # 检查依赖（agent CLI、gh、无头 GUI 工具等）
 ```
 
-访客不需要 `noop init`，也不需要登录。它用这台机器上已登录的 agent CLI 跑任务。
+主机的本地 API 默认只监听 `127.0.0.1:8787`，只有本机能访问；要开放给局域网或 tailnet，在共享配置的 `[server]` 里设置 `host = "0.0.0.0"`（注意防护）。主机的本地 API 不提供网页面板，网页面板在 Worker 上。
 
-## 7. 构建原生 GUI 客户端
+### 其他工作机（worker）
 
-和 Worker、守护进程都没有关系，在任何装了 NSH 的 Mac 上都能构建。在仓库根目录运行（`nsh.json` 在那里）：
+工作机只领任务、跑任务，可以有多台（macOS、Linux、Windows）。在每台工作机上复制并安装好同样的二进制后：
 
 ```bash
-nsh package --target macos --sign - -o /tmp/noop-out      # --sign - 是本机临时签名
-codesign --verify --strict --deep /tmp/noop-out/Noop.app
+noop init https://noop.<你>.workers.dev
+noop install
 ```
 
-打成 DMG：
+`noop init <url>` 会按提示让你输入主人邮箱、邮箱验证码和验证器上的 6 位数字，通过 `/api/host/join` 换取这台机器自己的令牌并镜像数据。也可以显式指定已有的机器令牌，跳过登录提示：
 
 ```bash
-mkdir -p /tmp/noop-dmg && ditto /tmp/noop-out/Noop.app /tmp/noop-dmg/Noop.app
+noop init https://noop.<你>.workers.dev --token <machine-token>
+```
+
+之后同样用 `noop install` 注册为服务，或者用 `noop run` 前台运行。工作机不需要运行 `noop 2fa setup`（2FA 只在主机上绑定一次）。Windows 上用 `noop.exe` 执行同样的命令。
+
+### 访客机器（guest）
+
+访客机器是别人的共享机器，只跑不受信任的小任务，不需要 `noop init`、不需要登录、也拿不到机器令牌。详见 [guest-workers.md](guest-workers.md)。
+
+先在主机上生成一次性加入码（10 分钟内有效，只能用一次）：
+
+```bash
+noop guest invite "shared-win-1"
+```
+
+在访客机器上，在将要运行它的账号里安装同样的二进制（见上面的「安装二进制」），然后：
+
+```bash
+noop guest join https://noop.<你>.workers.dev <加入码>   # 不带加入码时从标准输入读取
+noop guest install                                       # 后台服务；或 noop guest run 前台运行
+```
+
+- 访客机器上先安装并登录一个 agent CLI（`claude`、`codex`、`opencode`、`devin`、`agy`），访客任务使用这台机器自己的模型登录。默认按 claude、codex、opencode、devin、agy 的顺序选第一个已安装的，也可以用 `noop guest install --cli <名字>` / `noop guest run --cli <名字>` 指定。
+- 访客只需要自己的令牌，保存在 `~/.noop-guest`（可用 `NOOP_GUEST_HOME` 改），不保存 `HUB_TOKEN`，也没有全量数据镜像。
+- 主机的管理命令：`noop guest list`、`noop guest assign <G-id> <T-id> ...`、`noop guest results [--ack]`、`noop guest revoke <G-id>`。访客端用 `noop guest uninstall` 移除后台服务。
+
+### 更新守护进程
+
+守护进程没有自动更新。需要更新时，重新构建或用新版本二进制替换已安装的 `noop`，然后让守护进程重新加载：
+
+```bash
+noop --version          # 确认替换成了新版本
+noop restart            # 等正在运行的任务结束后重启（--force 跳过每小时一次的限制）
+```
+
+工作机同样替换二进制后运行 `noop restart`。Windows 上如果正在运行的 `noop.exe` 被占用，先 `noop stop`，替换文件后再 `noop start`（或重新 `noop install`）。访客机器替换二进制后重新运行 `noop guest install` 重启后台服务。
+
+### 从源码运行（开发用）
+
+不编译二进制也可以直接运行源码，需要本机有 Bun：
+
+```bash
+bun install
+bin/noop --version
+bin/noop init --primary https://noop.<你>.workers.dev --token <HUB_TOKEN>
+bin/noop run
+```
+
+`bin/noop` 等价于 `bun src/cli.ts`；Windows 上用 `bin\noop.cmd`。`noop install` 在源码模式下注册的服务会调用 Bun 运行当前源码目录，不适用于只想部署二进制的机器。
+
+## 3. 原生 GUI 客户端
+
+原生客户端和 Worker、守护进程都没有关系，可以在任何装了 NSH 的 Mac 上构建。在仓库根目录运行（`nsh.json` 在那里）：
+
+```bash
+nsh package app --target macos                 # 输出 .nsh/out/Noop.app（未签名）
+rm -rf /tmp/noop-dmg && mkdir -p /tmp/noop-dmg && cp -R .nsh/out/Noop.app /tmp/noop-dmg/
+codesign --force --deep -s - --entitlements .nsh/out/Noop.entitlements /tmp/noop-dmg/Noop.app   # 本机临时（ad-hoc）签名
+codesign --verify --deep /tmp/noop-dmg/Noop.app
 ln -s /Applications /tmp/noop-dmg/Applications
 hdiutil create -volname Noop -srcfolder /tmp/noop-dmg -ov -format UDZO ~/Desktop/Noop.dmg
 ```
 
-- 本机临时签名的 App 没有经过公证，第一次打开时要右键 → 「打开」，或者在「系统设置 → 隐私与安全性」里允许。
-- 构建出来的 App **不会自动更新**（`nsh.json` 里没有 `updater`），要更新就重新构建。
-- 正式发版前，先把版本号写进 `app/version.ts`，否则设置里会显示 "dev"。
+- 本机临时签名的 App 没有经过公证，第一次打开时要右键 →「打开」，或者在「系统设置 → 隐私与安全性」里允许。
 - 其他平台：把 `--target` 换成 `windows`、`linux`、`ios`、`android`，各平台需要的 NSH 组件和工具链见 NSH 的文档。
+- 构建出来的 App **不会自动更新**（`nsh.json` 里没有 `updater`），客户端也没有自动更新器，要更新就重新构建并覆盖安装。
+- 正式发版前，先把版本号写进 `app/version.ts`，否则设置里会显示 "dev"。
+
+**首次登录**：打开 App 后依次填写：
+
+1. **服务器地址（Worker 地址）**：`https://noop.<你的账号>.workers.dev`（`wrangler deploy` 会打印出来）。
+2. **邮箱**：`HUB_OWNER_EMAIL` 里的主人邮箱，点「发送验证码」。
+3. **邮箱验证码**：收到的验证码；如果 Worker 没有配置 `HUB_SMTP` / `HUB_MAIL_FROM`，验证码不会发邮件，改为在主机终端运行 `noop login` 查看。
+4. **两步验证码**：验证器 App 上的 6 位数字（先在主机运行 `noop 2fa setup` 绑定）。
+
+客户端和网页面板使用同一个 Worker API，登录后看到相同的数据和会话。
+
+## 验证
+
+守护进程（主机）启动后，在任意机器上验证 Worker 收到的状态：
+
+```bash
+curl https://noop.<你>.workers.dev/api/status -H "Authorization: Bearer $HUB_TOKEN"
+```
+
+返回的 JSON 里应包含 `"hub":{"online":true,...}`（即 `hub.online: true`），表示主机已连上 Worker 并持续发送心跳。如果 `online` 是 `false` 或 `hub` 为空，检查主机上的 `noop status`、服务是否在运行，以及 `~/.noop/noop.toml` 里的 Worker 地址和令牌是否正确。注意把 `<你>.workers.dev` 换成你的 Worker 地址，`$HUB_TOKEN` 换成第 1 部分生成的密钥值（或在当前 shell 里 `export HUB_TOKEN=...`）。

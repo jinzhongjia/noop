@@ -41,11 +41,21 @@ cd cloud && bunx wrangler dev --port 8799 --var HUB_TOKEN:test
 bun cloud/test/run.ts http://127.0.0.1:8799      # file sync harness (see cloud/test)
 ```
 
-The app is built with NSH v0.10.0 (the version CI's `nsh test` pins): install it from its GitHub release as [docs/deploy.md](docs/deploy.md) shows. The client's `nsh.json` is at the repository root, beside `package.json`, and names its entry (`"entry": "app/App.tsx"`; this needs an NSH nightly with `nsh.json` `entry`): run `nsh run` and `nsh test` from the root. Run `app/build-web.sh` (from any directory). `app/dist` is not in git: `wrangler dev` needs that build first (`noop cloud deploy` runs it before every deploy).
+The app is built with NSH v0.10.0 (the version CI's `nsh test` pins): install it from its GitHub release as [docs/deploy.md](docs/deploy.md) shows. The client's `nsh.json` is at the repository root, beside `package.json`, and names its entry (`"entry": "app/App.tsx"`; this needs an NSH nightly with `nsh.json` `entry`): run `nsh run` and `nsh test` from the root. Run `sh app/build-web.sh` (from any directory). `app/dist` is not in git: `wrangler dev` and `wrangler deploy` need that build first.
+
+Daemon binary:
+
+```bash
+bash scripts/build-daemon.sh        # or: bun run build:daemon
+./dist/daemon/noop-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/x64/') --version
+```
+
+The build script targets all five platforms (`dist/daemon/noop-<os>-<arch>`); `NOOP_BINARY=dist/daemon/noop-linux-x64 bun test` runs the optional compiled-binary smoke test.
 
 ## Deploying
 
-Deploying the Worker (with its web client), installing machines and building the native clients are three separate
-steps, written out in [docs/deploy.md](docs/deploy.md). There is no installer script and no release CI.
+Deploying the standalone Worker (with its web client), installing the daemon binary and building the native clients
+are three independent steps, written out in [docs/deploy.md](docs/deploy.md). There is no installer script and no
+release CI. No machine deploys the Worker; update the Worker with `sh app/build-web.sh` and `cd cloud && bunx wrangler deploy`, and update the daemon by replacing the binary and running `noop restart`.
 
 Do not run tests against a production Worker or a live `DATA` directory.
