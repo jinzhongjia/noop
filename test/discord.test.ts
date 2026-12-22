@@ -48,6 +48,18 @@ test("roadmap, dates, promises and business never go out automatically", () => {
     expect(checkReply({ ...ok, text }, st({ seen: seen() }), cfg, today)).toMatch(/promises|commits|roadmap/);
 });
 
+test("a reply the owner approved on a card skips the automatic limits; a judge, ignored or foreign card does not", () => {
+  const s = st({ seen: seen(), task: "T-1", sent: { [today]: 2 } });
+  const r = { channel: CH, message: "m1", text: "没问题，直接用 nsh add 就可以", decision: "D-1" };
+  expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-1", by: "owner(chat)" })).toBeNull();
+  expect(checkReply(r, s, cfg, today, {})).toMatch(/no owner answer/);
+  expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-1", by: "judge" })).toMatch(/not the owner/);
+  expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-2", by: "owner(chat)" })).toMatch(/another task/);
+  for (const answer of ["C", "忽略"]) expect(checkReply(r, s, cfg, today, { answer, task: "T-1", by: "owner(chat)" })).toMatch(/not to reply/);
+  expect(checkReply(r, { ...s, cards: ["D-1"] }, cfg, today, { answer: "A", task: "T-1", by: "owner(chat)" })).toMatch(/one card covers one reply/);
+  expect(checkReply(r, st({ task: "T-1" }), cfg, today, { answer: "A", task: "T-1", by: "owner" })).toMatch(/did not come in/); // still only watched messages
+});
+
 test("the daily limit counts automatic replies", () => {
   expect(checkReply(ok, st({ seen: seen(), sent: { [today]: 2 } }), cfg, today)).toMatch(/daily limit of 2/);
 });
@@ -169,6 +181,8 @@ test("Discord end to end: connected, watched messages → one standing task → 
   expect(body).not.toContain("off-topic");
   expect(body).not.toContain("beep");
   expect(body).toContain("noop discord reply");
+  expect(body).toContain("The owner's own rules come first"); // the defaults told agents to answer what the owner wants asked first (T-16683)
+  expect(body).toContain("`grep -i discord`");
 
   const d = digest(true);
   expect(d).toContain("Button press not firing");
@@ -186,6 +200,16 @@ test("Discord end to end: connected, watched messages → one standing task → 
   expect(posted[0]!.body.allowed_mentions.parse).toEqual([]);
   expect(posted[0]!.body.flags).toBe(4); // SUPPRESS_EMBEDS: no link previews
   expect(readState().seen[q]?.replied).toBe(id);
+  // an approved card sends one reply: it is recorded, does not use the automatic quota, and cannot be used again
+  const q2 = say(CH, "@NSH is there a SafeArea?"), q3 = say(CH, "@NSH when is 1.0?");
+  await until(() => !!readState().seen[q2] && !!readState().seen[q3]);
+  mkdirSync(P("decisions", "closed"), { recursive: true });
+  writeFileSync(P("decisions", "closed", "D-7.md"), `---\nid: D-7\ntask: ${readState().task}\nanswer: A\nanswered_by: owner(chat)\n---\n`);
+  const quota = readState().sent;
+  await replyCmd(live, { channel: CH, message: q2, text: "没问题，用 padding", decision: "D-7" }, "test-host");
+  expect(readState()).toMatchObject({ cards: ["D-7"], sent: quota });
+  await expect(replyCmd(live, { channel: CH, message: q3, text: "I'll ship it next week", decision: "D-7" }, "test-host")).rejects.toThrow(/one card covers one reply/);
+  digest(true);
   // once per message
   await expect(replyCmd(live, { channel: CH, message: q, text: "again https://x.y", evidence: "https://x.y" }, "test-host")).rejects.toThrow(/already answered/);
   expect(heartbeats).toBeGreaterThan(0);

@@ -32,6 +32,9 @@ test("D: merge cards are recognised and lead with the PR link", () => {
 test("routine runs without changes stay out of the owner channel", () => {
   expect(isNoChangeRoutine("routine:own-prs-ci", "本轮没有修改或推送。")).toBe(true);
   expect(isNoChangeRoutine("owner@chat", "本轮没有修改")).toBe(false);
+  expect(isNoChangeRoutine("routine:slack-watch", "Slack：3 条消息，没有新的代答。\n需要老板处理：Alice 要 OTC 权限，周五前")).toBe(false);
+  expect(isNoChangeRoutine("routine:slack-watch", "没有新的代答。**需要老板处理**: Alice 要权限")).toBe(false);
+  expect(isNoChangeRoutine("routine:slack-watch", "Slack：没有新消息，不需要老板处理：都是通知")).toBe(true);
   expect(isNoChangeRoutine("routine:pr-review", "审了 nsh #981，发了评论")).toBe(false);
 });
 

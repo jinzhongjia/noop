@@ -81,8 +81,10 @@ export function mergeHeadline(text: string): string {
 
 /** A routine run that changed nothing: journal it, do not send it to the owner's channel. */
 export const NO_CHANGE = /(本轮)?(没有|未|无)(做)?(任何)?(修改|改动|变化|推送|新)|无变化|nothing (new|changed|to do)|no changes?\b/i;
+/** A line only the owner can act on (the Slack watch writes it, src/slack.ts) is news even in a "nothing new" run. */
+const NEEDS_OWNER = /(?<!不)需要老板处理\**[：:]/;
 export const isNoChangeRoutine = (source: string | undefined, summary: string) =>
-  /^routine:/.test(source ?? "") && NO_CHANGE.test(summary);
+  /^routine:/.test(source ?? "") && NO_CHANGE.test(summary) && !NEEDS_OWNER.test(summary);
 
 /** Re-parked on the same thing after a wake: nothing changed, so it is not news for the owner's channel. */
 export const sameWaitAgain = (meta: { resumed?: string; waiting_on?: string; wakes?: string }, waitingOn: string | undefined) =>

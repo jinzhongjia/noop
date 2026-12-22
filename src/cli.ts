@@ -1814,14 +1814,14 @@ async function main() {
       try { console.log(await replyCmd(cfg, v as any, hostName(cfg))); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
       return;
     }
-    case "discord": { // noop discord digest [--mark] | size | thread <channel> | reply <channel> <message-id> --evidence <src> --text …
-      const { values: v, positionals: words } = parseArgs({ args: rest.slice(1), allowPositionals: true, options: { text: { type: "string" }, evidence: { type: "string" }, mark: { type: "boolean" } } });
-      const usage = "usage: noop discord digest [--mark]\n       noop discord thread <channel>\n       noop discord reply <channel> <message-id> --evidence <link> --text <reply>";
+    case "discord": { // noop discord digest [--mark] | size | thread <channel> | reply <channel> <message-id> (--evidence <src> | --decision D-…) --text …
+      const { values: v, positionals: words } = parseArgs({ args: rest.slice(1), allowPositionals: true, options: { text: { type: "string" }, evidence: { type: "string" }, decision: { type: "string" }, mark: { type: "boolean" } } });
+      const usage = "usage: noop discord digest [--mark]\n       noop discord thread <channel>\n       noop discord reply <channel> <message-id> (--evidence <link> | --decision <D-id>) --text <reply>";
       try {
         if (rest[0] === "size") return void console.log(cfg.discord?.enabled === true ? String(discord.spoolLines().length) : "off");
         if (rest[0] === "digest") return void console.log(discord.digest(!!v.mark));
         if (rest[0] === "thread" && words[0]) return void console.log(await discord.threadCmd(cfg, words[0]));
-        if (rest[0] === "reply" && words.length === 2 && v.text) return void console.log(await discord.replyCmd(cfg, { channel: words[0]!, message: words[1]!, text: v.text, evidence: v.evidence }, hostName(cfg)));
+        if (rest[0] === "reply" && words.length === 2 && v.text) return void console.log(await discord.replyCmd(cfg, { channel: words[0]!, message: words[1]!, text: v.text, evidence: v.evidence, decision: v.decision }, hostName(cfg)));
       } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; return; }
       console.error(usage); process.exitCode = 2; return;
     }

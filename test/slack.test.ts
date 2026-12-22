@@ -76,6 +76,7 @@ test("a reply the owner chose on a card goes out only after the answer, from tha
   expect(checkReply(r, s, cfg, today, {})).toContain("no owner answer");
   expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-2", by: "owner(chat)" })).toContain("another task");
   expect(checkReply(r, s, cfg, today, { answer: "C: 不回复", by: "owner" })).toContain("chose not to reply");
+  expect(checkReply(r, s, cfg, today, { answer: "忽略", by: "owner(chat)" })).toContain("chose not to reply");
   expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-1", by: "owner(chat)" })).toBeNull();
   // the judge never picks a reply that goes out under the owner's name (T-13840)
   expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-1", by: "judge" })).toContain("not the owner");
@@ -89,6 +90,7 @@ test("the batch task tells the agent to post only through noop slack reply", () 
   expect(b).toContain("noop slack thread --channel <channel>");
   expect(b).toContain("Never post to Slack any other way");
   expect(b).toContain("no Slack connector or MCP");
+  expect(b).toContain("no card: a card whose best option is to do nothing"); // T-16683: owner ignored nearly all of these
 });
 
 test("Socket Mode message events become watch events; edits, joins and bot posts do not", () => {
@@ -221,9 +223,10 @@ test("reports name Slack people and mentions once their names are known", () => 
 });
 
 test("Slack watch cards are never answered by the judge", async () => {
-  const { isSlackCard } = await import("../src/decisions");
-  expect(isSlackCard({ source: "routine:slack-watch" })).toBe(true);
-  expect(isSlackCard({ source: "owner@chat" })).toBe(false);
+  const { isReplyCard } = await import("../src/decisions");
+  expect(isReplyCard({ source: "routine:slack-watch" })).toBe(true);
+  expect(isReplyCard({ source: "routine:discord-watch" })).toBe(true); // "ask the owner first" must reach the owner (T-16683)
+  expect(isReplyCard({ source: "owner@chat" })).toBe(false);
 });
 
 test("noop slack send messages only the owner's listed contacts, by user ID or name", () => {

@@ -19,7 +19,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeF
 import { join } from "node:path";
 import { type Cfg, HOME_DIR, journal, loadConfig, newTask, now, P, readDoc, writeDoc, watchCli } from "./core";
 import { cachedSecrets, sharedSecrets } from "./secrets";
-import { COMMIT_RE, modelLabel } from "./slack";
+import { answeredCard, type Answered, cardRefusal, COMMIT_RE, modelLabel } from "./slack";
 
 export type DiscordEvent = {
   guild: string; channel: string; /** the watched channel the message counts under (the thread's parent, or itself) */ parent: string;
@@ -87,6 +87,8 @@ export type DiscordState = {
   seen: Record<string, { channel: string; parent: string; author: string; bot?: boolean; replied?: string }>;
   /** automatic replies per day */
   sent: Record<string, number>;
+  /** cards whose approved reply went out: one card sends one reply */
+  cards?: string[];
   received?: Record<string, number>;
   /** thread → parent channel, learned from the Gateway */
   threads?: Record<string, string>;
@@ -180,7 +182,9 @@ ${rows(events).join("\n")}
 
 Read the context with \`noop discord thread <channel>\` (read-only). Never post to Discord any other way: every reply goes through \`noop discord reply <channel> <message-id> --evidence <source> --text "<reply>"\`, which checks it in code, signs it, and refuses what is not allowed.
 
-For each message decide:
+The owner's own rules come first: before deciding, read every line about Discord in memory/work-style.md and memory/principles.md (\`grep -i discord\`). Where they differ from the defaults below (which messages to handle, asking before answering, tone), follow them. If they say to ask first, return needs_decision, one topic per card: the message and its id, options "A: <drafted reply>", "C: 不回复". When resumed, send the chosen reply with \`noop discord reply <channel> <message-id> --decision <D-id> --text "<chosen reply or the owner's wording>"\` (for C or an ignored card send nothing), then ask about the next open topic if there is one.
+
+Defaults, for each message:
 - A technical question you can answer from a source you checked (nsh.dev / docs in the repo, an issue or PR, the code at a path) → reply in the asker's language, short and concrete, with the source link in the text and in --evidence.
 - A bug report or feature request → look for a matching GitHub issue; if there is one, you may reply with its link. Do not open issues or promise anything.
 - Anything about the roadmap, plans, release dates, promises, business, pricing, people, or moderation, or anything you are unsure about → do not reply; it goes to the owner in the daily digest.
@@ -237,10 +241,10 @@ export function digest(mark: boolean): string {
 
 // ------------------------------------------------------------------ the code gate for replies
 const ROADMAP_RE = /roadmap|\beta\b|release date|when will|路线图|路线图规划|发布计划|什么时候发布|发布时间|价格|收费|pricing/i;
-export type ReplyReq = { channel: string; message: string; text: string; evidence?: string };
+export type ReplyReq = { channel: string; message: string; text: string; evidence?: string; decision?: string };
 
 /** Why a reply may not be sent, or null when it may. Pure, so the rules are tested directly. */
-export function checkReply(r: ReplyReq, s: DiscordState, cfg: Cfg, today: string): string | null {
+export function checkReply(r: ReplyReq, s: DiscordState, cfg: Cfg, today: string, decision?: Answered): string | null {
   if (!discordOn(cfg)) return "Discord is turned off in Settings → Discord";
   const m = s.seen[r.message];
   if (!m) return "this message did not come in through the Discord watch; Noop only replies to messages in watched channels";
@@ -249,6 +253,7 @@ export function checkReply(r: ReplyReq, s: DiscordState, cfg: Cfg, today: string
   if (m.author === s.self || m.bot) return "never reply to Noop's own or another bot's message";
   if (m.replied) return `Noop already answered this message (${m.replied})`;
   if (!r.text.trim()) return "empty reply";
+  if (r.decision) return cardRefusal(r.decision, decision, s.task, s.cards); // the owner approved this reply on a card: no automatic-reply limits
   if (!/https?:\/\/|#\d+/.test(r.evidence ?? "")) return "--evidence must cite the source you checked (a docs/issue/code link or #number)";
   const c = r.text.match(COMMIT_RE);
   if (c) return `the reply promises or commits ("${c[0]}"); leave it for the owner's digest`;
@@ -294,18 +299,20 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string, fetcher: typ
   await sharedSecrets(cfg);
   const s = readState();
   const today = new Date().toISOString().slice(0, 10);
-  const why = checkReply(r, s, cfg, today);
+  const decision = answeredCard(r.decision);
+  const why = checkReply(r, s, cfg, today, decision);
   if (why) { journal(host, `🚫 Discord reply refused in ${r.channel}/${r.message}: ${why}`); throw new Error(`refused: ${why}`); }
   const t = botToken(cfg);
   if (!t) throw new Error("Discord is not connected: add the bot token in Settings → Discord");
   // reserve the message and the day's slot before posting, so two runs (or a retry) never both pass the gate
   const res = readState();
-  const again = checkReply(r, res, cfg, today);
+  const again = checkReply(r, res, cfg, today, decision);
   if (again) throw new Error(`refused: ${again}`);
   res.seen[r.message] = { ...res.seen[r.message]!, replied: "sending" };
-  res.sent[today] = (res.sent[today] ?? 0) + 1;
+  if (r.decision) res.cards = [...(res.cards ?? []), r.decision].slice(-500);
+  else res.sent[today] = (res.sent[today] ?? 0) + 1;
   writeState(res);
-  const undo = () => { const u = readState(); if (u.seen[r.message]?.replied === "sending") delete u.seen[r.message]!.replied; u.sent[today] = Math.max(0, (u.sent[today] ?? 1) - 1); writeState(u); };
+  const undo = () => { const u = readState(); if (u.seen[r.message]?.replied === "sending") delete u.seen[r.message]!.replied; if (r.decision) u.cards = (u.cards ?? []).filter((d) => d !== r.decision); else u.sent[today] = Math.max(0, (u.sent[today] ?? 1) - 1); writeState(u); };
   const sent = await discordApi(t, "POST", `/channels/${r.channel}/messages`, {
     content: replyContent(r.text, signature(cfg, process.env.NOOP_MODEL)),
     message_reference: { message_id: r.message, fail_if_not_exists: false },

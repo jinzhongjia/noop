@@ -88,6 +88,8 @@ export type SlackState = {
   /** display names learned from Slack, by user ID and by channel ID, so tasks and reports name people, not IDs */
   people?: Record<string, string>;
   rooms?: Record<string, string>;
+  /** cards whose approved reply went out: one card sends one reply */
+  cards?: string[];
 };
 
 /** Whether the owner spoke in this thread (or, in a DM, in this conversation) after the message: then the owner
@@ -222,6 +224,7 @@ Read each thread with \`noop slack thread --channel <channel> --thread <thread>\
 For each thread decide:
 - Nothing to do (FYI, chatter, already answered by the owner) → skip it.
 - Answerable from facts you checked (state of a PR, issue, release, task, CI run; where a document is) or covered by an owner precedent in decisions/closed or memory, with no commitment on the owner's behalf → \`noop slack reply --channel <c> --thread <t> --kind fact|precedent --evidence "<link or D-/T- id you checked>" --text "<reply in the thread's language>"\`.
+- Only the owner can act and you have no reply worth sending for them (your recommendation would be "do not reply") → no card: a card whose best option is to do nothing is only noise. Say it in one line of the summary that starts with "需要老板处理：" (that wording makes sure it is delivered): who asks, what they need, by when.
 - Anything else (approval, opinion, date, money, access, people, anything you are unsure about) → return needs_decision for the most important one: who asked, link, what they need, the facts you checked, your analysis. Options "A: <drafted reply>" (recommended), "B: <alternative>" if real, "C: 不回复，我自己处理". When resumed with the answer, send it with \`noop slack reply --channel <c> --thread <t> --decision <D-id> --text "<chosen reply or the owner's wording>"\`; for C send nothing.
 
 If \`noop slack reply\` refuses, do not work around it: put the thread on a card instead. Return done with one line, e.g. "Slack: 4 messages, 1 answered, 3 skipped".`;
@@ -249,22 +252,35 @@ export function ownerAnswered(k: string, s: SlackState): boolean {
   return !said || !t.asked || Number(said) > Number(t.asked);
 }
 
+export type Answered = { answer?: string; task?: string; by?: string };
+/** The owner's answer on a card, read from decisions/closed (undefined without an id, {} when still open or unknown). */
+export function answeredCard(id?: string): Answered | undefined {
+  if (!id) return undefined;
+  const f = /^D-[A-Z]?\d+$/.test(id) ? P("decisions", "closed", `${id}.md`) : "";
+  if (!f || !existsSync(f)) return {};
+  const { meta } = readDoc(f);
+  return { answer: meta.answer, task: meta.task, by: meta.answered_by };
+}
+/** Why a card does not allow sending the reply it asked about, or null when the owner chose to send one. */
+export function cardRefusal(id: string, d: Answered | undefined, task: string | undefined, used: string[] = []): string | null {
+  if (!d?.answer) return `${id} has no owner answer yet`;
+  // replies go out for the owner: a judge or system answer never sends one (T-13840)
+  if (!/^owner/.test(d.by ?? "")) return `${id} was answered by ${d.by || "nobody"}, not the owner; only the owner picks a reply`;
+  if (d.task && task && d.task !== task) return `${id} belongs to another task`;
+  // "忽略" dismisses the card, it does not approve the draft
+  if (/^(C\b|忽略|ignore\b)/i.test(d.answer.trim())) return "the owner chose not to reply";
+  if (used.includes(id)) return `${id} already sent its reply; one card covers one reply`;
+  return null;
+}
+
 /** Returns why the reply may not be sent, or null when it may. Pure, so the rules are tested directly. */
-export function checkReply(r: ReplyReq, s: SlackState, cfg: Cfg, today: string, decision?: { answer?: string; task?: string; by?: string }): string | null {
+export function checkReply(r: ReplyReq, s: SlackState, cfg: Cfg, today: string, decision?: Answered): string | null {
   const t = s.threads[`${r.channel}:${r.thread}`];
   if (!t) return "this thread did not come in through the Slack listener; Noop only replies where it was asked";
   if (t.replied) return `Noop already replied in this thread (${t.replied}); one reply per thread`;
   if (ownerAnswered(`${r.channel}:${r.thread}`, s)) return "the owner already replied in this thread after the latest message";
   if (!r.text.trim()) return "empty reply";
-  if (r.decision) {
-    // the owner chose this reply on a card: only the card's own task may send it
-    if (!decision?.answer) return `${r.decision} has no owner answer yet`;
-    // replies post under the owner's name: a judge or system answer never sends one (T-13840)
-    if (!/^owner/.test(decision.by ?? "")) return `${r.decision} was answered by ${decision.by || "nobody"}, not the owner; only the owner picks a Slack reply`;
-    if (decision.task && t.task && decision.task !== t.task) return `${r.decision} belongs to another task`;
-    if (/^C\b/i.test(decision.answer.trim())) return "the owner chose not to reply";
-    return null;
-  }
+  if (r.decision) return cardRefusal(r.decision, decision, t.task, s.cards); // the owner chose this reply on a card: only the card's own task may send it
   if (r.kind !== "fact" && r.kind !== "precedent") return "only facts and decided precedents are answered automatically; put this on a card";
   if (!/https?:\/\/|\b[DT]-[A-Z]?\d+\b|#\d+/.test(r.evidence ?? "")) return "--evidence must name what you checked (a link, a D-/T- id or #number)";
   const allowed: string[] = cfg.slack?.channels ?? [];
@@ -358,11 +374,7 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string): Promise<str
   await sharedSecrets(cfg);
   const s = readState();
   const today = new Date().toISOString().slice(0, 10);
-  let decision: { answer?: string; task?: string; by?: string } | undefined;
-  if (r.decision) {
-    const f = P("decisions", "closed", `${r.decision}.md`);
-    decision = existsSync(f) ? (({ meta }) => ({ answer: meta.answer, task: meta.task, by: meta.answered_by }))(readDoc(f)) : {};
-  }
+  const decision = answeredCard(r.decision);
   const t = s.threads[`${r.channel}:${r.thread}`];
   // re-read the thread right before sending: if the owner answered meanwhile, Noop stays quiet
   const c = client(cfg);
@@ -381,7 +393,8 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string): Promise<str
   const ts = await c.send(r.channel, replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL)), r.thread);
   s.ours = [...(s.ours ?? []), ts].slice(-500);
   s.threads[`${r.channel}:${r.thread}`] = { ...s.threads[`${r.channel}:${r.thread}`], replied: ts };
-  if (!r.decision) s.sent[today] = (s.sent[today] ?? 0) + 1;
+  if (r.decision) s.cards = [...(s.cards ?? []), r.decision].slice(-500);
+  else s.sent[today] = (s.sent[today] ?? 0) + 1;
   s.replies = { [today]: (s.replies?.[today] ?? 0) + 1 };
   writeState(s);
   journal(host, `💬 Slack reply sent in ${r.channel}:${r.thread}${r.decision ? ` (${r.decision})` : ` (${r.kind})`}`);
