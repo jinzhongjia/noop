@@ -2,6 +2,26 @@
 
 Your own AI team, so your day can be a no-op.
 
+> [!NOTE]
+> **This is a fork.** `jinzhongjia/noop` is a fork of [huacnlee/noop](https://github.com/huacnlee/noop), maintained
+> separately. It adds OpenCode v2, Devin CLI and Antigravity CLI (`agy`) as agent CLIs next to Claude Code and Codex:
+> tasks, MCP servers, guests, the medic, routing and review, `noop learn`, in-app sign-in, several accounts and
+> gateways. Its app builds do not update themselves from upstream's releases.
+>
+> The website, app downloads, one-line installers and Deploy to Cloudflare button below are upstream's: they install
+> upstream's Noop, not this fork. To run this fork, install it from source:
+>
+> ```bash
+> git clone https://github.com/jinzhongjia/noop.git ~/.noop/app
+> cd ~/.noop/app && bun install --frozen-lockfile
+> mkdir -p ~/.local/bin && ln -sf ~/.noop/app/bin/noop ~/.local/bin/noop
+> bunx wrangler login        # your own Cloudflare account (the free plan is enough)
+> noop init --primary        # on the always-on machine: deploys your Worker
+> noop install               # optional: run the daemon as a service (or `noop daemon` in the foreground)
+> ```
+>
+> Issues and pull requests for this fork go to [jinzhongjia/noop](https://github.com/jinzhongjia/noop/issues).
+
 [Website](https://huacnlee.github.io/noop/) · [Download the app](https://github.com/huacnlee/noop/releases) · [Install](#install)
 
 <img width="2000" height="1390" alt="The Noop app: the team channel with agent updates, beside lists of tasks" src="website/public/screenshot.png" />
