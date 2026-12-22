@@ -92,8 +92,10 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
 
 // Secret values that belong in config.local.toml, not in the shared config.toml that sync uploads.
 const SECRET_KEYS = [["email", "pass"], ["server", "token"], ["notify", "slack_bot_token"], ["notify", "discord_bot_token"]] as const;
-export const sharedSecrets = (shared: Cfg): string[] =>
-  SECRET_KEYS.filter(([s, k]) => String(shared?.[s]?.[k] ?? "").trim() !== "").map(([s, k]) => `[${s}] ${k}`);
+export const sharedSecrets = (shared: Cfg): string[] => [
+  ...SECRET_KEYS.filter(([s, k]) => String(shared?.[s]?.[k] ?? "").trim() !== "").map(([s, k]) => `[${s}] ${k}`),
+  ...(Array.isArray(shared?.accounts) ? shared.accounts : []).filter((a: any) => String(a?.api_key ?? "").trim() !== "").map((a: any) => `[[accounts]] ${a.cli}/${a.name} api_key`),
+];
 
 const owners = (cfg: Cfg) => String(cfg.email?.to ?? "").split(",").map((e) => e.trim()).filter(Boolean);
 

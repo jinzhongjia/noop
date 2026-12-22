@@ -1,6 +1,6 @@
-// Multi-account rotation for Claude Code / Codex / OpenCode + remote-assisted login via Slack/Discord.
+// Multi-account rotation for every agent CLI + remote-assisted login via Slack/Discord.
 // Accounts are per machine (credentials never enter the shared data repo):
-//   ~/.noop/accounts/<cli>-<name>/   → CLAUDE_CONFIG_DIR or CODEX_HOME for that account
+//   ~/.noop/accounts/<cli>-<name>/   → CLAUDE_CONFIG_DIR, CODEX_HOME, or XDG_DATA_HOME (OpenCode, Devin) for that account
 //   ~/.noop/accounts/state.json      → cooldowns, auth status, pending logins
 import { Database } from "bun:sqlite";
 import { existsSync, statSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -14,7 +14,9 @@ const HOME = join(HOME_DIR, "accounts");
 const STATE = join(HOME, "state.json");
 
 export type Account = { cli: string; name: string; dir: string; default?: boolean; auth?: "oauth" | "api";
-  /** A named account from Settings → Keys: the <NAME> of its CLAUDE_ACCOUNT_<NAME>_* keys. */ shared?: string };
+  /** A named account from Settings → Keys: the <NAME> of its CLAUDE_ACCOUNT_<NAME>_* keys. */ shared?: string;
+  /** An Antigravity or OpenCode API-key account (config.local.toml only): the key, the gateway it calls (Antigravity),
+   *  and the variable OpenCode reads it from (default OPENCODE_API_KEY). */ api_key?: string; base_url?: string; key_env?: string };
 type AState = { cooldown_until?: string; needs_login?: boolean; last_error?: string; login_id?: string; token?: string; cred?: number; told?: string; login_fails?: number; login_tried?: number; key?: string };
 type State = { accounts: Record<string, AState>; seq: number; alerted?: Record<string, string>; modes?: Record<string, AuthMode> };
 
@@ -195,6 +197,8 @@ export function codexGatewayAuth(dir: string): string | null {
 
 function usesGateway(a: Account): boolean {
   if (a.auth) return a.auth === "api";
+  // Antigravity's own Gemini API-key mode: `modelProvider` in its settings, a key from GEMINI_API_KEY
+  if (a.cli === "agy" && a.default) { try { return !!JSON.parse(readFileSync(join(homedir(), ".gemini", "antigravity-cli", "settings.json"), "utf8"))?.modelProvider; } catch { return false; } }
   if (a.cli !== "claude" && a.cli !== "codex") return false;
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   if (a.cli === "claude") return !!gatewayAuth(dir);
@@ -217,8 +221,9 @@ export function opencodeCredentials(db = join(process.env.XDG_DATA_HOME || join(
 
 /** When the CLI's login was last written: a new login (another account) changes it. */
 function credStamp(a: Account): number {
-  if (a.cli === "opencode") return opencodeCredentials().stamp;
-  if (a.cli === "devin") { try { return statSync(join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "devin", "credentials.toml")).mtimeMs; } catch { return 0; } }
+  const data = a.default ? process.env.XDG_DATA_HOME || join(homedir(), ".local", "share") : a.dir;
+  if (a.cli === "opencode") return opencodeCredentials(join(data, "opencode", "opencode.db")).stamp;
+  if (a.cli === "devin") { try { return statSync(join(data, "devin", "credentials.toml")).mtimeMs; } catch { return 0; } }
   // Antigravity CLI keeps its Google login in the macOS Keychain
   if (a.cli === "agy") return process.platform === "darwin" ? keychainStamp("gemini", "antigravity") : 0;
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
@@ -332,19 +337,32 @@ export async function onAccounts<T>(cfg: Cfg, cli: string, attempt: (a: Account)
 export function accountEnv(a: Account): Record<string, string> {
   if (a.shared) return namedEnv(a);
   const env: Record<string, string> = {};
-  if (a.auth === "oauth") Object.assign(env, { NOOP_CLAUDE_AUTH: "oauth", ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" });
-  if (a.auth === "api") Object.assign(env, claudeApiEnv(a.default ? undefined : a.dir), { NOOP_CLAUDE_AUTH: "api", CLAUDE_CODE_OAUTH_TOKEN: "" });
+  // Claude's subscription / API-key split (other CLIs' API-key accounts are set up below, never with Anthropic keys)
+  const claudeKinds = a.cli === "claude" || a.cli === "codex";
+  if (claudeKinds && a.auth === "oauth") Object.assign(env, { NOOP_CLAUDE_AUTH: "oauth", ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" });
+  if (claudeKinds && a.auth === "api") Object.assign(env, claudeApiEnv(a.default ? undefined : a.dir), { NOOP_CLAUDE_AUTH: "api", CLAUDE_CODE_OAUTH_TOKEN: "" });
   // setup-token is saved in Noop's account state, including the default account.
   if (a.cli === "claude" && a.auth !== "api") {
     const tok = claudeOAuthToken(a);
     if (tok) env.CLAUDE_CODE_OAUTH_TOKEN = tok;
   }
+  // Antigravity's Gemini API-key mode (`modelProvider` is merged into its --settings by the runner), at a gateway or not
+  // Its ACP server ignores --settings and starts with the sign-in it saved last, so every run picks its own (NOOP_AGY_AUTH):
+  // the Google login, or none when the machine's own settings already choose the API key.
+  if (a.cli === "agy" && a.auth === "api") Object.assign(env, { GEMINI_API_KEY: a.api_key ?? "", NOOP_AGY_PROVIDER: "gemini", NOOP_AGY_AUTH: "gemini-api-key" }, a.base_url ? { GOOGLE_GEMINI_BASE_URL: a.base_url } : {});
+  else if (a.cli === "agy" && !usesGateway(a)) env.NOOP_AGY_AUTH = "oauth-personal";
+  if (a.cli === "opencode" && a.auth === "api" && a.api_key) env[/^[A-Z][A-Z0-9_]*$/.test(a.key_env ?? "") ? a.key_env! : "OPENCODE_API_KEY"] = a.api_key;
   if (a.default) return env;
+  if (a.cli === "agy") return env; // its Google login lives in the Keychain under HOME: one per machine, never moved
   mkdirSync(a.dir, { recursive: true });
   if (a.cli === "claude") {
     env.CLAUDE_CONFIG_DIR = a.dir;
   }
   if (a.cli === "codex") env.CODEX_HOME = a.dir;
+  // OpenCode and Devin keep their logins under XDG_DATA_HOME (opencode/opencode.db, devin/credentials.toml). Devin
+  // then runs in-process: its shared background daemon has the machine's own login.
+  if (a.cli === "opencode" || a.cli === "devin") env.XDG_DATA_HOME = a.dir;
+  if (a.cli === "devin") env.NOOP_DEVIN_IN_PROCESS = "1";
   return env;
 }
 
@@ -353,9 +371,10 @@ export function accountEnv(a: Account): Record<string, string> {
 // ("a server-side issue, usually temporary"): counting it as quota put the account on a one-hour cooldown
 // and moved all its work to the other CLI over a blip.
 const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|credit balance is too low|no credits remaining|insufficient credits|purchase more credits|out of credits|\b402\b|add credits to continue|payment is past due|too many requests|\b429\b|overloaded|hit your .*limit|try again (at|in)(?! (?:a|a few|some) (?:moments?|bit|while|seconds?|minutes?)\b)/i;
+// "Please log in to use Devin" is Devin's not-signed-in error; "API key not valid" a rejected Gemini key (Antigravity).
 // "login reached its time limit" is Claude Code's wording for a subscription login that expired and cannot be renewed.
 // Unrecognised, it is not an auth failure: the account is never parked and chat never fails over to the next account.
-const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|opencode auth login|devin auth login|agy login|provider\.auth(?:entication|orization)?\b|no valid authentication found|please sign in|matches no signed-in account/i;
+const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|opencode auth login|devin auth login|agy login|provider\.auth(?:entication|orization)?\b|no valid authentication found|please sign in|please log in|api key not valid|API_KEY_INVALID|matches no signed-in account/i;
 
 export type Failure = "quota" | "auth" | null;
 
@@ -479,7 +498,10 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
       st.told = `gateway:${day}`;
       journal(host, `${key(a)} gateway auth failed → cooldown 1h (no OAuth login for gateway accounts)`);
       const other = cliName(OTHER_CLI[a.cli]?.[0] ?? "claude");
-      const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)" : "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)";
+      const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)"
+        : a.cli === "codex" ? "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)"
+        : a.auth === "api" ? `config.local.toml ([[accounts]] ${a.cli}/${a.name}: api_key)`
+        : a.cli === "agy" ? "GEMINI_API_KEY (modelProvider in ~/.gemini/antigravity-cli/settings.json)" : `${a.cli}'s own settings`;
       void notify([L(`${cliName(a.cli)} (${host}) authenticates through an API gateway and the gateway rejected the token. Tasks go to ${other} for now. No login link will be sent: replace the token in ${where}.`,
         `${cliName(a.cli)}（${host}）使用 API 网关鉴权，网关拒绝了令牌，任务暂时交给 ${other}。这里不适用 OAuth 登录，不会再发登录链接；请更换 ${where} 里的令牌。`)].join("\n"), cfg, { kind: "notice" });
     }
@@ -583,10 +605,12 @@ function loginCommand(a: Account, cfg?: Cfg): { cmd: string[]; needsCode: boolea
   // agy prints a Google sign-in URL and reads the authorization code (or the callback URL) from stdin
   if (a.cli === "agy") return { cmd: ["agy", "login", "--no-browser"], needsCode: true };
   // devin prints a sign-in URL and reads the code from the page in its TUI
-  if (a.cli === "devin") return { cmd: ["devin", "auth", "login", "--force-manual-token-flow"], needsCode: true };
+  if (a.cli === "devin") return { cmd: ["devin", ...(a.default ? [] : ["--process-model", "in-process"]), "auth", "login", "--force-manual-token-flow"], needsCode: true };
   if (a.cli === "opencode") {
-    const t = opencodeLoginTarget(opencodeIntegrations(), opencodeCredentials().providers, String(cfg?.clis?.opencode?.model ?? ""));
-    return t ? { cmd: ["opencode", "auth", "login", t[0], "--method", t[1]], needsCode: false } : null;
+    const db = a.default ? undefined : join(a.dir, "opencode", "opencode.db");
+    const t = opencodeLoginTarget(opencodeIntegrations(), opencodeCredentials(db).providers, String(cfg?.clis?.opencode?.model ?? ""));
+    // another account signs in with a private server: the background one keeps the machine's own XDG_DATA_HOME
+    return t ? { cmd: ["opencode", "auth", "login", t[0], "--method", t[1], ...(a.default ? [] : ["--standalone"])], needsCode: false } : null;
   }
   return null;
 }
@@ -762,7 +786,11 @@ export function accountIdentity(a: Account, shared: Record<string, string> = cac
       return claims?.email || undefined;
     } catch { return undefined; }
   }
-  if (a.cli === "opencode") return opencodeCredentials().providers.join(", ") || undefined; // provider ids, never a secret
+  if ((a.cli === "agy" || a.cli === "opencode") && a.auth === "api") {
+    if (a.base_url) { try { return new URL(a.base_url).host; } catch { return a.base_url; } }
+    return a.cli === "agy" ? "generativelanguage.googleapis.com" : a.key_env || "OPENCODE_API_KEY"; // never the key
+  }
+  if (a.cli === "opencode") return opencodeCredentials(a.default ? undefined : join(a.dir, "opencode", "opencode.db")).providers.join(", ") || undefined; // provider ids, never a secret
   return undefined;
 }
 

@@ -370,6 +370,25 @@ export function agyPrintCommand(rules: string[] | null, model = ""): string[] {
 
 /** The private files of one Devin or Antigravity run, in a 0700 folder removed when it ends: the gate list the adapter
  *  checks permission requests against, and Devin's own run config (src/devin-config.ts) whose hook enforces `policy`. */
+/** What the account changes on the command line (accountEnv marks it): Antigravity's Gemini API-key mode is a
+ *  `modelProvider` setting in print mode and an ACP sign-in method over ACP, and Devin's other accounts run
+ *  in-process, away from the background daemon that holds the machine's own login. A custom command is left alone. */
+export function accountArgv(cmd: string[], env: Record<string, string | undefined>): string[] {
+  const out = [...cmd];
+  const bin = (name: string) => out.findIndex((c) => c === name);
+  if (env.NOOP_AGY_PROVIDER && bin("agy") >= 0) {
+    const i = bin("agy"), s = out.indexOf("--settings", i);
+    if (s < 0) out.splice(i + 1, 0, "--settings", JSON.stringify({ modelProvider: env.NOOP_AGY_PROVIDER }));
+    else { try { out[s + 1] = JSON.stringify({ ...JSON.parse(out[s + 1]!), modelProvider: env.NOOP_AGY_PROVIDER }); } catch {} }
+  }
+  // over ACP, the sign-in is picked in the session (acp-run --auth), and put back for the owner's editor afterwards
+  const acp = out.indexOf(ACP_RUN);
+  if (env.NOOP_AGY_AUTH && acp >= 0 && bin("agy") > acp && !out.includes("--auth"))
+    out.splice(acp + 1, 0, "--auth", env.NOOP_AGY_AUTH, "--auth-state", join(homedir(), ".gemini", "antigravity-cli", "cache", "acp-auth-state.json"));
+  if (env.NOOP_DEVIN_IN_PROCESS && bin("devin") >= 0 && !out.includes("--process-model")) out.splice(bin("devin") + 1, 0, "--process-model", "in-process");
+  return out;
+}
+
 export function acpLaunch(cli: string, cfg: Cfg, gateOverride = false, policy?: DevinPolicy): { args: string[]; dir?: string } {
   if (Array.isArray(cfg.clis?.[cli]?.command)) return { args: [] };
   const dir = join(HOME_DIR, "run", `${cli}-${crypto.randomUUID()}`);
@@ -481,7 +500,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   extraEnv: Record<string, string> = {}, retryEmpty = true): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const acp = cli === "devin" || cli === "agy" ? acpLaunch(cli, cfg, gateOverride) : { args: [] as string[], dir: undefined };
-  const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
+  const cmd = accountArgv(cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]), extraEnv);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
@@ -786,7 +805,7 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
           : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
       const acp = oneShotAcp(r.cli, cfg, model);
       const input = promptStdin(acp ? acp.input(prompt) : prompt);
-      const proc = Bun.spawn(unshim(acp?.cmd ?? cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
+      const proc = Bun.spawn(unshim(accountArgv(acp?.cmd ?? cmd, env)), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
       const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.router?.timeout_seconds ?? 45) * 1000);
       const [raw, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
@@ -826,7 +845,7 @@ export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<an
           : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
       const acp = oneShotAcp(cli, cfg, model);
       const input = promptStdin(acp ? acp.input(prompt) : prompt);
-      const proc = Bun.spawn(unshim(acp?.cmd ?? cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
+      const proc = Bun.spawn(unshim(accountArgv(acp?.cmd ?? cmd, env)), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
       const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
       const [raw, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);

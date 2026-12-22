@@ -1,14 +1,18 @@
 // Runs one task on an agent CLI's ACP server (`devin acp`, `agy acp`: JSON-RPC 2.0 over stdio) and prints it as JSON
 // lines, so Noop follows it like the other agent CLIs. `devin -p` prints nothing until it ends (the stall watch would
 // kill a long task), and ACP is where both CLIs take MCP servers for one session.
-// Usage: bun src/acp-run.ts [--mode <id>] [--mcp <servers.json>] [--gates <rules.json> | --deny-all] -- <cli argv…> < prompt
+// Usage: bun src/acp-run.ts [--mode <id>] [--auth <method> [--auth-state <file>]] [--mcp <servers.json>]
+//                            [--gates <rules.json> | --deny-all] -- <cli argv…> < prompt
 //   --mode      the session mode to set (Devin "bypass", Antigravity "accept-edits")
+//   --auth      the ACP auth method to pick before the session (Antigravity "oauth-personal" / "gemini-api-key")
+//   --auth-state  where the agent saves the picked method for its next start (Antigravity's acp-auth-state.json): put
+//               back as it was on exit unless another run has changed it since, so the owner's editor keeps theirs
 //   --mcp       a JSON array of ACP `McpServer`s for session/new (a 0600 file the caller removes)
 //   --gates     Claude-style gate rules: a permission request that breaks one is rejected, any other is allowed
 //   --deny-all  every permission request is rejected (one-shot answers that need no tools)
 // Output, one object per line: {type:"text",text} {type:"tool",name,input} {type:"plan",entries} {type:"thought"}
 // {type:"result",stopReason} {type:"error",message}. No hub imports.
-import { readFileSync } from "node:fs";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { blockedBy } from "./gate-match";
 
 export type AcpEvent =
@@ -57,21 +61,37 @@ export function permissionBlocked(toolCall: any, rules: string[]): string | null
   return null;
 }
 
-export type AcpArgs = { mode?: string; mcp?: string; gates?: string; denyAll: boolean; cmd: string[] };
+export type AcpArgs = { mode?: string; mcp?: string; gates?: string; auth?: string; authState?: string; denyAll: boolean; cmd: string[] };
 export function parseArgs(argv: string[]): AcpArgs {
   const out: AcpArgs = { denyAll: false, cmd: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--") { out.cmd = argv.slice(i + 1); break; }
     if (a === "--deny-all") out.denyAll = true;
-    else if (a === "--mode" || a === "--mcp" || a === "--gates") out[a.slice(2) as "mode" | "mcp" | "gates"] = argv[++i];
+    else if (a === "--mode" || a === "--mcp" || a === "--gates" || a === "--auth") out[a.slice(2) as "mode" | "mcp" | "gates" | "auth"] = argv[++i];
+    else if (a === "--auth-state") out.authState = argv[++i];
     else { out.cmd = argv.slice(i); break; } // no flags: the CLI argv right away
   }
   return out;
 }
 
+/** Put an agent's saved auth method back after a run that picked its own: only while the file still holds what this
+ *  run wrote (a run that started since has picked again, and its own exit restores it). */
+export function restoreAuthState(file: string, before: string | null, picked: string): void {
+  let now: string | null = null;
+  try { now = readFileSync(file, "utf8"); } catch {}
+  if (now === before) return;
+  try { if (JSON.parse(now ?? "")?.methodId !== picked) return; } catch { return; }
+  try { if (before === null) unlinkSync(file); else writeFileSync(file, before); } catch {}
+}
+
 async function main(argv: string[]) {
   const opts = parseArgs(argv);
+  if (opts.auth && opts.authState) {
+    let before: string | null = null;
+    try { before = readFileSync(opts.authState, "utf8"); } catch {}
+    process.on("exit", () => restoreAuthState(opts.authState!, before, opts.auth!));
+  }
   // any line is a sign of life to Noop's stall watch; a thought is only that, so at most one every 15 s
   let last = 0;
   const emit = (e: AcpEvent) => {
@@ -137,7 +157,11 @@ async function main(argv: string[]) {
     waiting.clear();
   })();
   try {
-    await call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+    const init = await call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+    if (opts.auth) {
+      if (!(init?.authMethods ?? []).some((m: any) => m?.id === opts.auth)) fail(`the agent offers no ${opts.auth} sign-in`);
+      await call("authenticate", { methodId: opts.auth });
+    }
     const s = await call("session/new", { cwd: process.cwd(), mcpServers });
     if (opts.mode) await call("session/set_mode", { sessionId: s.sessionId, modeId: opts.mode });
     let r = await call("session/prompt", { sessionId: s.sessionId, prompt: [{ type: "text", text: prompt }] });
