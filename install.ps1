@@ -61,8 +61,8 @@ if ($env:NOOP_GUEST) {
   Remove-Item Env:NOOP_GUEST
   if ($Guest.Count -ne 2) { throw "NOOP_GUEST must be `"<noop-url> <code>`", as printed by noop guest invite" }
   Step "AI tools"
-  $have = @("claude", "codex") | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue }
-  if ($have) { Ok ($have -join ", ") } else { Write-Host "! install claude (or codex) and log in; the guest runs tasks with this account's own login" -ForegroundColor Yellow }
+  $have = @("claude", "codex", "opencode") | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue }
+  if ($have) { Ok ($have -join ", ") } else { Write-Host "! install claude (or codex, or opencode) and log in; the guest runs tasks with this account's own login" -ForegroundColor Yellow }
   Step "guest"
   Run { bun "$App\src\cli.ts" guest join $Guest[0] $Guest[1] }
   Ok
@@ -72,8 +72,9 @@ if ($env:NOOP_GUEST) {
 }
 
 Step "AI tools"
-$missing = @("claude", "codex", "gh") | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
-if ($missing) { Write-Host "! missing: $($missing -join ', ') (install and log in for full capability)" -ForegroundColor Yellow } else { Ok "claude, codex, gh" }
+# OpenCode stands in for Codex as the second agent CLI
+$missing = @("claude", "codex", "gh") | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) -and -not ($_ -eq "codex" -and (Get-Command opencode -ErrorAction SilentlyContinue)) }
+if ($missing) { Write-Host "! missing: $($missing -join ', ') (install and log in for full capability)" -ForegroundColor Yellow } else { Ok "claude, codex/opencode, gh" }
 Write-Host ""
 
 $env:NOOP_HOME = $HomeDir

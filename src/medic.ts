@@ -4,10 +4,18 @@
 // "something's wrong → ask AI to fix it" integration.
 import { $ } from "bun";
 import { codexMessages } from "./codex-output";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { opencodeAgents, opencodeMessages, opencodePermissionDoc } from "./opencode-output";
+import { opencodeDenies } from "./gates";
+import { agyDenies, agyInput, agyMessages, agySettings } from "./agy-output";
+import { acpMessages } from "./acp-run";
+import { devinRunConfig } from "./devin-config";
+
+/** What the medic may never run, whichever CLI it is (OpenCode gets them as deny rules). */
+const MEDIC_GATES = ["Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(rm -rf /:*)", "Bash(rm -rf ~:*)"];
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { arch, homedir, platform, release } from "node:os";
 import { join } from "node:path";
-import { type Cfg, CODE, L, DATA, hostName, HOME_DIR, promptStdin, unshim } from "./core";
+import { type Cfg, AGENT_CLIS, CODE, L, DATA, hostName, HOME_DIR, promptStdin, unshim } from "./core";
 
 const STATE = join(HOME_DIR, "medic.json");
 const LOGDIR = join(HOME_DIR, "medic");
@@ -26,7 +34,7 @@ async function context(): Promise<string> {
     `OS: ${platform()} ${release()} ${arch()} · host ${hostName({})}`,
     `framework: ${CODE} @ ${await sh(`git -C '${CODE}' log -1 --oneline 2>&1`)} · status:\n${await sh(`git -C '${CODE}' status --short 2>&1 | head -20`)}`,
     `data: ${DATA} · sync ${await (await import("./sync")).syncStatus().catch((e) => String(e))}`,
-    `tools: ${await sh("for b in bun git gh claude codex; do printf '%s=%s ' $b \"$(command -v $b || echo missing)\"; done")}`,
+    `tools: ${await sh("for b in bun git gh claude codex opencode; do printf '%s=%s ' $b \"$(command -v $b || echo missing)\"; done")}`,
     `bun ${await sh("bun --version 2>&1")} · gh auth: ${await sh("gh auth status 2>&1 | head -4")}`,
     `service log tail:\n${svc}`,
   ].join("\n");
@@ -61,20 +69,29 @@ export async function medic(problem: string, cfg: Cfg, opts: { auto?: boolean; k
   mkdirSync(LOGDIR, { recursive: true });
   writeFileSync(STATE, JSON.stringify(state));
 
-  const cli = ["claude", "codex"].find((c) => Bun.which(c));
-  if (!cli) { console.error("medic: neither claude nor codex is installed"); return null; }
+  const cli = AGENT_CLIS.find((c) => Bun.which(c));
+  if (!cli) { console.error(`medic: none of ${AGENT_CLIS.join(", ")} is installed`); return null; }
   const prompt = PROMPT(problem, await context(), cfg.medic?.push !== false);
+  // Devin: over ACP (src/acp-run.ts) under a run config whose hook refuses the medic gates; removed when it ends
+  const devinDir = cli === "devin" ? join(HOME_DIR, "run", `medic-devin-${crypto.randomUUID()}`) : "";
   const cmd = cli === "claude"
-    ? ["claude", "-p", "--output-format", "text", "--permission-mode", "bypassPermissions", "--disallowedTools", "Bash(git push --force:*)", "Bash(git push -f:*)", "Bash(rm -rf /:*)", "Bash(rm -rf ~:*)"]
-    : ["codex", "exec", "--json", "--skip-git-repo-check", "--approve-for-me", "-c", "sandbox_workspace_write.network_access=true", "-"];
+    ? ["claude", "-p", "--output-format", "text", "--permission-mode", "bypassPermissions", "--disallowedTools", ...MEDIC_GATES]
+    : cli === "codex"
+      ? ["codex", "exec", "--json", "--skip-git-repo-check", "--approve-for-me", "-c", "sandbox_workspace_write.network_access=true", "-"]
+      : cli === "agy"
+        ? ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions", "--settings", JSON.stringify(agySettings(agyDenies(MEDIC_GATES))), "-p", ""]
+        : cli === "devin"
+          ? [process.execPath, join(import.meta.dir, "acp-run.ts"), "--mode", "bypass", "--", "devin", ...devinRunConfig({ kind: "gates", rules: MEDIC_GATES }, devinDir), "acp"]
+          : ["opencode", "run", "--standalone", "--archived", "--auto", "--format", "json"];
   console.error(`🩺 medic (${cli}) is looking at: ${problem.split("\n")[0].slice(0, 120)}`);
-  const input = promptStdin(prompt);
-  const p = Bun.spawn(unshim(cmd), { cwd: CODE, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, HUB_NO_MEDIC: "1" } });
+  const input = promptStdin(cli === "agy" ? agyInput(prompt) : prompt);
+  const p = Bun.spawn(unshim(cmd), { cwd: CODE, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, HUB_NO_MEDIC: "1", ...(cli === "opencode" ? { OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodePermissionDoc(opencodeDenies(MEDIC_GATES), opencodeAgents(CODE))) } : {}) } });
   input.done();
   const timer = setTimeout(() => p.kill(), (cfg.medic?.timeout_minutes ?? 30) * 60_000);
   const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-  const out = cli === "codex" ? codexMessages(raw) : raw;
+  const out = cli === "codex" ? codexMessages(raw) : cli === "opencode" ? opencodeMessages(raw) : cli === "agy" ? agyMessages(raw) : cli === "devin" ? acpMessages(raw) : raw;
   await p.exited; clearTimeout(timer);
+  if (devinDir) rmSync(devinDir, { recursive: true, force: true });
   const log = join(LOGDIR, `${new Date().toISOString().replace(/[:.]/g, "-")}-${kind}.log`);
   writeFileSync(log, `${problem}\n\n${raw}\n\n[stderr]\n${err}`);
   const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop();

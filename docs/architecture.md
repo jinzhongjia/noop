@@ -29,14 +29,17 @@
 | `src/core.ts` | config, local paths (`HOME_DIR`), tasks, claims, journal, `locked()` |
 | `src/sync.ts` | file sync with the Worker (CAS commit, pull, merge of append-only files) |
 | `src/integrity.ts` | torn-write protection: spots zero-filled files, durable writes, restores memory files, daily memory snapshots |
-| `src/runner.ts` | prompt building and running Claude Code / Codex |
+| `src/runner.ts` | prompt building and running Claude Code / Codex / OpenCode (v2) / Devin / Antigravity |
+| `src/acp-run.ts` | Devin and Antigravity over ACP as JSON lines: MCP servers, permission requests checked against the gates |
+| `src/devin-config.ts`, `src/devin-gate.ts` | a Devin run's private config and its PreToolUse hook (gates, guest, no tools) |
+| `src/agy-output.ts`, `src/gate-match.ts` | Antigravity stream-json (medic, one-shot answers) and deny rules; gate rules as regexes |
 | `src/decisions.ts`, `src/autonomy.ts` | the judge, proposals, graduated autonomy |
 | `src/gates.ts`, `src/github.ts` | hard gates, GitHub quota etiquette |
 | `src/accounts.ts` | multiple AI accounts, quota cooldown, remote login links |
 | `src/resources.ts` | resource governor and disk cleanup |
 | `src/notify.ts`, `src/server.ts`, `src/cloud.ts` | events, local API, Worker bridge and deploy |
 | `src/medic.ts` | AI self-repair for install/update/daemon failures |
-| `src/sessions.ts` | learning the owner from local Claude/Codex history (redacted, never uploaded raw) |
+| `src/sessions.ts` | learning the owner from local Claude/Codex/OpenCode/Devin/Antigravity history (redacted, never uploaded raw) |
 | `src/setup.ts` | init, join, install as a service, self-update with rollback |
 | `cloud/` | the Worker: `index.ts` (routes, auth, feed), `files.ts`, `smtp.ts`, `push.ts` |
 | `app/` | the NSH client; machines download the web package from the latest release (`src/webclient.ts`), and `app/build-web.sh` builds it locally |

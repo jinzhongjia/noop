@@ -64,3 +64,38 @@ function denied(cfg: Cfg, override: boolean, defaults = DEFAULT_GATES): string[]
 export function claudeDisallowed(cfg: Cfg, override = false): string[] {
   return denied(cfg, override);
 }
+
+/** Claude Code tool names as OpenCode v2 names them (its tools in 2.5.1: shell, read, write, edit, glob, grep,
+ *  webfetch, websearch, subagent, skill, question). A name missing here is lower-cased, which is OpenCode's own style. */
+const OPENCODE_TOOLS: Record<string, string> = {
+  Bash: "shell", Read: "read", Write: "write", Edit: "edit", MultiEdit: "edit", NotebookEdit: "edit", Glob: "glob", Grep: "grep",
+  WebFetch: "webfetch", WebSearch: "websearch", Task: "subagent", Agent: "subagent", Skill: "skill",
+};
+export type OpencodeDenies = Record<string, "deny" | Record<string, "deny">>;
+
+/** The gates as OpenCode `permission` entries. OpenCode has no --disallowedTools; a `deny` in its config refuses the
+ *  call even under `--auto`, and like Claude it checks each subcommand of `cd x && git push …` on its own (verified
+ *  with opencode 2.5.1). A bare tool (`Bash`, `WebFetch`) denies the whole tool; `Tool(pattern)` denies matching calls,
+ *  a legacy `prefix:*` being the glob `prefix*`. MCP tools are `<server>_<tool>` there, so `mcp__srv` and
+ *  `mcp__srv__*` are `srv_*`.
+ *  Only denies: an `allow` here would also lift the owner's own OpenCode rules. */
+export function opencodeDenies(rules: string[]): OpencodeDenies {
+  const out: OpencodeDenies = {};
+  for (const r of rules) {
+    const m = r.match(/^(mcp__[\w-]+(?:__(?:[\w-]+|\*))?|mcp__\*|[A-Za-z]\w*)(?:\((.+)\))?$/s);
+    if (!m) continue;
+    const [, name, arg] = m as unknown as [string, string, string | undefined];
+    const mcp = name.startsWith("mcp__") ? name.slice(5).split("__") : null;
+    // `mcp__srv` and `mcp__srv__*` are every tool of srv; a bare `mcp__*` every MCP tool, which OpenCode names
+    // `<server>_<tool>`: `*_*` (it also covers a built-in tool with `_` in its name, so it errs towards refusing)
+    const tool = mcp ? (mcp[0] === "*" ? "*_*" : mcp.length > 1 ? mcp.join("_") : `${mcp[0]}_*`) : OPENCODE_TOOLS[name] ?? name.toLowerCase();
+    const cur = out[tool];
+    if (cur === "deny") continue;
+    if (arg === undefined) { out[tool] = "deny"; continue; }
+    out[tool] = { ...(cur ?? {}), [arg.replace(/:\*$/, "*")]: "deny" };
+  }
+  return out;
+}
+
+
+export { devinDenies } from "./devin-config";

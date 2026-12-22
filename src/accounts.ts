@@ -1,7 +1,8 @@
-// Multi-account rotation for Claude Code / Codex + remote-assisted login via Slack/Discord.
+// Multi-account rotation for every agent CLI + remote-assisted login via Slack/Discord.
 // Accounts are per machine (credentials never enter the shared data repo):
-//   ~/.noop/accounts/<cli>-<name>/   → CLAUDE_CONFIG_DIR or CODEX_HOME for that account
+//   ~/.noop/accounts/<cli>-<name>/   → CLAUDE_CONFIG_DIR, CODEX_HOME, or XDG_DATA_HOME (OpenCode, Devin) for that account
 //   ~/.noop/accounts/state.json      → cooldowns, auth status, pending logins
+import { Database } from "bun:sqlite";
 import { existsSync, statSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +14,9 @@ const HOME = join(HOME_DIR, "accounts");
 const STATE = join(HOME, "state.json");
 
 export type Account = { cli: string; name: string; dir: string; default?: boolean; auth?: "oauth" | "api";
-  /** A named account from Settings → Keys: the <NAME> of its CLAUDE_ACCOUNT_<NAME>_* keys. */ shared?: string };
+  /** A named account from Settings → Keys: the <NAME> of its CLAUDE_ACCOUNT_<NAME>_* keys. */ shared?: string;
+  /** An Antigravity or OpenCode API-key account (config.local.toml only): the key, the gateway it calls (Antigravity),
+   *  and the variable OpenCode reads it from (default OPENCODE_API_KEY). */ api_key?: string; base_url?: string; key_env?: string };
 type AState = { cooldown_until?: string; needs_login?: boolean; last_error?: string; login_id?: string; token?: string; cred?: number; told?: string; login_fails?: number; login_tried?: number; key?: string };
 type State = { accounts: Record<string, AState>; seq: number; alerted?: Record<string, string>; modes?: Record<string, AuthMode> };
 
@@ -194,14 +197,35 @@ export function codexGatewayAuth(dir: string): string | null {
 
 function usesGateway(a: Account): boolean {
   if (a.auth) return a.auth === "api";
+  // Antigravity's own Gemini API-key mode: `modelProvider` in its settings, a key from GEMINI_API_KEY
+  if (a.cli === "agy" && a.default) { try { return !!JSON.parse(readFileSync(join(homedir(), ".gemini", "antigravity-cli", "settings.json"), "utf8"))?.modelProvider; } catch { return false; } }
+  if (a.cli !== "claude" && a.cli !== "codex") return false;
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   if (a.cli === "claude") return !!gatewayAuth(dir);
   if (a.cli === "codex") return !!codexGatewayAuth(dir);
   return false;
 }
 
+/** OpenCode v2 keeps its logins in its SQLite database (`credential` rows), not in a file: when one was last written,
+ *  and the providers signed in (`integration_id`; `mcp_*` rows are MCP sign-ins). Never reads `value`, the secret. */
+export function opencodeCredentials(db = join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "opencode", "opencode.db")): { stamp: number; providers: string[] } {
+  if (!existsSync(db)) return { stamp: 0, providers: [] };
+  let d: Database | undefined;
+  try {
+    d = new Database(db, { readonly: true });
+    const rows = d.query("SELECT integration_id AS id, active, time_updated AS at FROM credential").all() as { id: string | null; active: number | null; at: number }[];
+    const providers = [...new Set(rows.filter((r) => r.active && r.id && !r.id.startsWith("mcp_")).map((r) => r.id!))].sort();
+    return { stamp: Math.max(0, ...rows.map((r) => r.at)), providers };
+  } catch { return { stamp: 0, providers: [] }; } finally { d?.close(); }
+}
+
 /** When the CLI's login was last written: a new login (another account) changes it. */
 function credStamp(a: Account): number {
+  const data = a.default ? process.env.XDG_DATA_HOME || join(homedir(), ".local", "share") : a.dir;
+  if (a.cli === "opencode") return opencodeCredentials(join(data, "opencode", "opencode.db")).stamp;
+  if (a.cli === "devin") { try { return statSync(join(data, "devin", "credentials.toml")).mtimeMs; } catch { return 0; } }
+  // Antigravity CLI keeps its Google login in the macOS Keychain
+  if (a.cli === "agy") return process.platform === "darwin" ? keychainStamp("gemini", "antigravity") : 0;
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   const f = join(dir, a.cli === "claude" ? ".credentials.json" : "auth.json");
   try { return statSync(f).mtimeMs; } catch {}
@@ -212,9 +236,9 @@ function credStamp(a: Account): number {
 }
 
 /** Modification time of a macOS Keychain generic password (no secret is read), 0 if missing. */
-function keychainStamp(service: string): number {
+function keychainStamp(service: string, account?: string): number {
   try {
-    const r = Bun.spawnSync(["security", "find-generic-password", "-s", service], { stdout: "pipe", stderr: "pipe" });
+    const r = Bun.spawnSync(["security", "find-generic-password", "-s", service, ...(account ? ["-a", account] : [])], { stdout: "pipe", stderr: "pipe" });
     return r.exitCode === 0 ? parseKeychainMdat(r.stdout.toString()) : 0;
   } catch { return 0; }
 }
@@ -261,7 +285,8 @@ export function usable(a: Account): boolean {
 }
 
 /** The command that signs a CLI in on a machine, for notices. */
-export const loginHint = (cli: string) => (cli === "claude" ? "claude /login" : cli === "codex" ? "codex login" : `${cli} login`);
+export const loginHint = (cli: string) => LOGIN_HINTS[cli] ?? `${cli} login`;
+const LOGIN_HINTS: Record<string, string> = { claude: "claude /login", codex: "codex login", opencode: "opencode auth login", devin: "devin auth login", agy: "agy login" };
 
 /** Pick an available (cli, account) honoring preference order. */
 export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
@@ -269,15 +294,16 @@ export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
   return null;
 }
 
-const OTHER_CLI: Record<string, string> = { claude: "codex", codex: "claude" };
+/** Where a CLI's work goes when all its accounts are spent, in order: the other agent CLIs in their default order. */
+const OTHER_CLI: Record<string, string[]> = Object.fromEntries(AGENT_CLIS.map((c) => [c, AGENT_CLIS.filter((o) => o !== c)]));
 
 /** After `failed` hit a quota/login wall (or nothing in `wanted` is usable when failed is null):
- *  another usable account of the same CLI first, else the other CLI (codex <-> claude) when `crossOk` allows it. */
+ *  another usable account of the same CLI first, else the other CLI when `crossOk` allows it. */
 export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => !!Bun.which(c), crossOk: (cli: string) => boolean = () => true): Account | null {
   const same = failed ? [failed.cli] : wanted;
   const first = same.filter(installed);
   for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a) && !(failed && key(a) === key(failed))) return a;
-  const others = [...new Set(same.map((c) => OTHER_CLI[c]).filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)))];
+  const others = [...new Set(same.flatMap((c) => OTHER_CLI[c] ?? []).filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)))];
   return pickAccount(cfg, others);
 }
 
@@ -311,19 +337,32 @@ export async function onAccounts<T>(cfg: Cfg, cli: string, attempt: (a: Account)
 export function accountEnv(a: Account): Record<string, string> {
   if (a.shared) return namedEnv(a);
   const env: Record<string, string> = {};
-  if (a.auth === "oauth") Object.assign(env, { NOOP_CLAUDE_AUTH: "oauth", ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" });
-  if (a.auth === "api") Object.assign(env, claudeApiEnv(a.default ? undefined : a.dir), { NOOP_CLAUDE_AUTH: "api", CLAUDE_CODE_OAUTH_TOKEN: "" });
+  // Claude's subscription / API-key split (other CLIs' API-key accounts are set up below, never with Anthropic keys)
+  const claudeKinds = a.cli === "claude" || a.cli === "codex";
+  if (claudeKinds && a.auth === "oauth") Object.assign(env, { NOOP_CLAUDE_AUTH: "oauth", ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_BASE_URL: "" });
+  if (claudeKinds && a.auth === "api") Object.assign(env, claudeApiEnv(a.default ? undefined : a.dir), { NOOP_CLAUDE_AUTH: "api", CLAUDE_CODE_OAUTH_TOKEN: "" });
   // setup-token is saved in Noop's account state, including the default account.
   if (a.cli === "claude" && a.auth !== "api") {
     const tok = claudeOAuthToken(a);
     if (tok) env.CLAUDE_CODE_OAUTH_TOKEN = tok;
   }
+  // Antigravity's Gemini API-key mode (`modelProvider` is merged into its --settings by the runner), at a gateway or not
+  // Its ACP server ignores --settings and starts with the sign-in it saved last, so every run picks its own (NOOP_AGY_AUTH):
+  // the Google login, or none when the machine's own settings already choose the API key.
+  if (a.cli === "agy" && a.auth === "api") Object.assign(env, { GEMINI_API_KEY: a.api_key ?? "", NOOP_AGY_PROVIDER: "gemini", NOOP_AGY_AUTH: "gemini-api-key" }, a.base_url ? { GOOGLE_GEMINI_BASE_URL: a.base_url } : {});
+  else if (a.cli === "agy" && !usesGateway(a)) env.NOOP_AGY_AUTH = "oauth-personal";
+  if (a.cli === "opencode" && a.auth === "api" && a.api_key) env[/^[A-Z][A-Z0-9_]*$/.test(a.key_env ?? "") ? a.key_env! : "OPENCODE_API_KEY"] = a.api_key;
   if (a.default) return env;
+  if (a.cli === "agy") return env; // its Google login lives in the Keychain under HOME: one per machine, never moved
   mkdirSync(a.dir, { recursive: true });
   if (a.cli === "claude") {
     env.CLAUDE_CONFIG_DIR = a.dir;
   }
   if (a.cli === "codex") env.CODEX_HOME = a.dir;
+  // OpenCode and Devin keep their logins under XDG_DATA_HOME (opencode/opencode.db, devin/credentials.toml). Devin
+  // then runs in-process: its shared background daemon has the machine's own login.
+  if (a.cli === "opencode" || a.cli === "devin") env.XDG_DATA_HOME = a.dir;
+  if (a.cli === "devin") env.NOOP_DEVIN_IN_PROCESS = "1";
   return env;
 }
 
@@ -332,9 +371,10 @@ export function accountEnv(a: Account): Record<string, string> {
 // ("a server-side issue, usually temporary"): counting it as quota put the account on a one-hour cooldown
 // and moved all its work to the other CLI over a blip.
 const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|credit balance is too low|no credits remaining|insufficient credits|purchase more credits|out of credits|\b402\b|add credits to continue|payment is past due|too many requests|\b429\b|overloaded|hit your .*limit|try again (at|in)(?! (?:a|a few|some) (?:moments?|bit|while|seconds?|minutes?)\b)/i;
+// "Please log in to use Devin" is Devin's not-signed-in error; "API key not valid" a rejected Gemini key (Antigravity).
 // "login reached its time limit" is Claude Code's wording for a subscription login that expired and cannot be renewed.
 // Unrecognised, it is not an auth failure: the account is never parked and chat never fails over to the next account.
-const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|no valid authentication found|please sign in|matches no signed-in account/i;
+const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|opencode auth login|devin auth login|agy login|provider\.auth(?:entication|orization)?\b|no valid authentication found|please sign in|please log in|api key not valid|API_KEY_INVALID|matches no signed-in account/i;
 
 export type Failure = "quota" | "auth" | null;
 
@@ -435,7 +475,7 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     if (st.told !== st.cooldown_until) {
       st.told = st.cooldown_until;
       const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map((other) => `${other.cli}/${other.name}`);
-      const others = [...same, ...(cfg.clis?.preference ?? ["claude", "codex"]).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
+      const others = [...same, ...(cfg.clis?.preference ?? AGENT_CLIS).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
       const until = new Date(st.cooldown_until), loc = L("en-US", "zh-CN");
       // Include the date when the cooldown ends on a different day.
       const day = until.toDateString() === new Date().toDateString() ? "" : `${until.toLocaleDateString(loc, { month: "short", day: "numeric" })} `;
@@ -457,8 +497,11 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     if (st.told !== `gateway:${day}`) {
       st.told = `gateway:${day}`;
       journal(host, `${key(a)} gateway auth failed → cooldown 1h (no OAuth login for gateway accounts)`);
-      const other = cliName(OTHER_CLI[a.cli] ?? "claude");
-      const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)" : "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)";
+      const other = cliName(OTHER_CLI[a.cli]?.[0] ?? "claude");
+      const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)"
+        : a.cli === "codex" ? "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)"
+        : a.auth === "api" ? `config.local.toml ([[accounts]] ${a.cli}/${a.name}: api_key)`
+        : a.cli === "agy" ? "GEMINI_API_KEY (modelProvider in ~/.gemini/antigravity-cli/settings.json)" : `${a.cli}'s own settings`;
       void notify([L(`${cliName(a.cli)} (${host}) authenticates through an API gateway and the gateway rejected the token. Tasks go to ${other} for now. No login link will be sent: replace the token in ${where}.`,
         `${cliName(a.cli)}（${host}）使用 API 网关鉴权，网关拒绝了令牌，任务暂时交给 ${other}。这里不适用 OAuth 登录，不会再发登录链接；请更换 ${where} 里的令牌。`)].join("\n"), cfg, { kind: "notice" });
     }
@@ -502,7 +545,7 @@ export async function reportNetworkBlock(cfg: Cfg, host: string) {
 }
 
 async function alertIfAllExhausted(cfg: Cfg) {
-  const clis: string[] = cfg.clis?.preference ?? ["claude", "codex"];
+  const clis: string[] = cfg.clis?.preference ?? AGENT_CLIS;
   const installed = clis.filter((c) => Bun.which(c));
   if (pickAccount(cfg, installed)) return;
   // every account switched off is the owner's own pause, not an outage to report
@@ -525,52 +568,129 @@ async function alertIfAllExhausted(cfg: Cfg) {
 type Pending = { id: string; account: string; proc: ReturnType<typeof Bun.spawn>; started: number };
 const pending = new Map<string, Pending>();
 
-function loginCommand(a: Account): { cmd: string[]; needsCode: boolean } {
+/** OpenCode sign-in methods that finish without a browser on this machine: a device code entered on any device.
+ *  Browser and PKCE methods redirect to localhost here, and key methods would need the secret sent over chat. */
+const OPENCODE_DEVICE_METHODS = ["device", "chatgpt-headless"];
+
+type OpencodeIntegration = { id: string; methods: { type: string; id?: string }[] };
+/** Which OpenCode integration to sign in again, and with which device-code method. With a configured model it is that
+ *  model's: its provider's integration (`opencode-go` models sign in through the `opencode` integration), and none when
+ *  that one has no device code, since another provider's login would not fix the failing runs. Without one, the first
+ *  integration that already holds a login (`credential` rows) and offers a device code. */
+export function opencodeLoginTarget(integrations: OpencodeIntegration[], signedIn: string[], model = "", providers: { id: string; integrationID?: string }[] = []): [string, string] | null {
+  const device = (id: string) => integrations.find((i) => i.id === id)?.methods.find((m) => m.type === "oauth" && OPENCODE_DEVICE_METHODS.includes(m.id ?? ""));
+  const provider = model.includes("/") ? model.split("/")[0]! : "";
+  if (provider) {
+    const id = providers.find((p) => p.id === provider)?.integrationID || provider;
+    const m = device(id);
+    return m ? [id, m.id!] : null;
+  }
+  for (const id of signedIn) { const m = device(id); if (m) return [id, m.id!]; }
+  return null;
+}
+
+/** A list from OpenCode's background service (`opencode api <operation>`), without blocking the daemon. A service that
+ *  just started answers with an empty list while its catalogue loads, so an empty answer is asked again. */
+async function opencodeList(operation: string): Promise<any[]> {
+  for (let i = 0; i < 3; i++) {
+    try {
+      const p = Bun.spawn(["opencode", "api", operation], { stdout: "pipe", stderr: "ignore" });
+      const timer = setTimeout(() => p.kill(), 60_000);
+      const out = await new Response(p.stdout).text();
+      clearTimeout(timer);
+      const list = (await p.exited) === 0 ? JSON.parse(out).data ?? [] : [];
+      if (Array.isArray(list) && list.length) return list;
+    } catch {}
+    await Bun.sleep(3000);
+  }
+  return [];
+}
+
+async function loginCommand(a: Account, cfg?: Cfg): Promise<{ cmd: string[]; needsCode: boolean } | null> {
+  // codex prints a device code: the owner enters it on any device and the CLI finishes by itself
   if (a.cli === "codex") return { cmd: ["codex", "login", "--device-auth"], needsCode: false };
   // claude setup-token prints an OAuth URL, waits for the pasted code, then prints a long-lived token
-  return { cmd: ["claude", "setup-token"], needsCode: true };
+  if (a.cli === "claude") return { cmd: ["claude", "setup-token"], needsCode: true };
+  // agy prints a Google sign-in URL and reads the authorization code (or the callback URL) from stdin
+  if (a.cli === "agy") return { cmd: ["agy", "login", "--no-browser"], needsCode: true };
+  // devin prints a sign-in URL and reads the code from the page in its TUI
+  if (a.cli === "devin") return { cmd: ["devin", ...(a.default ? [] : ["--process-model", "in-process"]), "auth", "login", "--force-manual-token-flow"], needsCode: true };
+  if (a.cli === "opencode") {
+    const db = a.default ? undefined : join(a.dir, "opencode", "opencode.db");
+    const model = String(cfg?.clis?.opencode?.model ?? "");
+    const [integrations, providers] = await Promise.all([opencodeList("integration.list"), model.includes("/") ? opencodeList("provider.list") : []]);
+    const t = opencodeLoginTarget(integrations, opencodeCredentials(db).providers, model, providers);
+    // another account signs in with a private server: the background one keeps the machine's own XDG_DATA_HOME
+    return t ? { cmd: ["opencode", "auth", "login", t[0], "--method", t[1], ...(a.default ? [] : ["--standalone"])], needsCode: false } : null;
+  }
+  return null;
 }
 
 /** How to run a login command so it can print its link without a monitor.
  * - codex `login --device-auth` prints plain text: run it as is. Wrapping it in BSD `script` on macOS broke it,
  *   because Bun's stdin pipe is a socket and `script` exits 1 with "tcgetattr/ioctl: Operation not supported on socket".
- * - claude `setup-token` is a TUI that prints nothing without a terminal: give it a real pseudo-terminal
+ * - claude `setup-token` and devin `auth login` are TUIs that need a terminal: give them a real pseudo-terminal
  *   (Bun's `terminal` spawn option) on macOS, `script` on Linux, the bare command elsewhere. */
 export function loginSpawn(cli: string, cmd: string[], platform: string = process.platform, hasScript = !!Bun.which("script")): { argv: string[]; pty: boolean } {
-  if (cli === "codex") return { argv: cmd, pty: false };
+  // codex, opencode and agy print plain text and read a code from stdin; devin, like claude, needs a terminal
+  // (from a pipe it reads EOF and cancels)
+  if (cli === "codex" || cli === "opencode" || cli === "agy") return { argv: cmd, pty: false };
   if (platform === "linux" && hasScript) return { argv: ["script", "-qfec", cmd.map((c) => `'${c}'`).join(" "), "/dev/null"], pty: false };
   if (platform === "darwin") return { argv: cmd, pty: true };
   return { argv: cmd, pty: false };
 }
 
 // claudeAuthArgs only fits `claude -p`: `claude setup-token` rejects --settings and exits 1 before printing a link.
-export function loginArgv(a: Account): string[] {
-  const { cmd } = loginCommand(a);
-  return a.cli === "claude" ? cmd : [...cmd, ...claudeAuthArgs(accountEnv(a))];
+export async function loginArgv(a: Account, cfg?: Cfg): Promise<string[]> {
+  const lc = await loginCommand(a, cfg);
+  if (!lc) return [];
+  return a.cli === "codex" ? [...lc.cmd, ...claudeAuthArgs(accountEnv(a))] : lc.cmd;
 }
 
+/** Terminal escapes out of a login command's output. OSC sequences end in BEL or ST (ESC \): devin wraps its link
+ *  in an OSC 8 hyperlink ended by ST, which an only-BEL pattern ran past, swallowing the link itself. */
+export const stripTerminal = (t: string): string => t.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[a-zA-Z]|\x1b[=>]/g, "");
+/** A login command's output so far as plain text: whole escapes stripped, one still open at the end held back. */
+export const loginText = (raw: string): string => stripTerminal(raw).replace(/\x1b(?:\][^\x07\x1b]*|\[[0-9;?]*)?$/, "");
+
+const preparing = new Set<string>();
 export async function startLogin(a: Account, cfg: Cfg) {
   const k = key(a);
+  if ([...pending.values()].some((p) => p.account === k) || preparing.has(k)) return;
+  preparing.add(k);
+  let lc: Awaited<ReturnType<typeof loginCommand>>;
+  try { lc = await loginCommand(a, cfg); } finally { preparing.delete(k); }
+  if (!lc) {
+    // no device-code sign-in (an opencode provider with keys or a browser redirect only): parked for the machine. Count
+    // it as a failed attempt, so the next try waits out the backoff instead of asking OpenCode again on the next tick.
+    const st = load();
+    const prev = st.accounts[k] ?? {};
+    st.accounts[k] = { ...prev, login_tried: Date.now(), login_fails: nextLoginFails(prev.login_fails ?? 0, false) };
+    save(st);
+    return;
+  }
   if ([...pending.values()].some((p) => p.account === k)) return;
   const s = load();
   const id = `L-${String(++s.seq).padStart(4, "0")}`;
   s.accounts[k] = { ...(s.accounts[k] ?? {}), login_id: id, login_tried: Date.now() };
   save(s);
-  const { needsCode } = loginCommand(a);
+  const { needsCode } = lc;
   const env = { ...process.env, ...accountEnv(a), BROWSER: "/bin/false", TERM: "xterm-256color", COLUMNS: "500" };
-  const { argv, pty } = loginSpawn(a.cli, loginArgv(a));
+  const { argv, pty } = loginSpawn(a.cli, a.cli === "codex" ? [...lc.cmd, ...claudeAuthArgs(accountEnv(a))] : lc.cmd);
   const dec = new TextDecoder();
   const proc = pty
     ? Bun.spawn(argv, { env, terminal: { cols: 500, rows: 50, data: (_t, d) => void onData(dec.decode(d, { stream: true })) } })
     : Bun.spawn(argv, { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   pending.set(id, { id, account: k, proc, started: Date.now() });
-  let buf = "";
+  let buf = "", raw = "";
   let sent = false;
   const host = hostName(cfg);
-  const strip = (t: string) => t.replace(/\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07/g, "");
   const onData = async (chunk: string) => {
-    buf += strip(chunk);
-    const url = buf.match(/https:\/\/\S+/)?.[0];
+    // strip the whole output so far: an escape split across chunks is only whole here, and one still open at the end
+    // waits for the next chunk
+    raw += chunk;
+    buf = loginText(raw);
+    const url = buf.match(/https:\/\/\S+(?=\s)/)?.[0]; // whole: a link split across chunks was sent cut
     const code = buf.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/)?.[1]; // device code (codex)
     if (url && !sent && (needsCode || code || buf.length > 2000 || /enter|code/i.test(buf))) {
       sent = true;
@@ -605,7 +725,7 @@ export async function startLogin(a: Account, cfg: Cfg) {
     journal(host, ok ? `${k} logged in (${id})` : `${k} login ${id} failed (exit ${code})${next}`);
     // The owner can act on a sent link or the first silent failure; repeating the same silent failure is noise.
     if (ok || sent || fails === 1)
-      await notify(ok ? L(`${k} logged in, the fleet continues`, `${k} 登录成功，fleet 继续运转`) : sent ? L(`${id} login did not finish (exit ${code}), a new link will follow`, `${id} 登录未完成（exit ${code}），稍后会再发新链接`) : L(`${id} login for ${k} exited (code ${code}) without printing a link; retrying with backoff, run \`${a.cli} login\` on ${host} to fix it now`, `${id}：${k} 的登录命令没打出链接就退出了（exit ${code}），之后会逐步拉长重试间隔；可在 ${host} 上手动执行 \`${a.cli} login\` 立即修复`), cfg);
+      await notify(ok ? L(`${k} logged in, the fleet continues`, `${k} 登录成功，fleet 继续运转`) : sent ? L(`${id} login did not finish (exit ${code}), a new link will follow`, `${id} 登录未完成（exit ${code}），稍后会再发新链接`) : L(`${id} login for ${k} exited (code ${code}) without printing a link; retrying with backoff, run \`${loginHint(a.cli)}\` on ${host} to fix it now`, `${id}：${k} 的登录命令没打出链接就退出了（exit ${code}），之后会逐步拉长重试间隔；可在 ${host} 上手动执行 \`${loginHint(a.cli)}\` 立即修复`), cfg);
   });
   setTimeout(() => { if (pending.has(id)) proc.kill(); }, 30 * 60_000); // link expiry
 }
@@ -649,7 +769,7 @@ function loginRetryDue(st: AState): boolean {
 /** Periodically retry logins for accounts still flagged (e.g. after an expired link). */
 export async function retryLogins(cfg: Cfg) {
   const s = load();
-  for (const cli of ["claude", "codex"]) for (const a of accounts(cfg, cli)) {
+  for (const cli of AGENT_CLIS) for (const a of accounts(cfg, cli)) {
     const st = s.accounts[key(a)];
     if (!st?.needs_login || pending.size || !Bun.which(cli)) continue;
     if (sharedKeyId(a)) continue; // a shared token is replaced in Settings → Keys, a login here cannot
@@ -694,6 +814,11 @@ export function accountIdentity(a: Account, shared: Record<string, string> = cac
       return claims?.email || undefined;
     } catch { return undefined; }
   }
+  if ((a.cli === "agy" || a.cli === "opencode") && a.auth === "api") {
+    if (a.base_url) { try { return new URL(a.base_url).host; } catch { return a.base_url; } }
+    return a.cli === "agy" ? "generativelanguage.googleapis.com" : a.key_env || "OPENCODE_API_KEY"; // never the key
+  }
+  if (a.cli === "opencode") return opencodeCredentials(a.default ? undefined : join(a.dir, "opencode", "opencode.db")).providers.join(", ") || undefined; // provider ids, never a secret
   return undefined;
 }
 

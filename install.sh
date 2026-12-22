@@ -47,8 +47,8 @@ ok "$(git -C "$APP" rev-parse --short HEAD)"
 if [ "${1:-}" = "--guest" ]; then
   # A guest gets its own revocable token and nothing else: no init, no owner login, no fleet data, no service.
   [ $# -eq 3 ] || { printf "%s✗%s usage: install.sh --guest <noop-url> <code>\n" "$R" "$N"; exit 1; }
-  have=(); for c in claude codex; do command -v "$c" >/dev/null && have+=("$c"); done
-  step "AI tools"; if [ ${#have[@]} -gt 0 ]; then ok "${have[*]}"; else warn "install claude (or codex) and log in; the guest runs tasks with this account's own login"; fi
+  have=(); for c in claude codex opencode; do command -v "$c" >/dev/null && have+=("$c"); done
+  step "AI tools"; if [ ${#have[@]} -gt 0 ]; then ok "${have[*]}"; else warn "install claude (or codex, or opencode) and log in; the guest runs tasks with this account's own login"; fi
   step "guest"; run "$APP/bin/noop" guest join "$2" "$3"; ok
   step "background service"; run "$APP/bin/noop" guest install; ok
   printf "\n  The guest now runs in the background and at every login (stop it with: noop guest uninstall).\n\n"
@@ -56,8 +56,11 @@ if [ "${1:-}" = "--guest" ]; then
 fi
 
 missing=()
-for c in claude codex gh; do command -v "$c" >/dev/null || missing+=("$c"); done
-step "AI tools"; if [ ${#missing[@]} -eq 0 ]; then ok "claude, codex, gh"; else warn "missing: ${missing[*]} (install and log in for full capability)"; fi
+for c in claude codex gh; do
+  # OpenCode stands in for Codex as the second agent CLI
+  command -v "$c" >/dev/null || { [ "$c" = codex ] && command -v opencode >/dev/null; } || missing+=("$c")
+done
+step "AI tools"; if [ ${#missing[@]} -eq 0 ]; then ok "claude, codex/opencode, gh"; else warn "missing: ${missing[*]} (install and log in for full capability)"; fi
 echo
 
 export NOOP_HOME="$HOME_DIR"

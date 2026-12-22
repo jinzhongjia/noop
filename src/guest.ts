@@ -2,14 +2,21 @@
 // It stores only its own guest token (no HUB_TOKEN, no DATA mirror, no memory, no GitHub credentials of ours) in
 // NOOP_GUEST_HOME (default ~/.noop-guest). Each OS account / person on a shared machine uses its own home, so several
 // people's guests on one device never see each other. Tasks run in a fresh scratch folder with this machine's own
-// claude/codex login; the answer (text + `git diff`) goes back as an untrusted result the primary reviews.
-//   noop guest join <url> <code>   ·   noop guest run [--cli claude|codex] [--once]   ·   noop guest install | uninstall
+// claude/codex/opencode/devin login; the answer (text + `git diff`) goes back as an untrusted result the primary reviews.
+//   noop guest join <url> <code>   ·   noop guest run [--cli claude|codex|agy|opencode|devin] [--once]   ·   noop guest install [--cli …] | uninstall
 // Primary (machine key): noop guest invite <label> · noop guest list · noop guest assign <G-id> <T-id> [title] [-b body] [--repo url] · noop guest results · noop guest revoke <G-id>
 import { $ } from "bun";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { GUEST_IDLE_MS } from "../cloud/src/budget";
+import { opencodeAgents, opencodeMessages, opencodePermissionDoc, opencodeTurnError } from "./opencode-output";
+import { acpMessages } from "./acp-run";
+import { agyEvent, agyInput, agyMessages } from "./agy-output";
+import { AGENT_CONFIG_ENTRIES, devinRunConfig } from "./devin-config";
+
+/** The CLIs a guest can run tasks with. */
+export const GUEST_CLIS = ["claude", "codex", "opencode", "devin", "agy"];
 
 const HOME = () => process.env.NOOP_GUEST_HOME || join(homedir(), ".noop-guest");
 type GuestCfg = { url: string; id: string; token: string };
@@ -33,10 +40,64 @@ export function guestPrompt(t: { id: string; title: string; body: string; repo?:
 
 /** The agent command for a guest task. The cloned repo is untrusted: its project settings, hooks and MCP servers must
  *  never load (they run shell commands), and the agent gets no shell or network so it can't reach other machines. */
-export function guestCommand(cli: string): string[] {
+export function guestCommand(cli: string, devinConfig: string[] = []): string[] {
+  // Devin over ACP in bypass mode, under a run config (`devinConfig`, see guestDevin) whose hook allows only reading
+  // and editing files inside the task folder; anything that still asks for a permission is refused
+  if (cli === "devin") return [process.execPath, join(import.meta.dir, "acp-run.ts"), "--mode", "bypass", "--deny-all", "--", "devin", ...devinConfig, "acp"];
+  // Antigravity as the noop-guest agent agyGuestAgent writes: file tools only, under its path-checking hook. Its web
+  // search asks for no permission and no setting turns it off (agy 1.6.1); an agent's `tools` list leaves it out
+  if (cli === "agy") return ["agy", "--agent", AGY_GUEST_AGENT, "--input-format", "stream-json", "--output-format", "stream-json",
+    "--dangerously-skip-permissions", "--settings", JSON.stringify(AGY_GUEST_SETTINGS), "-p", ""];
   if (cli === "codex") return ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=false", "-"];
+  if (cli === "opencode") return ["opencode", "run", "--standalone", "--archived", "--auto", "--format", "json"];
   return ["claude", "-p", "--output-format", "text", "--permission-mode", "acceptEdits", "--setting-sources", "user", "--strict-mcp-config",
     "--disallowedTools", "Bash", "WebFetch", "WebSearch", "--"];
+}
+
+/** OpenCode has no sandbox flag: its config does the same job. Project config (`opencode.json`, `.opencode/` with its
+ *  plugins, agents and MCP servers) is switched off, and every tool is denied except reading and editing files, so the
+ *  model never sees a shell, web fetch or MCP tool (verified with opencode 2.5.1). */
+export const GUEST_OPENCODE_TOOLS = ["read", "edit", "write", "apply_patch", "glob", "grep", "list", "todowrite"];
+export function guestEnv(cli: string, agents?: string[] | null): Record<string, string> {
+  if (cli !== "opencode") return {};
+  // on every agent too: an agent's own permission in this machine's OpenCode config would otherwise win
+  const permission = { "*": "deny", ...Object.fromEntries(GUEST_OPENCODE_TOOLS.map((t) => [t, "allow"])) };
+  return { OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodePermissionDoc(permission, agents)) };
+}
+
+/** Devin loads hooks and MCP servers from the workspace (`.devin/`, `.windsurf/`, even `.claude/settings.json`) in any
+ *  folder, trusted or not, and runs them (verified with devin 3000.17). Before a Devin guest run, an untrusted clone's
+ *  agent config entries move out to `held`; `restore` puts them back before the diff is taken. */
+export function holdAgentConfig(cwd: string, held: string): { restore: () => void } {
+  const moved: string[] = [];
+  let names: string[] = [];
+  try { names = readdirSync(cwd); } catch {}
+  for (const name of names) {
+    if (name === ".git" || !AGENT_CONFIG_ENTRIES.includes(name)) continue;
+    mkdirSync(held, { recursive: true, mode: 0o700 });
+    renameSync(join(cwd, name), join(held, name));
+    moved.push(name);
+  }
+  return { restore: () => { for (const name of moved) { rmSync(join(cwd, name), { recursive: true, force: true }); renameSync(join(held, name), join(cwd, name)); } } };
+}
+
+export const AGY_GUEST_AGENT = "noop-guest";
+/** Denied as well, should a call get past the agent's tool list and hook: commands, URLs and MCP tools. */
+export const AGY_GUEST_SETTINGS = { permissions: { allow: [], deny: ["command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"] } };
+
+/** Writes the noop-guest Antigravity agent into the clone (whose own `.agents/` holdAgentConfig has moved out; the run
+ *  removes this one before the diff). `excludeDefaultComponents` drops the built-in tools and prompt sections, so the
+ *  agent has only the file tools it lists, and is told the folder its tools need as absolute paths. Its hook
+ *  (src/devin-gate.ts agy-guest) refuses any other tool, any path outside the folder and any agent config file.
+ *  A custom agent's hooks run in an untrusted folder too (verified with agy 1.6.1). */
+export function agyGuestAgent(cwd: string, bun = process.execPath, gate = join(import.meta.dir, "devin-gate.ts")): void {
+  const dir = join(cwd, ".agents", "agents", AGY_GUEST_AGENT);
+  mkdirSync(dir, { recursive: true });
+  const q = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
+  writeFileSync(join(dir, "hooks.json"), JSON.stringify({ "noop-guest-policy": { PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: [bun, gate, "agy-guest", cwd].map(q).join(" "), timeout: 30 }] }] } }, null, 2));
+  writeFileSync(join(dir, "agent.md"), ["---", `name: ${AGY_GUEST_AGENT}`, "description: A low-trust guest that reads and edits files in one folder.", "mainAgent: true",
+    "excludeDefaultComponents: true", "tools: [view_file, write_to_file, replace_file_content, multi_replace_file_content, grep_search, list_dir, find_by_name]",
+    "hooks: [hooks.json]", "---", "# System", `You are a coding agent working in the folder ${cwd}. Your tools need absolute paths inside it.`, ""].join("\n"));
 }
 
 class Revoked extends Error {}
@@ -58,11 +119,28 @@ async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
       if (clone.exitCode !== 0) throw new Error(`git clone failed: ${clone.stderr.toString().slice(-500)}`);
       cwd = join(dir, "repo");
     }
-    const cmd = guestCommand(cli);
-    const p = Bun.spawn(cmd, { cwd, stdin: new Blob([guestPrompt(t)]), stdout: "pipe", stderr: "pipe" });
-    const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-    ok = (await p.exited) === 0;
-    text = (out || err).slice(-200_000);
+    let devinConfig: string[] = [], held: { restore: () => void } | null = null, devinDir = "";
+    try {
+      // set up inside the try: a failed write still restores the held config and removes Devin's private config dir
+      if (cli === "devin" || cli === "agy") held = holdAgentConfig(cwd, join(dir, "held"));
+      if (cli === "devin") devinConfig = devinRunConfig({ kind: "guest", root: cwd }, devinDir = mkdtempSync(join(tmpdir(), "noop-guest-devin-")));
+      if (cli === "agy") agyGuestAgent(cwd);
+      const cmd = guestCommand(cli, devinConfig);
+      const p = Bun.spawn(cmd, { cwd, stdin: new Blob([cli === "agy" ? agyInput(guestPrompt(t)) : guestPrompt(t)]), stdout: "pipe", stderr: "pipe", env: { ...process.env, ...guestEnv(cli, cli === "opencode" ? opencodeAgents(cwd, { ...process.env, OPENCODE_DISABLE_PROJECT_CONFIG: "1" }) : undefined) } });
+      const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+      const out = cli === "opencode" ? opencodeMessages(raw) : cli === "devin" ? acpMessages(raw) : cli === "agy" ? agyMessages(raw) : raw;
+      // OpenCode still exits 0 on a provider/auth error: detect the error event too
+      const failed = (cli === "opencode" || cli === "agy") && raw.split("\n").some((line) => {
+        try { const e = JSON.parse(line); return cli === "agy" ? !!agyEvent(e).error : !!opencodeTurnError(e); } catch { return false; }
+      });
+      ok = (await p.exited) === 0 && !failed;
+      // a failed run keeps stderr's diagnostic even after partial output
+      text = (ok ? out || err : [out, err.trim()].filter(Boolean).join("\n\n")).slice(-200_000);
+    } finally {
+      if (cli === "agy") rmSync(join(cwd, ".agents"), { recursive: true, force: true }); // the noop-guest agent
+      held?.restore();
+      if (devinDir) rmSync(devinDir, { recursive: true, force: true });
+    }
     if (t.repo) patch = Bun.spawnSync(["git", "diff"], { cwd }).stdout.toString().slice(0, 50_000);
   } catch (e) { text = String((e as Error).message ?? e); }
   finally { rmSync(dir, { recursive: true, force: true }); }
@@ -120,6 +198,7 @@ export async function guestCmd(rest: string[], loadCfg: () => any) {
       const c = readGuestCfg();
       if (!c) return void console.log("not joined: noop guest join <url> <code>");
       const cli = flag("--cli") ?? defaultCli(), once = a.includes("--once");
+      if (!GUEST_CLIS.includes(cli)) { process.exitCode = 1; return void console.log(`a guest runs tasks with ${GUEST_CLIS.join(", ")}; not ${cli}`); }
       console.log(`guest ${c.id} on ${c.url}, running tasks with ${cli}`);
       for (;;) {
         let did = false;
@@ -170,8 +249,10 @@ export async function guestCmd(rest: string[], loadCfg: () => any) {
   }
 }
 
-/** The guest runs tasks with this machine's own model login: claude when it is installed, else codex. */
-function defaultCli() { return Bun.which("claude") || !Bun.which("codex") ? "claude" : "codex"; }
+/** The guest runs tasks with this machine's own model login: the first of GUEST_CLIS installed, else claude. */
+function defaultCli() {
+  return GUEST_CLIS.find((c) => Bun.which(c)) ?? "claude";
+}
 
 // ------------------------------------------------------------------ guest service
 // Per OS account, like the guest home: each person's guest starts at their own login and never needs admin rights.
@@ -181,6 +262,7 @@ const GUEST_LABEL = "dev.noop.guest";
 export async function installGuestService(cliFlag?: string) {
   if (!readGuestCfg()) { process.exitCode = 1; return void console.log("not joined: noop guest join <url> <code>"); }
   const cli = cliFlag ?? defaultCli();
+  if (!GUEST_CLIS.includes(cli)) { process.exitCode = 1; return void console.log(`a guest runs tasks with ${GUEST_CLIS.join(", ")}; not ${cli}`); }
   if (!Bun.which(cli)) console.log(`! ${cli} is not installed: install it and log in, or the guest cannot run tasks`);
   const bun = process.execPath, entry = join(import.meta.dir, "cli.ts"), home = HOME(), log = join(home, "guest.log");
   const args = [bun, entry, "guest", "run", "--cli", cli];

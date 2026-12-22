@@ -2045,6 +2045,40 @@ describe("team settings", () => {
     await app.waitFor("id:composer");
   });
 
+  test("member model choices include OpenCode and its pairs with Claude and Codex", async () => {
+    const puts: unknown[] = [];
+    let view = {
+      current: {},
+      effective: { agents: [{ id: "reporter", clis: ["claude"], autonomy: "onboarding" }], autonomy: "onboarding", routines: [], max_parallel: 2 },
+      options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+    };
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: {
+        ...hub([]),
+        [`GET ${URL}/api/settings`]: () => ({ body: view }),
+        [`PUT ${URL}/api/settings`]: (r: { body?: string | null }) => {
+          const p = JSON.parse(r.body!);
+          puts.push(p);
+          if (p.clis) view = { ...view, effective: { ...view.effective, agents: [{ ...view.effective.agents[0], clis: p.clis.agents.reporter }] } };
+          return { body: view };
+        },
+      },
+    });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-members");
+    await app.waitFor("id:cli-reporter");
+    await app.press("id:cli-reporter");
+    await app.waitFor("id:cli-reporter-opencode");
+    expect(app.shows("text:OpenCode only")).toBe(true);
+    expect(app.shows("text:Claude → OpenCode")).toBe(true);
+    expect(app.shows("text:OpenCode → Claude")).toBe(true);
+    await app.press("id:cli-reporter-opencode");
+    await app.waitUntil(() => puts.length === 1);
+    expect(puts[0]).toEqual({ clis: { agents: { reporter: ["opencode"] } } });
+  });
+
   test("sets a machine's task priority", async () => {
     const puts: unknown[] = [];
     let view = { current: {} as Record<string, unknown>, effective: { agents: [], autonomy: "onboarding", routines: [], max_parallel: 2, hosts: [{ host: "mini", priority: 0, primary: true }, { host: "box", priority: 0 }] }, options: { clis: [], autonomy: [] } };
@@ -2930,6 +2964,8 @@ describe("commands", () => {
     // no fixed Claude login / API Key / Base URL rows: an account is added like any other, Codex sits beside it
     expect(app.count("id:account-api")).toBe(0);
     await app.waitFor("id:account-codex.default");
+    // no machine reports OpenCode here, so its row stays hidden
+    expect(app.count("id:account-opencode.default")).toBe(0);
     await app.press("id:account-new");
     await app.waitFor("id:account-editor");
     await app.type("id:account-name", "gateway");
@@ -3078,6 +3114,49 @@ describe("commands", () => {
     expect(app.shows("text:In use · linux-box")).toBe(true);
     // no switch on the rows: pausing lives in the editor
     expect(app.count("id:account-enabled-gw")).toBe(0);
+  });
+
+  test("OpenCode's account row appears when a machine reports it in its capabilities, ordered after Codex", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const h = status.hosts[0];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: { ...status, hosts: [{ ...h, caps: [...h.caps, "cli:opencode"] }] } },
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [] } }),
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-opencode.default");
+    expect(app.shows("text:OpenCode · each machine's own login · priority 0")).toBe(true);
+    expect(app.layout("id:account-codex.default")!.y).toBeLessThan(app.layout("id:account-opencode.default")!.y);
+    await app.press("id:account-opencode.default");
+    await app.waitFor("id:account-editor");
+    expect(app.shows("text:/opencode auth login/")).toBe(true);
+    await app.clear("id:account-priority");
+    await app.type("id:account-priority", "-1");
+    await app.press("id:account-save");
+    await app.waitUntil(() => puts.some((p) => p.claude_accounts?.["opencode.default"]));
+    expect(puts.find((p) => p.claude_accounts?.["opencode.default"]).claude_accounts).toEqual({ "opencode.default": { label: "", priority: -1 } });
+  });
+
+  test("a machine reporting an OpenCode account shows it on the machine page and in AI accounts", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const h = status.hosts[0];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: { ...status, hosts: [{ ...h, accounts: [...h.accounts, { cli: "opencode", name: "default", state: "ok", active: true }] }] } },
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [] } }),
+    } });
+    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await app.waitFor("id:auth-opencode");
+    expect(app.shows("id:auth-opencode >> text:OpenCode")).toBe(true);
+    expect(app.shows("id:auth-row-opencode-default")).toBe(true);
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-opencode.default");
+    await app.waitFor("id:account-status-opencode.default-active");
   });
 
   test("an account's cooldown names the machines cooling and drops one already over", async () => {

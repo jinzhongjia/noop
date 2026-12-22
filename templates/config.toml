@@ -34,7 +34,8 @@ stale_repo_days = 7                   # target/ of repos (and, on macOS, Xcode D
 
 [clis]
 # Which CLI runs a task, strongest first: a `cli` pinned on the task (`noop add --cli …`, a routine's cli) > the
-# owner's per-member config below (Settings → Members) > the planner's per-task suggestion > either, Claude first.
+# owner's per-member config below (Settings → Members) > the planner's per-task suggestion > any, Claude first,
+# then Codex, Antigravity, OpenCode and Devin.
 # Claude Opus = challenging work (development, debugging, architecture, UI, judge, learning, evolution).
 # Codex (ChatGPT) = routine work. The planner only suggests, so it can never override a member pinned here.
 timeout_minutes = 90
@@ -47,6 +48,22 @@ permission_mode = "bypassPermissions" # hard gates still apply via --disallowedT
 model = "claude-opus-5-5"
 [clis.codex]
 # model = "gpt-5.5-codex"
+[clis.opencode]
+# OpenCode v2 (`opencode run --standalone --format json`). Sign in on each machine with `opencode auth login`.
+# Without a model it uses the one in ~/.config/opencode/opencode.json. Gates apply as deny rules on every agent,
+# with the default command only: a custom `command` runs without them, as for Claude.
+# model = "opencode-go/deepseek-v4.1-flash"   # provider/model, as `opencode models` lists them
+[clis.devin]
+# Devin CLI, over ACP (`devin acp` in bypass mode). Sign in on each machine with `devin auth login`. Without a model it
+# uses agent.model in ~/.config/devin/config.json. Gates apply through a private copy of that file (deny rules and a
+# PreToolUse hook), with the default command only; shared MCP servers go in the ACP session.
+# model = "opus"                               # a name `devin models` lists
+[clis.agy]
+# Antigravity CLI (`agy acp`, accept-edits mode). Sign in on each machine with `agy login`. Without a model it uses the
+# one in ~/.gemini/antigravity-cli/settings.json. Every command and MCP call asks Noop first and is refused when it
+# breaks a gate (your own allow rules are left out for the run), with the default command only; shared MCP servers go
+# in the ACP session. Guest workers run it as a file-tools-only custom agent (docs/guest-workers.md).
+# model = "<a model agy offers>"
 
 [autonomy]
 level = "onboarding"                  # onboarding → assisted → autonomous. Only the owner changes this
@@ -73,6 +90,22 @@ quiet_hours = "23:30-08:30"           # no menus at night (tasks keep running)
 # [[accounts]]
 # cli = "codex"
 # name = "chatgpt-pro"   # isolated CODEX_HOME
+# [[accounts]]
+# cli = "opencode"       # also "devin": its own XDG_DATA_HOME at ~/.noop/accounts/<cli>-<name> (Devin runs it in-process)
+# name = "work"
+# [[accounts]]
+# cli = "agy"            # one Google login per machine; more accounts are Gemini API keys
+# name = "gemini-key"
+# auth = "api"
+# api_key = "AIza…"      # config.local.toml only, never config.toml (keep it `chmod 600`; Noop creates it so)
+# base_url = "https://llm-gateway.example.com"   # optional: GOOGLE_GEMINI_BASE_URL, a gateway
+# [[accounts]]
+# cli = "opencode"
+# name = "zen-key"
+# auth = "api"
+# api_key = "sk-…"
+# key_env = "OPENCODE_API_KEY"   # the variable OpenCode reads it from (OPENROUTER_API_KEY, …)
+# Listing accounts for a CLI replaces its own login; keep it with `name = "default"` and `default = true`.
 
 [medic]                               # AI self-repair (hub fix; auto on install/update/daemon failures)
 enabled = true

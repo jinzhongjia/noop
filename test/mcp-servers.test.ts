@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { claudeMcpConfig, codexMcpLaunch, looksSecret, mcpProblem, mcpServers, parsePairs, splitCommand, usableMcp } from "../app/mcp-servers";
+import { claudeMcpConfig, codexMcpLaunch, looksSecret, mcpProblem, mcpServers, opencodeMcpLaunch, parsePairs, splitCommand, usableMcp } from "../app/mcp-servers";
 
 const gh = { name: "github", type: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-github"], env: { GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_TOKEN}", LOG: "warn" } } as const;
 const remote = { name: "docs", type: "http", url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer ${DOCS_TOKEN}", "X-Team": "noop" } } as const;
@@ -46,6 +46,16 @@ describe("shared MCP servers", () => {
     expect(h.args[1]).toContain('bearer_token_env_var="NOOP_MCP_0_X_BEARER"');
     expect(h.args[1]).toContain('env_http_headers={"X-Key"="NOOP_MCP_0_X_H0"}');
     expect(h.env).toEqual({ NOOP_MCP_0_X_BEARER: "pre-s", NOOP_MCP_0_X_H0: "k-s" });
+  });
+  test("OpenCode gets config content with env references, keys only in its environment", () => {
+    const { args, env } = opencodeMcpLaunch(mcpServers([gh, remote]), { GITHUB_TOKEN: "t", DOCS_TOKEN: "d" });
+    expect(args).toEqual([]);
+    expect(env).toMatchObject({ GITHUB_TOKEN: "t", DOCS_TOKEN: "d" });
+    const cfg = JSON.parse(env.OPENCODE_CONFIG_CONTENT);
+    expect(cfg.mcp.github).toEqual({ type: "local", command: ["npx", ...gh.args], environment: { GITHUB_PERSONAL_ACCESS_TOKEN: "{env:GITHUB_TOKEN}", LOG: "warn" } });
+    expect(cfg.mcp.docs).toEqual({ type: "remote", url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer {env:DOCS_TOKEN}", "X-Team": "noop" } });
+    expect(env.OPENCODE_CONFIG_CONTENT).not.toContain('"t"');
+    expect(env.OPENCODE_CONFIG_CONTENT).not.toContain('"d"');
   });
   test("editing helpers", () => {
     expect(splitCommand(`npx -y "a b" 'c'`)).toEqual(["npx", "-y", "a b", "c"]);

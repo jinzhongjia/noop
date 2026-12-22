@@ -18,7 +18,7 @@ import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
+import { type Cfg, AGENT_CLIS, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, UPDATE_REQUEST } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -309,7 +309,7 @@ const ROUTINE_DESC: Record<string, string> = {
   "daily-report": "根据日志、提交和 GitHub 动态写当天的日报",
   "weekly-report": "按 OKR 起草本周周报，正式提交前先问你",
   "focus-check": "核对你的关注点：哪些继续、哪些已完成、哪些该新增",
-  "learn-ceo": "每台机器从本机的 Claude / Codex 会话里学习你的做事方式和判断",
+  "learn-ceo": "每台机器从本机的 Claude / Codex / OpenCode 会话里学习你的做事方式和判断",
   evolve: "回顾最近 7 天，调整团队的规则、提示词和记忆",
   "evolve-deep": "回顾最近 30 天，重写各成员的设定，提议新角色",
   "release-monday": "周一发布：按 runbook 发 gpui-fast / gpui-kit，每个关口找你确认",
@@ -350,7 +350,7 @@ export function settingsView() {
       hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
       tag_glossary: TAG_GLOSSARY,
     },
-    options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+    options: { clis: [["claude", "codex", "agy", "opencode", "devin"], ["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"], ["claude", "codex", "opencode"], ["devin"], ["claude", "devin"], ["agy"], ["claude", "agy"]], autonomy: ["onboarding", "assisted", "autonomous"] },
   };
 }
 
@@ -441,7 +441,7 @@ export async function updateFleet(): Promise<string> {
  *  reads before picking an account, so the switch reaches it with its next pull. */
 export async function setHostAuth(host: unknown, cli: unknown, mode: unknown): Promise<string> {
   if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host)) return "host required";
-  if (cli !== "claude" && cli !== "codex") return "cli must be claude or codex";
+  if (typeof cli !== "string" || !AGENT_CLIS.includes(cli)) return `cli must be one of ${AGENT_CLIS.join(", ")}`;
   if (!validMode(mode)) return "mode must be auto, oauth, api or an account name";
   await locked(async () => {
     await _pull().catch(() => {});

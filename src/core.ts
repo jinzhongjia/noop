@@ -327,6 +327,9 @@ export function unshim(cmd: string[], platform: string = process.platform, find:
   return [node, join(dir, entry), ...cmd.slice(1)];
 }
 
+/** The agent CLIs Noop can run tasks with, in the default order: Claude, Codex, Antigravity (`agy`), OpenCode, Devin. */
+export const AGENT_CLIS = ["claude", "codex", "agy", "opencode", "devin"];
+
 /** Which CLI runs a task, strongest first:
  *  1. a CLI pinned on the task itself (`noop add --cli …`, a routine's `cli`): the owner naming one for this task;
  *  2. the owner's per-member config (Settings → Members → `clis.agents`): policy for that agent, not a suggestion;
@@ -339,8 +342,8 @@ export function allowedClis(meta: Record<string, string>, cfg: Cfg): string[] {
   if (meta.cli && meta.cli !== "auto") return [meta.cli];
   const per = cfg.clis?.agents?.[meta.agent || "lead"];
   if (Array.isArray(per) && per.length) return per;
-  if (meta.cli_hint === "claude" || meta.cli_hint === "codex") return [meta.cli_hint];
-  return ["claude", "codex"];
+  if (AGENT_CLIS.includes(meta.cli_hint ?? "")) return [meta.cli_hint!];
+  return [...AGENT_CLIS];
 }
 
 /** What the planner may write back about the CLI: only a `cli_hint`, and only when the task is not pinned and its
@@ -349,15 +352,14 @@ export function allowedClis(meta: Record<string, string>, cfg: Cfg): string[] {
  *  would narrow allowedClis to a CLI nobody can run, and the task would sit in the inbox forever. */
 export function cliHintPatch(meta: Record<string, string>, per: unknown, suggestion: unknown, available: string[]): Record<string, string> {
   const pinned = meta.cli && meta.cli !== "auto";
-  const hint = suggestion === "claude" || suggestion === "codex" ? suggestion : "";
+  const hint = typeof suggestion === "string" && AGENT_CLIS.includes(suggestion) ? suggestion : "";
   if (pinned || (Array.isArray(per) && per.length) || !hint || !available.includes(hint)) return {};
   return { cli_hint: hint };
 }
 
-/** The agent CLIs Noop can run tasks with; the default is Claude, then Codex. */
-export const AGENT_CLIS = ["claude", "codex"];
 /** How a CLI is called in the app and in notices. */
-export const cliName = (cli: string) => (cli === "claude" ? "Claude" : cli === "codex" ? "Codex" : cli);
+export const cliName = (cli: string) => CLI_NAMES[cli] ?? cli;
+const CLI_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex", opencode: "OpenCode", devin: "Devin", agy: "Antigravity" };
 
 /** The agent CLIs installed on at least one of these hosts, read from their `cli:*` caps. */
 export function fleetClis(caps: string[][]): string[] {

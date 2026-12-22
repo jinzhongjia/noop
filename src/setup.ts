@@ -124,7 +124,7 @@ export function adoptedWorker(worker: string, token?: string): { cloud: { url: s
 
 function writeLocalConfig(me: string) {
   if (!existsSync(P("config.local.toml")))
-    writeFileSync(P("config.local.toml"), `# per-machine overrides & secrets (never synced)\n[host]\n# name = "${me}"\n# caps = []\n# max_parallel = 3\n\n[notify]\n# slack_bot_token = ""\n# discord_bot_token = ""\n`);
+    writeFileSync(P("config.local.toml"), `# per-machine overrides & secrets (never synced)\n[host]\n# name = "${me}"\n# caps = []\n# max_parallel = 3\n\n[notify]\n# slack_bot_token = ""\n# discord_bot_token = ""\n`, { mode: 0o600 }); // it holds keys
 }
 
 // ------------------------------------------------------------------ self-update

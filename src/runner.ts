@@ -1,19 +1,23 @@
-// Builds the prompt for an agent, runs Claude Code / Codex headless, parses the structured result.
+// Builds the prompt for an agent, runs Claude Code / Codex / OpenCode / Devin / Antigravity headless, parses the structured result.
 import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
 import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
+import { opencodeAgents, opencodeMessage, opencodeMessages, opencodePermissionDoc, opencodeStep, opencodeTurnError } from "./opencode-output";
+import { agyDenies, agyEvent, agyInput, agyMessages, agyModel, agySettings } from "./agy-output";
+import { acpMessages } from "./acp-run";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, HOME_DIR, L, P, ROOT, agentActivity, agentName, precedents, readPolicies, readMemory, readIf, unshim, readTail, recentJournal, signature,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, precedents, readPolicies, readMemory, readIf, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
-import { claudeDisallowed } from "./gates";
+import { claudeDisallowed, opencodeDenies } from "./gates";
+import { devinRunConfig, devinUserConfig, type DevinPolicy } from "./devin-config";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
-import { claudeMcpConfig, codexMcpLaunch, mcpServers, usableMcp, withOAuth } from "../app/mcp-servers";
+import { acpMcpServers, claudeMcpConfig, codexMcpLaunch, mcpServers, opencodeMcpLaunch, usableMcp, withOAuth } from "../app/mcp-servers";
 import { accountEnv, claudeAuthArgs, onAccounts } from "./accounts";
 import { sharedSecrets } from "./secrets";
 
@@ -207,6 +211,26 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     cmd.push(...mcpArgs);
     return [...cmd, "-"];
   }
+  if (cli === "opencode") {
+    // --standalone: private server (not the user's shared one); --archived keeps scripted sessions out of their lists;
+    // --auto approves permissions not explicitly denied (required headless). The prompt arrives on stdin.
+    const cmd = ["opencode", "run", "--standalone", "--archived", "--auto", "--format", "json"];
+    if (c.model) cmd.push("-m", c.model);
+    cmd.push(...mcpArgs);
+    return cmd;
+  }
+  if (cli === "devin" || cli === "agy") {
+    // over ACP through src/acp-run.ts: `devin -p` prints nothing until it ends, and ACP is where both take MCP servers.
+    // `mcpArgs` here: the adapter's flags (--mcp, --gates from acpLaunch), then `--`, then the CLI's global flags
+    // (Devin's run --config). Devin runs in bypass mode under its config's hook; Antigravity asks before every
+    // command and MCP call, and the adapter answers each against the gates.
+    const dash = mcpArgs.indexOf("--");
+    const pre = dash < 0 ? mcpArgs : mcpArgs.slice(0, dash), post = dash < 0 ? [] : mcpArgs.slice(dash + 1);
+    const model = c.model ? ["--model", c.model] : [];
+    const bin = cli === "devin" ? ["devin", ...post, "acp", ...model]
+      : ["agy", ...model, "--settings", JSON.stringify(agyAcpSettings(claudeDisallowed(cfg, gateOverride))), ...post, "acp"];
+    return [process.execPath, ACP_RUN, "--mode", cli === "devin" ? "bypass" : "accept-edits", ...pre, "--", ...bin];
+  }
   throw new Error(`unknown cli ${cli}`);
 }
 
@@ -247,13 +271,134 @@ export function codexSkillNames(cwd: string, codexHome = process.env.CODEX_HOME 
   return names;
 }
 
-/** The model a CLI is started with: an explicit `--model`/`-m`, else Codex's own config default. */
-export function startModel(cli: string, cmd: string[], codexHome?: string): string | undefined {
-  codexHome ??= process.env.CODEX_HOME ?? join(homedir(), ".codex");
+/** Drop JSONC comments and trailing commas without touching string contents. */
+function stripJsonc(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]!;
+    if (c === '"') {
+      out += c;
+      for (i++; i < raw.length; i++) {
+        const s = raw[i]!;
+        out += s;
+        if (s === "\\" && i + 1 < raw.length) out += raw[++i]!;
+        else if (s === '"') break;
+      }
+    } else if (c === "/" && raw[i + 1] === "/") {
+      while (i < raw.length && raw[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && raw[i + 1] === "*") {
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
+      i++;
+    } else out += c;
+  }
+  const noComments = out;
+  out = "";
+  for (let i = 0; i < noComments.length; i++) {
+    const c = noComments[i]!;
+    if (c === '"') {
+      out += c;
+      for (i++; i < noComments.length; i++) {
+        const s = noComments[i]!;
+        out += s;
+        if (s === "\\" && i + 1 < noComments.length) out += noComments[++i]!;
+        else if (s === '"') break;
+      }
+      continue;
+    }
+    if (c === ",") {
+      let j = i + 1;
+      while (j < noComments.length && /\s/.test(noComments[j]!)) j++;
+      if (noComments[j] === "}" || noComments[j] === "]") continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+/** The model a CLI is started with: an explicit `--model`/`-m`, else Codex's or OpenCode's own config default. */
+export function startModel(cli: string, cmd: string[], codexHome?: string, opencodeDir?: string): string | undefined {
   const i = cmd.findIndex((c) => c === "--model" || c === "-m");
   if (i >= 0 && cmd[i + 1]) return cmd[i + 1];
-  if (cli === "codex") return readIf(join(codexHome, "config.toml"), 100000).match(/^\s*model\s*=\s*"([^"]+)"/m)?.[1];
+  if (cli === "codex") {
+    const home = codexHome ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
+    return readIf(join(home, "config.toml"), 100000).match(/^\s*model\s*=\s*"([^"]+)"/m)?.[1];
+  }
+  if (cli === "opencode") {
+    // the third argument doubles as the config dir for a caller that has one (like codexHome for Codex)
+    const dir = opencodeDir ?? codexHome ?? process.env.OPENCODE_CONFIG_DIR ?? join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode");
+    let model: string | undefined;
+    for (const name of ["opencode.json", "opencode.jsonc"]) { // jsonc is loaded after json and overrides it
+      try {
+        const m = JSON.parse(stripJsonc(readFileSync(join(dir, name), "utf8")))?.model;
+        if (typeof m === "string" && m.trim()) model = m.trim();
+      } catch {}
+    }
+    return model;
+  }
+  if (cli === "devin") {
+    const m = devinUserConfig()?.agent?.model;
+    return typeof m === "string" && m.trim() ? m.trim() : undefined;
+  }
+  if (cli === "agy") return agyModel();
   return undefined;
+}
+
+export const ACP_RUN = join(import.meta.dir, "acp-run.ts");
+
+/** Antigravity's session-only settings for an ACP run: no `allow` rules, so every command and MCP call reaches the
+ *  adapter's gate check (an owner rule allowing `git push` would otherwise answer for it), and the gates as deny
+ *  regexes as well. */
+export function agyAcpSettings(rules: string[]): Record<string, unknown> {
+  const doc = agySettings(agyDenies(rules)) as { permissions: Record<string, unknown> };
+  return { permissions: { ...doc.permissions, allow: [] } };
+}
+
+/** The headless Antigravity command for a medic or a one-shot answer: stream-json both ways, the prompt as its input
+ *  line (agyInput). With `rules` it may use tools except those. Without, every command, file write, URL read and MCP
+ *  call is denied: headless agy without --dangerously-skip-permissions still runs commands it rates safe
+ *  (`echo hi > x.txt` ran, agy 1.6.1), so its own refusal is not enough. */
+export const AGY_NO_TOOLS = { permissions: { allow: [], deny: ["command(*)", "write_file(*)", "read_url(*)", "mcp(*)"] } };
+export function agyPrintCommand(rules: string[] | null, model = ""): string[] {
+  const cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json"];
+  if (rules) cmd.push("--dangerously-skip-permissions", "--settings", JSON.stringify(agySettings(agyDenies(rules))));
+  else cmd.push("--settings", JSON.stringify(AGY_NO_TOOLS));
+  if (model) cmd.push("--model", model);
+  return [...cmd, "-p", ""];
+}
+
+/** The private files of one Devin or Antigravity run, in a 0700 folder removed when it ends: the gate list the adapter
+ *  checks permission requests against, and Devin's own run config (src/devin-config.ts) whose hook enforces `policy`. */
+/** What the account changes on the command line (accountEnv marks it): Antigravity's Gemini API-key mode is a
+ *  `modelProvider` setting in print mode and an ACP sign-in method over ACP, and Devin's other accounts run
+ *  in-process, away from the background daemon that holds the machine's own login. A custom command is left alone. */
+export function accountArgv(cmd: string[], env: Record<string, string | undefined>): string[] {
+  const out = [...cmd];
+  const bin = (name: string) => out.findIndex((c) => c === name);
+  if (env.NOOP_AGY_PROVIDER && bin("agy") >= 0) {
+    const i = bin("agy"), s = out.indexOf("--settings", i);
+    if (s < 0) out.splice(i + 1, 0, "--settings", JSON.stringify({ modelProvider: env.NOOP_AGY_PROVIDER }));
+    else { try { out[s + 1] = JSON.stringify({ ...JSON.parse(out[s + 1]!), modelProvider: env.NOOP_AGY_PROVIDER }); } catch {} }
+  }
+  // over ACP, the sign-in is picked in the session (acp-run --auth), and put back for the owner's editor afterwards
+  const acp = out.indexOf(ACP_RUN);
+  if (env.NOOP_AGY_AUTH && acp >= 0 && bin("agy") > acp && !out.includes("--auth"))
+    out.splice(acp + 1, 0, "--auth", env.NOOP_AGY_AUTH, "--auth-state", join(homedir(), ".gemini", "antigravity-cli", "cache", "acp-auth-state.json"));
+  if (env.NOOP_DEVIN_IN_PROCESS && bin("devin") >= 0 && !out.includes("--process-model")) out.splice(bin("devin") + 1, 0, "--process-model", "in-process");
+  return out;
+}
+
+export function acpLaunch(cli: string, cfg: Cfg, gateOverride = false, policy?: DevinPolicy): { args: string[]; dir?: string } {
+  if (Array.isArray(cfg.clis?.[cli]?.command)) return { args: [] };
+  const dir = join(HOME_DIR, "run", `${cli}-${crypto.randomUUID()}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const rules = claudeDisallowed(cfg, gateOverride);
+  const gates = join(dir, "gates.json");
+  writeFileSync(gates, JSON.stringify(rules), { mode: 0o600 });
+  const pre = policy?.kind === "none" ? ["--deny-all"] : ["--gates", gates];
+  const post = cli === "devin" ? devinRunConfig(policy ?? { kind: "gates", rules }, dir) : [];
+  return { args: [...pre, "--", ...post], dir };
 }
 
 /** Where the task runs and where scratch goes. Every Noop working copy lives under ~/.noop/work so the owner can
@@ -325,36 +470,56 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
   const list = sharedMcp(cfg, env);
   if (!list.length) return { args: [], env: {} };
   if (cli === "codex") return codexMcpLaunch(list, env);
+  if (cli === "opencode") return opencodeMcpLaunch(list, env);
   const dir = join(HOME_DIR, "run");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (cli === "devin" || cli === "agy") { // ACP session/new takes them (src/acp-run.ts --mcp)
+    const file = join(dir, `mcp-${crypto.randomUUID()}.json`);
+    writeFileSync(file, JSON.stringify(acpMcpServers(list, env)), { mode: 0o600 });
+    return { args: ["--mcp", file], env: {}, file };
+  }
   // a file left by a daemon that died mid-run: older than any run can last
-  for (const f of readdirSync(dir)) try { const p = join(dir, f); if (Date.now() - statSync(p).mtimeMs > 86_400_000) rmSync(p, { force: true }); } catch {}
+  for (const f of readdirSync(dir)) try { const p = join(dir, f); if (Date.now() - statSync(p).mtimeMs > 86_400_000) rmSync(p, { force: true, recursive: true }); } catch {}
   const file = join(dir, `mcp-${crypto.randomUUID()}.json`);
   writeFileSync(file, claudeMcpConfig(list, env), { mode: 0o600 });
   return { args: ["--mcp-config", file], env: {}, file };
+}
+
+/** An OpenCode run's environment: its one `OPENCODE_CONFIG_CONTENT` document carries the shared MCP servers and the
+ *  gates as `deny` rules, on top and on each of `agents` (Claude gets the same list as --disallowedTools). A custom
+ *  command opts out, as it does for Claude. */
+export function opencodeEnv(cfg: Cfg, gateOverride = false, env: Record<string, string> = {}, agents?: string[] | null): Record<string, string> {
+  if (Array.isArray(cfg.clis?.opencode?.command)) return env;
+  let doc: Record<string, unknown> = {};
+  try { doc = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}"); } catch {}
+  return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...doc, ...opencodePermissionDoc(opencodeDenies(claudeDisallowed(cfg, gateOverride)), agents) }) };
 }
 
 /** `retryEmpty` is internal: an empty completion gets exactly one rerun (see the end of the function). */
 export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
   extraEnv: Record<string, string> = {}, retryEmpty = true): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
-  const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
+  const acp = cli === "devin" || cli === "agy" ? acpLaunch(cli, cfg, gateOverride) : { args: [] as string[], dir: undefined };
+  const cmd = accountArgv(cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]), extraEnv);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
+  if (cli === "opencode" && !Array.isArray(cfg.clis?.opencode?.command))
+    mcp.env = opencodeEnv(cfg, gateOverride, mcp.env, opencodeAgents(existsSync(dir) ? dir : ROOT, { ...process.env, ...mcp.env, ...extraEnv }));
   // before the spawn: a throw after it would leave the agent running with no timeout, stall watch or drained pipes
   mkdirSync(P("logs", "runs"), { recursive: true });
   // a measurement holds this host (src/bench.ts): a new agent would run unpaused through it, so start after it
   while (leaseHeld()) await Bun.sleep(2000);
-  const input = promptStdin(prompt);
+  const input = promptStdin(cli === "agy" && cmd.includes("--input-format") ? agyInput(prompt) : prompt);
   const proc = Bun.spawn(unshim(cmd), {
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
     // NOOP_MODEL: the run's model, for signatures the agent's commands add (`noop slack reply`)
-    env: { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "0", NOOP_MODEL: startModel(cli, cmd, extraEnv.CODEX_HOME) ?? "", ...mcp.env, ...extraEnv, HUB_DATA: ROOT },
+    env: { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "0", NOOP_MODEL: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined) ?? "", ...mcp.env, ...extraEnv, HUB_DATA: ROOT },
   });
   input.done();
   if (mcp.file) void proc.exited.finally(() => { try { rmSync(mcp.file!, { force: true }); } catch {} });
+  if (acp.dir) void proc.exited.finally(() => { try { rmSync(acp.dir!, { force: true, recursive: true }); } catch {} });
   const tid = logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1];
   if (tid) { agentProcs.set(tid, proc); try { registerAgent(tid, proc.pid); } catch {} }
   void proc.exited.then(() => {
@@ -364,8 +529,11 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
 
   // what the agent is doing: every chunk of output is a sign of life; Claude streams also name each step
   const codexJson = cli === "codex" && cmd.includes("--json");
-  const json = cmd.includes("stream-json") || codexJson;
-  const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, extraEnv.CODEX_HOME), plan: undefined as PlanItem[] | undefined };
+  const opencodeJson = cli === "opencode" && cmd.includes("--format") && cmd.includes("json");
+  const acpJson = (cli === "devin" || cli === "agy") && cmd[1]?.endsWith("acp-run.ts");
+  const agyJson = cli === "agy" && cmd.includes("--output-format") && cmd.includes("stream-json");
+  const json = cmd.includes("stream-json") || codexJson || opencodeJson || acpJson;
+  const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined), plan: undefined as PlanItem[] | undefined };
   const inFlight = new Map<string, string>(); // tool_use id → tool name, until its result comes back
   let resultText: string | undefined, assistantText = "", turnErrors = "", seenTurnError = "";
   let promptBlocked = false;
@@ -397,6 +565,34 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
       // empty run can still be retried, but put them in the text classify reads.
       const failure = codexTurnError(e);
       if (failure && failure !== seenTurnError) { seenTurnError = failure; turnErrors += `ERROR: ${failure}\n`; }
+      return line;
+    }
+    if (opencodeJson) {
+      const text = opencodeMessage(e);
+      if (text !== undefined) assistantText += text + "\n\n";
+      // OpenCode exits 0 on failure too: the error event is the only place a quota wall or auth failure appears
+      const failure = opencodeTurnError(e);
+      if (failure && failure !== seenTurnError) { seenTurnError = failure; turnErrors += `ERROR: ${failure}\n`; }
+      const step = opencodeStep(e);
+      if (step) {
+        act.step = toolStep(step.name, step.input); act.steps++;
+        if (/^(todowrite|todo)$/i.test(step.name) && step.input?.todos) act.plan = planOf(step.input) ?? act.plan;
+      }
+      return line;
+    }
+    if (acpJson) {
+      if (e.type === "text" && typeof e.text === "string") assistantText += e.text;
+      else if (e.type === "tool") { act.step = toolStep(String(e.name), e.input); act.steps++; }
+      else if (e.type === "plan") act.plan = planOf({ todos: e.entries }) ?? act.plan;
+      else if (e.type === "error" && e.message !== seenTurnError) { seenTurnError = String(e.message); turnErrors += `ERROR: ${e.message}\n`; }
+      return line;
+    }
+    if (agyJson) {
+      const ev = agyEvent(e);
+      if (ev.text) assistantText += ev.text;
+      if (ev.tool) { act.step = toolStep(ev.tool.name, ev.tool.input); act.steps++; }
+      if (ev.result !== undefined) resultText = resultText === undefined ? ev.result : `${resultText}\n\n${ev.result}`;
+      if (ev.error && ev.error !== seenTurnError) { seenTurnError = ev.error; turnErrors += `ERROR: ${ev.error}\n`; }
       return line;
     }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
@@ -578,29 +774,64 @@ function repairJson(json: string): string {
 
 /** The models that route each owner message, fastest first: a choice made within seconds, not a judgement.
  * `[router] cli/model` in config.toml puts one first; the others are fallbacks when its CLI is missing or fails. */
-const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }];
+const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }, { cli: "agy", model: "" }, { cli: "opencode", model: "" }, { cli: "devin", model: "" }];
+
+/** A one-shot answer (router, judge) on Antigravity or Devin, which have no read-only flag: Antigravity headless
+ *  without --dangerously-skip-permissions refuses every tool that needs a permission, and Devin runs under a hook
+ *  that refuses every tool. Null for the other CLIs. */
+/** The deadline of a one-shot call. SIGTERM first: acp-run then stops its agent CLI, which a SIGKILL to acp-run alone
+ *  left running and holding the stderr pipe, so the reads below never ended. SIGKILL 5 s later, and 5 s after that
+ *  `gaveUp` resolves, so the caller stops waiting on pipes a stray process still holds and its fallback and cleanup run. */
+export function callDeadline(proc: { kill: (sig?: NodeJS.Signals | number) => void }, ms: number, graceMs = 5000): { gaveUp: Promise<void>; clear: () => void } {
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  let give!: () => void;
+  const gaveUp = new Promise<void>((ok) => { give = ok; });
+  timers.push(setTimeout(() => {
+    proc.kill("SIGTERM");
+    timers.push(setTimeout(() => { proc.kill("SIGKILL"); timers.push(setTimeout(give, graceMs)); }, graceMs));
+  }, ms));
+  return { gaveUp, clear: () => timers.forEach(clearTimeout) };
+}
+const readUntil = (proc: { stdout: unknown; stderr: unknown }, gaveUp: Promise<void>): Promise<[string, string]> =>
+  Promise.race([
+    Promise.all([new Response(proc.stdout as ReadableStream).text(), new Response(proc.stderr as ReadableStream).text()]),
+    gaveUp.then((): [string, string] => ["", "timed out"]),
+  ]);
+
+function oneShotAcp(cli: string, cfg: Cfg, model: string): { cmd: string[]; input: (p: string) => string; read: (raw: string) => string; dir?: string } | null {
+  if (cli === "agy") return { cmd: agyPrintCommand(null, model), input: agyInput, read: agyMessages };
+  if (cli !== "devin") return null;
+  const run = acpLaunch("devin", { ...cfg, clis: { ...cfg.clis, devin: { ...cfg.clis?.devin, command: undefined } } }, false, { kind: "none" });
+  return { cmd: cliCommand("devin", { ...cfg, clis: { ...cfg.clis, devin: { model } } }, false, run.args), input: (p) => p, read: acpMessages, dir: run.dir };
+}
 
 /** One quick structured call for routing (the fastest model available); null when none answered.
  * Uses `onAccounts` so shared keys (Settings → Claude) and account failover apply here just as in chat and judge. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const own = cfg.router?.cli === "claude" || cfg.router?.cli === "codex" ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
+  const own = AGENT_CLIS.includes(String(cfg.router?.cli)) ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
   let log = "";
   let result: any = null;
   for (const r of [...own, ...ROUTERS.filter((x) => x.cli !== own[0]?.cli)]) {
     if (!Bun.which(r.cli)) continue;
-    const model = r.model || (r.cli === "claude" ? "claude-haiku-5-5" : "gpt-6-luna");
+    const model = r.model || (r.cli === "claude" ? "claude-haiku-5-5" : r.cli === "codex" ? "gpt-6-luna" : "");
     result = await onAccounts(cfg, r.cli, async (a) => {
       const env = accountEnv(a);
       const cmd = r.cli === "claude"
         ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : []), ...claudeAuthArgs(env)]
-        : ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), "-c", 'model_reasoning_effort="low"', "-"];
-      const input = promptStdin(prompt);
-      const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
+        : r.cli === "codex"
+          ? ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), "-c", 'model_reasoning_effort="low"', "-"]
+          // no read-only sandbox in OpenCode: the built-in plan agent is read-only
+          : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
+      const acp = oneShotAcp(r.cli, cfg, model);
+      const input = promptStdin(acp ? acp.input(prompt) : prompt);
+      const proc = Bun.spawn(unshim(accountArgv(acp?.cmd ?? cmd, env)), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
-      const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.router?.timeout_seconds ?? 45) * 1000);
-      const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-      await proc.exited;
-      clearTimeout(timer);
+      const deadline = callDeadline(proc, (cfg.router?.timeout_seconds ?? 45) * 1000);
+      const [raw, err] = await readUntil(proc, deadline.gaveUp);
+      await Promise.race([proc.exited, deadline.gaveUp]);
+      deadline.clear();
+      if (acp?.dir) rmSync(acp.dir, { recursive: true, force: true });
+      const out = acp ? acp.read(raw) : r.cli === "opencode" ? opencodeMessages(raw) : raw;
       log += `${r.cli}/${a.name} ${model}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
       const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
       try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
@@ -617,25 +848,30 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
  * returned nothing and each card reached the owner as a judge "error" (D-J0079 onward, 2026-11-27). When every account
  * of the configured CLI fails or hits quota, it falls back to another installed CLI rather than dropping the ruling. */
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const primary = cfg.judge?.cli === "codex" ? "codex" : "claude";
-  const fallbacks = ["claude", "codex"].filter((c) => c !== primary && Bun.which(c));
+  const primary = AGENT_CLIS.includes(String(cfg.judge?.cli)) ? String(cfg.judge.cli) : "claude";
+  const fallbacks = AGENT_CLIS.filter((c) => c !== primary && Bun.which(c));
   const clis = Bun.which(primary) || !fallbacks.length ? [primary, ...fallbacks] : fallbacks;
   let log = "";
   let result: any = null;
   for (const cli of clis) {
     result = await onAccounts(cfg, cli, async (a) => {
       const env = accountEnv(a);
-      const model = cli === primary && cfg.judge?.model ? cfg.judge.model : "claude-opus-5-5";
+      const model = cli === primary && cfg.judge?.model ? cfg.judge.model : cli === "claude" ? "claude-opus-5-5" : "";
       const cmd = cli === "claude"
         ? ["claude", "-p", "--output-format", "text", "--model", model, "--tools", "", ...claudeAuthArgs(env)]
-        : ["codex", "exec", "--skip-git-repo-check", "-"];
-      const input = promptStdin(prompt);
-      const proc = Bun.spawn(unshim(cmd), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
+        : cli === "codex"
+          ? ["codex", "exec", "--skip-git-repo-check", "-"]
+          : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
+      const acp = oneShotAcp(cli, cfg, model);
+      const input = promptStdin(acp ? acp.input(prompt) : prompt);
+      const proc = Bun.spawn(unshim(accountArgv(acp?.cmd ?? cmd, env)), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
       input.done();
-      const timer = setTimeout(() => proc.kill("SIGKILL"), (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
-      const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-      await proc.exited;
-      clearTimeout(timer);
+      const deadline = callDeadline(proc, (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
+      const [raw, err] = await readUntil(proc, deadline.gaveUp);
+      await Promise.race([proc.exited, deadline.gaveUp]);
+      deadline.clear();
+      if (acp?.dir) rmSync(acp.dir, { recursive: true, force: true });
+      const out = acp ? acp.read(raw) : cli === "opencode" ? opencodeMessages(raw) : raw;
       log += `${cli}/${a.name}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
       const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
       try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
