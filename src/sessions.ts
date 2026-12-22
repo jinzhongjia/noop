@@ -118,29 +118,7 @@ export function readCodex(file: string): Turn[] {
  *  words are `data.text`) and the assistant's `session_part`s of type `text`. Subagent sessions (`parent_id`) are the
  *  model talking to itself, like Claude's sidechains. Opened read-only; a locked or newer-schema database is skipped
  *  rather than failing the whole learn run. Returns each changed session's turns and its `time_updated`. */
-/** Sessions another agent started through Paseo (its record carries `paseo.parent-agent-id`), whatever the CLI: every
- *  "user" message in them is the parent agent's prompt, not the owner's words. Paseo keeps one JSON record per agent,
- *  its `persistence.sessionId` being the CLI's own session id. Sessions the owner opens in Paseo have no parent. */
-export function paseoSubagentSessions(dir = join(homedir(), ".paseo", "agents")): Set<string> {
-  const ids = new Set<string>();
-  for (const f of walk(dir, /\.json$/)) {
-    try {
-      const a = JSON.parse(readFileSync(f, "utf8"));
-      const id = a?.persistence?.sessionId;
-      if (a?.labels?.["paseo.parent-agent-id"] && typeof id === "string") ids.add(id);
-    } catch {}
-  }
-  return ids;
-}
-
-/** The session id a Paseo record names for a session file: Claude's `<id>.jsonl`, Codex's `rollout-<time>-<id>.jsonl`
- *  (the id its `session_meta` carries, which is the thread id Paseo resumes). */
-export function sessionIdOf(tool: string, file: string): string {
-  const name = basename(file, ".jsonl");
-  return tool === "codex" ? name.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i)?.[1] ?? name : name;
-}
-
-export function readOpencode(db: string, seen: (id: string) => number, now = Date.now(), skip: Set<string> = new Set()): { id: string; updated: number; turns: Turn[] }[] {
+export function readOpencode(db: string, seen: (id: string) => number, now = Date.now()): { id: string; updated: number; turns: Turn[] }[] {
   if (!existsSync(db)) return [];
   let d: Database;
   try { d = new Database(db, { readonly: true }); } catch { return []; }
@@ -154,7 +132,6 @@ export function readOpencode(db: string, seen: (id: string) => number, now = Dat
     for (const s of sessions) {
       const since = seen(s.id);
       if (since >= s.updated) continue;
-      if (skip.has(s.id)) { out.push({ id: s.id, updated: s.updated, turns: [] }); continue; }
       const project = basename(s.directory || "") || "opencode";
       const turns: Turn[] = [];
       let lastAssistant = "", fleet = false;
@@ -191,13 +168,11 @@ export function collect(cfg: Cfg, opts: { full?: boolean; maxChars?: number } = 
   const files = [...walk(claudeDir, /\.jsonl$/).map((f) => ["claude", f] as const), ...walk(codexDir, /\.jsonl$/).map((f) => ["codex", f] as const)];
   const turns: Turn[] = [];
   let sessions = 0;
-  const delegated = paseoSubagentSessions(roots.paseo_dir?.replace(/^~/, homedir()));
   for (const [tool, f] of files) {
     const m = statSync(f).mtimeMs;
     const seen = typeof state[f] === "number" ? state[f] : 0;
     if (seen >= m) continue;
     if (Date.now() - m < 10 * 60_000) continue; // skip live sessions
-    if (delegated.has(sessionIdOf(tool, f))) { state[f] = m; continue; }
     const project = tool === "claude" ? basename(join(f, "..")).replace(/^-(home|Users)-[^-]+-/, "").replace(/^work-/, "").replace(/--claude-worktrees-.*$/, "") : "";
     // Anything appended (compaction, attachments) bumps mtime; only turns written after the last read are new.
     const t = (tool === "claude" ? readClaude(f, project) : readCodex(f)).filter((x) => !seen || Date.parse(x.ts) > seen);
@@ -205,7 +180,7 @@ export function collect(cfg: Cfg, opts: { full?: boolean; maxChars?: number } = 
     if (t.length) { sessions++; turns.push(...t); }
   }
   const ocDb = (roots.opencode_db ?? join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "opencode", "opencode.db")).replace(/^~/, homedir());
-  for (const s of readOpencode(ocDb, (id) => (typeof state[`opencode:${id}`] === "number" ? state[`opencode:${id}`] : 0), Date.now(), delegated)) {
+  for (const s of readOpencode(ocDb, (id) => (typeof state[`opencode:${id}`] === "number" ? state[`opencode:${id}`] : 0))) {
     state[`opencode:${s.id}`] = s.updated;
     if (s.turns.length) { sessions++; turns.push(...s.turns); }
   }

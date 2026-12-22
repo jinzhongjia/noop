@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { collect, ownerText, readClaude, readCodex, redact, sessionIdOf } from "../src/sessions";
+import { collect, ownerText, readClaude, readCodex, redact } from "../src/sessions";
 
 // Fake values, assembled so the source never holds anything key-shaped.
 const body = (n: number) => "aB3".repeat(n).slice(0, n);
@@ -101,7 +101,7 @@ test("collect: a session file that changes only re-sends turns newer than the la
   const dir = mkdtempSync(join(tmpdir(), "noop-learn-"));
   const f = join(dir, "claude", "-home-me-proj", "s.jsonl");
   mkdirSync(join(f, ".."), { recursive: true });
-  const cfg = { learn: { claude_dir: join(dir, "claude"), codex_dir: join(dir, "codex"), opencode_db: join(dir, "opencode.db"), paseo_dir: join(dir, "paseo") } } as any;
+  const cfg = { learn: { claude_dir: join(dir, "claude"), codex_dir: join(dir, "codex"), opencode_db: join(dir, "opencode.db") } } as any;
   const ago = (min: number) => new Date(Date.now() - min * 60_000);
   const age = (min: number) => utimesSync(f, ago(min), ago(min));
   writeFileSync(f, JSON.stringify(claudeUser("把按钮对齐")) + "\n");
@@ -115,28 +115,4 @@ test("collect: a session file that changes only re-sends turns newer than the la
   const r = collect(cfg);
   expect(r.turns).toBe(1);
   expect(readFileSync(r.file!, "utf8")).not.toContain("把按钮对齐");
-});
-
-test("collect: Claude and Codex sessions another agent started through Paseo are left out", () => {
-  const dir = mkdtempSync(join(tmpdir(), "noop-learn-paseo-"));
-  const old = new Date(Date.now() - 30 * 60_000);
-  const put = (f: string, rows: unknown[]) => { mkdirSync(join(f, ".."), { recursive: true }); writeFileSync(f, rows.map((r) => JSON.stringify(r)).join("\n") + "\n"); utimesSync(f, old, old); };
-  const child = "11111111-2222-3333-4444-555555555555", mine = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", codexChild = "01a2374e-45c9-7b53-ab91-2dc42414b18b";
-  put(join(dir, "claude", "-home-me-proj", `${child}.jsonl`), [claudeUser("lead agent: implement the parser")]);
-  put(join(dir, "claude", "-home-me-proj", `${mine}.jsonl`), [claudeUser("按钮再小一点")]);
-  put(join(dir, "codex", "2026", `rollout-2026-12-02T23-10-06-${codexChild}.jsonl`), [codexMsg("user", "lead agent: write the tests")]);
-  mkdirSync(join(dir, "paseo", "ws"), { recursive: true });
-  for (const [id, parent] of [[child, "lead"], [codexChild, "lead"], [mine, ""]] as const)
-    writeFileSync(join(dir, "paseo", "ws", `${id}.json`), JSON.stringify({ labels: parent ? { "paseo.parent-agent-id": parent } : {}, persistence: { sessionId: id } }));
-  const cfg = { learn: { claude_dir: join(dir, "claude"), codex_dir: join(dir, "codex"), opencode_db: join(dir, "opencode.db"), paseo_dir: join(dir, "paseo") } } as any;
-  const r = collect(cfg, { full: true });
-  expect(r.turns).toBe(1);
-  const digest = readFileSync(r.file!, "utf8");
-  expect(digest).toContain("按钮再小一点");
-  expect(digest).not.toContain("lead agent");
-});
-
-test("sessionIdOf: a Claude file is its id, a Codex rollout ends with it", () => {
-  expect(sessionIdOf("claude", "/p/-home-me-x/4f1c.jsonl")).toBe("4f1c");
-  expect(sessionIdOf("codex", "/s/2026/12/02/rollout-2026-12-02T23-10-06-01a2374e-45c9-7b53-ab91-2dc42414b18b.jsonl")).toBe("01a2374e-45c9-7b53-ab91-2dc42414b18b");
 });

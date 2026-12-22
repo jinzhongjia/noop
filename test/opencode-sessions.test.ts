@@ -1,10 +1,10 @@
 // Learn digest from OpenCode v2's SQLite sessions: the owner's words only, incrementally.
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { paseoSubagentSessions, readOpencode } from "../src/sessions";
+import { readOpencode } from "../src/sessions";
 
 const NOW = Date.parse("2026-12-22T12:00:00Z");
 const OLD = NOW - 3600_000;
@@ -30,7 +30,7 @@ function fakeDb() {
   return { file, d, session, user, assistant };
 }
 
-test("readOpencode keeps the owner's words with the previous answer, and drops fleet runs, subagents and live sessions", () => {
+test("readOpencode keeps the owner's words with the previous answer, and drops fleet runs, subagents and live sessions; Paseo-started sessions count", () => {
   const { file, d, session, user, assistant } = fakeDb();
   session("ses_owner", "/Users/me/work/shop");
   user("ses_owner", "make the checkout button bigger");
@@ -45,17 +45,17 @@ test("readOpencode keeps the owner's words with the previous answer, and drops f
   session("ses_live", "/Users/me/work/shop", NOW - 60_000);
   user("ses_live", "still typing", NOW - 60_000);
   session("ses_paseo", "/Users/me/work/shop");
-  user("ses_paseo", "a prompt the lead agent wrote");
+  user("ses_paseo", "a prompt sent through Paseo");
   d.close();
 
-  const got = readOpencode(file, () => 0, NOW, new Set(["ses_paseo"]));
+  const got = readOpencode(file, () => 0, NOW);
   const owner = got.find((s) => s.id === "ses_owner")!;
   expect(owner.updated).toBe(OLD);
   expect(owner.turns.map((t) => t.text)).toEqual(["make the checkout button bigger", "不对，太大了，回到 40px"]);
   expect(owner.turns[1]).toMatchObject({ project: "shop", tool: "opencode", prev: "Done: the button is 48px now." });
   expect(owner.turns[0]!.ts).toBe(new Date(OLD - 1000).toISOString());
   expect(got.find((s) => s.id === "ses_fleet")!.turns).toEqual([]);
-  expect(got.find((s) => s.id === "ses_paseo")!.turns).toEqual([]); // still returned, so its stamp is saved
+  expect(got.find((s) => s.id === "ses_paseo")!.turns.map((t) => t.text)).toEqual(["a prompt sent through Paseo"]);
   expect(got.some((s) => s.id === "ses_child" || s.id === "ses_live")).toBe(false);
 });
 
@@ -77,12 +77,3 @@ test("readOpencode: a missing or foreign database is skipped, not fatal", () => 
   expect(readOpencode(file, () => 0, NOW)).toEqual([]);
 });
 
-test("paseoSubagentSessions lists the sessions another agent started", () => {
-  const dir = mkdtempSync(join(tmpdir(), "noop-paseo-agents-"));
-  mkdirSync(join(dir, "ws"));
-  writeFileSync(join(dir, "ws", "child.json"), JSON.stringify({ labels: { "paseo.parent-agent-id": "lead" }, persistence: { sessionId: "ses_child" } }));
-  writeFileSync(join(dir, "ws", "owner.json"), JSON.stringify({ labels: {}, persistence: { sessionId: "ses_owner" } }));
-  writeFileSync(join(dir, "ws", "broken.json"), "{");
-  expect([...paseoSubagentSessions(dir)]).toEqual(["ses_child"]);
-  expect(paseoSubagentSessions(join(dir, "missing")).size).toBe(0);
-});
