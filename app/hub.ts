@@ -509,12 +509,8 @@ export const patches = {
 
 /** A command the owner saved: its name, and what it sends to the team. */
 export type Command = { name: string; text: string };
-/** What a command does: a built-in action of the app, or the owner's saved message. */
-export type CommandItem = { id: string; name: string; detail: string; action?: "update-fleet"; text?: string };
-
-export const BUILTIN_COMMANDS = (): CommandItem[] => [
-  { id: "builtin:update-fleet", name: L("Update all machines", "更新所有机器"), detail: L("Every machine pulls the latest code and restarts", "所有机器拉取最新代码并重启"), action: "update-fleet" },
-];
+/** What a command does: it sends its message text to the team. */
+export type CommandItem = { id: string; name: string; detail: string; text?: string };
 
 /** The owner's saved commands, as settings hold them (anything malformed is left out). */
 export function savedCommands(view: SettingsView | null): Command[] {
@@ -524,7 +520,7 @@ export function savedCommands(view: SettingsView | null): Command[] {
 
 /** Built-ins first, then the saved ones; filtered by what follows the "/" (name or text contains it). */
 export function commandItems(view: SettingsView | null, query = ""): CommandItem[] {
-  const all = [...BUILTIN_COMMANDS(), ...savedCommands(view).map((c, i) => ({ id: `saved:${i}`, name: c.name, detail: c.text, text: c.text }))];
+  const all = savedCommands(view).map((c, i) => ({ id: `saved:${i}`, name: c.name, detail: c.text, text: c.text }));
   const q = query.trim().toLowerCase();
   return q ? all.filter((c) => c.name.toLowerCase().includes(q) || c.detail.toLowerCase().includes(q)) : all;
 }
@@ -648,24 +644,11 @@ export function updateLine(h: HostInfo, request: string | undefined, now = Date.
     case "updating": return { text: L("Pulling and testing the new code…", "正在拉取并测试新代码…"), tone: "busy", busy: true };
     case "waiting": return { text: `${u.detail ?? L("Restarting once running tasks finish", "等运行中的任务跑完后重启")}…`, tone: "busy", busy: true };
     case "restarting": return { text: L("Restarting…", "正在重启…"), tone: "busy", busy: true };
-    case "deploying": return { text: L("Redeploying…", "正在重新发布线上…"), tone: "busy", busy: true };
     case "done": return { text: L(`Updated to ${u.detail ?? h.rev?.slice(0, 7) ?? "latest"}`, `已更新到 ${u.detail ?? h.rev?.slice(0, 7) ?? "最新"}`), tone: "ok", busy: false };
     case "current": return { text: u.detail ? L(`Up to date · ${u.detail}`, `已是最新 · ${u.detail}`) : L("Up to date", "已是最新"), tone: "ok", busy: false };
     case "failed": return { text: L(`Update failed: ${u.detail ?? "unknown reason"}`, `更新失败：${u.detail ?? "原因未知"}`), tone: "bad", busy: false };
     default: return { text: u.state, tone: "muted", busy: false };
   }
-}
-
-/** The owner's own "update all machines" click, from the confirm until the hub reports the request: `prev` is the request the status showed before. */
-export type FleetRequest = { since: number; prev?: string; error?: string };
-
-/** The button's line between the click and the machines' own progress, so it is busy (not clickable again) at once; null once the hub has the request. */
-export function requestLine(req: FleetRequest | null | undefined, s: Status | null | undefined, now = Date.now()): UpdateLine | null {
-  if (!req) return null;
-  if (req.error) return now - req.since < UPDATE_SHOWN_MS ? { text: L(`Couldn't start the update: ${req.error}. Try again.`, `没能发起更新：${req.error}，请重试。`), tone: "bad", busy: false } : null;
-  if (s?.update?.at && s.update.at !== req.prev) return null; // the hub has it: each machine's line takes over
-  if (now - req.since > UPDATE_SILENT_MS) return { text: L("The primary machine hasn't picked up the request yet: check that it is online, then try again.", "主控机还没接到更新请求：请确认它在线后重试。"), tone: "bad", busy: false };
-  return { text: L("Asking every machine to update…", "正在通知所有机器更新…"), tone: "busy", busy: true };
 }
 
 /** The fleet's update as one line: "正在更新 · 1/3 完成", or null when nothing is on the way. */

@@ -39,8 +39,8 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
   const docs = new Map<string, string>();
   let demoSecrets: { name: string; updated: string }[] = [{ name: "SLACK_APP_TOKEN", updated: iso(60 * 24 * 3) }, { name: "SLACK_USER_TOKEN", updated: iso(60 * 24 * 3) }];
   const DEMO_IP = "203.0.113.7";
-  let demoAllowList: string[] = [];
-  const demoAllow = () => ({ entries: demoAllowList.map((value) => ({ value, mine: value === DEMO_IP || value === "203.0.113.0/24" })), on: demoAllowList.length > 0, ip: DEMO_IP, machines: [], pending: null });
+  const demoAllowList: string[] = [];
+  const demoAllow = () => ({ entries: demoAllowList.map((value) => ({ value, mine: value === DEMO_IP || value === "203.0.113.0/24" })), on: demoAllowList.length > 0, ip: DEMO_IP, machines: [] });
   let settingsView: SettingsView;
 
   function emit(e: Omit<HubEvent, "id" | "ts"> & { ts?: string }): HubEvent {
@@ -275,14 +275,9 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         if (b.value) demoSecrets = [...demoSecrets, { name, updated: new Date().toISOString() }].sort((x, y) => x.name.localeCompare(y.name));
         return ok({ secrets: demoSecrets });
       }
-      // demo: the list applies at once (no primary to wait for); this device is 203.0.113.7
       case "GET /api/allow-ips": return ok(demoAllow());
-      case "PUT /api/allow-ips": {
-        const list = [...new Set((Array.isArray(b.entries) ? b.entries : []).map((e) => String(e).trim()).filter(Boolean))];
-        if (list.length && !list.some((e) => e === DEMO_IP || e === "203.0.113.0/24")) return { status: 400, data: { error: `这台设备的 IP ${DEMO_IP} 将不在名单里，保存后你会被挡在外面。`, code: "self", ips: [DEMO_IP] } };
-        demoAllowList = list;
-        return ok(demoAllow());
-      }
+      case "PUT /api/allow-ips":
+        return { status: 409, data: { error: L("The IP allow-list is set on the Worker deployment, not in the app: run `wrangler secret put HUB_ALLOW_IPS`, then redeploy.", "IP 白名单不能在客户端修改：在部署 Worker 的机器上运行 `wrangler secret put HUB_ALLOW_IPS`，然后重新部署。") } };
       case "PUT /api/settings": {
         const deep = (a: Record<string, unknown>, c: Record<string, unknown>): Record<string, unknown> => {
           const o = { ...a };
@@ -328,9 +323,6 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         if (typeof b.archived === "boolean") c.archived = b.archived;
         return ok();
       }
-      case "POST /api/fleet/update":
-        later(800, () => say({ from: "hub", kind: "system", text: L("Every machine is already on the latest version.", "所有机器都已经是最新版本。") }));
-        return ok();
       case "GET /api/files/list": {
         const prefix = q("prefix");
         return ok({ files: [...files].filter(([path]) => path.startsWith(prefix)).map(([path, f]) => ({ path, size: f.content.length, updated: f.updated, version: 1 })) });

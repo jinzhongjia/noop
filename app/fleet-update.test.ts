@@ -1,28 +1,21 @@
 import { describe, expect, test } from "nsh/test";
-import { requestLine } from "./hub";
+import { updateLine, updateSummary } from "./hub";
 
-const status = (at?: string) => ({ hosts: [], ...(at ? { update: { at } } : {}) }) as never;
+describe("updateLine", () => {
+  const at = "2026-12-02T08:00:00Z", now = Date.parse(at);
+  const host = (update?: Record<string, unknown>) => ({ host: "box", ...(update ? { update } : {}) }) as never;
 
-describe("requestLine", () => {
-  const since = Date.parse("2026-12-02T08:00:00Z");
-
-  test("busy from the click until the hub reports a new request", () => {
-    const req = { since, prev: "2026-12-01T00:00:00Z" };
-    expect(requestLine(req, status("2026-12-01T00:00:00Z"), since + 1000)?.busy).toBe(true);
-    expect(requestLine(req, status(), since + 1000)?.busy).toBe(true);
-    expect(requestLine(req, status("2026-12-02T08:00:05Z"), since + 6000)).toBe(null);
+  test("shows each machine's own update progress", () => {
+    expect(updateLine(host({ at, ts: at, state: "waiting", detail: "等 1 个任务" }), at, now)?.busy).toBe(true);
+    expect(updateLine(host({ at, ts: at, state: "done", detail: "abc1234" }), at, now)?.text).toBe("Updated to abc1234");
+    expect(updateLine(host(), at, now)?.busy).toBe(true);
+    expect(updateLine(host(), at, now + 4 * 60_000)?.tone).toBe("bad");
   });
 
-  test("a request the primary never picks up stops waiting and says so", () => {
-    const line = requestLine({ since }, status(), since + 4 * 60_000);
-    expect(line?.busy).toBe(false);
-    expect(line?.tone).toBe("bad");
-  });
-
-  test("a failed request reads as a problem and can be sent again", () => {
-    const line = requestLine({ since, error: "the server answered 503" }, status(), since + 1000);
-    expect(line).toMatchObject({ tone: "bad", busy: false });
-    expect(line?.text).toContain("503");
-    expect(requestLine(null, status(), since)).toBe(null);
+  test("summarises the fleet without a deploy step", () => {
+    const s = { hosts: [host({ at, ts: at, state: "restarting" }), host({ at, ts: at, state: "done", detail: "abc1234" })], update: { at } } as never;
+    expect(updateSummary(s, now)).toMatchObject({ busy: true });
+    const deploying = updateLine(host({ at, ts: at, state: "deploying" }), at, now);
+    expect(deploying?.text).not.toBe("Redeploying…");
   });
 });

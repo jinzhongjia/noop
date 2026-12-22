@@ -1233,11 +1233,10 @@ describe("channel", () => {
     expect(calls).not.toContain("install");
   });
 
-  test("machines show the code they run, and settings updates them all after a confirm", async () => {
-    let updates = 0;
+  test("machines show the code they run, with no fleet update button", async () => {
     const app = await open("./App.tsx", {
       storage: STORAGE, width: 1200, height: 800, platform: "macos",
-      network: { ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 }, [`POST ${URL}/api/fleet/update`]: () => { updates++; return { body: { ok: true } }; } },
+      network: { ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 } },
     });
     await app.press("label:Load 42% · Disk 120 GB free · 1 running");
     await app.waitFor("id:rev-linux-box");
@@ -1251,19 +1250,8 @@ describe("channel", () => {
     await app.press("id:settings-tab-version");
     await app.waitFor("id:version-linux-box");
     await app.waitFor("id:primary-linux-box");
-    app.onDialog((d) => (d.title === "Update all machines?" ? "Cancel" : null));
-    await app.press("id:update-fleet");
-    await app.waitUntil(() => app.dialogs().length === 1);
-    expect(updates).toBe(0);
-    app.onDialog((d) => (d.title === "Update all machines?" ? "Update" : null));
-    await app.press("id:update-fleet");
-    await app.waitUntil(() => updates === 1);
-    // busy at once, before any machine reports: a second click sends nothing
-    await app.waitFor("Asking every machine to update…");
-    expect(app.shows("Updating…")).toBe(true);
-    const pressed = await app.press("id:update-fleet").then(() => "pressed", (e: Error) => e.message);
-    expect(pressed).toContain("is disabled");
-    expect(updates).toBe(1);
+    expect(app.shows("id:update-fleet")).toBe(false);
+    expect(app.shows("Update all machines")).toBe(false);
   });
 
   test("pinning an account shows the pin at once and holds the other Use until the machine takes it", async () => {
@@ -1309,24 +1297,7 @@ describe("channel", () => {
     expect(taken.shows("Switching… the machine picks it up with its next sync.")).toBe(false);
   });
 
-  test("a failed update request says so and lets the owner try again", async () => {
-    let updates = 0;
-    const app = await open("./App.tsx", {
-      storage: STORAGE, width: 1200, height: 800, platform: "macos",
-      network: { ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 }, [`POST ${URL}/api/fleet/update`]: () => { updates++; return { status: 503, body: {} }; } },
-    });
-    await app.press("id:user-menu");
-    await app.press("id:settings");
-    await app.press("id:settings-tab-version");
-    app.onDialog((d) => (d.title === "Update all machines?" ? "Update" : null));
-    await app.press("id:update-fleet");
-    await app.waitFor("id:update-fleet-error");
-    expect(app.shows("Couldn't start the update: the server answered 503. Try again.")).toBe(true);
-    await app.press("id:update-fleet");
-    await app.waitUntil(() => updates === 2);
-  });
-
-  test("while an update runs, each machine shows its progress and the button waits", async () => {
+  test("while an update runs, each machine shows its progress", async () => {
     const at = new Date(Date.now() - 60_000).toISOString();
     const mk = (state: string, detail?: string) => ({ at, ts: new Date().toISOString(), state, detail });
     const hosts = [
@@ -1346,8 +1317,7 @@ describe("channel", () => {
     expect(app.shows("Updated to abc1234")).toBe(true);
     expect(app.shows("Waiting for a reply…")).toBe(true);
     expect(app.shows("Update failed: 有本地改动或测试没通过，仍在运行旧代码")).toBe(true);
-    expect(app.shows("Updating · 1/4 done · 1 with problems")).toBe(true);
-    expect(app.shows("Updating…")).toBe(true);
+    expect(app.shows("id:update-fleet")).toBe(false);
   });
 
   test("sends a task with the button, and the drawer opens on phones", async () => {
@@ -2789,30 +2759,22 @@ describe("commands", () => {
         v = { ...v, current: { ...v.current, ...p } };
         return { body: v };
       },
-      [`POST ${URL}/api/fleet/update`]: () => { updates.n++; return { body: { ok: true } }; },
     };
   }
 
-  test("/ lists the commands; Return runs the first match: a saved one sends its text, the built-in updates the fleet", async () => {
+  test("/ lists the commands; Return runs the first match: a saved one sends its text", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: unknown[] = [], updates = { n: 0 };
     const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: server(posts, puts, updates) });
     await app.waitFor("id:composer");
     await app.type("id:composer", "/");
-    await app.waitFor("id:command-builtin:update-fleet");
     await app.waitFor("id:command-saved:0");
+    expect(app.shows("id:command-builtin:update-fleet")).toBe(false);
     await app.type("id:composer", "日报");
-    await app.waitUntil(() => !app.shows("id:command-builtin:update-fleet"));
     await app.keyboard.press("mod+enter");
     await app.waitUntil(() => posts.length === 1);
     expect(posts[0]).toMatchObject({ text: "把今天各项目的进展整理成日报发给我" });
     expect(app.value("id:composer")).toBe("");
     expect(app.shows("id:commands")).toBe(false);
-
-    app.onDialog((d) => (d.title === "Update all machines?" ? "Update" : null));
-    await app.type("id:composer", "/Update");
-    await app.press("id:command-builtin:update-fleet");
-    await app.waitUntil(() => updates.n === 1);
-    expect(posts.length).toBe(1);
   });
 
   test("the / list takes the keyboard: Down picks the next, Return runs it, Escape closes", async () => {
@@ -3427,47 +3389,22 @@ describe("commands", () => {
     await app.waitFor("text:5 replies");
   });
 
-  test("settings edits the IP allow-list as a draft and saves it once", async () => {
-    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
-    const sent: any[] = [];
-    let live = ["203.0.113.7", "198.51.100.0/24"];
-    const view = () => ({ entries: live.map((value) => ({ value, mine: value === "203.0.113.7" })), on: true, ip: "203.0.113.7", machines: [], pending: null });
+  test("settings shows the IP allow-list read-only with the wrangler note", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: unknown[] = [], updates = { n: 0 };
+    const view = () => ({ entries: ["203.0.113.7", "198.51.100.0/24"].map((value) => ({ value, mine: value === "203.0.113.7" })), on: true, ip: "203.0.113.7", machines: [] });
     const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
       ...server(posts, puts, updates),
       [`GET ${URL}/api/allow-ips`]: () => ({ body: view() }),
-      [`PUT ${URL}/api/allow-ips`]: (r: { body?: string | null }) => {
-        const b = JSON.parse(r.body!); sent.push(b);
-        if (!b.entries.includes("203.0.113.7")) return { status: 400, body: { error: "would lock you out", code: "self", ips: ["203.0.113.7"] } };
-        live = b.entries;
-        return { body: view() };
-      },
     } });
     await app.press("id:user-menu");
     await app.press("id:settings");
     await app.press("id:settings-tab-account");
     await app.waitFor("id:allow-row-198.51.100.0/24");
     await app.waitFor("text:This device");
-    // nothing goes out until Save
-    await app.press("id:allow-remove-198.51.100.0/24");
-    await app.press("id:allow-add");
-    await app.waitFor("id:allow-editor");
-    await app.type("id:allow-entry", "not-an-ip");
-    await app.press("id:allow-confirm");
-    await app.waitFor("id:allow-entry-note");
-    await app.clear("id:allow-entry");
-    await app.type("id:allow-entry", "192.220.47.149");
-    await app.press("id:allow-confirm");
-    await app.waitFor("id:allow-row-192.220.47.149");
-    expect(sent.length).toBe(0);
-    await app.press("id:allow-save");
-    await app.waitUntil(() => sent.length === 1);
-    expect(sent[0]).toEqual({ entries: ["203.0.113.7", "192.220.47.149"], force: false });
-    await app.waitUntil(() => app.count("id:allow-row-198.51.100.0/24") === 0);
-    // removing this device's own entry is refused by the server, and the reason stays on screen
-    await app.press("id:allow-remove-203.0.113.7");
-    await app.press("id:allow-save");
-    await app.waitFor("id:allow-note");
-    expect(app.shows("text:would lock you out")).toBe(true);
+    expect(app.shows("id:allow-add")).toBe(false);
+    expect(app.shows("id:allow-save")).toBe(false);
+    expect(app.shows("id:allow-remove-198.51.100.0/24")).toBe(false);
+    expect(app.shows("text:wrangler secret put HUB_ALLOW_IPS")).toBe(true);
   });
 });
 

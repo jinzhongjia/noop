@@ -221,13 +221,9 @@ import {
   type CommandItem,
   commandItems,
   savedCommands,
-  BUILTIN_COMMANDS,
   slashQuery,
   needsLabel,
   updateLine,
-  updateSummary,
-  requestLine,
-  type FleetRequest,
   type UpdateLine,
   isQueued,
   taskConversation,
@@ -4420,7 +4416,7 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
         </Group>
         </If>
         <If when={on("version")}>
-        <Group title={L("Version", "版本")} hint={L("The code each machine runs. Updating makes every machine pull the latest code; the server (Worker) is deployed on its own.", "每台机器运行的代码。更新会让所有机器拉取最新代码；线上服务（Worker）单独部署，不随之更新。")}>
+        <Group title={L("Version", "版本")} hint={L("The code each machine runs.", "每台机器运行的代码。")}>
           <VersionRows hub={props.hub} onMachine={props.onMachine} />
         </Group>
         </If>
@@ -4526,30 +4522,8 @@ function RevLink(props: { host: HostInfo }) {
   );
 }
 
-/** The owner's last update request, shared by Settings and the / command so a second click can't send another one. */
-const fleetRequest = signal<FleetRequest | null>(null);
-/** The 更新所有机器 line: our own request until the hub reports it, then the machines' progress. */
-const fleetLine = (hub: Hub, now = Date.now()): { text: string; busy: boolean; tone?: UpdateLine["tone"] } | null => requestLine(fleetRequest(), hub.status(), now) ?? updateSummary(hub.status(), now);
-
-/** Ask every machine to update to the latest code. The Worker and its web client are deployed on their own. */
-async function updateAllMachines(hub: Hub) {
-  if (fleetLine(hub)?.busy) return;
-  const r = await AlertDialog.show({
-    title: L("Update all machines?", "更新所有机器？"),
-    description: L("Each machine pulls the latest code and restarts. Idle machines update now; busy ones restart when their tasks finish. The server (Worker) is deployed on its own.", "每台机器拉取最新代码后重启：空闲的马上更新，有任务在跑的等跑完再重启。线上服务（Worker）单独部署，不随之更新。"),
-    actions: [
-      { id: "cancel", label: L("Cancel", "取消"), role: "cancel" },
-      { id: "update", label: L("Update", "更新") },
-    ],
-  });
-  if (r.action !== "update" || fleetLine(hub)?.busy) return;
-  fleetRequest.set({ since: Date.now(), prev: hub.status()?.update?.at });
-  const res = await hub.api("POST", "/api/fleet/update");
-  if (!res.ok) fleetRequest.set({ since: Date.now(), error: res.status ? L(`the server answered ${res.status}`, `服务器返回 ${res.status}`) : L("couldn't reach the server", "连不上服务器") });
-}
-
-/** One row per online machine with the commit it runs, then the button that updates them all. */
-/** The commands typed after "/" in the composer: the built-ins, the saved ones (deletable), and a form to add one. */
+/** One row per online machine with the commit it runs. */
+/** The commands typed after "/" in the composer: the saved ones (deletable), and a form to add one. */
 function CommandRows(props: { settings: Settings }) {
   const { view, save } = props.settings;
   const saved = () => savedCommands(view());
@@ -4560,13 +4534,6 @@ function CommandRows(props: { settings: Settings }) {
   };
   return (
     <>
-      <SetRow
-        first
-        label={L("/Update all machines", "/更新所有机器")}
-        detail={L("Make every machine pull the latest code and restart", "让所有机器拉取最新代码并重启")}
-        testID="command-row-builtin"
-        trailing={<Badge label={L("Built-in", "内置")} />}
-      />
       <Each of={saved()} key={(c) => c.name}>
         {(c) => (
           <View
@@ -4607,7 +4574,6 @@ function CommandEditor(props: { settings: Settings }) {
     const n = clean(), t = text().trim();
     if (!n) return note.set(L("Give the command a name", "给指令起个名字"));
     if (!t) return note.set(L("Write what this command sends to the team", "写下这条指令要发给团队的话"));
-    if (BUILTIN_COMMANDS().some((b) => b.name === n)) return note.set(L(`“${n}” is a built-in command`, `「${n}」是内置指令的名字`));
     if (others().some((c) => c.name === n)) return note.set(L(`“/${n}” already exists`, `已经有一条「/${n}」`));
     const list = savedCommands(view());
     const i = list.findIndex((c) => c.name === editing());
@@ -5044,70 +5010,24 @@ const SECRETS_HINT = () => L(
 );
 
 const ALLOW_HINT = () => L(
-  "Only these networks can open Noop (the app, the web page and the machines). Edit, then Save: the primary updates the server within a minute. A range such as 1.2.3.0/24 covers a whole network; phones on mobile data often change IPv6 addresses, so add their /64.",
-  "只有这些网络能打开 Noop（客户端、网页和各台机器）。编辑后点保存，主控机会在一分钟内更新线上。可以写网段，如 1.2.3.0/24；手机流量的 IPv6 地址常变，写它的 /64 网段。",
+  "Only these networks can open Noop (the app, the web page and the machines). This list is read-only here: set it on the machine where you deploy the Worker with `wrangler secret put HUB_ALLOW_IPS`, then redeploy. A range such as 1.2.3.0/24 covers a whole network; phones on mobile data often change IPv6 addresses, so add their /64.",
+  "只有这些网络能打开 Noop（客户端、网页和各台机器）。这里只读：在部署 Worker 的机器上运行 `wrangler secret put HUB_ALLOW_IPS` 设置，然后重新部署。可以写网段，如 1.2.3.0/24；手机流量的 IPv6 地址常变，写它的 /64 网段。",
 );
 
-type AllowView = { entries: { value: string; mine: boolean }[]; on: boolean; ip: string; machines: string[]; pending: { value: string; at: number; error?: string } | null };
-/** Loose shape check before an entry goes into the draft; the Worker parses it for real on Save. */
-const ALLOW_ENTRY = /^(\d{1,3}(\.\d{1,3}){3}|[0-9a-f:]*:[0-9a-f:.]*)(\/\d{1,3})?$/i;
+type AllowView = { entries: { value: string; mine: boolean }[]; on: boolean; ip: string; machines?: string[] };
 
-/** The Worker's IP allow-list (HUB_ALLOW_IPS): edit the rows, then Save once. */
+/** The Worker's IP allow-list (HUB_ALLOW_IPS), read-only: set it with `wrangler secret put` and redeploy. */
 function AllowIpRows(props: { hub: Hub }) {
   const view = signal<AllowView | null>(null);
-  const draft = signal<string[] | null>(null); // null: no edits
-  const busy = signal(false), note = signal("");
-  const adding = signal(false), entry = signal(""), entryNote = signal("");
-  let alive = true, polling = false;
-  cleanup(() => { alive = false; });
-  const load = async () => {
-    const r = await props.hub.api("GET", "/api/allow-ips").catch(() => null);
-    if (r?.ok && Array.isArray(r.data.entries)) view.set(r.data as unknown as AllowView);
-  };
-  // after a save, look until the primary has set the secret (the Worker then reports the new list) or reports an error
-  const watch = async () => {
-    if (polling) return;
-    polling = true;
-    for (let i = 0; alive && i < 45 && view()?.pending && !view()!.pending!.error; i++) {
-      await new Promise((ok) => setTimeout(ok, 4000));
-      await load();
-    }
-    polling = false;
-  };
-  void load().then(() => { if (view()?.pending) void watch(); });
-  const live = () => (view()?.entries ?? []).map((e) => e.value);
-  const list = () => draft() ?? live();
+  void props.hub.api("GET", "/api/allow-ips").then((r) => {
+    if (r.ok && Array.isArray(r.data.entries)) view.set(r.data as unknown as AllowView);
+  }).catch(() => {});
+  const list = () => (view()?.entries ?? []).map((e) => e.value);
   const mine = (v: string) => (view()?.entries ?? []).some((e) => e.value === v && e.mine);
-  const dirty = () => draft() !== null && draft()!.join(",") !== live().join(",");
-  const remove = (v: string) => { draft.set(list().filter((x) => x !== v)); note.set(""); };
-  const openAdd = () => { entry.set(view()?.ip && !list().length ? view()!.ip : ""); entryNote.set(""); adding.set(true); };
-  const add = () => {
-    const v = entry().trim().toLowerCase();
-    if (!ALLOW_ENTRY.test(v)) return entryNote.set(L("Enter an IPv4 or IPv6 address, optionally with /prefix", "请输入 IPv4 或 IPv6 地址，可带 /网段长度"));
-    if (list().includes(v)) return entryNote.set(L(`${v} is already on the list`, `${v} 已经在名单里`));
-    draft.set([...list(), v]); note.set(""); adding.set(false);
-  };
-  const save = async (force = false): Promise<void> => {
-    busy.set(true); note.set("");
-    const r = await props.hub.api("PUT", "/api/allow-ips", { entries: list(), force }).catch(() => null);
-    busy.set(false);
-    if (r?.ok) { view.set(r.data as unknown as AllowView); draft.set(null); void watch(); return; }
-    const msg = String(r?.data.error ?? L(`Couldn’t save (${r?.status ?? "offline"})`, `保存失败（${r?.status ?? "离线"}）`));
-    if (r?.data.code === "machines") {
-      const a = await AlertDialog.show({
-        title: L("Shut out a machine?", "要挡住机器吗？"), description: msg,
-        actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "save", label: L("Save anyway", "仍然保存"), role: "destructive" }],
-      });
-      if (a.action === "save") return save(true);
-      return;
-    }
-    note.set(msg);
-  };
-  const pending = () => view()?.pending;
   return (
     <>
       <If when={view() && !list().length}>
-        <SetRow first label={L("Off", "未开启")} detail={L("Any network can open the login page. Add an entry to turn it on.", "任何网络都能打开登录页。添加一项即开启。")} testID="allow-off" />
+        <SetRow first label={L("Off", "未开启")} detail={L("Any network can open the login page.", "任何网络都能打开登录页。")} testID="allow-off" />
       </If>
       <Each of={list()} key={(v) => v}>
         {(v, i) => (
@@ -5116,63 +5036,16 @@ function AllowIpRows(props: { hub: Hub }) {
             <If when={mine(v())}>
               <Badge label={L("This device", "本设备")} variant="info" />
             </If>
-            <IconButton testID={`allow-remove-${v()}`} icon="close" label={L(`Remove ${priv(v())}`, `移除 ${priv(v())}`)} size="sm" disabled={busy()} onPress={() => remove(v())} />
           </SettingsItem>
         )}
       </Each>
-      <SetRow first={!view()} label={L("Add IP or range", "添加 IP 或网段")} tone="accent" leading={<Icon name="plus" size={16} tint={colors.info} />} disabled={busy()} onPress={openAdd} testID="allow-add" />
-      <If when={pending()}>
-        <SetRow
-          label={pending()?.error ? L("Not applied", "没有生效") : L("Applying…", "正在生效…")}
-          detail={pending()?.error ?? L("Waiting for the primary to update the server", "等主控机更新线上")}
-          tone={pending()?.error ? "danger" : undefined}
-          leading={pending()?.error ? undefined : <Spinner size={14} tint={colors.muted} />}
-          testID="allow-pending"
-        />
-      </If>
-      <If when={dirty() || note()}>
-        <View style={{ gap: 8, paddingHorizontal: 16, paddingVertical: 12 }}>
-          <Separator top />
-          <If when={note()}>
-            <Text testID="allow-note" style={{ fontSize: 13, color: colors.danger, userSelect: "text" }}>{note()}</Text>
-          </If>
-          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-            <Button label={L("Discard", "放弃修改")} variant="ghost" disabled={busy() || !dirty()} onPress={() => { draft.set(null); note.set(""); }} testID="allow-discard" />
-            <Button label={busy() ? L("Saving…", "正在保存…") : L("Save", "保存")} variant="primary" disabled={busy() || !dirty()} onPress={() => void save()} testID="allow-save" />
-          </View>
-        </View>
-      </If>
-      <FormDialog
-        testID="allow-editor"
-        open={adding()}
-        onClose={() => adding.set(false)}
-        title={L("Add IP or range", "添加 IP 或网段")}
-        subtitle={view()?.ip ? L(`This device's IP: ${priv(view()!.ip)}`, `这台设备的 IP：${priv(view()!.ip)}`) : undefined}
-        footer={
-          <>
-            <If when={view()?.ip && !list().includes(view()!.ip)}>
-              <Button label={L("Use this device's IP", "填入本机 IP")} variant="ghost" onPress={() => { entry.set(view()!.ip); entryNote.set(""); }} testID="allow-use-mine" />
-            </If>
-            <View style={{ flex: 1 }} />
-            <Button label={L("Cancel", "取消")} variant="ghost" onPress={() => adding.set(false)} testID="allow-cancel" />
-            <Button label={L("Add", "添加")} variant="primary" disabled={!entry().trim()} onPress={add} testID="allow-confirm" />
-          </>
-        }
-      >
-        <Field
-          label={L("IP or range", "IP 或网段")}
-          value={entry()}
-          onChange={(v) => { entry.set(v); entryNote.set(""); }}
-          placeholder="203.0.113.7 · 203.0.113.0/24 · 2001:db8::/64"
-          testID="allow-entry"
-          autoFocus
-          hint={L("Added to the list below; nothing changes until you Save.", "加到下方名单里，点保存后才生效。")}
-          onSubmit={add}
-        />
-        <If when={entryNote()}>
-          <Text testID="allow-entry-note" style={{ fontSize: 13, color: colors.danger }}>{entryNote()}</Text>
-        </If>
-      </FormDialog>
+      <SetRow
+        first={!list().length}
+        label={L("Read-only", "只读")}
+        detail={L("Run `wrangler secret put HUB_ALLOW_IPS` on the machine where you deploy the Worker, then redeploy.", "在部署 Worker 的机器上运行 `wrangler secret put HUB_ALLOW_IPS`，然后重新部署。")}
+        below={<Text testID="allow-note" style={{ fontSize: 13, lineHeight: 18, color: colors.muted, userSelect: "text" }}>{L("To add this device's IP or any range, set the secret with `wrangler secret put HUB_ALLOW_IPS`, then redeploy the Worker.", "要添加这台设备的 IP 或其他网段，请用 `wrangler secret put HUB_ALLOW_IPS` 设置密钥，然后重新部署 Worker。")}</Text>}
+        testID="allow-readonly"
+      />
     </>
   );
 }
@@ -5438,7 +5311,6 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
   const timer = setInterval(() => clock.set(Date.now()), 5000);
   cleanup(() => clearInterval(timer));
   const request = () => props.hub.status()?.update?.at;
-  const summary = () => fleetLine(props.hub, clock());
   const toneColor = (t: UpdateLine["tone"]) => (t === "ok" ? colors.up : t === "bad" ? colors.danger : colors.muted);
   // This app's own code: the release it was built for, or the OTA package it runs (nsh/updater).
   const ota = runningPackage();
@@ -5503,16 +5375,6 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
           );
         }}
       </Each>
-      <SetRow
-        first={!hosts().length}
-        label={summary()?.busy ? L("Updating…", "正在更新…") : L("Update all machines", "更新所有机器")}
-        detail={summary()?.tone === "bad" ? undefined : summary()?.text}
-        below={<If when={summary()?.tone === "bad"}><Text testID="update-fleet-error" style={{ fontSize: 13, lineHeight: 18, color: colors.danger }}>{summary()!.text}</Text></If>}
-        tone="accent"
-        disabled={!!summary()?.busy}
-        onPress={() => void updateAllMachines(props.hub)}
-        testID="update-fleet"
-      />
     </>
   );
 }
@@ -5708,7 +5570,7 @@ function SlackCheckRows(props: { hub: Hub; view: () => SlackView; reload: () => 
     const r = await props.hub.api("POST", "/api/slack/check");
     if (!r.ok) {
       checking.set(false);
-      note.set(r.status === 404 ? L("The server runs an older Noop: update all machines to check", "服务端的 Noop 版本较旧：更新所有机器后才能检查")
+      note.set(r.status === 404 ? L("The server runs an older Noop: redeploy the Worker to check", "服务端的 Noop 版本较旧：重新部署 Worker 后才能检查")
         : L(`Could not start the check (${r.status || "offline"})`, `无法开始检查（${r.status || "离线"}）`));
       return;
     }
@@ -6321,7 +6183,7 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
         </Section>
       </If>
       <If when={is("version")}>
-        <Section hint={L("The code each machine runs. Updating makes every machine pull the latest code; the server (Worker) is deployed on its own.", "每台机器运行的代码。更新会让所有机器拉取最新代码；线上服务（Worker）单独部署，不随之更新。")}>
+        <Section hint={L("The code each machine runs.", "每台机器运行的代码。")}>
           <VersionRows hub={props.hub} onMachine={(host) => props.onOpen({ name: "host", host })} />
         </Section>
       </If>
@@ -7193,8 +7055,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   function runCommand(c: CommandItem) {
     draft.set("");
     inputHeight.set(28);
-    if (c.action === "update-fleet") void updateAllMachines(hub);
-    else if (c.text) void send(c.text, null);
+    if (c.text) void send(c.text, null);
   }
 
   function submit() {
@@ -7787,8 +7648,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
               <If when={hub.conn() === "blocked"}>
                 <View style={{ gap: 6, paddingHorizontal: 14, paddingVertical: 10, ...noticeGlass(radius.inset) }}>
                   <Text style={{ fontSize: 14, color: colors.danger }}>
-                    {L(`This device's public IP ${hub.blockedIp()} isn't on the Worker's allow-list (HUB_ALLOW_IPS). Add it under Settings › IP allow-list on a device that can connect (or on the host); Noop reconnects by itself.`,
-                      `这台设备的出口 IP ${hub.blockedIp()} 不在允许名单（HUB_ALLOW_IPS）里。在能连上的设备的 设置 › IP 白名单 里把它加进去（或在主机上加），Noop 会自动重连。`)}
+                    {L(`This device's public IP ${hub.blockedIp()} isn't on the Worker's allow-list (HUB_ALLOW_IPS). Add it with \`wrangler secret put HUB_ALLOW_IPS\` on the machine that deploys the Worker, then redeploy; Noop reconnects by itself.`,
+                      `这台设备的出口 IP ${hub.blockedIp()} 不在允许名单（HUB_ALLOW_IPS）里。在部署 Worker 的机器上运行 \`wrangler secret put HUB_ALLOW_IPS\` 把它加进去并重新部署；Noop 会自动重连。`)}
                   </Text>
                   <View style={{ flexDirection: "row" }}>
                     <Button label={L("Copy IP", "复制 IP")} onPress={() => void Clipboard.writeText(hub.blockedIp())} />
@@ -8545,7 +8406,7 @@ function Login(props: { url: string; served: boolean; email: string; notice?: st
       const r = await postJson(`${server()}/api/auth/start`, { email: e });
       if (r.status === 429) throw new Error(String(r.data.error ?? L("Too many requests. Try again later.", "请求太频繁，请稍后再试")));
       const ip = ipBlocked(r.status, r.data);
-      if (ip) throw new Error(L(`This device's public IP ${ip} isn't on the allow-list (HUB_ALLOW_IPS). Add it under Settings › IP allow-list on a device that can connect, then try again.`, `这台设备的出口 IP ${ip} 不在允许名单（HUB_ALLOW_IPS）里，在能连上的设备的 设置 › IP 白名单 里加进去后再试。`));
+      if (ip) throw new Error(L(`This device's public IP ${ip} isn't on the allow-list (HUB_ALLOW_IPS). Add it with \`wrangler secret put HUB_ALLOW_IPS\` on the machine that deploys the Worker, redeploy, then try again.`, `这台设备的出口 IP ${ip} 不在允许名单（HUB_ALLOW_IPS）里，请在部署 Worker 的机器上运行 \`wrangler secret put HUB_ALLOW_IPS\` 加进去并重新部署后再试。`));
       if (r.data.error === "totp_not_setup") throw new Error(L("Two-step verification isn’t set up yet, so nobody can sign in. Run noop 2fa setup on your host first.", "还没有绑定两步验证，任何人都无法登录：先在你的主机上运行 noop 2fa setup"));
       if (r.status === 403) throw new Error(L("This email isn’t allowed to sign in", "这个邮箱不允许登录"));
       if (r.status === 503) throw new Error(L("The server can’t send email yet, so email sign-in isn’t available", "服务器还没有配置发信，暂时无法用邮箱登录"));
