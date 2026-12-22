@@ -195,7 +195,7 @@ export function codexGatewayAuth(dir: string): string | null {
 
 function usesGateway(a: Account): boolean {
   if (a.auth) return a.auth === "api";
-  if (a.cli === "opencode") return false;
+  if (a.cli !== "claude" && a.cli !== "codex") return false;
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   if (a.cli === "claude") return !!gatewayAuth(dir);
   if (a.cli === "codex") return !!codexGatewayAuth(dir);
@@ -218,6 +218,9 @@ export function opencodeCredentials(db = join(process.env.XDG_DATA_HOME || join(
 /** When the CLI's login was last written: a new login (another account) changes it. */
 function credStamp(a: Account): number {
   if (a.cli === "opencode") return opencodeCredentials().stamp;
+  if (a.cli === "devin") { try { return statSync(join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "devin", "credentials.toml")).mtimeMs; } catch { return 0; } }
+  // Antigravity CLI keeps its Google login in the macOS Keychain
+  if (a.cli === "agy") return process.platform === "darwin" ? keychainStamp("gemini", "antigravity") : 0;
   const dir = a.default ? join(homedir(), a.cli === "claude" ? ".claude" : ".codex") : a.dir;
   const f = join(dir, a.cli === "claude" ? ".credentials.json" : "auth.json");
   try { return statSync(f).mtimeMs; } catch {}
@@ -228,9 +231,9 @@ function credStamp(a: Account): number {
 }
 
 /** Modification time of a macOS Keychain generic password (no secret is read), 0 if missing. */
-function keychainStamp(service: string): number {
+function keychainStamp(service: string, account?: string): number {
   try {
-    const r = Bun.spawnSync(["security", "find-generic-password", "-s", service], { stdout: "pipe", stderr: "pipe" });
+    const r = Bun.spawnSync(["security", "find-generic-password", "-s", service, ...(account ? ["-a", account] : [])], { stdout: "pipe", stderr: "pipe" });
     return r.exitCode === 0 ? parseKeychainMdat(r.stdout.toString()) : 0;
   } catch { return 0; }
 }
@@ -277,7 +280,8 @@ export function usable(a: Account): boolean {
 }
 
 /** The command that signs a CLI in on a machine, for notices. */
-export const loginHint = (cli: string) => (cli === "claude" ? "claude /login" : cli === "codex" ? "codex login" : cli === "opencode" ? "opencode auth login" : `${cli} login`);
+export const loginHint = (cli: string) => LOGIN_HINTS[cli] ?? `${cli} login`;
+const LOGIN_HINTS: Record<string, string> = { claude: "claude /login", codex: "codex login", opencode: "opencode auth login", devin: "devin auth login", agy: "agy login" };
 
 /** Pick an available (cli, account) honoring preference order. */
 export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
@@ -285,8 +289,8 @@ export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
   return null;
 }
 
-/** Where a CLI's work goes when all its accounts are spent, in order. */
-const OTHER_CLI: Record<string, string[]> = { claude: ["codex", "opencode"], codex: ["claude", "opencode"], opencode: ["claude", "codex"] };
+/** Where a CLI's work goes when all its accounts are spent, in order: the other agent CLIs in their default order. */
+const OTHER_CLI: Record<string, string[]> = Object.fromEntries(AGENT_CLIS.map((c) => [c, AGENT_CLIS.filter((o) => o !== c)]));
 
 /** After `failed` hit a quota/login wall (or nothing in `wanted` is usable when failed is null):
  *  another usable account of the same CLI first, else the other CLI when `crossOk` allows it. */
@@ -351,7 +355,7 @@ export function accountEnv(a: Account): Record<string, string> {
 const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|credit balance is too low|no credits remaining|insufficient credits|purchase more credits|out of credits|\b402\b|add credits to continue|payment is past due|too many requests|\b429\b|overloaded|hit your .*limit|try again (at|in)(?! (?:a|a few|some) (?:moments?|bit|while|seconds?|minutes?)\b)/i;
 // "login reached its time limit" is Claude Code's wording for a subscription login that expired and cannot be renewed.
 // Unrecognised, it is not an auth failure: the account is never parked and chat never fails over to the next account.
-const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|opencode auth login|provider\.auth(?:entication|orization)?\b|no valid authentication found|please sign in|matches no signed-in account/i;
+const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|opencode auth login|devin auth login|agy login|provider\.auth(?:entication|orization)?\b|no valid authentication found|please sign in|matches no signed-in account/i;
 
 export type Failure = "quota" | "auth" | null;
 
@@ -452,7 +456,7 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     if (st.told !== st.cooldown_until) {
       st.told = st.cooldown_until;
       const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map((other) => `${other.cli}/${other.name}`);
-      const others = [...same, ...(cfg.clis?.preference ?? ["claude", "codex", "opencode"]).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
+      const others = [...same, ...(cfg.clis?.preference ?? AGENT_CLIS).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
       const until = new Date(st.cooldown_until), loc = L("en-US", "zh-CN");
       // Include the date when the cooldown ends on a different day.
       const day = until.toDateString() === new Date().toDateString() ? "" : `${until.toLocaleDateString(loc, { month: "short", day: "numeric" })} `;
@@ -519,7 +523,7 @@ export async function reportNetworkBlock(cfg: Cfg, host: string) {
 }
 
 async function alertIfAllExhausted(cfg: Cfg) {
-  const clis: string[] = cfg.clis?.preference ?? ["claude", "codex", "opencode"];
+  const clis: string[] = cfg.clis?.preference ?? AGENT_CLIS;
   const installed = clis.filter((c) => Bun.which(c));
   if (pickAccount(cfg, installed)) return;
   // every account switched off is the owner's own pause, not an outage to report
@@ -543,8 +547,9 @@ type Pending = { id: string; account: string; proc: ReturnType<typeof Bun.spawn>
 const pending = new Map<string, Pending>();
 
 function loginCommand(a: Account): { cmd: string[]; needsCode: boolean } | null {
-  // OpenCode has no remote/device-code login flow: `opencode auth login` is interactive on the machine.
-  if (a.cli === "opencode") return null;
+  // OpenCode, Devin and Antigravity have no remote/device-code login flow Noop can drive: their logins are
+  // interactive on the machine (`opencode auth login`, `devin auth login`, `agy login`).
+  if (a.cli !== "claude" && a.cli !== "codex") return null;
   if (a.cli === "codex") return { cmd: ["codex", "login", "--device-auth"], needsCode: false };
   // claude setup-token prints an OAuth URL, waits for the pasted code, then prints a long-lived token
   return { cmd: ["claude", "setup-token"], needsCode: true };

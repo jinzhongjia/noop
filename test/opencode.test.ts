@@ -78,7 +78,7 @@ test("startModel reads opencode.json(c), stripping JSONC comments, and the expli
 
 test("opencode is an allowed CLI and planner hint, and fleetClis sees its cap", () => {
   const cfg = { clis: {} } as unknown as Cfg;
-  expect(allowedClis({ agent: "lead", cli: "auto" }, cfg)).toEqual(["claude", "codex", "opencode"]);
+  expect(allowedClis({ agent: "lead", cli: "auto" }, cfg)).toEqual(["claude", "codex", "opencode", "devin", "agy"]);
   expect(allowedClis({ agent: "lead", cli: "auto", cli_hint: "opencode" }, cfg)).toEqual(["opencode"]);
   expect(cliHintPatch({ agent: "lead", cli: "auto" }, undefined, "opencode", ["opencode"])).toEqual({ cli_hint: "opencode" });
   expect(fleetClis([["os:macos", "cli:opencode"]])).toEqual(["opencode"]);

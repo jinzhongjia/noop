@@ -29,7 +29,9 @@
 | `src/core.ts` | config, local paths (`HOME_DIR`), tasks, claims, journal, `locked()` |
 | `src/sync.ts` | file sync with the Worker (CAS commit, pull, merge of append-only files) |
 | `src/integrity.ts` | torn-write protection: spots zero-filled files, durable writes, restores memory files, daily memory snapshots |
-| `src/runner.ts` | prompt building and running Claude Code / Codex / OpenCode (v2) |
+| `src/runner.ts` | prompt building and running Claude Code / Codex / OpenCode (v2) / Devin / Antigravity |
+| `src/devin-acp.ts`, `src/devin-gate.ts` | Devin CLI over ACP as JSON lines; its PreToolUse gate hook |
+| `src/agy-output.ts`, `src/gate-match.ts` | Antigravity CLI stream-json and deny rules; gate rules as regexes |
 | `src/decisions.ts`, `src/autonomy.ts` | the judge, proposals, graduated autonomy |
 | `src/gates.ts`, `src/github.ts` | hard gates, GitHub quota etiquette |
 | `src/accounts.ts` | multiple AI accounts, quota cooldown, remote login links |

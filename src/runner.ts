@@ -1,17 +1,18 @@
-// Builds the prompt for an agent, runs Claude Code / Codex / OpenCode headless, parses the structured result.
+// Builds the prompt for an agent, runs Claude Code / Codex / OpenCode / Devin / Antigravity headless, parses the structured result.
 import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
 import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
 import { opencodeAgents, opencodeMessage, opencodeMessages, opencodePermissionDoc, opencodeStep, opencodeTurnError } from "./opencode-output";
+import { agyDenies, agyEvent, agyInput, agyModel, agySettings } from "./agy-output";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   type Cfg, type PlanItem, HOME_DIR, L, P, ROOT, agentActivity, agentName, precedents, readPolicies, readMemory, readIf, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
-import { claudeDisallowed, opencodeDenies } from "./gates";
+import { claudeDisallowed, devinDenies, opencodeDenies } from "./gates";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
 import { claudeMcpConfig, codexMcpLaunch, mcpServers, opencodeMcpLaunch, usableMcp, withOAuth } from "../app/mcp-servers";
@@ -216,6 +217,20 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     cmd.push(...mcpArgs);
     return cmd;
   }
+  if (cli === "devin") {
+    // over ACP through src/devin-acp.ts: `devin -p` prints nothing until it ends and only plain text. `mcpArgs` here
+    // are Devin's own global options (the run's `--config` from devinLaunch); bypass mode is set on the session
+    return [process.execPath, join(import.meta.dir, "devin-acp.ts"), "devin", ...mcpArgs, "acp", ...(c.model ? ["--model", c.model] : [])];
+  }
+  if (cli === "agy") {
+    // Antigravity CLI: stream-json both ways (runAgent wraps the prompt as its input line); -p must come last.
+    // The gates go in a session-only --settings, which agy never writes back to the user's settings file
+    const cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions"];
+    if (c.model) cmd.push("--model", c.model);
+    cmd.push("--settings", JSON.stringify(agySettings(agyDenies(claudeDisallowed(cfg, gateOverride)))));
+    cmd.push(...mcpArgs);
+    return [...cmd, "-p", ""];
+  }
   throw new Error(`unknown cli ${cli}`);
 }
 
@@ -322,7 +337,45 @@ export function startModel(cli: string, cmd: string[], codexHome?: string, openc
     }
     return model;
   }
+  if (cli === "devin") {
+    const m = devinUserConfig()?.agent?.model;
+    return typeof m === "string" && m.trim() ? m.trim() : undefined;
+  }
+  if (cli === "agy") return agyModel();
   return undefined;
+}
+
+/** Devin CLI's user config file. */
+export const devinConfigPath = () => join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "devin", "config.json");
+function devinUserConfig(file = devinConfigPath()): any {
+  try { return JSON.parse(stripJsonc(readFileSync(file, "utf8"))) ?? {}; } catch { return {}; }
+}
+
+const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
+
+/** A Devin run's gates. `devin --config` replaces the user's config file rather than adding to it, so the run gets a
+ *  private copy of theirs (model, org) with the gates added: `Exec(prefix)` deny rules for prefix gates and MCP tools,
+ *  and a PreToolUse hook (src/devin-gate.ts) that checks every subcommand against all of them, wildcards included.
+ *  Both hold in ACP bypass mode (verified with devin 3000.17). The folder is 0700 and removed when the run ends. */
+export function devinLaunch(cfg: Cfg, gateOverride = false, userConfig = devinConfigPath()): { args: string[]; dir?: string } {
+  if (Array.isArray(cfg.clis?.devin?.command)) return { args: [] };
+  const rules = claudeDisallowed(cfg, gateOverride);
+  const dir = join(HOME_DIR, "run", `devin-${crypto.randomUUID()}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const gates = join(dir, "gates.json");
+  writeFileSync(gates, JSON.stringify(rules), { mode: 0o600 });
+  const doc = devinUserConfig(userConfig);
+  const perms = doc.permissions && typeof doc.permissions === "object" ? doc.permissions : {};
+  const hooks = doc.hooks && typeof doc.hooks === "object" ? doc.hooks : {};
+  const hook = { matcher: "exec", hooks: [{ type: "command", command: [process.execPath, join(import.meta.dir, "devin-gate.ts"), gates].map(shellWord).join(" ") }] };
+  const config = {
+    ...doc,
+    permissions: { ...perms, deny: [...(Array.isArray(perms.deny) ? perms.deny : []), ...devinDenies(rules)] },
+    hooks: { ...hooks, PreToolUse: [...(Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : []), hook] },
+  };
+  const file = join(dir, "config.json");
+  writeFileSync(file, JSON.stringify(config, null, 2), { mode: 0o600 });
+  return { args: ["--config", file], dir };
 }
 
 /** Where the task runs and where scratch goes. Every Noop working copy lives under ~/.noop/work so the owner can
@@ -389,7 +442,8 @@ export const RUN_LIMIT = "\n[run-limit]";
  *  go on the command line: Claude reads a private 0600 file that is removed when the run ends, Codex gets them in its
  *  environment through its env indirections. */
 export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, string>): Promise<{ args: string[]; env: Record<string, string>; file?: string }> {
-  if (Array.isArray(cfg.clis?.[cli]?.command)) return { args: [], env: {} };
+  // shortcut: Devin and Antigravity runs get no shared MCP servers yet (Devin's ACP session/new can take them)
+  if (Array.isArray(cfg.clis?.[cli]?.command) || cli === "devin" || cli === "agy") return { args: [], env: {} };
   const env = { ...process.env, ...(secrets ?? await sharedSecrets(cfg)) };
   const list = sharedMcp(cfg, env);
   if (!list.length) return { args: [], env: {} };
@@ -398,7 +452,7 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
   const dir = join(HOME_DIR, "run");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   // a file left by a daemon that died mid-run: older than any run can last
-  for (const f of readdirSync(dir)) try { const p = join(dir, f); if (Date.now() - statSync(p).mtimeMs > 86_400_000) rmSync(p, { force: true }); } catch {}
+  for (const f of readdirSync(dir)) try { const p = join(dir, f); if (Date.now() - statSync(p).mtimeMs > 86_400_000) rmSync(p, { force: true, recursive: true }); } catch {}
   const file = join(dir, `mcp-${crypto.randomUUID()}.json`);
   writeFileSync(file, claudeMcpConfig(list, env), { mode: 0o600 });
   return { args: ["--mcp-config", file], env: {}, file };
@@ -418,7 +472,8 @@ export function opencodeEnv(cfg: Cfg, gateOverride = false, env: Record<string, 
 export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
   extraEnv: Record<string, string> = {}, retryEmpty = true): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
-  const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
+  const devin = cli === "devin" ? devinLaunch(cfg, gateOverride) : { args: [] as string[], dir: undefined };
+  const cmd = cliCommand(cli, cfg, gateOverride, [...mcp.args, ...devin.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
@@ -428,7 +483,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   mkdirSync(P("logs", "runs"), { recursive: true });
   // a measurement holds this host (src/bench.ts): a new agent would run unpaused through it, so start after it
   while (leaseHeld()) await Bun.sleep(2000);
-  const input = promptStdin(prompt);
+  const input = promptStdin(cli === "agy" && cmd.includes("--input-format") ? agyInput(prompt) : prompt);
   const proc = Bun.spawn(unshim(cmd), {
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
@@ -437,6 +492,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   });
   input.done();
   if (mcp.file) void proc.exited.finally(() => { try { rmSync(mcp.file!, { force: true }); } catch {} });
+  if (devin.dir) void proc.exited.finally(() => { try { rmSync(devin.dir!, { force: true, recursive: true }); } catch {} });
   const tid = logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1];
   if (tid) { agentProcs.set(tid, proc); try { registerAgent(tid, proc.pid); } catch {} }
   void proc.exited.then(() => {
@@ -447,7 +503,9 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   // what the agent is doing: every chunk of output is a sign of life; Claude streams also name each step
   const codexJson = cli === "codex" && cmd.includes("--json");
   const opencodeJson = cli === "opencode" && cmd.includes("--format") && cmd.includes("json");
-  const json = cmd.includes("stream-json") || codexJson || opencodeJson;
+  const devinJson = cli === "devin" && cmd[1]?.endsWith("devin-acp.ts");
+  const agyJson = cli === "agy" && cmd.includes("--output-format") && cmd.includes("stream-json");
+  const json = cmd.includes("stream-json") || codexJson || opencodeJson || devinJson;
   const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined), plan: undefined as PlanItem[] | undefined };
   const inFlight = new Map<string, string>(); // tool_use id → tool name, until its result comes back
   let resultText: string | undefined, assistantText = "", turnErrors = "", seenTurnError = "";
@@ -493,6 +551,21 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
         act.step = toolStep(step.name, step.input); act.steps++;
         if (/^(todowrite|todo)$/i.test(step.name) && step.input?.todos) act.plan = planOf(step.input) ?? act.plan;
       }
+      return line;
+    }
+    if (devinJson) {
+      if (e.type === "text" && typeof e.text === "string") assistantText += e.text;
+      else if (e.type === "tool") { act.step = toolStep(String(e.name), e.input); act.steps++; }
+      else if (e.type === "plan") act.plan = planOf({ todos: e.entries }) ?? act.plan;
+      else if (e.type === "error" && e.message !== seenTurnError) { seenTurnError = String(e.message); turnErrors += `ERROR: ${e.message}\n`; }
+      return line;
+    }
+    if (agyJson) {
+      const ev = agyEvent(e);
+      if (ev.text) assistantText += ev.text;
+      if (ev.tool) { act.step = toolStep(ev.tool.name, ev.tool.input); act.steps++; }
+      if (ev.result !== undefined) resultText = resultText === undefined ? ev.result : `${resultText}\n\n${ev.result}`;
+      if (ev.error && ev.error !== seenTurnError) { seenTurnError = ev.error; turnErrors += `ERROR: ${ev.error}\n`; }
       return line;
     }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
