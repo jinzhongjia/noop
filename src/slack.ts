@@ -376,6 +376,7 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string): Promise<str
   }
   const why = checkReply(r, s, cfg, today, decision);
   if (why) { journal(host, `🚫 Slack reply refused in ${r.channel}:${r.thread}: ${why}`); throw new Error(`refused: ${why}`); }
+  writeState(readState()); // unwritable state fails here, before the post: an unrecorded post would be sent again on retry
   // the run that calls this is told its agent and model (runAgent), so the signature names them as on GitHub
   const ts = await c.send(r.channel, replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL)), r.thread);
   s.ours = [...(s.ours ?? []), ts].slice(-500);
@@ -398,6 +399,7 @@ export async function sendCmd(cfg: Cfg, r: SendReq, host: string): Promise<strin
   const id = contactId(cfg, r.to)!;
   const c = client(cfg);
   const self = await c.self();
+  writeState(readState()); // unwritable state fails here, before the post: an unrecorded post would be sent again on retry
   // a user ID as the channel posts in the owner's DM with that person, opening it if needed (chat:write is enough;
   // conversations.open would need im:write, which tokens made from older manifests lack)
   const ts = await c.send(id, replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL)));

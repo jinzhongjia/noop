@@ -3,9 +3,10 @@
 // Covers what the owner checks in a real workspace: the status turns connected, DMs and @mentions go to one standing task,
 // a fact reply goes out once per thread, and nothing is posted where the owner already answered.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { P } from "../src/core";
-import { readState, replyCmd, sendCmd, slackStatus, superviseSlack } from "../src/slack";
+import { readState, replyCmd, sendCmd, slackDir, slackStatus, superviseSlack } from "../src/slack";
 
 const OWNER = "U1", PEER = "U2";
 const threads: Record<string, { ts: string; user: string; text: string }[]> = {};
@@ -156,4 +157,18 @@ test("noop slack send opens a DM with a listed contact and posts once, signed; a
   expect(readState().ours).toContain(ts);
   await expect(sendCmd(cfg, { to: "U0STRANGER", text: "hello" }, "test-host")).rejects.toThrow("not in [slack] contacts");
   expect(posted).toHaveLength(before + 1);
+});
+
+test("nothing is posted when the state cannot be written: it would be sent again on a retry", async () => {
+  const cfg = { slack: { enabled: true, channels: ["C1"], daily_limit: 50, contacts: { U0PIGGY1: "猪猪bond" } } };
+  const at = push({ channel: "D9", channel_type: "im", user: PEER, text: "Is #16 merged?" });
+  await until(() => !!readState().threads[`D9:${at}`]);
+  const before = posted.length;
+  const file = join(slackDir(), "state.json");
+  chmodSync(file, 0o444); // what a sandbox that leaves this dir out does
+  try {
+    await expect(sendCmd(cfg, { to: "猪猪bond", text: "NSH 0.9.1 is out." }, "test-host")).rejects.toThrow();
+    await expect(replyCmd(cfg, { channel: "D9", thread: at, kind: "fact", evidence: "#16", text: "#16 was merged today." }, "test-host")).rejects.toThrow();
+  } finally { chmodSync(file, 0o644); }
+  expect(posted).toHaveLength(before);
 });
