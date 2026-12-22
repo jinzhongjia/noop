@@ -4970,7 +4970,7 @@ function AccountRows(props: { settings: Settings }) {
           <If when={cur() && cur()!.cli !== "claude"}>
             <Text style={{ fontSize: 13, color: colors.faint }}>{(() => {
               const cli = cur()!.cli, cmd = LOGIN_COMMANDS[cli] ?? `${cli} login`;
-              return L(`${cliName(cli)} signs in on each machine with \`${cmd}\`; nothing to paste here.`, `${cliName(cli)} 在各机器上用 \`${cmd}\` 登录，这里不需要填写令牌。`);
+              return L(`${cliName(cli)} uses each machine's own login (\`${cmd}\`); nothing to paste here. When the login expires, Noop sends a sign-in link in chat${cli === "opencode" ? " for a provider that signs in with a device code" : ""}.`, `${cliName(cli)} 用各机器自己的登录（\`${cmd}\`），这里不需要填写令牌。登录失效时，Noop 会在聊天里发来登录链接${cli === "opencode" ? "（限支持设备码登录的服务商）" : ""}。`);
             })()}</Text>
           </If>
         </If>

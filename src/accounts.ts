@@ -546,37 +546,79 @@ async function alertIfAllExhausted(cfg: Cfg) {
 type Pending = { id: string; account: string; proc: ReturnType<typeof Bun.spawn>; started: number };
 const pending = new Map<string, Pending>();
 
-function loginCommand(a: Account): { cmd: string[]; needsCode: boolean } | null {
-  // OpenCode, Devin and Antigravity have no remote/device-code login flow Noop can drive: their logins are
-  // interactive on the machine (`opencode auth login`, `devin auth login`, `agy login`).
-  if (a.cli !== "claude" && a.cli !== "codex") return null;
+/** OpenCode sign-in methods that finish without a browser on this machine: a device code entered on any device.
+ *  Browser and PKCE methods redirect to localhost here, and key methods would need the secret sent over chat. */
+const OPENCODE_DEVICE_METHODS = ["device", "chatgpt-headless"];
+
+/** Which OpenCode integration to sign in again, and with which device-code method: one already holding a login
+ *  (`credential` rows), else the provider of the configured model. Null when none offers a device code. */
+export function opencodeLoginTarget(integrations: { id: string; methods: { type: string; id?: string }[] }[], signedIn: string[], model = ""): [string, string] | null {
+  const wanted = [...signedIn, model.split("/")[0]!].filter(Boolean);
+  for (const id of wanted) {
+    const m = integrations.find((i) => i.id === id)?.methods.find((m) => m.type === "oauth" && OPENCODE_DEVICE_METHODS.includes(m.id ?? ""));
+    if (m) return [id, m.id!];
+  }
+  return null;
+}
+
+/** OpenCode's integrations from its background service. A service that just started answers with an empty list
+ *  while its catalogue loads, so an empty answer is asked again. */
+function opencodeIntegrations(): { id: string; methods: { type: string; id?: string }[] }[] {
+  for (let i = 0; i < 3; i++) {
+    try {
+      const r = Bun.spawnSync(["opencode", "api", "integration.list"], { stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+      const list = r.exitCode === 0 ? JSON.parse(r.stdout.toString()).data ?? [] : [];
+      if (list.length) return list;
+    } catch {}
+    Bun.sleepSync(3000);
+  }
+  return [];
+}
+
+function loginCommand(a: Account, cfg?: Cfg): { cmd: string[]; needsCode: boolean } | null {
+  // codex prints a device code: the owner enters it on any device and the CLI finishes by itself
   if (a.cli === "codex") return { cmd: ["codex", "login", "--device-auth"], needsCode: false };
   // claude setup-token prints an OAuth URL, waits for the pasted code, then prints a long-lived token
-  return { cmd: ["claude", "setup-token"], needsCode: true };
+  if (a.cli === "claude") return { cmd: ["claude", "setup-token"], needsCode: true };
+  // agy prints a Google sign-in URL and reads the authorization code (or the callback URL) from stdin
+  if (a.cli === "agy") return { cmd: ["agy", "login", "--no-browser"], needsCode: true };
+  // devin prints a sign-in URL and reads the code from the page in its TUI
+  if (a.cli === "devin") return { cmd: ["devin", "auth", "login", "--force-manual-token-flow"], needsCode: true };
+  if (a.cli === "opencode") {
+    const t = opencodeLoginTarget(opencodeIntegrations(), opencodeCredentials().providers, String(cfg?.clis?.opencode?.model ?? ""));
+    return t ? { cmd: ["opencode", "auth", "login", t[0], "--method", t[1]], needsCode: false } : null;
+  }
+  return null;
 }
 
 /** How to run a login command so it can print its link without a monitor.
  * - codex `login --device-auth` prints plain text: run it as is. Wrapping it in BSD `script` on macOS broke it,
  *   because Bun's stdin pipe is a socket and `script` exits 1 with "tcgetattr/ioctl: Operation not supported on socket".
- * - claude `setup-token` is a TUI that prints nothing without a terminal: give it a real pseudo-terminal
+ * - claude `setup-token` and devin `auth login` are TUIs that need a terminal: give them a real pseudo-terminal
  *   (Bun's `terminal` spawn option) on macOS, `script` on Linux, the bare command elsewhere. */
 export function loginSpawn(cli: string, cmd: string[], platform: string = process.platform, hasScript = !!Bun.which("script")): { argv: string[]; pty: boolean } {
-  if (cli === "codex") return { argv: cmd, pty: false };
+  // codex, opencode and agy print plain text and read a code from stdin; devin, like claude, needs a terminal
+  // (from a pipe it reads EOF and cancels)
+  if (cli === "codex" || cli === "opencode" || cli === "agy") return { argv: cmd, pty: false };
   if (platform === "linux" && hasScript) return { argv: ["script", "-qfec", cmd.map((c) => `'${c}'`).join(" "), "/dev/null"], pty: false };
   if (platform === "darwin") return { argv: cmd, pty: true };
   return { argv: cmd, pty: false };
 }
 
 // claudeAuthArgs only fits `claude -p`: `claude setup-token` rejects --settings and exits 1 before printing a link.
-export function loginArgv(a: Account): string[] {
-  const lc = loginCommand(a);
+export function loginArgv(a: Account, cfg?: Cfg): string[] {
+  const lc = loginCommand(a, cfg);
   if (!lc) return [];
-  return a.cli === "claude" ? lc.cmd : [...lc.cmd, ...claudeAuthArgs(accountEnv(a))];
+  return a.cli === "codex" ? [...lc.cmd, ...claudeAuthArgs(accountEnv(a))] : lc.cmd;
 }
 
+/** Terminal escapes out of a login command's output. OSC sequences end in BEL or ST (ESC \): devin wraps its link
+ *  in an OSC 8 hyperlink ended by ST, which an only-BEL pattern ran past, swallowing the link itself. */
+export const stripTerminal = (t: string) => t.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[a-zA-Z]|\x1b[=>]/g, "");
+
 export async function startLogin(a: Account, cfg: Cfg) {
-  const lc = loginCommand(a);
-  if (!lc) return; // opencode: no assisted login; the account stays parked for `opencode auth login` on the machine
+  const lc = loginCommand(a, cfg);
+  if (!lc) return; // no device-code sign-in (an opencode provider with keys or a browser redirect only): parked for the machine
   const k = key(a);
   if ([...pending.values()].some((p) => p.account === k)) return;
   const s = load();
@@ -585,7 +627,7 @@ export async function startLogin(a: Account, cfg: Cfg) {
   save(s);
   const { needsCode } = lc;
   const env = { ...process.env, ...accountEnv(a), BROWSER: "/bin/false", TERM: "xterm-256color", COLUMNS: "500" };
-  const { argv, pty } = loginSpawn(a.cli, loginArgv(a));
+  const { argv, pty } = loginSpawn(a.cli, a.cli === "codex" ? [...lc.cmd, ...claudeAuthArgs(accountEnv(a))] : lc.cmd);
   const dec = new TextDecoder();
   const proc = pty
     ? Bun.spawn(argv, { env, terminal: { cols: 500, rows: 50, data: (_t, d) => void onData(dec.decode(d, { stream: true })) } })
@@ -594,10 +636,9 @@ export async function startLogin(a: Account, cfg: Cfg) {
   let buf = "";
   let sent = false;
   const host = hostName(cfg);
-  const strip = (t: string) => t.replace(/\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07/g, "");
   const onData = async (chunk: string) => {
-    buf += strip(chunk);
-    const url = buf.match(/https:\/\/\S+/)?.[0];
+    buf += stripTerminal(chunk);
+    const url = buf.match(/https:\/\/\S+(?=\s)/)?.[0]; // whole: a link split across chunks was sent cut
     const code = buf.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/)?.[1]; // device code (codex)
     if (url && !sent && (needsCode || code || buf.length > 2000 || /enter|code/i.test(buf))) {
       sent = true;
@@ -632,7 +673,7 @@ export async function startLogin(a: Account, cfg: Cfg) {
     journal(host, ok ? `${k} logged in (${id})` : `${k} login ${id} failed (exit ${code})${next}`);
     // The owner can act on a sent link or the first silent failure; repeating the same silent failure is noise.
     if (ok || sent || fails === 1)
-      await notify(ok ? L(`${k} logged in, the fleet continues`, `${k} 登录成功，fleet 继续运转`) : sent ? L(`${id} login did not finish (exit ${code}), a new link will follow`, `${id} 登录未完成（exit ${code}），稍后会再发新链接`) : L(`${id} login for ${k} exited (code ${code}) without printing a link; retrying with backoff, run \`${a.cli} login\` on ${host} to fix it now`, `${id}：${k} 的登录命令没打出链接就退出了（exit ${code}），之后会逐步拉长重试间隔；可在 ${host} 上手动执行 \`${a.cli} login\` 立即修复`), cfg);
+      await notify(ok ? L(`${k} logged in, the fleet continues`, `${k} 登录成功，fleet 继续运转`) : sent ? L(`${id} login did not finish (exit ${code}), a new link will follow`, `${id} 登录未完成（exit ${code}），稍后会再发新链接`) : L(`${id} login for ${k} exited (code ${code}) without printing a link; retrying with backoff, run \`${loginHint(a.cli)}\` on ${host} to fix it now`, `${id}：${k} 的登录命令没打出链接就退出了（exit ${code}），之后会逐步拉长重试间隔；可在 ${host} 上手动执行 \`${loginHint(a.cli)}\` 立即修复`), cfg);
   });
   setTimeout(() => { if (pending.has(id)) proc.kill(); }, 30 * 60_000); // link expiry
 }
@@ -676,8 +717,7 @@ function loginRetryDue(st: AState): boolean {
 /** Periodically retry logins for accounts still flagged (e.g. after an expired link). */
 export async function retryLogins(cfg: Cfg) {
   const s = load();
-  // OpenCode has no remote login flow; its parked accounts wait for `opencode auth login` on the machine.
-  for (const cli of ["claude", "codex"]) for (const a of accounts(cfg, cli)) {
+  for (const cli of AGENT_CLIS) for (const a of accounts(cfg, cli)) {
     const st = s.accounts[key(a)];
     if (!st?.needs_login || pending.size || !Bun.which(cli)) continue;
     if (sharedKeyId(a)) continue; // a shared token is replaced in Settings → Keys, a login here cannot

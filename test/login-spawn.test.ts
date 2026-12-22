@@ -49,3 +49,35 @@ test("a login code is typed first and Enter is pressed in a separate later write
   await Bun.sleep(60);
   expect(writes).toEqual(["abc#def", "\r"]);
 });
+
+test("Antigravity, Devin and OpenCode sign in from a link too: devin in a terminal, the others over pipes", async () => {
+  const { loginArgv } = await import("../src/accounts");
+  expect(loginArgv({ cli: "agy", name: "default", dir: "", default: true })).toEqual(["agy", "login", "--no-browser"]);
+  expect(loginArgv({ cli: "devin", name: "default", dir: "", default: true })).toEqual(["devin", "auth", "login", "--force-manual-token-flow"]);
+  expect(loginSpawn("agy", ["agy"], "darwin", true)).toEqual({ argv: ["agy"], pty: false });
+  expect(loginSpawn("opencode", ["opencode"], "linux", true)).toEqual({ argv: ["opencode"], pty: false });
+  expect(loginSpawn("devin", ["devin", "auth"], "darwin", true)).toEqual({ argv: ["devin", "auth"], pty: true });
+  expect(loginSpawn("devin", ["devin", "auth"], "linux", true)).toEqual({ argv: ["script", "-qfec", "'devin' 'auth'", "/dev/null"], pty: false });
+});
+
+test("OpenCode signs in again with a device code where the provider has one, never by key or browser redirect", async () => {
+  const { opencodeLoginTarget } = await import("../src/accounts");
+  const ints = [
+    { id: "opencode", methods: [{ type: "oauth", id: "device" }, { type: "key" }] },
+    { id: "openai", methods: [{ type: "oauth", id: "chatgpt-browser" }, { type: "oauth", id: "chatgpt-headless" }, { type: "key" }] },
+    { id: "gitlab", methods: [{ type: "oauth", id: "pkce" }] },
+    { id: "anthropic", methods: [{ type: "key" }, { type: "env", names: ["ANTHROPIC_API_KEY"] }] as any },
+  ];
+  expect(opencodeLoginTarget(ints, ["opencode"])).toEqual(["opencode", "device"]);
+  expect(opencodeLoginTarget(ints, [], "openai/gpt-6")).toEqual(["openai", "chatgpt-headless"]);
+  expect(opencodeLoginTarget(ints, ["gitlab", "anthropic"])).toBeNull();
+  expect(opencodeLoginTarget(ints, ["anthropic"], "opencode/x")).toEqual(["opencode", "device"]);
+  expect(opencodeLoginTarget([], ["opencode"])).toBeNull();
+});
+
+test("terminal escapes are stripped, an OSC 8 link ended by ST included, keeping the link text", async () => {
+  const { stripTerminal } = await import("../src/accounts");
+  const devin = "Visit \x1b]8;;https://app.devin.ai/auth/cli/continue?state=s\x1b\\https://app.devin.ai/auth/cli/continue?state=s\x1b]8;;\x1b\\ to sign in\r\n\x1b[?2004l";
+  expect(stripTerminal(devin)).toBe("Visit https://app.devin.ai/auth/cli/continue?state=s to sign in\r\n");
+  expect(stripTerminal("\x1b]0;title\x07\x1b[1mhttps://x.test/a\x1b[0m\n")).toBe("https://x.test/a\n");
+});
