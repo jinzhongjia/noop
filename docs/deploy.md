@@ -39,6 +39,8 @@ Noop 由三部分组成，各自单独部署，没有一键安装脚本：
   ```bash
   rustup target add wasm32-unknown-unknown
   cargo install wasm-bindgen-cli --version 0.2.129 --locked
+  brew install llvm                                   # 编译 wasm 里的 C 代码要用 llvm-ar 和支持 wasm 的 clang
+  export PATH="/opt/homebrew/opt/llvm/bin:$PATH"      # Homebrew 的 llvm 默认不在 PATH 里
   ```
 
 - **wrangler**：不用单独安装，用 `bunx wrangler` 运行。
