@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { backoffMinutes, isMergeCard, isNoChangeRoutine, mergeHeadline, sameWaitAgain, EVENT_FALLBACK_MIN, tooManyWakes, waitKind, waitMeta } from "../src/waits";
+import { answersFollowUp, backoffMinutes, CHECKPOINT_NOTE, isMergeCard, isNoChangeRoutine, mergeHeadline, sameWaitAgain, EVENT_FALLBACK_MIN, tooManyWakes, waitKind, waitMeta } from "../src/waits";
 
 test("CI wait_check backs off 5 → 10 → 20 → 40 minutes", () => {
   expect([0, 1, 2, 3, 4, 9].map(backoffMinutes)).toEqual([5, 10, 20, 40, 40, 40]);
@@ -54,4 +54,22 @@ describe("event waits (T-10749)", () => {
     expect(sameWaitAgain({ resumed: "yes", waiting_on: "NSH v0.7.0" }, "CI of #12")).toBe(false);
     expect(sameWaitAgain({ waiting_on: "NSH v0.7.0" }, "NSH v0.7.0")).toBe(false);
   });
+});
+
+test("a run answers the owner's message until one run has reported back", () => {
+  const run = (status: string, tail = "") => `\n\n## Run 2026-01-01T03:00:00Z · pc · claude\n**${status}** — text\n${tail}`;
+  const asked = "\n\n## Owner follow-up 2026-01-01T04:00:00Z\n> where are the notes?\n";
+  const spec = "Weekly release." + run("waiting", "\n**Waiting on:** CI (check again later)\n");
+  expect(answersFollowUp(spec)).toBe(false); // a timer wake
+  expect(answersFollowUp(spec + asked)).toBe(true);
+  expect(answersFollowUp(spec + asked + run("waiting"))).toBe(false); // the next wake after the answer
+  expect(answersFollowUp(spec + asked + run("done") + asked)).toBe(true); // asked again
+  expect(answersFollowUp(spec + asked + "\n\n> Attempt 1 failed: x. Try a different approach.\n")).toBe(true); // a retry
+  // runs without the result: a split into sub-tasks, a card, a checkpoint at the work limit
+  expect(answersFollowUp(spec + asked + run("delegated") + "\n\n## Results from delegated subtasks\n### T-2\nok")).toBe(true);
+  expect(answersFollowUp(spec + asked + run("needs_decision") + "\n\n## Decision D-1 (judge)\nA: **A**")).toBe(true);
+  expect(answersFollowUp(spec + asked + run("waiting", `${CHECKPOINT_NOTE}\n\n**Waiting on:** build 12\n`))).toBe(true);
+  expect(answersFollowUp(spec + asked + run("delegated") + run("done"))).toBe(false);
+  // the words quoted in a request are not a message from the owner
+  expect(answersFollowUp('The body ends with "## Owner follow-up <time>".')).toBe(false);
 });
