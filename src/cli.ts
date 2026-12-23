@@ -643,6 +643,8 @@ let draining = false;
 /** Follow-up work a finished task still owes (retry bookkeeping etc.): drain waits for it too. */
 const inflight = new Set<Promise<unknown>>();
 const track = <T,>(p: Promise<T>) => { inflight.add(p); void p.finally(() => inflight.delete(p)).catch(() => {}); return p; };
+let stopChatModel: (() => void) | null = null;
+
 async function drainAndExit(why: string, host: string) {
   if (draining) return;
   draining = true;
@@ -656,6 +658,7 @@ async function drainAndExit(why: string, host: string) {
       await _commitPush(`[${host}] ${why}`, { force: true });
     });
   } catch {}
+  stopChatModel?.();
   // cover the gap until the service manager has started the next daemon and it holds its own block
   bridgeRestart();
   process.exit(0);
@@ -1254,6 +1257,7 @@ async function daemon(cfg: Cfg) {
   setApplyOp((op) => runTool(store, op?.tool, op));
   // Dynamic multi-CLI chat model (fallbacks.chat): reloads settings on every message and falls back across accounts and CLIs.
   const model = new ChatBrainModel();
+  stopChatModel = () => model.shutdown();
   if (isPrimary(cfg, host)) model.warm(systemPrompt());
   if (isPrimary(cfg, host)) startServer(cfg, async (text, { reply, answered, sentAt, thread, channel }) => {
     const got = Date.now();

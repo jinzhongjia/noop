@@ -433,7 +433,7 @@ export const MODEL_PRESETS: Record<string, string[]> = {
   codex: ["gpt-6-luna"],
   agy: [],
   opencode: [],
-  devin: [],
+  devin: ["swe-2-flash-medium", "swe-2-flash-high"],
 };
 
 function sanitizeFallbackList(raw: unknown, uniqueCli: boolean): FallbackStep[] | null {

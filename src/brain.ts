@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
 import { runOneShot } from "./runner";
+import { DevinProcessModel } from "./chat-devin";
 import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
 
 // ---------------------------------------------------------------- the local tool store (the data repo on this machine)
@@ -176,6 +177,8 @@ export class ClaudeProcessModel implements Model {
   }
   /** Spawn the next process now (the daemon calls this at start), so the first message is fast too. */
   warm(system: string) { if (!this.next || this.next.system !== system || this.next.proc.exitCode !== null) { this.next?.proc.kill(); this.next = this.spawn(system); } }
+  /** Stop the warm spare on daemon shutdown. */
+  shutdown() { this.next?.proc.kill(); this.next = null; }
   async open(system: string) {
     this.warm(system);
     const { proc } = this.next!;
@@ -338,17 +341,27 @@ export class OneShotCliModel implements Model {
   }
 }
 
-/** Dynamic multi-CLI chat brain: reloads `fallbacks.chat` on every message, keeps warm Claude processes,
+/** Dynamic multi-CLI chat brain: reloads `fallbacks.chat` on every message, keeps warm Claude and Devin ACP processes,
  *  and falls back across both accounts and CLIs (Claude -> Codex -> Antigravity -> OpenCode -> Devin). */
 export class ChatBrainModel implements Model {
   private processes = new Map<string, ClaudeProcessModel>();
+  private devinProcesses = new Map<string, DevinProcessModel>();
   private load: () => Cfg;
   private which: (cli: string) => boolean;
   private run: typeof runOneShot;
-  constructor(opts?: { load?: () => Cfg; which?: (cli: string) => boolean; run?: typeof runOneShot }) {
+  private hasCustomRun: boolean;
+  private devinFactory?: (model: string, timeoutMs: number, account: Account) => DevinProcessModel;
+  constructor(opts?: {
+    load?: () => Cfg;
+    which?: (cli: string) => boolean;
+    run?: typeof runOneShot;
+    devin?: (model: string, timeoutMs: number, account: Account) => DevinProcessModel;
+  }) {
     this.load = opts?.load ?? loadConfig;
     this.which = opts?.which ?? ((c) => !!Bun.which(c));
+    this.hasCustomRun = !!opts?.run;
     this.run = opts?.run ?? runOneShot;
+    this.devinFactory = opts?.devin;
   }
   private process(modelName: string, a: Account, timeoutMs: number) {
     const k = `${modelName}:${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}`;
@@ -359,14 +372,38 @@ export class ChatBrainModel implements Model {
     }
     return p;
   }
+  private devinProcess(modelName: string, a: Account, timeoutMs: number) {
+    const k = `${modelName}:${a.name}:${a.auth ?? "default"}`;
+    let p = this.devinProcesses.get(k);
+    if (!p) {
+      p = this.devinFactory ? this.devinFactory(modelName, timeoutMs, a) : new DevinProcessModel(modelName, timeoutMs, a);
+      this.devinProcesses.set(k, p);
+    }
+    return p;
+  }
+  private useDevinProcess() {
+    return !!this.devinFactory || !this.hasCustomRun;
+  }
+  shutdown() {
+    for (const p of this.processes.values()) p.shutdown();
+    for (const p of this.devinProcesses.values()) p.shutdown();
+    this.processes.clear();
+    this.devinProcesses.clear();
+  }
   warm(system: string) {
     const cfg = this.load();
     void sharedSecrets(cfg).catch(() => {}).then(() => {
       const steps = roleChain(cfg, "chat").filter((s) => this.which(s.cli));
       const first = steps[0];
-      if (!first || first.cli !== "claude") return;
-      const acct = accounts(cfg, "claude").find((a) => usable(a, first.model));
-      if (acct) this.process(first.model, acct, (cfg.router?.timeout_seconds ?? 45) * 1000).warm(system);
+      if (!first) return;
+      const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
+      if (first.cli === "claude") {
+        const acct = accounts(cfg, "claude").find((a) => usable(a, first.model));
+        if (acct) this.process(first.model, acct, timeoutMs).warm(system);
+      } else if (first.cli === "devin" && this.useDevinProcess()) {
+        const acct = accounts(cfg, "devin").find((a) => usable(a, first.model));
+        if (acct) this.devinProcess(first.model, acct, timeoutMs).warm(system);
+      }
     });
   }
   async open(system: string) {
@@ -382,11 +419,13 @@ export class ChatBrainModel implements Model {
       const tries = anyUsable ? list.filter((a) => usable(a, step.model)) : list.slice(0, 1);
       for (const a of tries) {
         labels.push(`${step.cli}/${step.model || "default"} (${a.name})`);
-        if (step.cli === "claude") {
+        if (step.cli === "claude" || (step.cli === "devin" && this.useDevinProcess())) {
           candidates.push({
             open: async (prompt: string) => {
-              if (anyUsable && !usable(a, step.model)) throw new Error(`claude/${a.name} unavailable`);
-              const session = await this.process(step.model, a, timeoutMs).open(prompt);
+              if (anyUsable && !usable(a, step.model)) throw new Error(`${step.cli}/${a.name} unavailable`);
+              const session = step.cli === "claude"
+                ? await this.process(step.model, a, timeoutMs).open(prompt)
+                : await this.devinProcess(step.model, a, timeoutMs).open(prompt);
               return {
                 close: () => session.close(),
                 send: async (text: string) => {
