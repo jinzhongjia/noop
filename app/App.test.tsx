@@ -780,6 +780,10 @@ describe("channel", () => {
     await app.waitFor("id:task-composer");
     await app.paste("id:task-composer", { files: [here("icon.png")] });
     await app.waitFor("id:task-attachment");
+    await app.rightClick("id:task-attachment >> label:icon.png");
+    await app.waitFor("id:copy-image");
+    await app.keyboard.press("Escape");
+    await app.waitUntil(() => !app.shows("id:copy-image"));
     await app.paste("id:task-composer", { files: [here("hub.ts")] });
     await app.waitFor("id:task-attach-note");
     await app.type("id:task-composer", "看这张图");
@@ -1549,6 +1553,66 @@ describe("images", () => {
     await app.waitFor("id:image-viewer");
   });
 
+  test("the full-size viewer has the image's menu; closing the menu keeps the image open", async () => {
+    const shots = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png", "/media/2-b.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shots]) } });
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size >> nth=0");
+    await app.waitFor("text:1 / 2");
+    await app.rightClick("label:Close image >> nth=0");
+    await app.waitFor("id:copy-image");
+    expect(app.shows("id:save-image")).toBe(true);
+    expect(app.shows("id:zoom-image")).toBe(false); // it is open already
+    await app.keyboard.press("Escape");
+    await app.waitUntil(() => !app.shows("id:copy-image"));
+    expect(app.shows("id:image-viewer")).toBe(true);
+  });
+
+  test("where there is no save dialog an image opens in the browser; Android, whose clipboard has no images, offers no copy", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const secure = URL.replace("http:", "https:");
+    const network = Object.fromEntries(Object.entries(hub([], [shot])).map(([route, reply]) => [route.replace(URL, secure), reply]));
+    for (const platform of ["ios", "android"] as const) {
+      const app = await open("./App.tsx", { storage: { ...STORAGE, "hub.url": secure }, width: 390, height: 844, platform, network });
+      await app.waitFor("label:View full size");
+      await app.longPress("label:View full size");
+      await app.waitFor("id:open-image");
+      expect(app.shows("id:save-image")).toBe(false);
+      expect(app.shows("id:copy-image")).toBe(platform === "ios");
+      expect(app.shows("id:zoom-image")).toBe(true);
+      await app.press("id:open-image");
+      await app.waitUntil(() => app.openedUrls().length === 1);
+      expect(app.openedUrls()[0]).toBe(`${secure}/media/1-a.png?token=tok`);
+    }
+  });
+
+  test("an image nothing can be done with has no menu: over http on Android its full-size view stays bare", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, platform: "android", network: hub([], [shot]) });
+    await app.waitFor("label:View full size");
+    // the thumbnail still opens it full size, and offers no browser for an address the app may not open
+    await app.longPress("label:View full size");
+    await app.waitFor("id:zoom-image");
+    expect(app.shows("id:open-image")).toBe(false);
+    await app.press("id:zoom-image");
+    await app.waitFor("label:Close image");
+    await app.longPress("label:Close image");
+    expect(app.count("role:menu")).toBe(0);
+    expect(app.shows("id:image-viewer")).toBe(true);
+  });
+
+  test("an image that cannot be copied or saved says so", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shot]), [`GET ${URL}/media/1-a.png?*`]: { status: 404 } } });
+    for (const [row, title] of [["id:copy-image", "Couldn’t copy the image"], ["id:save-image", "Couldn’t save the image"]]) {
+      await app.waitFor("label:View full size");
+      await app.rightClick("label:View full size");
+      await app.waitFor(row);
+      await app.press(row);
+      await app.waitUntil(() => app.dialogs().some((d) => d.title === title));
+    }
+  });
+
   test("on a phone the zoomed images page by swipe, without side arrows", async () => {
     const shots = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png", "/media/2-b.png"] };
     const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, platform: "ios", network: { ...hub([], [shots]) } });
@@ -1829,6 +1893,15 @@ describe("images", () => {
     await app.waitFor("text:2 / 2");
     await app.press("label:Close image >> nth=0");
     await app.waitUntil(() => !app.shows("text:2 / 2"));
+    // its menu: not sent yet, so there is a copy and a save but no address to open
+    await app.rightClick("label:View icon.png >> nth=0");
+    await app.waitFor("id:copy-image");
+    expect(app.shows("id:save-image")).toBe(true);
+    expect(app.shows("id:open-image")).toBe(false);
+    await app.press("id:zoom-image");
+    await app.waitFor("text:1 / 2");
+    await app.press("label:Close image >> nth=0");
+    await app.waitUntil(() => !app.shows("text:1 / 2"));
     // the close button still removes the attachment
     await app.press("label:Remove icon.png >> nth=1");
     expect(app.count("id:attachment")).toBe(1);

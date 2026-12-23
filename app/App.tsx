@@ -832,38 +832,77 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
   );
 }
 
+/** Says that copying or saving an image failed: the menu it was asked from has closed, so nothing else would show it. */
+const imageFailed = (title: string) => void AlertDialog.show({ title, actions: [{ id: "ok", label: L("OK", "好"), role: "cancel" }] });
+
 /** Puts an image (by URL) on the system clipboard as an image, not as its link. */
 async function copyImage(src: string): Promise<void> {
   try {
     const r = await fetch(src);
-    if (!r.ok) return;
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const bytes = new Uint8Array(await r.arrayBuffer());
     let bin = "";
     for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     const type = r.headers.get("content-type")?.split(";")[0] || "image/png";
     await Clipboard.writeImage(`data:${type};base64,${btoa(bin)}`);
   } catch {
-    // nothing to show: the menu has closed and the clipboard keeps what it had
+    imageFailed(L("Couldn’t copy the image", "图片复制失败"));
   }
 }
 
 /**
- * Saves an image (by URL) where the user picks in the system's save dialog. Runtimes without `pickSavePath` (and the
- * web) open the image's link instead, which the browser or the default app downloads.
+ * Saves an image (by URL) where the user picks in the system's save dialog. Runtimes without `pickSavePath` open the
+ * image's link instead, which the browser or the default app downloads; so does a dialog or a write that failed.
  */
 async function saveImage(src: string, name: string): Promise<void> {
   const pick = (nshDesktop as { pickSavePath?: (o: { fileName?: string }) => Promise<string | null> }).pickSavePath;
   try {
-    if (!pick) return void (await openUrl(src));
-    const path = await pick({ fileName: name });
+    if (!pick) throw new Error("no save dialog");
+    let fileName = name;
+    // a message just sent still shows its `blob:` previews, whose URLs carry no file name
+    if (!/\.\w+$/.test(name)) {
+      const type = (await fetch(src)).headers.get("content-type")?.match(/^image\/(\w+)/)?.[1] ?? "png";
+      fileName = `image.${type === "jpeg" ? "jpg" : type}`;
+    }
+    const path = await pick({ fileName });
     if (!path) return;
     const r = await fetch(src);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     await fs.writeFile(path, new Uint8Array(await r.arrayBuffer()));
   } catch {
-    // the dialog failed or the file could not be written: hand the link to the system, which downloads it
-    await openUrl(src).catch(() => {});
+    const opened = await openUrl(src).then((o) => o.opened, () => false);
+    if (!opened) imageFailed(L("Couldn’t save the image", "图片保存失败"));
   }
+}
+
+/**
+ * The menu of an image (`children`) about its pixels, wherever the app shows one: a message's thumbnail, the full-size
+ * viewer, a thumbnail in the composer. A right click, or a long press on touch: copy the image itself (Android's
+ * clipboard holds text only), save it (desktops, which have a save dialog), else open it in the browser, which can
+ * save it (`https:` only, the one web scheme nsh.json lets the app open; an image not sent yet is a `blob:`). `onZoom`
+ * adds the row that opens the viewer. With no row to show there is no menu.
+ */
+function ImageMenu(props: { src: string; name: string; onZoom?: () => void; children: JSX.Element }) {
+  const copies = platform.os !== "android";
+  const opens = () => !desktopChrome && /^https:/i.test(props.src);
+  return (
+    <ContextMenu disabled={!copies && !opens() && !props.onZoom} margin={8} popupStyle={menuBox()} popupStartingStyle={menuEnter()} trigger={props.children}>
+      <MenuPanel>
+        <If when={copies}>
+          <MenuRow testID="copy-image" icon="copy" label={L("Copy", "复制")} onSelect={() => void copyImage(props.src)} />
+        </If>
+        <If when={desktopChrome}>
+          <MenuRow testID="save-image" icon="download" label={L("Save as…", "另存为…")} onSelect={() => void saveImage(props.src, props.name)} />
+        </If>
+        <If when={opens()}>
+          <MenuRow testID="open-image" icon="globe" label={L("Open in browser", "在浏览器中打开")} onSelect={() => void openUrl(props.src).catch(() => {})} />
+        </If>
+        <If when={props.onZoom}>
+          <MenuRow testID="zoom-image" icon="zoom-in" label={L("Zoom", "查看大图")} onSelect={() => props.onZoom?.()} />
+        </If>
+      </MenuPanel>
+    </ContextMenu>
+  );
 }
 
 function Media(props: { hub: Hub; path: string; /** Every attachment of its message, to page through when zoomed. */ siblings?: string[] }) {
@@ -927,29 +966,16 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
         </View>
       }
     >
-      {/* right-click (long press on touch): copy the image itself, save it (desktops), or open the full-size viewer */}
-      <ContextMenu
-        margin={8}
-        popupStyle={menuBox()} popupStartingStyle={menuEnter()}
-        trigger={
-          <View accessibilityLabel={L("View full size", "查看大图")} onPress={() => zoomed.set(true)} style={{ cursor: "pointer" }}>
-            <Image
-              src={src}
-              onLoad={({ size }) => size.width && size.height && ratio.set(size.width / size.height)}
-              onError={() => gone.set(true)}
-              style={{ ...frame, ...size(), objectFit: "cover" }}
-            />
-          </View>
-        }
-      >
-        <MenuPanel>
-          <MenuRow testID="copy-image" icon="copy" label={L("Copy", "复制")} onSelect={() => void copyImage(src)} />
-          <If when={desktopChrome}>
-            <MenuRow testID="save-image" icon="download" label={L("Save as…", "另存为…")} onSelect={() => void saveImage(src, attachmentName(props.path))} />
-          </If>
-          <MenuRow testID="zoom-image" icon="zoom-in" label={L("Zoom", "查看大图")} onSelect={() => zoomed.set(true)} />
-        </MenuPanel>
-      </ContextMenu>
+      <ImageMenu src={src} name={attachmentName(props.path)} onZoom={() => zoomed.set(true)}>
+        <View accessibilityLabel={L("View full size", "查看大图")} onPress={() => zoomed.set(true)} style={{ cursor: "pointer" }}>
+          <Image
+            src={src}
+            onLoad={({ size }) => size.width && size.height && ratio.set(size.width / size.height)}
+            onError={() => gone.set(true)}
+            style={{ ...frame, ...size(), objectFit: "cover" }}
+          />
+        </View>
+      </ImageMenu>
       {viewer}
     </If>
   );
@@ -1124,7 +1150,7 @@ const zoomButton = (off: boolean): ViewStyle => ({
  * controls, mounted only while it is the page on screen and the viewer is open. A message's attachments and the composer's own
  * thumbnails both open it, so it takes ready URLs rather than hub paths.
  */
-function ImagePager(props: { urls: string[]; start: () => number; /** The viewer is open: a video's player exists only then. */ shown?: () => boolean; onClose: () => void }) {
+function ImagePager(props: { urls: string[]; /** The file names to save the images under, by page (by default the ones in the URLs). */ names?: string[]; start: () => number; /** The viewer is open: a video's player exists only then. */ shown?: () => boolean; onClose: () => void }) {
   const index = signal(props.start());
   // the viewer stays mounted between openings: follow the image the caller last pressed
   effect(() => index.set(props.start()));
@@ -1192,14 +1218,16 @@ function ImagePager(props: { urls: string[]; start: () => number; /** The viewer
                   scrollbar={false}
                   style={{ flex: 1 }}
                 >
-                  <View
-                    accessibilityLabel={L("Close image", "关闭大图")}
-                    // zoomed in, a press zooms back out; at full view it closes
-                    onPress={() => ((scales[i()]?.() ?? 1) > 1.01 ? zooms[i()]?.zoomTo({ scale: 1 }) : props.onClose())}
-                    style={{ width: page().width || "100%", height: page().height || "100%", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
-                  >
-                    <Image src={p()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
-                  </View>
+                  <ImageMenu src={p()} name={props.names?.[i()] ?? attachmentName(p())}>
+                    <View
+                      accessibilityLabel={L("Close image", "关闭大图")}
+                      // zoomed in, a press zooms back out; at full view it closes
+                      onPress={() => ((scales[i()]?.() ?? 1) > 1.01 ? zooms[i()]?.zoomTo({ scale: 1 }) : props.onClose())}
+                      style={{ width: page().width || "100%", height: page().height || "100%", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
+                    >
+                      <Image src={p()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
+                    </View>
+                  </ImageMenu>
                 </Scroll>
               </If>
             </CarouselItem>
@@ -2947,7 +2975,11 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
             <Each of={files.list()} key={(a) => a.id}>
               {(a) => (
                 <View testID="task-attachment" style={{ width: 56, height: 56 }}>
-                  <If when={a().type === "text/markdown"} else={<Image src={a().preview} style={{ width: 56, height: 56, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }} />}>
+                  <If when={a().type === "text/markdown"} else={
+                    <ImageMenu src={a().preview} name={a().name}>
+                      <Image src={a().preview} accessibilityLabel={a().name} style={{ width: 56, height: 56, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }} />
+                    </ImageMenu>
+                  }>
                     <PastedDoc name={a().name} size={56} />
                   </If>
                   <View
@@ -8355,17 +8387,19 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                         {(a) => (
                           <View testID="attachment" style={{ width: 64, height: 64 }}>
                             <If when={a().type === "text/markdown"} else={
-                              <View
-                                role="button"
-                                accessibilityLabel={L(`View ${a().name}`, `查看 ${a().name}`)}
-                                onPress={() => viewing.set(a().id)}
-                                style={{ width: 64, height: 64, cursor: "pointer" }}
-                              >
-                                <Image
-                                  src={a().preview}
-                                  style={{ width: 64, height: 64, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }}
-                                />
-                              </View>
+                              <ImageMenu src={a().preview} name={a().name} onZoom={() => viewing.set(a().id)}>
+                                <View
+                                  role="button"
+                                  accessibilityLabel={L(`View ${a().name}`, `查看 ${a().name}`)}
+                                  onPress={() => viewing.set(a().id)}
+                                  style={{ width: 64, height: 64, cursor: "pointer" }}
+                                >
+                                  <Image
+                                    src={a().preview}
+                                    style={{ width: 64, height: 64, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }}
+                                  />
+                                </View>
+                              </ImageMenu>
                             }>
                               <PastedDoc name={a().name} size={64} />
                             </If>
@@ -8395,7 +8429,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                       {...viewerDialog()}
                     >
                       <If when={viewing() != null}>
-                        <ImagePager urls={imageAttachments().map((a) => a.preview)} start={viewingIndex} onClose={() => viewing.set(null)} />
+                        <ImagePager urls={imageAttachments().map((a) => a.preview)} names={imageAttachments().map((a) => a.name)} start={viewingIndex} onClose={() => viewing.set(null)} />
                       </If>
                     </Dialog>
                   </>
