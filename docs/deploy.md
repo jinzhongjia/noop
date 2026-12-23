@@ -71,6 +71,8 @@ bunx wrangler secret put HUB_OWNER_EMAIL     # 允许登录的邮箱，多个用
     bunx wrangler secret put HUB_MAIL_FROM     # 例如 noop@example.com
     ```
 
+  - **Cloudflare Email Sending**：如果账号给某个域名或子域开了 Email Sending（`bunx wrangler email sending list` 可以查看），把 `HUB_MAIL_FROM` 设成这个子域下的地址，例如 `noop@mail.nvimer.org`。这样可以发给任意收件人，主人邮箱不需要是 Email Routing 的已验证地址。这个 fork 用的就是这种方式：验证码发到 `mail@nvimer.org`，再由 Email Routing 转发到真实邮箱。
+
   两种都不配置也能用：验证码不会发邮件，改为在主机终端运行 `noop login` 查看（先在 App 或网页里输入邮箱并点发送验证码，再在主机运行 `noop login`）。
 
 - `HUB_ALLOW_IPS`：来源 IP 白名单（IP 或 CIDR，逗号或空格分隔）。设置后其他人访问 Worker（包括静态资源）都会得到 403，页面会显示当前网络的出口 IP。它**只能在 Worker 部署侧修改**：网页面板和客户端的白名单是只读的，修改方法只有 `bunx wrangler secret put HUB_ALLOW_IPS`，然后重新部署。手机流量常用会变化的 IPv6，可以写 `/64` 网段。
