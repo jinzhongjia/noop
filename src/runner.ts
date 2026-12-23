@@ -411,9 +411,10 @@ export function acpLaunch(cli: string, cfg: Cfg, gateOverride = false, policy?: 
  *  delete them all at once; the owner's own checkouts (and the folders around them) are never written to. */
 export function workspaceNote(meta: Record<string, string | undefined>, root = ROOT): string {
   const ws = meta.workspace || root;
-  const repoLine = meta.repo && meta.workspace
-    ? `${ws} — your own git worktree of ${meta.repo}, made by Noop for this task (detached at the remote's default branch: fetch and create your branch here). ${meta.repo} is the owner's checkout: never switch its branch, write files in it, or create worktrees or folders inside it or next to it (no \`../<repo>-x\`).`
-    : ws;
+  const repoLine = !meta.repo || !meta.workspace ? ws
+    : !statSync(join(ws, ".git"), { throwIfNoEntry: false })?.isFile() // a linked worktree has a .git file, a clone a folder
+    ? `${ws} — a folder for this task; Noop made no git worktree of ${meta.repo} in it. If you need the code and it is not there yet, clone it into this folder.`
+    : `${ws} — your own git worktree of ${meta.repo}, made by Noop for this task (detached at the remote's default branch: fetch and create your branch here). The owner has their own checkout of it: never switch its branch, write files in it, or create worktrees or folders inside it or next to it (no \`../<repo>-x\`).`;
   return `${repoLine}   Scratch space (more checkouts, worktrees, logs, build targets): ~/.noop/work only — never the owner's source folders, never inside the hub folder ${root}, which syncs to the cloud. Name anything you add there after the task (e.g. ~/.noop/work/<repo>-${meta.id}, ~/.noop/work/${meta.id}-logs); if you need a second worktree, \`git worktree add ~/.noop/work/<repo>-${meta.id}-2\`. Remove extra worktrees (\`git worktree remove\`) once their branch is pushed and you return done; Noop removes the task's own workspace after the task closes.`;
 }
 

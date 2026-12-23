@@ -21,6 +21,22 @@ export const workspaceRoot = (cfg: Cfg, home = homedir()): string =>
 /** Folder name of a task's worktree: "<repo>-<task id>", e.g. nsh-T-11390. */
 export const workspaceName = (repo: string, id: string): string => `${basename(expand(repo))}-${id}`;
 
+/** The main checkout a task's `repo` means on this machine. Agents and routines often name it "owner/name" rather than
+ *  by path; that is looked up by origin URL in `[resources].work_dirs`, directly inside or one folder down. */
+export function localCheckout(repo: string, cfg: Cfg): string {
+  const path = expand(repo);
+  if (existsSync(path) || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return path;
+  const isMain = (d: string) => { try { return lstatSync(join(d, ".git")).isDirectory(); } catch { return false; } }; // a linked worktree has a .git file
+  const children = (d: string) => { try { return readdirSync(d).map((n) => join(d, n)); } catch { return []; } };
+  const top = (cfg.resources?.work_dirs ?? ["~/work"]).flatMap((d: string) => children(expand(d)));
+  const name = basename(repo).toLowerCase();
+  return [...top, ...top.filter((d: string) => !isMain(d)).flatMap(children)].filter(isMain)
+    // a side clone (nsh-0.6) may share the origin: the folder named after the repo goes first
+    .sort((a, b) => Number(basename(b).toLowerCase() === name) - Number(basename(a).toLowerCase() === name))
+    .find((d) => Bun.spawnSync(["git", "-C", d, "remote", "get-url", "origin"], { stdout: "pipe", stderr: "ignore" }).stdout.toString().trim()
+      .match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/)?.[1]?.toLowerCase() === repo.toLowerCase()) ?? path;
+}
+
 /** The directory a task runs in. A repo task gets a git worktree of that repo under the workspace root, detached at the
  *  remote's default branch (or the checkout's HEAD when there is no remote), so the agent starts clean and makes its
  *  own branch. A task that resumes finds the worktree it already had. When no worktree can be made, the task still runs
@@ -28,11 +44,11 @@ export const workspaceName = (repo: string, id: string): string => `${basename(e
 export async function taskWorkspace(meta: { id: string; repo?: string } | Record<string, string>, cfg: Cfg, fallback: string,
   log: (line: string) => void = () => {}): Promise<string> {
   if (!meta.repo) return fallback;
-  const repo = expand(meta.repo);
+  const repo = localCheckout(meta.repo, cfg);
   const root = workspaceRoot(cfg);
   if (within(repo, root)) return repo; // already a Noop workspace
-  const dir = join(root, workspaceName(repo, meta.id));
-  if (existsSync(dir)) return dir;
+  const dir = join(root, workspaceName(meta.repo, meta.id));
+  if (existsSync(dir) && readdirSync(dir).length) return dir; // an empty one is a worktree that could not be made: try again
   mkdirSync(root, { recursive: true });
   if (existsSync(join(repo, ".git"))) {
     await $`git -C ${repo} fetch --quiet origin`.quiet().nothrow();
@@ -41,7 +57,7 @@ export async function taskWorkspace(meta: { id: string; repo?: string } | Record
     const add = await $`git -C ${repo} worktree add --detach ${dir} ${base}`.quiet().nothrow();
     if (add.exitCode === 0) return dir;
     log(`worktree add failed for ${repo}: ${add.stderr.toString().trim().split("\n").pop()}`);
-  }
+  } else log(`no local checkout of ${meta.repo}; running in an empty folder`);
   mkdirSync(dir, { recursive: true });
   return dir;
 }

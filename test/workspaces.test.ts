@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { $ } from "bun";
 import { workspaceNote } from "../src/runner";
-import { strayWorkspaces, taskWorkspace, workspaceName } from "../src/workspaces";
+import { localCheckout, strayWorkspaces, taskWorkspace, workspaceName } from "../src/workspaces";
 
 const tmp = (prefix: string) => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 
@@ -26,6 +26,9 @@ test("a repo task runs in its own worktree under the workspace root, never in th
   // the owner's checkout keeps its branch; the worktree is detached so the agent makes its own branch
   expect((await $`git -C ${repo} branch --show-current`.text()).trim()).toBe("main");
   expect((await $`git -C ${dir} branch --show-current`.text()).trim()).toBe("");
+  // an empty folder left by an earlier failed attempt becomes the worktree
+  mkdirSync(join(home, ".noop", "work", "nsh-T-5"));
+  expect(existsSync(join(await taskWorkspace({ id: "T-5", repo }, cfg, "/hub"), "README.md"))).toBe(true);
   // a resumed task finds the same worktree
   writeFileSync(join(dir, "wip.txt"), "keep");
   expect(await taskWorkspace({ id: "T-1", repo }, cfg, "/hub")).toBe(dir);
@@ -42,6 +45,29 @@ test("when no worktree can be made the task still runs under the workspace root"
   const dir = await taskWorkspace({ id: "T-3", repo: notRepo }, cfg, "/hub");
   expect(dir).toBe(join(home, ".noop", "work", workspaceName(notRepo, "T-3")));
   expect(existsSync(dir)).toBe(true);
+});
+
+test("a repo given as owner/name resolves to the local main checkout with that origin", async () => {
+  const home = tmp("noop-ws-");
+  const work = join(home, "work");
+  const cfg = { resources: { work_dirs: [work], workspace_dir: join(home, ".noop", "work") } };
+  const add = async (path: string, url: string) => { const d = await repoIn(join(work, path)); await $`git -C ${d} remote add origin ${url}`.quiet(); return d; };
+  await add("web", "git@github.com:other/web.git"); // same name, different owner
+  const side = await add("acme/a-side-clone", "https://github.com/acme/web.git");
+  const web = await add("acme/web", "https://github.com/Acme/web.git"); // one folder down
+  await $`git -C ${web} worktree add -q --detach ${join(work, "acme", "web-wt")}`.quiet();
+  expect(localCheckout("acme/web", cfg)).toBe(web); // not the side clone, the linked worktree or other/web
+  expect(localCheckout(side, cfg)).toBe(side); // a path is used as is
+});
+
+test("an owner/name without a local checkout is journaled and runs in an empty folder", async () => {
+  const home = tmp("noop-ws-");
+  const cfg = { resources: { work_dirs: [join(home, "work")], workspace_dir: join(home, ".noop", "work") } };
+  const lines: string[] = [];
+  const dir = await taskWorkspace({ id: "T-4", repo: "acme/core-api" }, cfg, "/hub", (l) => lines.push(l));
+  expect(dir).toBe(join(home, ".noop", "work", "core-api-T-4"));
+  expect(existsSync(dir)).toBe(true);
+  expect(lines).toEqual(["no local checkout of acme/core-api; running in an empty folder"]);
 });
 
 test("strayWorkspaces lists worktrees and task folders left next to or inside the owner's repos", async () => {
@@ -64,10 +90,18 @@ test("strayWorkspaces lists worktrees and task folders left next to or inside th
 });
 
 test("the prompt points the agent at its worktree and keeps it out of the owner's checkout", () => {
-  const note = workspaceNote({ id: "T-7", repo: "~/work/nsh", workspace: "/h/.noop/work/nsh-T-7" }, "/h/.noop/data");
-  expect(note).toContain("/h/.noop/work/nsh-T-7");
+  const ws = tmp("noop-ws-");
+  writeFileSync(join(ws, ".git"), "gitdir: x");
+  const note = workspaceNote({ id: "T-7", repo: "~/work/nsh", workspace: ws }, "/h/.noop/data");
+  expect(note).toContain(`${ws} — your own git worktree of ~/work/nsh`);
   expect(note).toContain("never switch its branch");
   expect(note).toContain("~/.noop/work");
   expect(note).not.toContain("agent-hub");
+  // no checkout was found: the prompt does not claim there is one
+  const bare = tmp("noop-ws-");
+  const bareNote = () => workspaceNote({ id: "T-7", repo: "acme/core-api", workspace: bare }, "/h/.noop/data");
+  expect(bareNote()).toContain("made no git worktree of acme/core-api");
+  mkdirSync(join(bare, ".git")); // the agent cloned it there itself
+  expect(bareNote()).not.toContain("your own git worktree");
   expect(workspaceNote({ id: "T-8" }, "/h/.noop/data").startsWith("/h/.noop/data")).toBe(true);
 });
