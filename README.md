@@ -28,8 +28,8 @@ the web client), the **daemon** on your machines (one always-on primary, any num
 one self-contained binary), and the optional **native clients** (macOS, Windows, Linux, iOS, Android). See
 [docs/deploy.md](docs/deploy.md) for the exact commands (in Chinese).
 
-On macOS, run the daemon in your logged-in desktop session: as a service it starts at login with a launchd agent and
-keeps the Mac from idle sleep while it runs. Keep the primary Mac logged in and awake; sleep, logout or closing the lid
+On macOS, run the daemon in your logged-in desktop session (`brew services start noop` starts it at login; Noop
+registers no service of its own). It keeps the Mac from idle sleep while it runs. Keep the primary Mac logged in and awake; sleep, logout or closing the lid
 pauses scheduling and chat processing until it returns.
 
 ## Use

@@ -16,18 +16,17 @@ your Noop deployment.
 ## Set up
 1. On the primary (or any trusted machine): `noop guest invite "shared-win-1"` prints a one-time join code valid for
    10 minutes, with the commands to run on the guest machine.
-2. On the shared machine, in the account that will run it: install the Noop daemon binary (build it with
-   `mise run build:daemon`, copy the binary for this OS/arch to `~/.local/bin/noop` and `chmod +x`; see
+2. On the shared machine, in the account that will run it: install the Noop daemon binary (`brew install jinzhongjia/tap/noop`, or a release archive, or build it with
+   `mise run build:daemon` and copy the binary for this OS/arch to `~/.local/bin/noop`; see
    [deploy.md](deploy.md), part 2, "访客机器（guest）"; there is no installer script and no source checkout is needed),
    then join as the guest, with no owner login and no machine key: `noop guest join <url> <code>`.
-   To update a guest, replace the binary and run `noop guest install` again to restart its service.
+   To update a guest, replace the binary and restart `noop guest run`.
 
-   `noop guest install` starts the guest as a per-account background service (systemd user unit, launchd agent, or
-   a hidden process from the account's Run key on Windows; no admin rights), `noop guest uninstall` removes it, and
-   `noop guest run` runs it in the foreground instead. Install and log in to `claude` (or
+   `noop guest run` runs the guest in the foreground. Noop registers no background service: keep it running with the
+   account's own service manager (a systemd user unit, a launchd agent, a scheduled task) or a terminal multiplexer. Install and log in to `claude` (or
    `codex`, `opencode auth login`, `devin auth login` or `agy login`) in that account first: the guest runs tasks with
    the machine's own login. It uses the first one installed (in the order claude, codex, opencode, devin, agy); if
-   that one is not signed in, pin the signed-in one with `noop guest install --cli agy` (or `claude`, `codex`,
+   that one is not signed in, pin the signed-in one with `noop guest run --cli agy` (or `claude`, `codex`,
    `opencode`, `devin`). Antigravity (`agy`) runs as a `noop-guest` custom agent that Noop writes into the clone for
    the task: it has file tools only (no shell, web search, fetch or MCP), and its PreToolUse hook refuses paths outside
    the clone and writes to agent config. The repository's own `.agents/` and other agent config are moved aside first.

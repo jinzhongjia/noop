@@ -93,6 +93,6 @@ test("guest invite prints the commands that join as the guest, with no login and
   const out = guestInvite("https://noop.example.com", "ABC123");
   expect(out).toContain("docs/deploy.md");
   expect(out).toContain("noop guest join https://noop.example.com ABC123");
-  expect(out).toContain("noop guest install");
+  expect(out).toContain("noop guest run");
   expect(out).not.toMatch(/curl|irm |\| *(bash|iex)/);
 });

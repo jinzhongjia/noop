@@ -273,20 +273,6 @@ test("classify: OpenAI 'no credits remaining' is a quota wall, so codex work fal
   expect(classify("exit 1: task failed")).toBeNull();
 });
 
-test("restart throttle: at most one voluntary restart per hour unless forced", async () => {
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { restartAllowed } = await import("../src/cli");
-  const f = join(mkdtempSync(join(tmpdir(), "noop-rs-")), "last-restart");
-  expect(restartAllowed(false, f)).toBe(true); // never restarted
-  const t = Date.parse("2026-11-02T17:00:00Z");
-  writeFileSync(f, "2026-11-02T16:30:00Z");
-  expect(restartAllowed(false, f, t)).toBe(false);
-  expect(restartAllowed(true, f, t)).toBe(true);
-  expect(restartAllowed(false, f, t + 31 * 60_000)).toBe(true);
-});
-
 test("taskView shows the original ask, not daemon requeue notes", async () => {
   const { mkdtempSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");

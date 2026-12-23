@@ -3,9 +3,8 @@
 // NOOP_GUEST_HOME (default ~/.noop-guest). Each OS account / person on a shared machine uses its own home, so several
 // people's guests on one device never see each other. Tasks run in a fresh scratch folder with this machine's own
 // claude/codex/opencode/devin login; the answer (text + `git diff`) goes back as an untrusted result the primary reviews.
-//   noop guest join <url> <code>   ·   noop guest run [--cli claude|codex|agy|opencode|devin] [--once]   ·   noop guest install [--cli …] | uninstall
+//   noop guest join <url> <code>   ·   noop guest run [--cli claude|codex|agy|opencode|devin] [--once]
 // Primary (machine key): noop guest invite <label> · noop guest list · noop guest assign <G-id> <T-id> [title] [-b body] [--repo url] · noop guest results · noop guest revoke <G-id>
-import { $ } from "bun";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
@@ -164,14 +163,14 @@ async function admin(cfg: any, path: string, init: RequestInit = {}) {
   return b as any;
 }
 
-/** What `noop guest invite` prints: the commands that join the guest machine, no login. Noop is installed there from
- *  source first (docs/deploy.md, "Guest machines"): there is no installer script to pipe into a shell. */
+/** What `noop guest invite` prints: the commands that join the guest machine, no login. The noop binary is installed
+ *  there first (docs/deploy.md, "Guest machines"): there is no installer script to pipe into a shell. */
 export function guestInvite(url: string, code: string): string {
   return [
     "", "  on the guest machine, in the account that runs it (the code is valid 10 minutes, once):", "",
-    "  1. install Noop from source: docs/deploy.md, \"Guest machines\"",
+    "  1. install the noop binary: brew install jinzhongjia/tap/noop, or a release archive (docs/deploy.md)",
     `  2. noop guest join ${url} ${code}`,
-    "  3. noop guest install      (runs it in the background; or noop guest run in the foreground)", "",
+    "  3. noop guest run          (or start it with your package's service manager)", "",
   ].join("\n");
 }
 
@@ -214,8 +213,6 @@ export async function guestCmd(rest: string[], loadCfg: () => any) {
         if (!did) await Bun.sleep(GUEST_IDLE_MS);
       }
     }
-    case "install": return installGuestService(flag("--cli"));
-    case "uninstall": return uninstallGuestService();
     case "invite": {
       const label = a.join(" ").trim();
       if (!label) return void console.log("usage: noop guest invite <label>");
@@ -252,82 +249,4 @@ export async function guestCmd(rest: string[], loadCfg: () => any) {
 /** The guest runs tasks with this machine's own model login: the first of GUEST_CLIS installed, else claude. */
 function defaultCli() {
   return GUEST_CLIS.find((c) => Bun.which(c)) ?? "claude";
-}
-
-// ------------------------------------------------------------------ guest service
-// Per OS account, like the guest home: each person's guest starts at their own login and never needs admin rights.
-const GUEST_LABEL = "dev.noop.guest";
-
-/** Run `noop guest run` in the background from now on and at every login of this account. */
-export async function installGuestService(cliFlag?: string) {
-  if (!readGuestCfg()) { process.exitCode = 1; return void console.log("not joined: noop guest join <url> <code>"); }
-  const cli = cliFlag ?? defaultCli();
-  if (!GUEST_CLIS.includes(cli)) { process.exitCode = 1; return void console.log(`a guest runs tasks with ${GUEST_CLIS.join(", ")}; not ${cli}`); }
-  if (!Bun.which(cli)) console.log(`! ${cli} is not installed: install it and log in, or the guest cannot run tasks`);
-  const args = selfCommand("guest", "run", "--cli", cli);
-  const exe = args[0]!, home = HOME(), log = join(home, "guest.log");
-  const quote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
-  const path = [join(homedir(), ".bun/bin"), join(homedir(), ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(":");
-  mkdirSync(home, { recursive: true });
-  if (process.platform === "linux") {
-    const unit = join(homedir(), ".config/systemd/user/noop-guest.service");
-    mkdirSync(join(unit, ".."), { recursive: true });
-    // on-failure: a revoked guest exits 0 and stays stopped instead of asking the Worker again every few seconds
-    writeFileSync(unit, `[Unit]\nDescription=Noop guest worker\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart=${args.map(quote).join(" ")}\nRestart=on-failure\nRestartSec=60\nEnvironment=PATH=${path}\nEnvironment=NOOP_GUEST_HOME=${home}\nNice=5\n\n[Install]\nWantedBy=default.target\n`);
-    await $`systemctl --user daemon-reload`.nothrow();
-    await $`systemctl --user enable --now noop-guest.service`.nothrow();
-    await $`systemctl --user restart noop-guest.service`.nothrow();
-    console.log(`✔ guest service installed: ${unit}\n  logs: journalctl --user -u noop-guest -f`);
-  } else if (process.platform === "darwin") {
-    const plist = join(homedir(), `Library/LaunchAgents/${GUEST_LABEL}.plist`);
-    const x = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-    writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>${GUEST_LABEL}</string>
-  <key>ProgramArguments</key><array>${args.map((v) => `<string>${x(v)}</string>`).join("")}</array>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>${path}</string><key>NOOP_GUEST_HOME</key><string>${x(home)}</string></dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-  <key>ThrottleInterval</key><integer>60</integer>
-  <key>ProcessType</key><string>Background</string>
-  <key>StandardOutPath</key><string>${x(log)}</string>
-  <key>StandardErrorPath</key><string>${x(log)}</string>
-</dict></plist>
-`);
-    await $`launchctl bootout gui/${process.getuid!()} ${plist}`.quiet().nothrow();
-    await $`launchctl bootstrap gui/${process.getuid!()} ${plist}`.nothrow();
-    console.log(`✔ guest service installed: ${plist}\n  logs: ${log}`);
-  } else if (process.platform === "win32") {
-    // A hidden window started from the account's Run key: no admin rights, no task name shared with other accounts.
-    const vbs = join(home, "guest.vbs"), vb = (v: string) => `"${v.replace(/"/g, '""')}"`;
-    // cmd /c strips one outer pair of quotes, so the whole command line gets its own pair
-    const cmd = `cmd /c ""${exe.replace(/"/g, '""')}" ${args.slice(1).map(vb).join(" ")} >> "${log.replace(/"/g, '""')}" 2>&1"`;
-    writeFileSync(vbs, `Set sh = CreateObject("WScript.Shell")\r\nsh.Environment("Process")("NOOP_GUEST_HOME") = ${vb(home)}\r\nsh.Run ${vb(cmd)}, 0, False\r\n`);
-    await $`reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v NoopGuest /t REG_SZ /d ${`wscript.exe "${vbs}"`} /f`.quiet().nothrow();
-    await stopWindowsGuest();
-    await $`wscript.exe ${vbs}`.nothrow();
-    console.log(`✔ guest service installed: starts at every login of ${userInfo().username}\n  logs: ${log}`);
-  }
-}
-
-export async function uninstallGuestService() {
-  if (process.platform === "linux") {
-    await $`systemctl --user disable --now noop-guest.service`.nothrow();
-    rmSync(join(homedir(), ".config/systemd/user/noop-guest.service"), { force: true });
-  } else if (process.platform === "darwin") {
-    const plist = join(homedir(), `Library/LaunchAgents/${GUEST_LABEL}.plist`);
-    await $`launchctl bootout gui/${process.getuid!()} ${plist}`.quiet().nothrow();
-    rmSync(plist, { force: true });
-  } else if (process.platform === "win32") {
-    await $`reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v NoopGuest /f`.quiet().nothrow();
-    await stopWindowsGuest();
-  }
-  console.log("✔ guest service removed");
-}
-
-/** This account's running `guest run` processes (other accounts' guests are left alone). */
-async function stopWindowsGuest() {
-  const ps = `Get-CimInstance Win32_Process -Filter "Name='bun.exe'" | Where-Object { $_.CommandLine -like '*guest run*' -and (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User -eq $env:USERNAME } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`;
-  await $`powershell -NoProfile -Command ${ps}`.quiet().nothrow();
 }

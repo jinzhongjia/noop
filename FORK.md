@@ -33,6 +33,10 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
   `allow_ips` / `/api/fleet/update` paths. Guest invites print commands to run after installing the daemon binary,
   not a piped installer.
 - The primary's local API listens on `127.0.0.1` by default and serves no web client.
+- **Noop registers no service.** `noop install`, `start`, `stop`, `restart`, `uninstall` and `noop guest install` /
+  `uninstall` are gone, with the launchd / systemd / Task Scheduler definitions they wrote. The daemon is `noop run`
+  (SIGTERM drains running tasks); starting it at login and keeping it alive is the package's job, such as the tap's
+  `brew services start noop`.
 - App builds have no `updater` (`nsh.json`), and the Worker has no `/api/updates/*` redirect: clients are rebuilt,
   not updated in place.
 - Removed upstream files: the shell/PowerShell/client installer scripts, `deploy/cloudflare`, `website/`,

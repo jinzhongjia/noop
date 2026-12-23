@@ -100,6 +100,14 @@ Durable Object 里的数据（聊天、文件、任务、登录会话等）保�
 
 守护进程是一个自包含的单一可执行文件：运行时、模板和内部子命令都打进同一个二进制，目标机器不需要源码目录，也不需要安装 Bun。
 
+### 用 Homebrew 安装（macOS、Linux）
+
+```bash
+brew install jinzhongjia/tap/noop
+```
+
+装好后 `noop` 就在 PATH 里，后台运行用 `brew services`（见下面「后台运行」）。
+
 ### 下载发布版
 
 [GitHub Releases](https://github.com/jinzhongjia/noop/releases) 里每个版本都有五个平台的压缩包：`noop-<版本>-<系统>-<架构>.tar.gz`，Windows 是 `.zip`，里面只有一个 `noop`（或 `noop.exe`）。下载后先用同一个版本的 `SHA256SUMS` 核对，再解压：
@@ -168,22 +176,28 @@ noop --version
 noop init --primary https://noop.nvimer.org --token <HUB_TOKEN>
 noop 2fa setup
 noop 2fa confirm <6 位数字>
-noop install
+brew services start noop      # 用 Homebrew 安装时；否则见下面「后台运行」
 ```
 
 - `noop init --primary <Worker 地址> --token <HUB_TOKEN>`：写入本机连接 Worker 的 `[cloud]` 设置和机器令牌，初始化共享数据 `~/.noop/data`（`config.toml` 会同步到所有机器，`config.local.toml` 只留在本机），并推送初始数据。Worker 必须先完成第 1 部分并设置好 `HUB_TOKEN`。
 - `noop 2fa setup`：用验证器 App（1Password、Google Authenticator 等）扫描二维码或手动输入密钥，然后输入验证器上的 6 位数字确认。非交互环境（不是 TTY）下按提示运行 `noop 2fa confirm <6 位数字>`。登录必须有两步验证，绑定之前任何人都无法登录。
-- `noop install`：把守护进程注册成系统服务并启动（macOS 用 launchd，Linux 用 systemd 用户服务，Windows 用计划任务），开机/登录自启。也可以前台运行：`noop run`（Ctrl+C 停止，正在运行的任务会先跑完）。
+- `brew services start noop`：由 Homebrew 把守护进程（`noop run`）注册成后台服务，登录后自动启动、退出后自动拉起。Noop 自己不注册服务，见下面「后台运行」。
 
 其他常用命令：
 
 ```bash
-noop start              # 后台启动（第一次会自动安装服务）
-noop stop               # 停止服务（正在运行的任务先结束）
-noop restart            # 等正在运行的任务结束后重启，用来加载新代码/新二进制
-noop status             # 查看本机服务、心跳、同步、Cloudflare 用量、机器和账号状态
+noop run                # 在前台运行守护进程；Ctrl+C 或 SIGTERM 停止（正在运行的任务先跑完）
+noop status             # 查看本机心跳、同步、Cloudflare 用量、机器和账号状态
 noop doctor             # 检查依赖（agent CLI、gh、无头 GUI 工具等）
 ```
+
+### 后台运行
+
+Noop 不注册后台服务，也不管开机自启和保活：这些交给安装它的包。它只提供前台常驻的 `noop run`，收到 SIGTERM 时会等正在运行的任务跑完再退出。
+
+- **Homebrew**（macOS、Linux）：`brew services start noop` 启动并设为登录自启，`brew services stop noop` 停止，`brew services restart noop` 重启（升级后用它加载新版本），`brew services list` 查看状态。日志在 `~/.noop/data/logs/daemon.log`。Linux 上要在没人登录时也运行，执行一次 `loginctl enable-linger`。
+- **其他方式**：用你自己的服务管理器运行 `noop run`，比如 systemd 用户服务、launchd、Windows 计划任务，或者 tmux。停止时发 SIGTERM，并给足等待时间（正在运行的 agent 最长 60 分钟），否则任务会被打断、重启后重做。
+- 守护进程运行时自己会阻止系统休眠（macOS 用 `caffeinate`，Linux 用 `systemd-inhibit`），不需要外面再套一层。
 
 主机的本地 API 默认只监听 `127.0.0.1:8787`，只有本机能访问；要开放给局域网或 tailnet，在共享配置的 `[server]` 里设置 `host = "0.0.0.0"`（注意防护）。主机的本地 API 不提供网页面板，网页面板在 Worker 上。
 
@@ -193,7 +207,7 @@ noop doctor             # 检查依赖（agent CLI、gh、无头 GUI 工具等�
 
 ```bash
 noop init https://noop.nvimer.org
-noop install
+brew services start noop      # 或用其他方式运行 noop run，见「后台运行」
 ```
 
 `noop init <url>` 会按提示让你输入主人邮箱、邮箱验证码和验证器上的 6 位数字，通过 `/api/host/join` 换取这台机器自己的令牌并镜像数据。也可以显式指定已有的机器令牌，跳过登录提示：
@@ -202,7 +216,7 @@ noop install
 noop init https://noop.nvimer.org --token <machine-token>
 ```
 
-之后同样用 `noop install` 注册为服务，或者用 `noop run` 前台运行。工作机不需要运行 `noop 2fa setup`（2FA 只在主机上绑定一次）。Windows 上用 `noop.exe` 执行同样的命令。
+之后同样用 `brew services start noop` 或其他方式运行 `noop run`。工作机不需要运行 `noop 2fa setup`（2FA 只在主机上绑定一次）。Windows 上用 `noop.exe` 执行同样的命令。
 
 ### 访客机器（guest）
 
@@ -218,23 +232,21 @@ noop guest invite "shared-win-1"
 
 ```bash
 noop guest join https://noop.nvimer.org <加入码>   # 不带加入码时从标准输入读取
-noop guest install                                       # 后台服务；或 noop guest run 前台运行
+noop guest run                                           # 前台运行；后台运行交给你的服务管理器
 ```
 
-- 访客机器上先安装并登录一个 agent CLI（`claude`、`codex`、`opencode`、`devin`、`agy`），访客任务使用这台机器自己的模型登录。默认按 claude、codex、opencode、devin、agy 的顺序选第一个已安装的，也可以用 `noop guest install --cli <名字>` / `noop guest run --cli <名字>` 指定。
+- 访客机器上先安装并登录一个 agent CLI（`claude`、`codex`、`opencode`、`devin`、`agy`），访客任务使用这台机器自己的模型登录。默认按 claude、codex、opencode、devin、agy 的顺序选第一个已安装的，也可以用 `noop guest run --cli <名字>` 指定。
 - 访客只需要自己的令牌，保存在 `~/.noop-guest`（可用 `NOOP_GUEST_HOME` 改），不保存 `HUB_TOKEN`，也没有全量数据镜像。
-- 主机的管理命令：`noop guest list`、`noop guest assign <G-id> <T-id> ...`、`noop guest results [--ack]`、`noop guest revoke <G-id>`。访客端用 `noop guest uninstall` 移除后台服务。
+- 主机的管理命令：`noop guest list`、`noop guest assign <G-id> <T-id> ...`、`noop guest results [--ack]`、`noop guest revoke <G-id>`。
 
 ### 更新守护进程
 
-守护进程没有自动更新。需要更新时，重新构建或用新版本二进制替换已安装的 `noop`，然后让守护进程重新加载：
+守护进程没有自动更新。
 
-```bash
-noop --version          # 确认替换成了新版本
-noop restart            # 等正在运行的任务结束后重启（--force 跳过每小时一次的限制）
-```
+- **Homebrew**：`brew upgrade noop`，然后 `brew services restart noop`。重启会先等正在运行的任务跑完。
+- **其他方式**：用新版本二进制替换已安装的 `noop`，再让你的服务管理器重启 `noop run`。Windows 上运行中的 `noop.exe` 不能被覆盖，要先停止它再替换。
 
-工作机同样替换二进制后运行 `noop restart`。Windows 上如果正在运行的 `noop.exe` 被占用，先 `noop stop`，替换文件后再 `noop start`（或重新 `noop install`）。访客机器替换二进制后重新运行 `noop guest install` 重启后台服务。
+`noop --version` 可以确认当前版本。访客机器的更新方法相同。
 
 ### 从源码运行（开发用）
 

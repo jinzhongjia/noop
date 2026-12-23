@@ -20,7 +20,7 @@ import { benchCmd, leaseHeld, recoverLease, resetAgents } from "./bench";
 import { allowedParallel, budget, canRunHeavy, ensureDisk, pressureOf, sample } from "./resources";
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
-import { init, install, serviceState, startService, stopService } from "./setup";
+import { init } from "./setup";
 import { bridgeRestart, stayAwake } from "./awake";
 import { computeMetrics, evolutionMetrics } from "./metrics";
 import { writeUsageReport } from "./usage-report";
@@ -638,16 +638,9 @@ function noteUnservable(cfg: Cfg, host: string) {
 let running = 0;
 /** Set when the daemon is asked to stop or restart: running agents finish first instead of being killed and redone. */
 let draining = false;
-const RESTART_FLAG = () => P("..", "restart-requested");
 /** Follow-up work a finished task still owes (retry bookkeeping etc.): drain waits for it too. */
 const inflight = new Set<Promise<unknown>>();
 const track = <T,>(p: Promise<T>) => { inflight.add(p); void p.finally(() => inflight.delete(p)).catch(() => {}); return p; };
-const LAST_RESTART = () => P("logs", "last-restart");
-/** At most one voluntary restart (`hub restart`) per hour unless forced; signals are never throttled. */
-export function restartAllowed(force = false, file = LAST_RESTART(), t = Date.now(), minGapMs = 60 * 60_000): boolean {
-  if (force) return true;
-  try { return t - Date.parse(readFileSync(file, "utf8").trim()) >= minGapMs; } catch { return true; }
-}
 async function drainAndExit(why: string, host: string) {
   if (draining) return;
   draining = true;
@@ -655,8 +648,6 @@ async function drainAndExit(why: string, host: string) {
   // `running` covers each task from claim until its agent process exited and its result was committed
   while (running > 0 || inflight.size > 0) { await Bun.sleep(3000); await Promise.allSettled([...inflight]); }
   try {
-    mkdirSync(P("logs"), { recursive: true });
-    writeFileSync(LAST_RESTART(), new Date().toISOString());
     await locked(async () => {
       await _pull();
       journal(host, `🔄 daemon ${why}: all running work finished, exiting`);
@@ -1135,18 +1126,9 @@ Reply with exactly one fenced json block: {"<task id>": {"requires": "", "cli": 
   });
 }
 
-/** `noop start --foreground`, and what the service manager runs. A person starting a second copy by hand next to the
- *  running service would make two daemons claim the same host's work, so that is refused (the service itself has no TTY). */
+/** `noop run`: the daemon in the foreground. A service manager (e.g. `brew services`) runs this; Noop registers no
+ *  service of its own. */
 async function foreground(cfg: Cfg) {
-  if (process.stdin.isTTY) {
-    const svc = await serviceState();
-    // Only a known pid tells another copy apart from this one: a Windows Scheduled Task has a console (so a TTY) and
-    // schtasks reports no pid, so the task would otherwise see itself as "already running" and exit 1 at every start.
-    if (svc.running && svc.pid && svc.pid !== process.pid && svc.pid !== process.ppid) {
-      process.exitCode = 1;
-      return void console.log(`✗ noop is already running as a service${svc.pid ? ` (pid ${svc.pid})` : ""}. Stop it first (noop stop), or watch it with noop status.`);
-    }
-  }
   return daemon(cfg);
 }
 
@@ -1334,10 +1316,6 @@ async function daemon(cfg: Cfg) {
     if ("error" in awake && !("error" in was)) journal(host, L(`⚠️ lost the sleep block: ${awake.error}`, `⚠️ 阻止睡眠失效：${awake.error}`));
     if ("how" in awake && "error" in was) journal(host, `☕ awake again: ${awake.how}`);
     if (adoptCloudUrl(c.cloud?.url)) journal(host, `☁️ hub moved: now syncing with ${c.cloud.url}`);
-    if (existsSync(RESTART_FLAG())) { // `hub restart` (throttled) / `hub restart --force`
-      const force = readFileSync(RESTART_FLAG(), "utf8").includes("force");
-      if (restartAllowed(force)) { unlinkSync(RESTART_FLAG()); void drainAndExit("restart", host); }
-    }
     await locked(() => guardMemory(host)); // damage sync reported since the last tick; the daily memory snapshot
     if (!draining) void usageHeartbeat(c).catch(() => null);
     try { await tick(c, true); failures = 0; } catch (e) {
@@ -1382,15 +1360,6 @@ async function status(cfg: Cfg, brief = false) {
   const ok = (s: string) => `${C.green("●")} ${C.green(s)}`, bad = (s: string) => `${C.red("●")} ${C.red(s)}`, warn = (s: string) => `${C.yellow("●")} ${C.yellow(s)}`;
   console.log(`${C.bold("noop")} · ${C.bold(host)} ${C.dim(isPrimary(cfg, host) ? "(primary)" : "(worker)")}\n`);
 
-  // the service: is the daemon up under the OS service manager?
-  const svc = await serviceState();
-  const how = [svc.manager, svc.pid && `pid ${svc.pid}`, svc.since && `since ${svc.since}`].filter(Boolean).join(" · ");
-  if (!svc.manager) row("service", warn("no service manager") + C.dim("  run in a terminal: noop start --foreground"));
-  else if (!svc.installed) row("service", bad("not installed") + C.dim("  run: noop start"));
-  else if (svc.running) row("service", `${ok("running")}  ${C.dim(how)}`);
-  else row("service", `${bad("stopped")}  ${C.dim([svc.manager, svc.lastExit && svc.lastExit !== "0" && `last exit ${svc.lastExit}`].filter(Boolean).join(" · "))}${C.dim("  run: noop start")}`);
-  if (svc.logs) row("logs", C.dim(svc.logs));
-  if (svc.installed && !svc.running) process.exitCode = 1;
 
   // the daemon's own pulse: its heartbeat, written every tick
   let beat: HostBeat | undefined;
@@ -1480,13 +1449,9 @@ const HELP = `Noop — your own AI team
   noop --version              print the version, commit and build time (also: noop version)
   noop init [<hub-url>] [--token <machine-token>]   join your hub (owner email login, or a machine token); asks for the URL if not given
   noop init --primary [<worker-url> --token <token>]   the primary machine: seed ~/.noop/data, or join a Worker that is already deployed
-  noop install                (re)write the service definition (systemd / launchd / Task Scheduler) and start it
-  noop start                  start noop in the background (installs the service the first time)
-  noop run                    run in this terminal instead (Ctrl-C stops once running tasks finish)
-  noop start --foreground     run in this terminal instead (same as noop run)
-  noop stop                   stop the background service (running tasks finish first)
-  noop restart [--force]      restart once running tasks finish (picks up new code)
-  noop status                 is noop healthy here: service, heartbeat, server, Cloudflare usage, machines, accounts
+  noop run                    run the daemon in the foreground (Ctrl-C or SIGTERM stops once running tasks finish);
+                              to keep it running, start it with your package's service (e.g. brew services start noop)
+  noop status                 is noop healthy here: heartbeat, server, Cloudflare usage, machines, accounts
   noop doctor                 check dependencies (agents, gh, headless GUI tools)
   noop visual …               headless display for GUI testing: start/run/shot/record/input/stop
 
@@ -1506,7 +1471,7 @@ const HELP = `Noop — your own AI team
   noop notify "text"          test Slack/Discord
   noop security [--json]      check this Noop deployment (2FA, sessions, OAuth clients, allow-lists) and this machine's Noop setup
   noop 2fa setup              bind (or re-bind) the authenticator app every sign-in requires; noop 2fa confirm <code> · noop 2fa status
-  noop guest join <url> <code> · run · install · uninstall   low-trust guest worker for shared machines (no memory, no machine key)
+  noop guest join <url> <code> · run   low-trust guest worker for shared machines (no memory, no machine key)
   noop guest invite <label> · list · assign <G-id> <T-id> · results [--ack] · revoke <G-id>   (primary side)
   noop revoke-sessions        security valve: sign out every phone, browser and MCP connector at once (machines keep working)
 `;
@@ -1529,22 +1494,9 @@ async function main() {
         options: { worker: { type: "string" }, token: { type: "string" }, primary: { type: "boolean" } } });
       return init({ ...values, worker: values.worker ?? positionals[0] });
     }
-    case "install": return install();
     case "visual": return visual(rest);
     case "doctor": return doctor();
-    case "restart": { // restart once running tasks finish (the service manager starts the new code)
-      const force = rest.includes("--force");
-      writeFileSync(P("..", "restart-requested"), `${new Date().toISOString()}${force ? " force" : ""}`);
-      return void console.log(force ? "noop restarts as soon as its running tasks finish"
-        : "noop restarts once its running tasks finish (at most once per hour; --force to skip the limit)");
-    }
-    case "start": {
-      if (!rest.includes("--foreground") && !rest.includes("-f")) { if (!(await startService())) process.exitCode = 1; return; }
-      return foreground(cfg);
-    }
     case "run": return foreground(cfg);
-    case "daemon": return foreground(cfg); // older service definitions still run `noop daemon`
-    case "stop": if (!(await stopService())) process.exitCode = 1; return;
     case "tasks": return tasks(cfg);
     case "tick": return tick(cfg);
     case "bench": { process.exitCode = await benchCmd(rest); return; } // noop bench [--max <min>] -- <cmd…>: one isolated measurement
