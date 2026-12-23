@@ -74,12 +74,25 @@ ls -lh dist/daemon/noop-* | grep -v '\.map$'
 '''
 
 [tasks."build:macos"]
-description = "Build the native macOS client, ad-hoc signed, as dist/Noop.dmg"
+description = "Build the native macOS client (Apple silicon), ad-hoc signed, as dist/Noop.dmg"
+usage = '''
+flag "--version <version>" help="app version, e.g. 1.3.0; also shown in Settings (default: nsh.json's, Settings says dev)"
+flag "--build <build>" help="build number (default: nsh.json's)"
+'''
 shell = "bash -c"
 run = '''
 set -euo pipefail
-nsh package app --target macos
-STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
+args=()
+if [ -n "${usage_version:-}" ]; then
+  args+=(--app-version "$usage_version")
+  # Settings shows the version the app was built from; put the file back when done
+  cp app/version.ts app/version.ts.orig
+  trap 'mv app/version.ts.orig app/version.ts' EXIT
+  printf 'export const CLIENT_VERSION = "%s";\n' "$usage_version" > app/version.ts
+fi
+[ -n "${usage_build:-}" ] && args+=(--build "$usage_build")
+nsh package app --target macos --arch arm64 ${args[@]+"${args[@]}"}
+STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"; [ -f app/version.ts.orig ] && mv app/version.ts.orig app/version.ts || true' EXIT
 cp -R .nsh/out/Noop.app "$STAGE/"
 codesign --force --deep -s - --entitlements .nsh/out/Noop.entitlements "$STAGE/Noop.app"
 codesign --verify --deep --strict "$STAGE/Noop.app"
@@ -87,6 +100,30 @@ ln -s /Applications "$STAGE/Applications"
 mkdir -p dist
 hdiutil create -volname Noop -srcfolder "$STAGE" -ov -format UDZO dist/Noop.dmg
 echo "✓ dist/Noop.dmg"
+'''
+
+[tasks."package:daemon"]
+description = "Pack the daemon binaries in dist/daemon into release archives (dist/archives)"
+usage = 'arg "<version>" help="version in the archive names, e.g. v1.3.0"'
+shell = "bash -c"
+run = '''
+set -euo pipefail
+OUT=dist/archives; rm -rf "$OUT"; mkdir -p "$OUT"
+for bin in dist/daemon/noop-*; do
+  case "$bin" in *.map) continue;; esac
+  name=$(basename "$bin"); platform=${name#noop-}; platform=${platform%.exe}
+  STAGE=$(mktemp -d)
+  if [[ "$name" == *.exe ]]; then
+    cp "$bin" "$STAGE/noop.exe"
+    (cd "$STAGE" && zip -q -X "noop.zip" noop.exe)
+    mv "$STAGE/noop.zip" "$OUT/noop-$usage_version-$platform.zip"
+  else
+    cp "$bin" "$STAGE/noop"; chmod 755 "$STAGE/noop"
+    tar -C "$STAGE" -czf "$OUT/noop-$usage_version-$platform.tar.gz" noop
+  fi
+  rm -rf "$STAGE"
+done
+ls -lh "$OUT"
 '''
 
 [tasks."check:ios-sdk"]

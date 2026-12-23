@@ -10,8 +10,9 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 - **Deploying** is three independent parts, written out in [docs/deploy.md](docs/deploy.md): the standalone Worker
   with its web client (`mise run deploy:worker`, secrets with
   `wrangler secret put`), the daemon (a single binary built with `mise run build:daemon`), and the native clients
-  (`nsh package app`). There are no installer scripts, no Deploy to Cloudflare template, no project website and no
-  release CI.
+  (`mise run build:macos`). There are no installer scripts, no Deploy to Cloudflare template and no project website.
+- **Releases:** pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, builds and publishes the daemon
+  binaries for every platform and the macOS DMG (both ad-hoc signed, not notarized) to this fork's GitHub Releases.
 - The Worker's IP allow-list (`HUB_ALLOW_IPS`) is set only with `wrangler secret put HUB_ALLOW_IPS` and a redeploy;
   it is read-only in the apps. The Worker generates and stores its own VAPID keys when the `HUB_VAPID_*` secrets are
   unset.
@@ -35,7 +36,7 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 - App builds have no `updater` (`nsh.json`), and the Worker has no `/api/updates/*` redirect: clients are rebuilt,
   not updated in place.
 - Removed upstream files: the shell/PowerShell/client installer scripts, `deploy/cloudflare`, `website/`,
-  `release.yml`, `website.yml`.
+  upstream's `release.yml` (replaced by this fork's own), `website.yml`.
 
 ## Still tied to upstream
 

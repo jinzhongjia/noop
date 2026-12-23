@@ -55,7 +55,7 @@ The task builds all five platforms (`dist/daemon/noop-<os>-<arch>`); `NOOP_BINAR
 ## Deploying
 
 Deploying the standalone Worker (with its web client), installing the daemon binary and building the native clients
-are three independent steps, written out in [docs/deploy.md](docs/deploy.md). There is no installer script and no
-release CI. No machine deploys the Worker; update the Worker with `mise run deploy:worker`, and update the daemon by replacing the binary and running `noop restart`.
+are three independent steps, written out in [docs/deploy.md](docs/deploy.md). There is no installer script. Pushing a `v*` tag
+makes `.github/workflows/release.yml` publish the daemon binaries and the macOS DMG to GitHub Releases. No machine deploys the Worker; update the Worker with `mise run deploy:worker`, and update the daemon by replacing the binary and running `noop restart`.
 
 Do not run tests against a production Worker or a live `DATA` directory.

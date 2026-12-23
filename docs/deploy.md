@@ -98,6 +98,19 @@ Durable Object 里的数据（聊天、文件、任务、登录会话等）保�
 
 守护进程是一个自包含的单一可执行文件：运行时、模板和内部子命令都打进同一个二进制，目标机器不需要源码目录，也不需要安装 Bun。
 
+### 下载发布版
+
+[GitHub Releases](https://github.com/jinzhongjia/noop/releases) 里每个版本都有五个平台的压缩包：`noop-<版本>-<系统>-<架构>.tar.gz`，Windows 是 `.zip`，里面只有一个 `noop`（或 `noop.exe`）。下载后先用同一个版本的 `SHA256SUMS` 核对，再解压：
+
+```bash
+V=v1.3.0                                           # 换成要装的版本
+gh release download $V -R jinzhongjia/noop -p "noop-$V-darwin-arm64.tar.gz" -p SHA256SUMS
+shasum -a 256 -c SHA256SUMS --ignore-missing
+tar -xzf noop-$V-darwin-arm64.tar.gz               # 得到 ./noop，按下面「安装二进制」装好
+```
+
+也可以自己从源码构建，见下一节。
+
 ### 构建
 
 在仓库根目录：
@@ -236,6 +249,8 @@ bun src/cli.ts run
 
 ## 3. 原生 GUI 客户端
 
+[GitHub Releases](https://github.com/jinzhongjia/noop/releases) 里每个版本都有 `Noop-<版本>-macos-arm64.dmg`（Apple 芯片），可以直接下载安装。也可以自己构建：
+
 原生客户端和 Worker、守护进程都没有关系，可以在任何装了 mise 和 Xcode 命令行工具的 Mac 上构建。在仓库根目录运行（`nsh.json` 在那里）：
 
 ```bash
@@ -255,6 +270,23 @@ mise run build:macos      # nsh package 打包，本机临时（ad-hoc）签名�
 4. **两步验证码**：验证器 App 上的 6 位数字（先在主机运行 `noop 2fa setup` 绑定）。
 
 客户端和网页面板使用同一个 Worker API，登录后看到相同的数据和会话。
+
+## 发布新版本
+
+守护进程二进制和 macOS 客户端通过 GitHub Actions 发布（`.github/workflows/release.yml`）。Worker 不在这里部署，仍然用 `mise run deploy:worker`。
+
+```bash
+gh release create v1.3.0 --draft --notes-file notes.md   # 可选：先写好发布说明，不写就按提交自动生成
+git tag v1.3.0 && git push origin v1.3.0
+```
+
+推送 `v*` 标签后，CI 会：
+
+1. 在 macOS 上运行 `check`、`test`、`test:e2e`，然后用标签名作版本号构建五个平台的守护进程，并打包成压缩包（`build:daemon`、`package:daemon`）；
+2. 构建 macOS 客户端（`build:macos --version <标签去掉 v> --build <运行编号>`），版本号同时写进 Info.plist 和设置页；
+3. 生成 `SHA256SUMS`，把所有文件上传到这个标签的 GitHub Release。已有同名的草稿就上传到它并正式发布，没有就新建一个。
+
+发布的二进制和 DMG 都只有本机临时（ad-hoc）签名，没有公证：DMG 第一次打开要右键 →「打开」，下载的二进制要去掉隔离属性（见「安装二进制」）。
 
 ## 验证
 

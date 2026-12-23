@@ -1,0 +1,62 @@
+name: release
+# Push a tag such as v1.3.0 to publish a GitHub release with the daemon binaries (every platform) and the macOS
+# client (DMG, Apple silicon). Both are ad-hoc signed and not notarized. The Worker is not deployed from here:
+# deploy it with `mise run deploy:worker` (docs/deploy.md). Release notes: write them into a draft release with the
+# tag's name beforehand, or GitHub generates them from the commits.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  daemon:
+    # macOS, so the darwin binaries get Bun's ad-hoc signature; Bun cross-compiles the Linux and Windows ones
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: jdx/mise-action@v5
+        with: { install_args: bun }
+      - run: mise run install
+      - run: mise run check
+      - run: mise run test
+      - run: git config --global user.name ci && git config --global user.email ci@ci && mise run test:e2e
+      - run: mise run build:daemon "$GITHUB_REF_NAME"
+      - name: smoke test the binary for this runner
+        run: dist/daemon/noop-darwin-arm64 --version | grep -F "$GITHUB_REF_NAME"
+      - run: mise run package:daemon "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v4
+        with: { name: daemon, path: dist/archives/*, if-no-files-found: error }
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+        with: { install_args: bun nsh rust }
+      - run: mise run install
+      - run: mise run build:macos --version "${GITHUB_REF_NAME#v}" --build "$GITHUB_RUN_NUMBER"
+      - run: mv dist/Noop.dmg "dist/Noop-${GITHUB_REF_NAME}-macos-arm64.dmg"
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: dist/Noop-*.dmg, if-no-files-found: error }
+
+  publish:
+    needs: [daemon, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: assets, merge-multiple: true }
+      - run: cd assets && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      - name: create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" assets/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          else
+            gh release create "$GITHUB_REF_NAME" assets/* --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          fi
