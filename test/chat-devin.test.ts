@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEVIN_CHAT_FALLBACKS, DEVIN_CHAT_MODEL, DevinProcessModel, chatModelDefaults, parseChatModel } from "../src/chat-devin";
+import { DevinProcessModel } from "../src/chat-devin";
+import { DEVIN_CHAT_FALLBACKS, DEVIN_CHAT_MODEL, chatModelDefaults, parseChatModel } from "../src/core";
 
 const server = (log: string, answer = true) => `
 import { appendFileSync } from "node:fs";
@@ -46,6 +47,7 @@ test("chat defaults: Devin uses its free fast Flash models, Claude keeps Haiku/S
   expect(chatModelDefaults("claude")).toEqual({ model: "claude-haiku-5-5", fallbacks: ["claude-sonnet-5-5"] });
   expect(parseChatModel("devin", "swe-2-flash-high")).toEqual({ cli: "devin", model: "swe-2-flash-high" });
   expect(parseChatModel("devin", "claude:claude-haiku-5-5")).toEqual({ cli: "claude", model: "claude-haiku-5-5" });
+  expect(parseChatModel("devin", "codex:gpt-6-luna")).toEqual({ cli: "codex", model: "gpt-6-luna" });
 });
 
 test("the Devin chat model keeps one ACP conversation and leads only the first turn with the system prompt", async () => {

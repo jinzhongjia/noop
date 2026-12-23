@@ -8,6 +8,7 @@ import { updateChannel } from "./channels";
 import { briefFeedback } from "./briefing";
 import { checkSlack, slackStatus } from "./slack";
 import { discordStatus } from "./discord";
+import { refreshAllQuotas } from "./quota";
 import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setMirror, settingsView, status, cancelTask, setHostAuth } from "./server";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -79,7 +80,11 @@ export function startCloudBridge(cfg: Cfg) {
   const pushStatus = async (force = false) => {
     const s = status();
     const st = JSON.stringify(s);
-    const shape = JSON.stringify({ ...s, active: s.active.map(({ activity: _, ...t }) => t) });
+    const shape = JSON.stringify({
+      ...s,
+      active: s.active.map(({ activity: _, ...t }) => t),
+      hosts: s.hosts.map((h) => ({ ...h, accounts: h.accounts?.map(({ quota: _q, cooling_models: _m, ...a }) => a) })),
+    });
     const due = shape !== lastShape || (watchers > 0 && st !== lastStatus && Date.now() - lastPush > 60_000) || force;
     if (!due) return;
     const r = await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ status: s, settings: settingsView() }) });
@@ -118,6 +123,9 @@ export function startCloudBridge(cfg: Cfg) {
       await locked(async () => { if (typeof updateChannel(it.slug, it) !== "string") await _commitPush(`channel ${it.slug}`); });
     } else if (it.type === "auth") {
       await setHostAuth(it.host, it.cli, it.mode);
+    } else if (it.type === "quota") {
+      await refreshAllQuotas(loadConfig()).catch((e) => console.error(`quota refresh: ${e}`));
+      await pushStatus(true);
     } else if (it.type === "brief" && typeof it.agent === "string") {
       await locked(async () => { briefFeedback(it.agent, it.useful === true); await _commitPush(`briefing feedback ${it.agent}`); });
     } else if (it.type === "slack_check") { // Settings → Slack → Check: the result rides on the Slack status, pushed when it changes

@@ -14,7 +14,19 @@ export function opencodeTurnError(event: any): string | undefined {
   // both: the type (`provider.auth`) is what classify can rely on, the message is what a person reads
   const message = typeof err?.message === "string" ? err.message.trim() : "";
   const type = typeof err?.type === "string" ? err.type.trim() : "";
-  return [type, message].filter(Boolean).join(": ") || undefined;
+  const base = [type, message].filter(Boolean).join(": ");
+  if (!base) return undefined;
+  let resetIso: string | undefined;
+  const body = typeof err?.response?.body === "string" ? err.response.body : "";
+  const m = body.match(/"resetsAt"\s*:\s*"([^"]+)"/);
+  if (m) {
+    const ms = Date.parse(m[1]!);
+    if (Number.isFinite(ms) && ms > 0) resetIso = new Date(ms).toISOString();
+  } else if (typeof err?.retryAfterMs === "number" && Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0 && err.retryAfterMs <= 45 * 86_400_000) {
+    resetIso = new Date(Date.now() + err.retryAfterMs).toISOString();
+  }
+  if (resetIso && !base.includes(resetIso)) return `${base} (resets ${resetIso})`;
+  return base;
 }
 
 /** A tool call event as a step for the run activity, plus its input for TodoWrite-style plan updates. */

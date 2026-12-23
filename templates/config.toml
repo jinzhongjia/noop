@@ -104,15 +104,6 @@ quiet_hours = "23:30-08:30"           # no menus at night (tasks keep running)
 # key_env = "OPENCODE_API_KEY"   # the variable OpenCode reads it from (OPENROUTER_API_KEY, …)
 # Listing accounts for a CLI replaces its own login; keep it with `name = "default"` and `default = true`.
 
-[router]
-# The fast structured reasoner: the owner's chat brain and the planner's first pass. Chat supports Claude and Devin.
-# Claude uses the local `claude` login; Devin talks to `devin acp` in a no-tools session. `fallback` names models of the same CLI, or `cli:model`.
-cli = "claude"
-model = "claude-haiku-5-5"
-# fallback = ["claude-sonnet-5-5"]       # default with Claude; use "devin:swe-2-flash-medium" to cross CLIs
-# For Devin: cli = "devin", model = "swe-2-flash-medium" (fallback default: ["swe-2-flash-high"])
-# timeout_seconds = 45
-
 [judge]
 enabled = true
 cli = "claude"

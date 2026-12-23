@@ -6,7 +6,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, statSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type Cfg, AGENT_CLIS, L, P, allowedClis, cliName, failoverAllowed, hm, hostName, journal, setBeatAccounts, HOME_DIR } from "./core";
+import { type Cfg, AGENT_CLIS, L, P, allowedClis, cliName, executionClis, executionModel, failoverAllowed, hm, hostName, journal, setBeatAccounts, HOME_DIR } from "./core";
 import { notify } from "./notify";
 import { cachedSecrets, sharedSecrets } from "./secrets";
 
@@ -17,7 +17,32 @@ export type Account = { cli: string; name: string; dir: string; default?: boolea
   /** A named account from Settings → Keys: the <NAME> of its CLAUDE_ACCOUNT_<NAME>_* keys. */ shared?: string;
   /** An Antigravity or OpenCode API-key account (config.local.toml only): the key, the gateway it calls (Antigravity),
    *  and the variable OpenCode reads it from (default OPENCODE_API_KEY). */ api_key?: string; base_url?: string; key_env?: string };
-type AState = { cooldown_until?: string; needs_login?: boolean; last_error?: string; login_id?: string; token?: string; cred?: number; told?: string; login_fails?: number; login_tried?: number; key?: string };
+export type QuotaWindow = {
+  id: string;
+  label: string;
+  used_pct: number; // 0..100 integer
+  reset_at?: string; // ISO-8601
+  window_mins?: number;
+};
+export type AccountQuota = {
+  source: "stream" | "api" | "cli";
+  updated_at: string;
+  plan?: string;
+  windows: QuotaWindow[];
+  credits?: string;
+  status?: "ok" | "warning" | "exhausted";
+  error?: string;
+};
+export type QuotaBackoff = { strikes: number; until?: string };
+type ModelCooldown = { cooldown_until?: string; last_error?: string };
+type AState = {
+  cooldown_until?: string;
+  models?: Record<string, ModelCooldown>;
+  quota?: AccountQuota;
+  quota_backoff?: QuotaBackoff;
+  needs_login?: boolean; last_error?: string; login_id?: string; token?: string;
+  cred?: number; told?: string; login_fails?: number; login_tried?: number; key?: string;
+};
 type State = { accounts: Record<string, AState>; seq: number; alerted?: Record<string, string>; modes?: Record<string, AuthMode> };
 
 const load = (): State => (existsSync(STATE) ? JSON.parse(readFileSync(STATE, "utf8")) : { accounts: {}, seq: 0 });
@@ -195,7 +220,7 @@ export function codexGatewayAuth(dir: string): string | null {
   return base && !/^https?:\/\/api\.openai\.com(\/|$)/.test(base) ? "base-url" : null;
 }
 
-function usesGateway(a: Account): boolean {
+export function usesGateway(a: Account): boolean {
   if (a.auth) return a.auth === "api";
   // Antigravity's own Gemini API-key mode: `modelProvider` in its settings, a key from GEMINI_API_KEY
   if (a.cli === "agy" && a.default) { try { return !!JSON.parse(readFileSync(join(homedir(), ".gemini", "antigravity-cli", "settings.json"), "utf8"))?.modelProvider; } catch { return false; } }
@@ -258,13 +283,13 @@ export function sharedKeyId(a: Account, shared: Record<string, string> = cachedS
   return v ? Bun.hash(v).toString(36) : "";
 }
 
-export function usable(a: Account): boolean {
+export function usable(a: Account, model?: string): boolean {
   const all = load();
   const s = all.accounts[key(a)] ?? {};
-  if ((s.needs_login || s.cooldown_until) && (s.key ?? "") !== sharedKeyId(a)) {
+  if ((s.needs_login || s.cooldown_until || s.models) && (s.key ?? "") !== sharedKeyId(a)) {
     // A subscription parked for login before the owner shared a setup-token in Settings → Keys stayed parked for good:
     // the shared token never touches .credentials.json, and setup-token cannot replace it. Try the new credential now.
-    all.accounts[key(a)] = { ...s, needs_login: false, cooldown_until: undefined, cred: undefined, told: undefined, login_fails: undefined, key: undefined };
+    all.accounts[key(a)] = { ...s, needs_login: false, cooldown_until: undefined, models: undefined, cred: undefined, told: undefined, login_fails: undefined, key: undefined };
     save(all);
     return true;
   }
@@ -274,14 +299,20 @@ export function usable(a: Account): boolean {
     save(all);
     return true;
   }
-  if ((s.needs_login || s.cooldown_until) && s.cred !== undefined && credStamp(a) > s.cred) {
+  if ((s.needs_login || s.cooldown_until || s.models) && s.cred !== undefined && credStamp(a) > s.cred) {
     // the owner logged in again (maybe another account): try it right away instead of waiting out the old limit
-    all.accounts[key(a)] = { ...s, needs_login: false, cooldown_until: undefined, cred: undefined, told: undefined };
+    all.accounts[key(a)] = { ...s, needs_login: false, cooldown_until: undefined, models: undefined, cred: undefined, told: undefined };
     save(all);
     return true;
   }
   if (s.needs_login) return false;
-  return !s.cooldown_until || Date.parse(s.cooldown_until) < Date.now();
+  if (s.cooldown_until && Date.parse(s.cooldown_until) >= Date.now()) return false;
+  const m = model?.trim();
+  if (m) {
+    const mc = s.models?.[m]?.cooldown_until;
+    if (mc && Date.parse(mc) >= Date.now()) return false;
+  }
+  return true;
 }
 
 /** The command that signs a CLI in on a machine, for notices. */
@@ -289,8 +320,8 @@ export const loginHint = (cli: string) => LOGIN_HINTS[cli] ?? `${cli} login`;
 const LOGIN_HINTS: Record<string, string> = { claude: "claude /login", codex: "codex login", opencode: "opencode auth login", devin: "devin auth login", agy: "agy login" };
 
 /** Pick an available (cli, account) honoring preference order. */
-export function pickAccount(cfg: Cfg, clis: string[]): Account | null {
-  for (const cli of clis) for (const a of accounts(cfg, cli)) if (usable(a)) return a;
+export function pickAccount(cfg: Cfg, clis: string[], model?: string): Account | null {
+  for (const cli of clis) for (const a of accounts(cfg, cli)) if (usable(a, model ?? executionModel(cfg, cli))) return a;
   return null;
 }
 
@@ -302,8 +333,12 @@ const OTHER_CLI: Record<string, string[]> = Object.fromEntries(AGENT_CLIS.map((c
 export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => !!Bun.which(c), crossOk: (cli: string) => boolean = () => true): Account | null {
   const same = failed ? [failed.cli] : wanted;
   const first = same.filter(installed);
-  for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a) && !(failed && key(a) === key(failed))) return a;
-  const others = [...new Set(same.flatMap((c) => OTHER_CLI[c] ?? []).filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)))];
+  for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a, executionModel(cfg, cli)) && !(failed && key(a) === key(failed))) return a;
+  const execOrder = executionClis(cfg);
+  const others = [...new Set([
+    ...wanted.filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)),
+    ...execOrder.filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)),
+  ])];
   return pickAccount(cfg, others);
 }
 
@@ -320,16 +355,17 @@ export function taskAccount(cfg: Cfg, meta: Record<string, string>, installed: (
 /** Runs `attempt` on the CLI's usable accounts in order, the first configured one when none is usable. An attempt that
  *  hit a quota or login wall parks that account (as a task's would) and the next one is tried; any other miss stops,
  *  since another account would fail the same way. Used by one-shot calls (the judge) that have no task to requeue. */
-export async function onAccounts<T>(cfg: Cfg, cli: string, attempt: (a: Account) => Promise<{ result: T | null; output: string }>): Promise<T | null> {
+export async function onAccounts<T>(cfg: Cfg, cli: string, attempt: (a: Account) => Promise<{ result: T | null; output: string }>, opts?: { onlyUsable?: boolean; model?: string }): Promise<T | null> {
   await sharedSecrets(cfg).catch(() => {}); // the shared setup-token decides the env; without it claude says "Not logged in"
   const list = accounts(cfg, cli);
-  const tries = list.filter(usable);
+  const tries = list.filter((a) => usable(a, opts?.model));
+  if (opts?.onlyUsable && !tries.length) return null;
   for (const a of tries.length ? tries : list.slice(0, 1)) {
     const { result, output } = await attempt(a);
     if (result !== null) return result;
     const kind = classify(output);
     if (!kind) break;
-    await reportFailure(a, kind, output, cfg);
+    await reportFailure(a, kind, output, cfg, { model: opts?.model });
   }
   return null;
 }
@@ -370,11 +406,25 @@ export function accountEnv(a: Account): Record<string, string> {
 // "try again at/in <time>" is a quota reset hint. A vague "try again in a moment" is what a gateway 5xx says
 // ("a server-side issue, usually temporary"): counting it as quota put the account on a one-hour cooldown
 // and moved all its work to the other CLI over a blip.
-const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|credit balance is too low|no credits remaining|insufficient credits|purchase more credits|out of credits|\b402\b|add credits to continue|payment is past due|too many requests|\b429\b|overloaded|hit your .*limit|try again (at|in)(?! (?:a|a few|some) (?:moments?|bit|while|seconds?|minutes?)\b)/i;
+const QUOTA = /usage limit|rate[ -]?limit|limit reached|quota|credit balance is too low|no credits remaining|insufficient credits|purchase more credits|out of credits|\b402\b|add credits to continue|payment is past due|too many requests|\b429\b|overloaded|resource_exhausted|model_capacity_exhausted|capacity exhausted|\bat capacity\b|(?:api error[:\s]+|http[:\s]+|status[:\s=]+|code[:\s=]+)529\b|\b529\s+(?:overloaded|service|error)|\[api_error_status=(?:402|429|529)\]|\[claude_error=(?:rate_limit|billing_error)\]|provider\.(?:go-limit|go-access|free-limit|budget-limit|model-budget-limit|rate-limit|quota|chatgpt-limit|chatgpt-workspace-limit)|GoUsageLimitError|FreeUsageLimitError|BudgetLimitError|billing[_ ]error|billing[_ ]hard[_ ]limit(?:_reached)?|spend(?:ing)? limit|exceeded your (?:current )?(?:usage|quota|limit)|out of acus?|acu limit|用量已达上限|额度已用完|额度不足|余额不足|配额(?:已用完|不足|超限)|请求过于频繁|触发限流|hit your .*limit|try again (at|in)(?! (?:a|a few|some) (?:moments?|bit|while|seconds?|minutes?)\b)/i;
 // "Please log in to use Devin" is Devin's not-signed-in error; "API key not valid" a rejected Gemini key (Antigravity).
 // "login reached its time limit" is Claude Code's wording for a subscription login that expired and cannot be renewed.
 // Unrecognised, it is not an auth failure: the account is never parked and chat never fails over to the next account.
-const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|opencode auth login|devin auth login|agy login|provider\.auth(?:entication|orization)?\b|no valid authentication found|please sign in|please log in|api key not valid|API_KEY_INVALID|matches no signed-in account/i;
+const AUTH = /not logged in|please run \/login|invalid api key|authentication[_ ]error|authentication_failed|\[api_error_status=401\]|\[claude_error=authentication_failed\]|\bUNAUTHENTICATED\b|\b401\b|oauth (token|session) (has )?expired|login reached its time limit|login required|unauthorized|codex login|opencode auth login|devin auth login|agy login|provider\.auth(?:entication|orization)?\b|no valid authentication found|please sign in|please log in|api key not valid|API_KEY_INVALID|matches no signed-in account/i;
+
+const TRANSIENT_OVERLOAD = /overloaded(?:_error)?|MODEL_CAPACITY_EXHAUSTED|capacity exhausted|\bat capacity\b|(?:api error[:\s]+|http[:\s]+|status[:\s=]+|code[:\s=]+)529\b|\b529\s+(?:overloaded|service|error)|\[api_error_status=529\]/i;
+const GENUINE_QUOTA_OR_BILLING = /usage limit|rate[ -]?limit|limit reached|quota|credit|billing|payment|\b402\b|spend(?:ing)? limit|hit your .*limit|用量已达上限|额度|余额不足|配额|out of acus?|acu limit|\[claude_error=(?:rate_limit|billing_error)\]/i;
+const ACCOUNT_WIDE_QUOTA = /credit|billing|payment|\b402\b|out of credits|workspace|provider\.(?:go-limit|go-access|budget-limit|free-limit|chatgpt-limit|chatgpt-workspace-limit)|GoUsageLimitError|FreeUsageLimitError|OpenCode Go\b.*usage limit/i;
+const CORE_QUOTA_WINDOWS = new Set(["five_hour", "weekly", "monthly", "primary", "secondary"]);
+
+/** Transient upstream overload (529 / overloaded / capacity exhausted) with no explicit reset or quota/billing error. */
+export function isTransientOverload(output: string): boolean {
+  const tail = output.slice(-4000);
+  if (!TRANSIENT_OVERLOAD.test(tail)) return false;
+  if (statedReset(tail) !== null) return false;
+  if (GENUINE_QUOTA_OR_BILLING.test(tail)) return false;
+  return true;
+}
 
 export type Failure = "quota" | "auth" | null;
 
@@ -405,6 +455,12 @@ export function resetTime(output: string, now = new Date()): Date {
 export function statedReset(output: string, now = new Date()): Date | null {
   // only the end of a run is its failure message: earlier log lines ("passed in 812ms") are not reset hints
   const text = output.slice(-4000);
+  // Explicit ISO-8601 reset timestamps (OpenCode Go `resetsAt`, Claude `rate_limit_event`, etc.)
+  const iso = text.match(/(?:resets?(?:At)?|again\s+at)[\s:=("']*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))/i);
+  if (iso) {
+    const ms = Date.parse(iso[1]!);
+    if (Number.isFinite(ms) && ms > now.getTime()) return new Date(ms + 60_000);
+  }
   // Claude names its zone: "resets 7:20pm (Asia/Singapore)". Read the clock in that zone, not this machine's,
   // so a host on another zone does not park the account hours too long or too short.
   const zone = text.match(/\(([A-Za-z]+\/[A-Za-z_+\-\/]+)\)/)?.[1];
@@ -458,11 +514,12 @@ export function quotaCooldownUntil(current: string | undefined, output: string):
   return stated && stated.getTime() - Date.parse(current) > 5 * 60_000 ? stated.toISOString() : current;
 }
 
-export async function reportFailure(a: Account, kind: Failure, output: string, cfg: Cfg) {
+export async function reportFailure(a: Account, kind: Failure, output: string, cfg: Cfg, opts?: { model?: string; resetsAt?: string }) {
   if (!kind) return;
   const s = load();
   const st = (s.accounts[key(a)] ??= {});
   const host = hostName(cfg);
+  const model = opts?.model?.trim() || "";
   st.last_error = output.slice(-300);
   st.cred = credStamp(a);
   st.key = sharedKeyId(a);
@@ -470,22 +527,36 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
   // A shared setup-token outranks anything a login on this machine saves: only replacing it in Settings → Keys helps.
   const sharedToken = kind === "auth" && !gateway && !!st.key;
   if (kind === "quota") {
-    st.cooldown_until = quotaCooldownUntil(st.cooldown_until, output);
-    journal(host, `${key(a)} hit usage limit → cooldown until ${hm(st.cooldown_until)}`);
-    if (st.told !== st.cooldown_until) {
-      st.told = st.cooldown_until;
-      const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map((other) => `${other.cli}/${other.name}`);
-      const others = [...same, ...(cfg.clis?.preference ?? AGENT_CLIS).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some(usable))];
-      const until = new Date(st.cooldown_until), loc = L("en-US", "zh-CN");
-      // Include the date when the cooldown ends on a different day.
-      const day = until.toDateString() === new Date().toDateString() ? "" : `${until.toLocaleDateString(loc, { month: "short", day: "numeric" })} `;
-      const at = day + until.toLocaleTimeString(loc, { hour: "2-digit", minute: "2-digit" });
-      void notify([L(`${cliName(a.cli)} (${host}) is out of quota. This account is on cooldown until ${at}.`, `${cliName(a.cli)}（${host}）额度用完了。此账号冷却至 ${at}。`),
-        others.length
-          ? L(`This machine can use ${others.join(", ")} where the member's CLI settings allow it.`, `本机的其他可用选项为 ${others.join("、")}，任务仍按角色配置分配。`)
-          : L("No other configured account is available on this machine.", "本机配置的其他账号当前均不可用。"),
-        L(`To recover now: run ${loginHint(a.cli)} on this machine to switch account; it is picked up automatically.`, `想马上恢复：在这台机器上运行 ${loginHint(a.cli)} 换个账号，登录后会自动接着用，不用等。`)].join("\n"),
-        cfg, { kind: "notice" });
+    const explicitReset = opts?.resetsAt && Date.parse(opts.resetsAt) > Date.now()
+      ? new Date(Date.parse(opts.resetsAt) + 60_000).toISOString()
+      : undefined;
+    if (isTransientOverload(output)) {
+      const until = new Date(Date.now() + 3 * 60_000).toISOString();
+      if (model) (st.models ??= {})[model] = { cooldown_until: until, last_error: output.slice(-300) };
+      else st.cooldown_until = until;
+      journal(host, `${key(a)}${model ? `/${model}` : ""} overloaded → brief cooldown 3m until ${hm(until)}`);
+    } else if ((a.cli === "agy" || a.cli === "opencode") && model && !ACCOUNT_WIDE_QUOTA.test(output.slice(-4000))) {
+      const until = explicitReset ?? quotaCooldownUntil(st.models?.[model]?.cooldown_until, output);
+      (st.models ??= {})[model] = { cooldown_until: until, last_error: output.slice(-300) };
+      journal(host, `${key(a)}/${model} hit usage limit → model cooldown until ${hm(until)}`);
+    } else {
+      st.cooldown_until = explicitReset ?? quotaCooldownUntil(st.cooldown_until, output);
+      journal(host, `${key(a)} hit usage limit → cooldown until ${hm(st.cooldown_until)}`);
+      if (st.told !== st.cooldown_until) {
+        st.told = st.cooldown_until;
+        const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map((other) => `${other.cli}/${other.name}`);
+        const others = [...same, ...executionClis(cfg).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some((other) => usable(other, executionModel(cfg, c))))];
+        const until = new Date(st.cooldown_until), loc = L("en-US", "zh-CN");
+        // Include the date when the cooldown ends on a different day.
+        const day = until.toDateString() === new Date().toDateString() ? "" : `${until.toLocaleDateString(loc, { month: "short", day: "numeric" })} `;
+        const at = day + until.toLocaleTimeString(loc, { hour: "2-digit", minute: "2-digit" });
+        void notify([L(`${cliName(a.cli)} (${host}) is out of quota. This account is on cooldown until ${at}.`, `${cliName(a.cli)}（${host}）额度用完了。此账号冷却至 ${at}。`),
+          others.length
+            ? L(`This machine can use ${others.join(", ")} where the member's CLI settings allow it.`, `本机的其他可用选项为 ${others.join("、")}，任务仍按角色配置分配。`)
+            : L("No other configured account is available on this machine.", "本机配置的其他账号当前均不可用。"),
+          L(`To recover now: run ${loginHint(a.cli)} on this machine to switch account; it is picked up automatically.`, `想马上恢复：在这台机器上运行 ${loginHint(a.cli)} 换个账号，登录后会自动接着用，不用等。`)].join("\n"),
+          cfg, { kind: "notice" });
+      }
     }
   } else if (gateway) {
     // Gateway/API-key auth has no OAuth login to refresh. Retrying `claude setup-token` / `codex login --device-auth`
@@ -545,7 +616,7 @@ export async function reportNetworkBlock(cfg: Cfg, host: string) {
 }
 
 async function alertIfAllExhausted(cfg: Cfg) {
-  const clis: string[] = cfg.clis?.preference ?? AGENT_CLIS;
+  const clis: string[] = executionClis(cfg);
   const installed = clis.filter((c) => Bun.which(c));
   if (pickAccount(cfg, installed)) return;
   // every account switched off is the owner's own pause, not an outage to report
@@ -822,23 +893,123 @@ export function accountIdentity(a: Account, shared: Record<string, string> = cac
   return undefined;
 }
 
+export function getQuotaBackoff(a: Account): QuotaBackoff {
+  return load().accounts[key(a)]?.quota_backoff ?? { strikes: 0 };
+}
+
+export function setQuotaBackoff(a: Account, backoff: QuotaBackoff | undefined): void {
+  const s = load();
+  const st = (s.accounts[key(a)] ??= {});
+  st.quota_backoff = backoff && (backoff.strikes > 0 || backoff.until) ? backoff : undefined;
+  save(s);
+}
+
+function quotaSignature(q?: AccountQuota): string {
+  if (!q) return "";
+  return JSON.stringify([q.status ?? "", q.plan ?? "", q.credits ?? "", q.error ?? "", q.windows.map((w) => [w.id, w.used_pct, w.reset_at ?? ""])]);
+}
+
+function maxIso(a: string | undefined, b: string): string {
+  if (!a) return b;
+  return Date.parse(a) >= Date.parse(b) ? a : b;
+}
+
+/** Record passive stream or on-demand API/CLI quota observation without unnecessary disk writes. */
+export function recordObservedQuota(a: Account, quota: AccountQuota, opts?: { rejected?: boolean; rejectedResetAt?: string | null; authoritative?: boolean }): void {
+  const s = load();
+  const st = (s.accounts[key(a)] ??= {});
+  const unchanged = quotaSignature(st.quota) === quotaSignature(quota);
+  if (unchanged && !opts?.rejected && !opts?.authoritative) return;
+
+  const nowMs = Date.now();
+  st.quota = quota;
+  let dirty = !unchanged;
+
+  if (opts?.rejected) {
+    const resetMs = opts.rejectedResetAt ? Date.parse(opts.rejectedResetAt) : NaN;
+    const until = Number.isFinite(resetMs) && resetMs > nowMs
+      ? new Date(resetMs + 60_000).toISOString()
+      : new Date(nowMs + 60 * 60_000).toISOString();
+    st.cooldown_until = maxIso(st.cooldown_until, until);
+    st.last_error = "rate_limit_event: rejected";
+    dirty = true;
+  } else if (a.cli === "claude" || a.cli === "codex" || a.cli === "opencode") {
+    const exhaustedResets = quota.windows
+      .filter((w) => CORE_QUOTA_WINDOWS.has(w.id) && w.used_pct >= 100 && w.reset_at && Date.parse(w.reset_at) > nowMs)
+      .map((w) => Date.parse(w.reset_at!));
+    if (exhaustedResets.length) {
+      const until = new Date(Math.max(...exhaustedResets) + 60_000).toISOString();
+      st.cooldown_until = maxIso(st.cooldown_until, until);
+      dirty = true;
+    } else if (opts?.authoritative && !quota.error && quota.status !== "exhausted" && st.cooldown_until && !st.needs_login) {
+      st.cooldown_until = undefined;
+      st.told = undefined;
+      dirty = true;
+    }
+  } else if (a.cli === "agy" && quota.windows.length > 0) {
+    if (quota.windows.every((w) => w.used_pct >= 100)) {
+      const resets = quota.windows
+        .filter((w) => w.reset_at && Date.parse(w.reset_at) > nowMs)
+        .map((w) => Date.parse(w.reset_at!));
+      if (resets.length) {
+        const until = new Date(Math.min(...resets) + 60_000).toISOString();
+        st.cooldown_until = maxIso(st.cooldown_until, until);
+        dirty = true;
+      }
+    } else if (opts?.authoritative && !quota.error && quota.status !== "exhausted" && st.cooldown_until && !st.needs_login) {
+      st.cooldown_until = undefined;
+      st.told = undefined;
+      dirty = true;
+    }
+  }
+
+  if (dirty) save(s);
+}
+
+export function formatQuotaCompact(q?: AccountQuota): string {
+  if (!q?.windows?.length) return "";
+  const parts = q.windows.slice(0, 3).map((w) => `${w.label} ${Math.max(0, 100 - w.used_pct)}% left`);
+  if (q.credits) parts.push(q.credits);
+  return q.plan ? `${q.plan} · ${parts.join(" · ")}` : parts.join(" · ");
+}
+
+function compactQuota(q?: AccountQuota): AccountQuota | undefined {
+  if (!q) return undefined;
+  return {
+    ...q,
+    windows: q.windows.slice(0, 6),
+    error: q.windows.length > 0 ? undefined : q.error,
+  };
+}
+
+function activeCoolingModels(st: AState): { model: string; until: string }[] | undefined {
+  const nowMs = Date.now();
+  const entries = Object.entries(st.models ?? {})
+    .filter(([, v]) => v?.cooldown_until && Date.parse(v.cooldown_until) > nowMs)
+    .map(([model, v]) => ({ model, until: v.cooldown_until! }))
+    .sort((x, y) => x.until.localeCompare(y.until));
+  return entries.length ? entries : undefined;
+}
+
 export type AccountInfo = { cli: string; name: string; label?: string; priority?: number; auth: "oauth" | "api"; mode: AuthMode; identity?: string; active?: boolean;
-  state: "ok" | "cooldown" | "login" | "off"; until?: string; model?: string };
+  state: "ok" | "cooldown" | "login" | "off"; until?: string; model?: string; quota?: AccountQuota; cooling_models?: { model: string; until: string }[] };
 
 /** Structured account states for this machine (its heartbeat → the app's machine page): every account, which
  *  mode the owner pinned, and which one the next run uses. */
 export function accountsInfo(cfg: Cfg): AccountInfo[] {
   const s = load();
   const modes = authModes();
-  return AGENT_CLIS.filter((c) => Bun.which(c)).flatMap((c) => {
+  const order = [...executionClis(cfg), ...AGENT_CLIS.filter((c) => !executionClis(cfg).includes(c))];
+  return order.filter((c) => Bun.which(c)).flatMap((c) => {
     const mode = authMode(cfg, c, modes);
-    const using = accounts(cfg, c).find(usable);
+    const using = accounts(cfg, c).find((a) => usable(a, executionModel(cfg, c)));
     return allAccounts(cfg, c).map((a): AccountInfo => {
       const st = s.accounts[key(a)] ?? {};
       const cool = !!st.cooldown_until && Date.parse(st.cooldown_until) > Date.now();
       const pref = accountPrefs(cfg)[prefKey(a)];
       return { cli: a.cli, name: a.name, label: pref?.label || undefined, priority: pref?.priority, auth: a.auth ?? (usesGateway(a) ? "api" : "oauth"), mode, identity: accountIdentity(a),
-        active: !!using && key(using) === key(a), state: !enabled(a, cfg) ? "off" : st.needs_login ? "login" : cool ? "cooldown" : "ok", until: cool ? st.cooldown_until : undefined };
+        active: !!using && key(using) === key(a), state: !enabled(a, cfg) ? "off" : st.needs_login ? "login" : cool ? "cooldown" : "ok", until: cool ? st.cooldown_until : undefined,
+        quota: compactQuota(st.quota), cooling_models: activeCoolingModels(st) };
     });
   });
 }
@@ -848,7 +1019,7 @@ export function clearCooldown(cfg: Cfg, cli: string, mode: AuthMode) {
   const s = load();
   for (const a of applyMode(allAccounts(cfg, cli), mode)) {
     const st = s.accounts[key(a)];
-    if (st?.cooldown_until && mode !== "auto") s.accounts[key(a)] = { ...st, cooldown_until: undefined, told: undefined };
+    if ((st?.cooldown_until || st?.models) && mode !== "auto") s.accounts[key(a)] = { ...st, cooldown_until: undefined, models: undefined, told: undefined };
   }
   save(s);
 }
@@ -859,7 +1030,9 @@ export function accountsStatus(cfg: Cfg): string[] {
     const st = s.accounts[key(a)] ?? {};
     const state = !enabled(a, cfg) ? "off" : st.needs_login ? "needs login" : st.cooldown_until && Date.parse(st.cooldown_until) > Date.now()
       ? `cooldown → ${new Date(st.cooldown_until).toLocaleTimeString()}` : "ok";
-    return `${key(a).padEnd(20)} ${state}`;
+    const q = formatQuotaCompact(st.quota);
+    const coolModels = state === "ok" ? activeCoolingModels(st)?.map((m) => `${m.model} → ${new Date(m.until).toLocaleTimeString()}`).join(", ") : "";
+    return `${key(a).padEnd(20)} ${state}${q ? ` (${q})` : ""}${coolModels ? ` [cooling: ${coolModels}]` : ""}`;
   });
 }
 

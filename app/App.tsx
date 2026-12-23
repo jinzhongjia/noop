@@ -229,6 +229,15 @@ import {
   taskConversation,
   type TaskInfo,
   type SecurityAlert,
+  type AccountQuota,
+  formatQuotaSummary,
+  ALL_CLIS,
+  FALLBACK_ROLES,
+  MODEL_PRESETS,
+  fallbacksOf,
+  isFallbackCustom,
+  type FallbackRole,
+  type FallbackStep,
 } from "./hub";
 import { notificationFor, type NotifyRules } from "./notify";
 import { type McpServer, mcpServers, mcpProblem, mcpVars, formatPairs, parsePairs, splitCommand, joinCommand } from "./mcp-servers";
@@ -2098,45 +2107,149 @@ const isSecurity = (s: unknown): s is SecurityAlert =>
 /** A security alert (a new login, a wrong 2FA code, a lockout): its facts in rows, the raw User-Agent on request, what to do. */
 function SecurityCard(props: { id: string; alert: SecurityAlert }) {
   const a = props.alert;
+  const info = a.level === "info";
   const tone = () => (a.level === "danger" ? colors.danger : a.level === "warn" ? colors.warn : colors.info);
+  const badgeVariant = a.level === "danger" ? "danger" : a.level === "warn" ? "warn" : "info";
+  const badgeLabel = () => (a.level === "danger" ? L("Alert", "高危警报") : a.level === "warn" ? L("Warning", "安全警告") : L("Security", "安全提醒"));
+  const edgeColor = () => (info ? cardEdge() : alpha(tone(), isDark() ? 0.28 : 0.22));
+  const dividerColor = () => (info ? cardEdge() : alpha(tone(), isDark() ? 0.2 : 0.14));
   const showUa = signal(false);
-  const device = L("Device", "设备");
+  const isDevice = (k: string) => k === "Device" || k === "设备";
+  const isIp = (k: string) => k === "IP";
   return (
-    <View selectable testID={`security-${props.id}`} style={{ marginTop: 6, maxWidth: 560, borderRadius: radius.card, borderCurve: "continuous", borderWidth: 1, borderColor: colors.border, backgroundColor: seeThrough(colors.surface), overflow: "hidden" }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 16, paddingTop: 14 }}>
-        <View style={{ width: 28, height: 28, borderRadius: 14, backgroundColor: alpha(tone(), 0.14), alignItems: "center", justifyContent: "center" }}>
-          <Icon name="lock" size={15} tint={tone()} />
+    <View
+      selectable
+      testID={`security-${props.id}`}
+      style={{
+        marginTop: 6,
+        width: "100%",
+        maxWidth: 460,
+        borderRadius: corner.group,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: edgeColor(),
+        backgroundColor: seeThrough(colors.surface),
+        boxShadow: isDark() ? "0 1px 2px rgba(0,0,0,0.22)" : "0 1px 3px rgba(0,0,0,0.04)",
+        overflow: "hidden",
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          paddingHorizontal: 14,
+          paddingVertical: 11,
+          backgroundColor: alpha(tone(), isDark() ? 0.1 : 0.05),
+          borderBottomWidth: 0.5,
+          borderBottomColor: dividerColor(),
+        }}
+      >
+        <View
+          style={{
+            width: 26,
+            height: 26,
+            borderRadius: 8,
+            borderCurve: "continuous",
+            backgroundColor: alpha(tone(), isDark() ? 0.2 : 0.14),
+            alignItems: "center",
+            justifyContent: "center",
+            flexShrink: 0,
+          }}
+        >
+          <Icon name={info ? "shield-check" : "shield-alert"} size={15} tint={tone()} />
         </View>
-        <Text style={{ fontSize: size.text, fontWeight: "600", color: colors.text }}>{a.title}</Text>
+        <Text style={{ flex: 1, minWidth: 0, fontSize: 14.5, lineHeight: 20, fontWeight: "600", color: colors.text }}>{a.title}</Text>
+        <Badge label={badgeLabel()} variant={badgeVariant} size="sm" />
       </View>
       <If when={a.lead}>
-        <Text style={{ paddingHorizontal: 16, paddingTop: 10, fontSize: size.small, lineHeight: 21, color: colors.text }}>{a.lead}</Text>
+        <Text style={{ paddingHorizontal: 14, paddingTop: 11, paddingBottom: a.facts.length ? 4 : 11, fontSize: 13.5, lineHeight: 20, color: colors.text }}>{a.lead}</Text>
       </If>
-      <View style={{ gap: 6, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 14 }}>
-        <Each of={a.facts}>
-          {(f) => (
-            <View style={{ flexDirection: "row", gap: 12, alignItems: "flex-start" }}>
-              <Text style={{ width: 64, flexShrink: 0, fontSize: size.small, lineHeight: 21, color: colors.muted }}>{f()[0]}</Text>
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <Text style={{ fontSize: size.small, lineHeight: 21, color: colors.text, fontVariant: ["tabular-nums"] }}>{f()[1]}</Text>
-                  <If when={f()[0] === device && a.ua}>
-                    <Text testID={`security-ua-toggle-${props.id}`} role="button" onPress={() => showUa.set(!showUa())} style={{ fontSize: 12, color: colors.faint, cursor: "pointer" }}>
-                      {showUa() ? L("Hide details", "收起") : L("Details", "详情")}
-                    </Text>
-                  </If>
+      <If when={a.facts.length}>
+        <View style={{ paddingHorizontal: 14, paddingVertical: 4 }}>
+          <Each of={a.facts}>
+            {(f, i) => (
+              <View style={{ paddingVertical: 8, borderTopWidth: i() === 0 ? 0 : 0.5, borderTopColor: cardEdge() }}>
+                <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 16 }}>
+                  <Text style={{ flexShrink: 0, fontSize: 13, lineHeight: 19, color: colors.muted }}>{f()[0]}</Text>
+                  <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6, flexWrap: "wrap" }}>
+                    <If
+                      when={isIp(f()[0])}
+                      else={
+                        <Text style={{ flexShrink: 1, minWidth: 0, fontSize: 13.5, lineHeight: 19, color: colors.text, textAlign: "right", fontVariant: ["tabular-nums"] }}>{f()[1]}</Text>
+                      }
+                    >
+                      <View
+                        style={{
+                          paddingHorizontal: 6,
+                          paddingVertical: 1,
+                          borderRadius: corner.badge,
+                          borderCurve: "continuous",
+                          backgroundColor: alpha(colors.text, isDark() ? 0.06 : 0.045),
+                        }}
+                      >
+                        <Text style={{ fontFamily: MONO, fontSize: 12.5, lineHeight: 17, color: colors.text }}>{f()[1]}</Text>
+                      </View>
+                    </If>
+                    <If when={isDevice(f()[0]) && a.ua}>
+                      <View
+                        testID={`security-ua-toggle-${props.id}`}
+                        role="button"
+                        accessibilityLabel={showUa() ? L("Hide User-Agent", "收起 User-Agent") : L("Show User-Agent", "查看 User-Agent")}
+                        onPress={() => showUa.set(!showUa())}
+                        hoverStyle={{ backgroundColor: alpha(colors.text, fill.hover) }}
+                        activeStyle={{ backgroundColor: alpha(colors.text, fill.press) }}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 2,
+                          height: 20,
+                          paddingHorizontal: 6,
+                          borderRadius: corner.badge,
+                          borderCurve: "continuous",
+                          backgroundColor: alpha(colors.text, fill.rest),
+                          cursor: "pointer",
+                        }}
+                      >
+                        <Text style={{ ...chipText, fontSize: 11.5, lineHeight: 14, fontWeight: "500", color: colors.muted }}>{showUa() ? L("Hide", "收起") : L("Details", "详情")}</Text>
+                        <Icon name={showUa() ? "chevron-up" : "chevron-down"} size={11} tint={colors.muted} />
+                      </View>
+                    </If>
+                  </View>
                 </View>
-                <If when={f()[0] === device && a.ua && showUa()}>
-                  <Text testID={`security-ua-${props.id}`} style={{ fontFamily: MONO, fontSize: 12, lineHeight: 18, color: colors.faint }}>{a.ua}</Text>
+                <If when={isDevice(f()[0]) && a.ua && showUa()}>
+                  <View
+                    style={{
+                      marginTop: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      borderRadius: corner.field,
+                      borderCurve: "continuous",
+                      backgroundColor: colors.inset,
+                      borderWidth: 0.5,
+                      borderColor: cardEdge(),
+                    }}
+                  >
+                    <Text testID={`security-ua-${props.id}`} style={{ fontFamily: MONO, fontSize: 11.5, lineHeight: 17, color: colors.muted }}>{a.ua}</Text>
+                  </View>
                 </If>
               </View>
-            </View>
-          )}
-        </Each>
-      </View>
+            )}
+          </Each>
+        </View>
+      </If>
       <If when={a.advice.length}>
-        <View style={{ gap: 4, paddingHorizontal: 16, paddingVertical: 12, borderTopWidth: 1, borderTopColor: colors.border, backgroundColor: a.level === "info" ? "transparent" : alpha(tone(), 0.06) }}>
-          <Each of={a.advice}>{(t) => <Rich text={t()} muted />}</Each>
+        <View
+          style={{
+            gap: 4,
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            borderTopWidth: 0.5,
+            borderTopColor: dividerColor(),
+            backgroundColor: info ? alpha(colors.text, isDark() ? 0.025 : 0.02) : alpha(tone(), isDark() ? 0.1 : 0.06),
+          }}
+        >
+          <Each of={a.advice}>{(t) => <Rich text={t()} quiet />}</Each>
         </View>
       </If>
     </View>
@@ -2868,8 +2981,8 @@ function Meter(props: { pct: number; tone?: "up" | "warn" | "danger" }) {
 }
 
 const ACCOUNT_STATE = (): Record<string, [string, "neutral" | "warn" | "danger"]> => ({ ok: [L("Available", "可用"), "neutral"], cooldown: [L("Cooling down", "冷却中"), "warn"], login: [L("Sign-in needed", "需要登录"), "danger"], off: [L("Paused", "已暂停"), "neutral"] });
-/** How a CLI signs in on a machine (Claude accounts are entered in Settings instead). */
-const LOGIN_COMMANDS: Record<string, string> = { codex: "codex login", opencode: "opencode auth login", devin: "devin auth login", agy: "agy login" };
+/** How a CLI signs in on a machine (shared Claude accounts can also be added in Settings). */
+const LOGIN_COMMANDS: Record<string, string> = { claude: "claude /login", codex: "codex login", opencode: "opencode auth login", devin: "devin auth login", agy: "agy login" };
 /** A CLI's display name. */
 const CLI_NAMES: Record<string, string> = { claude: "Claude", codex: "Codex", opencode: "OpenCode", devin: "Devin", agy: "Antigravity" };
 const cliName = (cli: string) => CLI_NAMES[cli] ?? cli;
@@ -2983,6 +3096,13 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
                               <Text style={{ userSelect: "text", fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>
                                 {[a().auth === "api" ? "API Key" : L("Subscription", "订阅"), a().identity ? (a().identity!.includes("@") ? priv(a().identity!) : a().identity) : "", a().model].filter(Boolean).join(" · ")}
                               </Text>
+                              <If when={formatQuotaSummary(a().quota)}>
+                                {(() => {
+                                  const q = () => formatQuotaSummary(a().quota)!;
+                                  const toneColor = () => q().tone === "danger" ? colors.danger : q().tone === "warn" ? colors.warn : colors.faint;
+                                  return <Text style={{ fontSize: 12, color: toneColor(), fontVariant: ["tabular-nums"], numberOfLines: 1 }}>{q().text}</Text>;
+                                })()}
+                              </If>
                             </View>
                             <If when={a().state !== "ok"}>
                               <Badge label={`${ACCOUNT_STATE()[a().state]?.[0] ?? a().state}${a().until ? L(` until ${dateTimeOf(a().until!)}`, ` 至 ${dateTimeOf(a().until!)}`) : ""}`} variant={ACCOUNT_STATE()[a().state]?.[1] ?? "neutral"} />
@@ -4166,7 +4286,26 @@ function createSettings(hub: Hub) {
     const r = await hub.api("DELETE", `/api/mcp-oauth?name=${encodeURIComponent(name)}`);
     if (r.ok && Array.isArray(r.data.servers)) { oauth.set(r.data.servers as never); toast.show(L("Signed out", "已退出登录")); }
   };
-  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, revealSecrets, hostAccounts, hostHasCli, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut };
+  const quotaBusy = signal(false);
+  const refreshQuota = async () => {
+    if (quotaBusy()) return;
+    quotaBusy.set(true);
+    error.set("");
+    const r = await hub.api("POST", "/api/fleet/quota").catch(() => null);
+    if (!r?.ok) {
+      quotaBusy.set(false);
+      error.set(String(r?.data?.error ?? L(`Couldn’t refresh quota (${r?.status || "offline"})`, `无法刷新额度（${r?.status || "离线"}）`)));
+      return;
+    }
+    if (Array.isArray(r.data?.results)) {
+      quotaBusy.set(false);
+      toast.show(L("Quota updated", "额度已更新"));
+      return;
+    }
+    toast.show(L("Refreshing remaining quota…", "正在刷新剩余额度…"));
+    setTimeout(() => quotaBusy.set(false), 3000);
+  };
+  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, revealSecrets, hostAccounts, hostHasCli, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut, quotaBusy, refreshQuota };
 }
 type Settings = ReturnType<typeof createSettings>;
 
@@ -4179,6 +4318,7 @@ const SETTINGS_TABS = () => [
   ["commands", L("Commands", "常用指令"), "terminal"],
   ["mcp", "MCP", "components"],
   ["claude", L("AI accounts", "AI 账号"), "lock"],
+  ["models", L("Models & fallback", "模型与回退"), "sliders"],
   ["slack", "Slack", "reply"],
   ["discord", "Discord", "chat"],
   ["storage", L("Storage", "存储"), "photos"],
@@ -4191,11 +4331,11 @@ type SettingsTab = ReturnType<typeof SETTINGS_TABS>[number][0];
 /** Each section's icon tile color, as the system's Settings colors its sections. */
 const TAB_TILE: Record<SettingsTab | "general", TileColor> = {
   notify: "red", members: "purple", routines: "orange", parallel: "teal", commands: "gray", mcp: "indigo",
-  claude: "clay", slack: "blue", discord: "indigo", storage: "pink", version: "green", rules: "brown", account: "blue", general: "blue",
+  claude: "clay", models: "indigo", slack: "blue", discord: "indigo", storage: "pink", version: "green", rules: "brown", account: "blue", general: "blue",
 };
 
 /** The sidebar's groups of sections (the account sits above them, as the connection card). */
-const SETTINGS_GROUPS: SettingsTab[][] = [["notify"], ["members", "routines", "parallel"], ["commands", "mcp", "claude", "slack", "discord"], ["storage", "version", "rules"]];
+const SETTINGS_GROUPS: SettingsTab[][] = [["notify"], ["members", "routines", "parallel"], ["commands", "mcp", "claude", "models", "slack", "discord"], ["storage", "version", "rules"]];
 
 /** Words that find a section in the settings search besides its name (what is on its page), in both languages. */
 const TAB_WORDS: Record<SettingsTab, string> = {
@@ -4206,6 +4346,7 @@ const TAB_WORDS: Record<SettingsTab, string> = {
   commands: "slash prompts 指令 斜杠",
   mcp: "servers tools keys secrets oauth 服务 工具 密钥",
   claude: "token api key subscription account codex opencode devin antigravity agy 令牌 订阅 账号",
+  models: "fallback chain order model chat brain planner judge execution claude codex agy antigravity opencode devin 回退 顺序 模型 聊天助手 执行 规划 裁判",
   slack: "messages reply mentions dm token workspace 消息 回复 提及 私信 令牌 工作区",
   discord: "community server bot channels forum digest questions 社区 服务器 机器人 频道 论坛 汇总 问题",
   storage: "images media retention 图片 保留 媒体",
@@ -4454,6 +4595,9 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
           <AccountRows settings={props.settings} />
         </Group>
         </If>
+        <If when={on("models")}>
+          <FallbackSettings settings={props.settings} Wrap={Group} wide={props.wide} />
+        </If>
         <If when={on("slack")}>
           <SlackSettings hub={props.hub} settings={props.settings} Wrap={Group} />
         </If>
@@ -4694,8 +4838,8 @@ const CLAUDE_KEYS = [
   { name: "ANTHROPIC_BASE_URL", label: () => "Base URL", hint: () => L("Optional, for a gateway or proxy", "可选，用于网关或代理") },
 ];
 const ACCOUNTS_HINT = () => L(
-  "Every AI account the machines can use: Claude, Codex, Antigravity, OpenCode and Devin alike. Higher priority is used first; when one runs out of quota the next takes over, and it is used again as soon as it resets. Turn off “Use this account” in its editor to pause it on every machine. Claude accounts are entered once here and shared by every machine (get a subscription token with `claude setup-token`); Codex uses each machine's own `codex login`, OpenCode its own `opencode auth login`, Devin `devin auth login` and Antigravity `agy login`. A task that does not ask for a CLI uses Claude accounts before Codex, then Antigravity, OpenCode and Devin.",
-  "这里管理各机器能用的所有 AI 账号，Claude、Codex、Antigravity、OpenCode 与 Devin 同级。优先级数字大的先用，额度用完换下一个，恢复后立即切回。在账号的编辑框里关闭「使用这个账号」可暂停它，所有机器都不再用它。Claude 账号在这里填一次，所有机器共用（订阅令牌用 `claude setup-token` 获取）；Codex 使用各机器自己的 `codex login`，OpenCode 使用各机器自己的 `opencode auth login`，Devin 用 `devin auth login`，Antigravity 用 `agy login`。任务未指定 CLI 时，先用 Claude 账号，再用 Codex，然后是 Antigravity、OpenCode 和 Devin。",
+  "Credentials and same-CLI account priority for every machine. Within the same CLI, higher priority is used first (equal: subscriptions before API keys); turn off “Use this account” in the editor to pause it everywhere. Shared Claude accounts are entered once here (`claude setup-token` or API Key); local logins use each machine's own `claude /login`, `codex login`, `opencode auth login`, `devin auth login`, and `agy login`. Claude quota updates passively during runs; use Refresh remaining quota for an on-demand check (no background polling). Cross-CLI fallback order and models for Chat, Execution, Planner, and Judge live in Models & fallback.",
+  "这里管理各机器的账号凭据与同 CLI 内的选用优先级。同一 CLI 有多个账号时，优先级数字大的先用（相同时订阅先于 API Key）；在编辑框关闭「使用这个账号」可暂停该账号。共享 Claude 账号在这里填一次即可（订阅令牌用 `claude setup-token`）；本机登录使用各机器自己的 `claude /login`、`codex login`、`opencode auth login`、`devin auth login` 和 `agy login`。Claude 额度会在运行时自动记录；其他或最新余额可手动点「刷新剩余额度」按需查询（不做后台轮询）。聊天助手、任务执行、任务规划与决策裁判的跨 CLI 回退顺序和模型，请在「模型与回退」里配置。",
 );
 
 /** One row of the Accounts list. `pref` is its key in settings.json (claude_accounts): "default" / "api" for the
@@ -4728,6 +4872,7 @@ function AccountRows(props: { settings: Settings }) {
     const has = (n: string) => secrets.some((k) => k.name === n);
     const rows: AccountRow[] = [];
     if (has("CLAUDE_CODE_OAUTH_TOKEN")) rows.push({ pref: "default", cli: "claude", kind: "oauth", fallback: "claude", keys: ["CLAUDE_CODE_OAUTH_TOKEN"] });
+    else if (st.hostHasCli("claude") || editing() === "default") rows.push({ pref: "default", cli: "claude", kind: "login", fallback: "claude", keys: [] });
     const team = secrets.filter((k) => TEAM_API_KEY.test(k.name));
     if (team.some((k) => k.name.startsWith("ANTHROPIC_API_KEY"))) rows.push({ pref: "api", cli: "claude", kind: "api", fallback: "claude-api", keys: team.map((k) => k.name), host: team.some((k) => k.name.startsWith("ANTHROPIC_BASE_URL")) });
     const named = new Map<string, AccountRow>();
@@ -4745,9 +4890,11 @@ function AccountRows(props: { settings: Settings }) {
     // kept while its editor is open: a machine going offline mid-edit must not turn Save into "add an account"
     for (const cli of ["agy", "opencode", "devin"] as const)
       if (st.hostHasCli(cli) || editing() === `${cli}.default`) rows.push({ pref: `${cli}.default`, cli, kind: "login", fallback: cli, keys: [] });
-    // the order machines use them in: Claude, Codex, Antigravity, OpenCode, Devin (the CLI preference), then within each CLI
-    // src/accounts.ts byPriority: priority, then subscriptions before API keys
-    const order = (r: AccountRow) => ({ claude: 0, codex: 1, agy: 2, opencode: 3, devin: 4 })[r.cli], api = (r: AccountRow) => (r.kind === "api" ? 1 : 0);
+    // Order by the configured execution fallback chain, then any remaining CLIs; within each CLI by priority and subscription before API.
+    const execOrder = fallbacksOf(st.view()).execution.map((s) => s.cli);
+    const cliOrder = [...new Set([...execOrder, ...ALL_CLIS])];
+    const order = (r: AccountRow) => { const i = cliOrder.indexOf(r.cli); return i < 0 ? 99 : i; };
+    const api = (r: AccountRow) => (r.kind === "api" ? 1 : 0);
     return rows.map((r, i) => ({ r, i })).sort((x, y) => order(x.r) - order(y.r) || prioOf(y.r) - prioOf(x.r) || api(x.r) - api(y.r) || x.i - y.i).map((x) => x.r);
   };
   const shown = (r: AccountRow) => pref(r.pref).label || r.fallback;
@@ -4766,7 +4913,7 @@ function AccountRows(props: { settings: Settings }) {
     void st.revealSecrets(names).then((v) => { if (peeked !== stamp) return; peek.set(v); if (names.length && !Object.keys(v).length) peeked = ""; });
   });
   const peekOf = (r: AccountRow) => { const k = keyOf(r), v = k ? peek()[k] : undefined; return v ? maskSecret(v) : ""; };
-  const kindText = (r: AccountRow) => r.cli === "claude"
+  const kindText = (r: AccountRow) => r.cli === "claude" && r.kind !== "login"
     ? (r.kind === "oauth" ? L("Claude · subscription token", "Claude · 订阅令牌") : apiKindText(r))
     : L(`${cliName(r.cli)} · each machine's own login`, `${cliName(r.cli)} · 各机器自己的登录`);
   /** "Claude · API Key · Host" for an API account with its own host. */
@@ -4791,9 +4938,33 @@ function AccountRows(props: { settings: Settings }) {
       out.push({ label: until ? L(`Cooling down${which} until ${dateTimeOf(until)}`, `冷却中${which} 至 ${dateTimeOf(until)}`) : L(`Cooling down${which}`, `冷却中${which}`), variant: "warn", testID: "cooldown" });
     }
     const using = hostsOf((a) => !!a.active);
-    if (using.length) out.unshift({ label: L(`In use · ${where(using)}`, `使用中 · ${where(using)}`), variant: "info", testID: "active" });
-    if (!out.length && xs.length) out.push({ label: L("Available", "可用"), variant: "neutral", testID: "ok" });
+    const multi = list().filter((x) => x.cli === r.cli).length > 1;
+    if (using.length) {
+      if (multi) out.unshift({ label: L(`Active · ${where(using)}`, `当前选用 · ${where(using)}`), variant: "info", testID: "active" });
+      else if (!out.length) out.push({ label: L("Ready", "已就绪"), variant: "neutral", testID: "ok" });
+    }
+    if (!out.length && xs.length) out.push({ label: L("Ready", "已就绪"), variant: "neutral", testID: "ok" });
     return out;
+  };
+  const quotaOf = (r: AccountRow): AccountQuota | undefined => {
+    const qs = st.hostAccounts()
+      .filter((a) => a.cli === r.cli && (a.cli === "claude" ? a.name : `${a.cli}.${a.name}`) === r.pref && a.quota?.windows?.length)
+      .map((a) => a.quota!)
+      .sort((x, y) => (y.updated_at || "").localeCompare(x.updated_at || ""));
+    return qs[0];
+  };
+  const coolingModelsOf = (r: AccountRow): { model: string; until: string }[] => {
+    const nowMs = Date.now();
+    const map = new Map<string, string>();
+    for (const a of st.hostAccounts()) {
+      if (a.cli !== r.cli || (a.cli === "claude" ? a.name : `${a.cli}.${a.name}`) !== r.pref) continue;
+      for (const m of a.cooling_models ?? []) {
+        if (!m.until || Date.parse(m.until) <= nowMs) continue;
+        const prev = map.get(m.model);
+        if (!prev || m.until < prev) map.set(m.model, m.until);
+      }
+    }
+    return [...map.entries()].map(([model, until]) => ({ model, until })).sort((x, y) => x.until.localeCompare(y.until));
   };
 
   const open = signal(false);
@@ -4910,11 +5081,32 @@ function AccountRows(props: { settings: Settings }) {
             <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
               <Text style={{ fontSize: 14.5, color: on(r()) ? colors.text : colors.muted, numberOfLines: 1 }}>{shown(r())}</Text>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
-                <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1, flexShrink: 1 }}>{[kindText(r()), L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`)].join(" · ")}</Text>
+                <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1, flexShrink: 1 }}>
+                  {(() => {
+                    const showPrio = list().filter((x) => x.cli === r().cli).length > 1 || prioOf(r()) !== 0;
+                    return [kindText(r()), ...(showPrio ? [L(`priority ${prioOf(r())}`, `优先级 ${prioOf(r())}`)] : [])].join(" · ");
+                  })()}
+                </Text>
                 <If when={peekOf(r())}>
                   <Text testID={`account-peek-${r().pref}`} style={{ fontFamily: MONO, fontSize: 12, color: colors.faint, numberOfLines: 1, flexShrink: 0, userSelect: "none" }}>{peekOf(r())}</Text>
                 </If>
               </View>
+              <If when={formatQuotaSummary(quotaOf(r()))}>
+                {(() => {
+                  const q = () => formatQuotaSummary(quotaOf(r()))!;
+                  const toneColor = () => q().tone === "danger" ? colors.danger : q().tone === "warn" ? colors.warn : colors.faint;
+                  return (
+                    <Text testID={`account-quota-${r().pref}`} style={{ fontSize: 12, color: toneColor(), fontVariant: ["tabular-nums"], numberOfLines: 1 }}>
+                      {q().text}
+                    </Text>
+                  );
+                })()}
+              </If>
+              <If when={coolingModelsOf(r()).length > 0}>
+                <Text testID={`account-cooling-models-${r().pref}`} style={{ fontSize: 12, color: colors.warn, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>
+                  {coolingModelsOf(r()).map((m) => L(`${m.model} cooling until ${timeOf(m.until)}`, `${m.model} 冷却至 ${timeOf(m.until)}`)).join(" · ")}
+                </Text>
+              </If>
             </View>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
               <Each of={statusOf(r())} key={(b) => b.testID}>
@@ -4925,7 +5117,15 @@ function AccountRows(props: { settings: Settings }) {
           </SettingsItem>
         )}
       </Each>
-      <SetRow label={L("Add account", "添加账号")} tone="accent" leading={<Icon name="plus" size={16} tint={colors.info} />} onPress={() => { reset(); open.set(true); }} testID="account-new" />
+      <SetRow label={L("Add Claude account", "添加 Claude 账号")} tone="accent" leading={<Icon name="plus" size={16} tint={colors.info} />} onPress={() => { reset(); open.set(true); }} testID="account-new" />
+      <SetRow
+        label={st.quotaBusy() ? L("Refreshing quota…", "正在刷新额度…") : L("Refresh remaining quota", "刷新剩余额度")}
+        tone="accent"
+        disabled={st.quotaBusy()}
+        leading={<Icon name="refresh" size={16} tint={st.quotaBusy() ? colors.faint : colors.info} />}
+        onPress={() => void st.refreshQuota()}
+        testID="account-refresh-quota"
+      />
       <FormDialog
         testID="account-editor"
         scroll
@@ -4988,9 +5188,10 @@ function AccountRows(props: { settings: Settings }) {
               </If>
             </View>
           </If>
-          <If when={cur() && cur()!.cli !== "claude"}>
+          <If when={cur()?.kind === "login"}>
             <Text style={{ fontSize: 13, color: colors.faint }}>{(() => {
               const cli = cur()!.cli, cmd = LOGIN_COMMANDS[cli] ?? `${cli} login`;
+              if (cli === "claude") return L(`Uses each machine's own \`${cmd}\` login. To share a Claude subscription or API key across all machines, click “Add Claude account” in the list.`, `使用各机器自己的 \`${cmd}\` 登录。如果想在多台机器共用同一个 Claude 订阅或 API Key，请在列表点「添加 Claude 账号」。`);
               return L(`${cliName(cli)} uses each machine's own login (\`${cmd}\`); nothing to paste here. When the login expires, Noop sends a sign-in link in chat${cli === "opencode" ? " for a provider that signs in with a device code" : ""}.`, `${cliName(cli)} 用各机器自己的登录（\`${cmd}\`），这里不需要填写令牌。登录失效时，Noop 会在聊天里发来登录链接${cli === "opencode" ? "（限支持设备码登录的服务商）" : ""}。`);
             })()}</Text>
           </If>
@@ -5009,6 +5210,267 @@ function AccountRows(props: { settings: Settings }) {
         <If when={note()}><Text style={{ fontSize: 13, color: colors.danger }}>{note()}</Text></If>
       </FormDialog>
     </>
+  );
+}
+
+const ROLE_META = (): Record<FallbackRole, { title: string; hint: string }> => ({
+  chat: {
+    title: L("Chat assistant", "聊天助手"),
+    hint: L("Replies in the main chat and runs lookups/actions. Tries each step in order when out of quota, logged out, or timed out. Non-Claude CLIs run in stateless one-shot mode with conversation replay.", "负责主会话秒回与查状态/建任务。撞额度、掉登录或超时时按顺序回退到下一步。非 Claude CLI 以无状态单次调用并附带上下文重放的方式运行。"),
+  },
+  execution: {
+    title: L("Task execution", "任务执行"),
+    hint: L("Default CLI order and model for tasks (unless pinned on the task or by a member's own setting). Each CLI appears once; multiple accounts within the same CLI still rotate by priority.", "任务默认的 CLI 顺序与模型（除非任务本身或成员设置单独指定）。每个 CLI 仅出现一次；同一 CLI 内多个账号仍按优先级自动轮换。"),
+  },
+  planner: {
+    title: L("Task planner", "任务规划"),
+    hint: L("Chooses tags, channels, and suggested CLI for new tasks. Fast models work best here.", "为新任务判断标签、频道和建议 CLI，推荐使用响应快的轻量模型。"),
+  },
+  judge: {
+    title: L("Decision judge", "决策裁判"),
+    hint: L("Applies your past precedents to open decision cards. Stronger models work best here.", "根据过往决策先例处理待决卡片，推荐使用推理能力更强的模型。"),
+  },
+});
+
+const MODEL_ID_OK = /^[\w.:/@+-]{0,80}$/;
+
+/** Settings → Models & fallback: edit fallback order and per-step models for Chat, Execution, Planner, and Judge. */
+function FallbackSettings(props: { settings: Settings; Wrap: (p: { title: string; hint?: string; children: JSX.Element }) => JSX.Element; wide: boolean }) {
+  const st = props.settings;
+  const { view, save } = st;
+  const W = props.Wrap;
+  const meta = ROLE_META;
+
+  const editor = signal<{ role: FallbackRole; index: number } | null>(null);
+  const draftCli = signal<string>("claude");
+  const draftModel = signal("");
+  const draftNote = signal("");
+
+  const installedSet = (): Set<string> | null => {
+    const reported = view()?.effective.installed_clis;
+    const fromHosts = [...new Set((st.hostAccounts()).map((a) => a.cli))];
+    const fromCaps = ALL_CLIS.filter((c) => st.hostHasCli(c));
+    const all = [...new Set([...(reported ?? []), ...fromHosts, ...fromCaps])];
+    return all.length ? new Set(all) : null;
+  };
+
+  const accountPrefs = () => ((view()?.current as { claude_accounts?: Record<string, { enabled?: boolean }> } | undefined)?.claude_accounts ?? {});
+
+  /** Status of a CLI (and optional model) across online machines: paused, needs login, cooling down, not installed, or usable. */
+  const cliState = (cli: string, model = ""): { kind: "usable" | "cooldown" | "login" | "paused" | "missing"; label: string; variant: "neutral" | "warn" | "danger" } => {
+    const inst = installedSet();
+    const accts = st.hostAccounts().filter((a) => a.cli === cli);
+    if (inst && !inst.has(cli) && !accts.length) return { kind: "missing", label: L("Not installed", "未安装"), variant: "neutral" };
+    if (accts.length) {
+      const enabledAccts = accts.filter((a) => {
+        const pk = a.cli === "claude" ? a.name : `${a.cli}.${a.name}`;
+        return a.state !== "off" && accountPrefs()[pk]?.enabled !== false;
+      });
+      if (!enabledAccts.length) return { kind: "paused", label: L("Paused", "已暂停"), variant: "neutral" };
+      const nowMs = Date.now();
+      const modelCoolUntil = (a: (typeof enabledAccts)[number]): string | undefined => {
+        if (!model.trim()) return undefined;
+        const m = (a.cooling_models ?? []).find((x) => x.model === model.trim() && x.until && Date.parse(x.until) > nowMs);
+        return m?.until;
+      };
+      const usableAccts = enabledAccts.filter((a) =>
+        (a.state === "ok" || (a.state === "cooldown" && !!a.until && Date.parse(a.until) <= nowMs)) && !modelCoolUntil(a),
+      );
+      if (usableAccts.length) return { kind: "usable", label: "", variant: "neutral" };
+      const cooling = enabledAccts.map((a) => {
+        if (a.state === "cooldown" && (!a.until || Date.parse(a.until) > nowMs)) return a.until ?? "";
+        const mu = modelCoolUntil(a);
+        return mu ?? null;
+      }).filter((u): u is string => u !== null);
+      if (cooling.length) {
+        const until = cooling.filter(Boolean).sort()[0];
+        return { kind: "cooldown", label: until ? L(`Cooling down until ${timeOf(until)}`, `冷却至 ${timeOf(until)}`) : L("Cooling down", "冷却中"), variant: "warn" };
+      }
+      return { kind: "login", label: L("Sign-in needed", "需要登录"), variant: "danger" };
+    }
+    // No heartbeat account list yet: fall back to the shared settings pause switch for single-account CLIs
+    const singleKey = cli === "claude" ? "default" : `${cli}.default`;
+    if (accountPrefs()[singleKey]?.enabled === false) return { kind: "paused", label: L("Paused", "已暂停"), variant: "neutral" };
+    return { kind: "usable", label: "", variant: "neutral" };
+  };
+
+  const badgeFor = (role: FallbackRole, idx: number): { label: string; variant: "info" | "neutral" | "warn" | "danger" } | null => {
+    const steps = fallbacksOf(view())[role];
+    const stInfo = cliState(steps[idx].cli, steps[idx].model);
+    if (stInfo.kind !== "usable") return { label: stInfo.label, variant: stInfo.variant };
+    const firstUsable = steps.findIndex((s) => cliState(s.cli, s.model).kind === "usable");
+    if (firstUsable === idx) return { label: L("Active", "当前生效"), variant: "info" };
+    return null;
+  };
+
+  const updateSteps = (role: FallbackRole, next: FallbackStep[]) => { void save(patches.fallbacks(role, next)); };
+  const move = (role: FallbackRole, idx: number, delta: -1 | 1) => {
+    const cur = [...fallbacksOf(view())[role]];
+    const j = idx + delta;
+    if (j < 0 || j >= cur.length) return;
+    [cur[idx], cur[j]] = [cur[j], cur[idx]];
+    updateSteps(role, cur);
+  };
+  const remove = (role: FallbackRole, idx: number) => {
+    const cur = fallbacksOf(view())[role];
+    if (cur.length <= 1) return;
+    updateSteps(role, cur.filter((_, i) => i !== idx));
+  };
+  const openEdit = (role: FallbackRole, index: number) => {
+    const cur = fallbacksOf(view())[role];
+    if (index < 0) {
+      const used = new Set(cur.map((s) => s.cli));
+      const pick = ALL_CLIS.find((c) => !used.has(c)) ?? ALL_CLIS[0];
+      draftCli.set(pick);
+      draftModel.set(MODEL_PRESETS[pick]?.[0] ?? "");
+    } else {
+      draftCli.set(cur[index].cli);
+      draftModel.set(cur[index].model);
+    }
+    draftNote.set("");
+    editor.set({ role, index });
+  };
+  const usedInOtherExec = (cli: string) => {
+    const ed = editor();
+    if (!ed || ed.role !== "execution") return false;
+    return fallbacksOf(view()).execution.some((s, i) => i !== ed.index && s.cli === cli);
+  };
+  const submit = () => {
+    const ed = editor();
+    if (!ed) return;
+    const m = draftModel().trim();
+    if (!MODEL_ID_OK.test(m)) return draftNote.set(L("Model ID may only use letters, digits, . : / @ + -", "模型名仅支持字母、数字及 . : / @ + -"));
+    const cur = [...fallbacksOf(view())[ed.role]];
+    if (ed.role === "execution" && usedInOtherExec(draftCli())) return draftNote.set(L("Each CLI can only appear once in Task execution", "任务执行中每个 CLI 只能出现一次"));
+    const entry: FallbackStep = { cli: draftCli(), model: m };
+    if (ed.index < 0) cur.push(entry);
+    else cur[ed.index] = entry;
+    editor.set(null);
+    updateSteps(ed.role, cur);
+  };
+
+  return (
+    <View style={{ gap: 28 }}>
+      <Each of={FALLBACK_ROLES}>
+        {(role) => {
+          const steps = () => fallbacksOf(view())[role()];
+          const canAdd = () => steps().length < 12 && (role() !== "execution" || steps().length < ALL_CLIS.length);
+          return (
+            <W title={meta()[role()].title} hint={meta()[role()].hint}>
+              <Each of={steps()}>
+                {(step, i) => {
+                  const b = () => badgeFor(role(), i());
+                  return (
+                    <SettingsItem testID={`fallback-${role()}-${i()}`} first={i() === 0} onPress={() => openEdit(role(), i())} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                      <View style={{ width: 22, height: 22, borderRadius: 6, borderCurve: "continuous", backgroundColor: alpha(colors.text, fill.rest), alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                        <Text style={{ fontSize: 12, fontWeight: "600", color: colors.muted, fontVariant: ["tabular-nums"] }}>{i() + 1}</Text>
+                      </View>
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <Text style={{ fontSize: 14.5, fontWeight: "500", color: colors.text }}>{cliName(step().cli)}</Text>
+                          <If when={b()}>
+                            <View testID={`fallback-badge-${role()}-${i()}`}>
+                              <Badge label={b()!.label} variant={b()!.variant} size="sm" />
+                            </View>
+                          </If>
+                        </View>
+                        <Text style={{ fontFamily: step().model ? MONO : undefined, fontSize: 12.5, color: step().model ? colors.muted : colors.faint, numberOfLines: 1 }}>
+                          {step().model || L("CLI default", "CLI 默认")}
+                        </Text>
+                      </View>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+                        <IconButton testID={`fallback-${role()}-${i()}-up`} size="sm" icon="chevron-up" label={L("Move up", "上移")} disabled={i() === 0} onPress={() => move(role(), i(), -1)} />
+                        <IconButton testID={`fallback-${role()}-${i()}-down`} size="sm" icon="chevron-down" label={L("Move down", "下移")} disabled={i() >= steps().length - 1} onPress={() => move(role(), i(), 1)} />
+                        <IconButton testID={`fallback-${role()}-${i()}-edit`} size="sm" icon="pencil" label={L("Edit", "编辑")} onPress={() => openEdit(role(), i())} />
+                        <IconButton testID={`fallback-${role()}-${i()}-del`} size="sm" icon="trash" label={L("Remove", "移除")} disabled={steps().length <= 1} onPress={() => remove(role(), i())} />
+                      </View>
+                    </SettingsItem>
+                  );
+                }}
+              </Each>
+              <SettingsItem style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 8 }}>
+                <Button testID={`fallback-${role()}-add`} size="sm" variant="ghost" icon="plus" label={L("Add step", "添加步骤")} disabled={!canAdd()} onPress={() => openEdit(role(), -1)} />
+                <View style={{ flex: 1 }} />
+                <If when={isFallbackCustom(view(), role())}>
+                  <Button testID={`fallback-${role()}-reset`} size="sm" variant="ghost" label={L("Reset to defaults", "恢复默认")} onPress={() => void save(patches.fallbacks(role(), null))} />
+                </If>
+              </SettingsItem>
+            </W>
+          );
+        }}
+      </Each>
+      <FormDialog
+        testID="fallback-editor"
+        open={editor() !== null}
+        onClose={() => editor.set(null)}
+        title={editor() && editor()!.index < 0 ? L("Add fallback step", "添加回退步骤") : L("Edit fallback step", "编辑回退步骤")}
+        subtitle={editor() ? meta()[editor()!.role].title : ""}
+        footer={
+          <>
+            <View style={{ flex: 1 }} />
+            <Button testID="fallback-cancel" label={L("Cancel", "取消")} variant="ghost" onPress={() => editor.set(null)} />
+            <Button testID="fallback-save" label={L("Save", "保存")} variant="primary" disabled={!MODEL_ID_OK.test(draftModel().trim())} onPress={submit} />
+          </>
+        }
+      >
+        <View style={{ gap: 8 }}>
+          <FieldLabel label="CLI" />
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            <Each of={[...ALL_CLIS]}>
+              {(c) => {
+                const taken = () => usedInOtherExec(c());
+                const selected = () => draftCli() === c();
+                return (
+                  <Button
+                    testID={`fallback-pick-cli-${c()}`}
+                    size="sm"
+                    variant={selected() ? "primary" : "outline"}
+                    disabled={taken()}
+                    label={cliName(c())}
+                    onPress={() => {
+                      if (taken()) return;
+                      draftCli.set(c());
+                      draftNote.set("");
+                    }}
+                  />
+                );
+              }}
+            </Each>
+          </View>
+        </View>
+        <Field
+          testID="fallback-model"
+          label={L("Model", "模型")}
+          value={draftModel()}
+          onChange={(v) => { draftModel.set(v); draftNote.set(""); }}
+          placeholder={L("Leave blank for CLI default", "留空则使用 CLI 默认模型")}
+          hint={L("Optional model ID passed to the CLI. Leave blank to let the CLI use its own default.", "可选，传给 CLI 的模型 ID；留空则使用 CLI 自身默认模型。")}
+        />
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          <Button
+            testID="fallback-preset-default"
+            size="sm"
+            variant={!draftModel().trim() ? "secondary" : "ghost"}
+            label={L("CLI default", "CLI 默认")}
+            onPress={() => draftModel.set("")}
+          />
+          <Each of={MODEL_PRESETS[draftCli()] ?? []}>
+            {(p) => (
+              <Button
+                testID={`fallback-preset-${p()}`}
+                size="sm"
+                variant={draftModel().trim() === p() ? "secondary" : "ghost"}
+                label={p()}
+                onPress={() => draftModel.set(p())}
+              />
+            )}
+          </Each>
+        </View>
+        <If when={draftNote()}>
+          <Text testID="fallback-note" style={{ fontSize: 13, color: colors.danger }}>{draftNote()}</Text>
+        </If>
+      </FormDialog>
+    </View>
   );
 }
 
@@ -6098,6 +6560,7 @@ function PhoneSettings(props: { hub: Hub; push: Push; settings: Settings; onOpen
         {row("commands", true)}
         {row("mcp", false)}
         {row("claude", false)}
+        {row("models", false)}
         {row("slack", false, () => slackShort(eff()?.slack))}
       </Section>
       <Section title={L("System", "系统")}>
@@ -6228,6 +6691,9 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
         <Section hint={ACCOUNTS_HINT()}>
           <AccountRows settings={props.settings} />
         </Section>
+      </If>
+      <If when={is("models")}>
+        <FallbackSettings settings={props.settings} Wrap={Section} wide={false} />
       </If>
       <If when={is("slack")}>
         <SlackSettings hub={props.hub} settings={props.settings} Wrap={Section} />

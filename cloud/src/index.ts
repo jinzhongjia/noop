@@ -1032,6 +1032,11 @@ export class Hub extends DurableObject<Env> {
       this.toInbox({ type: "auth", host, cli, mode });
       return json({ ok: true });
     }
+    if (p === "/api/fleet/quota" && m === "POST") { // owner: manual remaining-quota refresh (zero background polling)
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      this.toInbox({ type: "quota" });
+      return json({ ok: true });
+    }
     if (p === "/api/settings" && m === "PUT") {
       const patch = await req.json();
       this.toInbox({ type: "settings", patch });

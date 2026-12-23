@@ -20,7 +20,7 @@
 - Commits are compare-and-swap per path (`base_version`). A 409 means another host won; task claims rely on this, so exactly one host claims a task.
 - Every file version is kept in `history` (90 days / 20k rows, latest per path always kept) and can be reverted — this is how self-evolution edits are audited and undone.
 - The primary mirrors chat events to the Worker and takes the owner's messages, settings and MCP writes as nudges over the hibernating `/api/host/stream` WebSocket, falling back to polling `/api/host/inbox` only while the socket is down (`src/cloud.ts`).
-- Chat brain (`src/brain.ts`): every owner message that isn't a bare `D-0012 A` goes to a fast model (Claude Haiku via the local `claude` CLI or Devin via `devin acp`, a pre-spawned warm process) that runs a short agent loop over Noop's tools (`cloud/src/tools.ts`, shared with the MCP server): answer, look up, create/amend/cancel/reprioritise/reassign tasks, answer decisions, remember, edit or delete memories. The owner's model login stays on the primary; only the message and the reply cross the Worker. Latency per message: `~/.noop/brain.jsonl`.
+- Chat brain (`src/brain.ts`): every owner message that isn't a bare `D-0012 A` goes to the fast fallback chain from Settings → Models & fallback (pre-spawned warm processes for Claude and Devin, one-shot no-tools calls for the other CLIs) that runs a short agent loop over Noop's tools (`cloud/src/tools.ts`, shared with the MCP server): answer, look up, create/amend/cancel/reprioritise/reassign tasks, answer decisions, remember, edit or delete memories. The owner's model login stays on the primary; only the message and the reply cross the Worker. Latency per message: `~/.noop/brain.jsonl`.
 
 ## Layout
 

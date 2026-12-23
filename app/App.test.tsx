@@ -156,6 +156,25 @@ describe("login", () => {
     await app.press("id:security-ua-toggle-sec1");
     await app.waitFor("id:security-ua-sec1");
     if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/security-card.png`);
+    await app.press("id:security-ua-toggle-sec1");
+    expect(app.shows("id:security-ua-sec1")).toBe(false);
+    // warn/danger alert with lead and an English "Device" label still matches under Chinese UI
+    const warn = { id: "sec2", ts: ts(51), from: "hub", kind: "notice", text: "🔐 Wrong 2FA code",
+      security: { level: "warn", title: "Wrong 2FA code", lead: "有人输对了邮箱验证码。", facts: [["IP", "198.51.100.42"], ["Device", "Safari 26 · iPhone"]],
+        ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Version/26.0 Safari/604.1", advice: ["请立即修改邮箱密码。"] } };
+    const danger = { id: "sec3", ts: ts(52), from: "hub", kind: "notice", text: "🔐 登录已锁定",
+      security: { level: "danger", title: "登录已锁定", lead: "今天验证错误次数过多。", facts: [["IP", "203.0.113.99"], ["Device", "curl 8.7.1"]],
+        ua: "curl/8.7.1", advice: ["已有的登录不受影响。"] } };
+    const levels = await open("./App.tsx", { storage: { ...STORAGE, "hub.lang": "zh" }, network: hub([], [warn, danger]), width: 1200, height: 800, platform: "macos" });
+    await levels.waitFor("id:security-sec2");
+    await levels.waitFor("id:security-sec3");
+    expect(levels.shows("text:有人输对了邮箱验证码。")).toBe(true);
+    expect(levels.shows("text:今天验证错误次数过多。")).toBe(true);
+    expect(levels.shows("id:security-ua-sec2")).toBe(false);
+    await levels.press("id:security-ua-toggle-sec2");
+    await levels.waitFor("id:security-ua-sec2");
+    await levels.press("id:security-ua-toggle-sec2");
+    expect(levels.shows("id:security-ua-sec2")).toBe(false);
     // a server too old to send `security` still reads as its text
     const plain = await open("./App.tsx", { storage: { ...STORAGE, "hub.lang": "zh" }, network: hub([], [{ ...alert, security: undefined }]), width: 1200, height: 800, platform: "macos" });
     await plain.waitFor("text:/账号：ceo@example.com/");
@@ -2563,7 +2582,7 @@ describe("phones", () => {
       await app.waitFor("id:composer");
       await app.press("id:settings-top");
       await app.waitFor("id:phone-settings");
-      for (const t of ["Notifications", "Members", "Routines", "Parallelism", "Commands", "MCP", "AI accounts", "Storage", "Version", "Rules & memory"]) expect(app.shows(`id:phone-settings >> text:${t}`)).toBe(true);
+      for (const t of ["Notifications", "Members", "Routines", "Parallelism", "Commands", "MCP", "AI accounts", "Models & fallback", "Storage", "Version", "Rules & memory"]) expect(app.shows(`id:phone-settings >> text:${t}`)).toBe(true);
       // The connection opens the index as a card: the server and its status.
       expect(app.shows("id:phone-settings >> id:settings-section-account >> text:****")).toBe(true);
       // The index lists sections only; their rows live on the pages they push.
@@ -3102,10 +3121,233 @@ describe("commands", () => {
     await app.press("id:settings");
     await app.press("id:settings-tab-claude");
     await app.waitFor("id:account-status-gw-cooldown");
-    await app.waitFor("id:account-status-codex.default-active");
-    expect(app.shows("text:In use · linux-box")).toBe(true);
+    await app.waitFor("id:account-status-codex.default-ok");
+    expect(app.shows("text:Ready")).toBe(true);
+    // multi-account Claude shows Active when a host marks one active; single-account Codex shows Ready instead of In use
+    expect(app.shows("text:In use · linux-box")).toBe(false);
     // no switch on the rows: pausing lives in the editor
     expect(app.count("id:account-enabled-gw")).toBe(0);
+  });
+
+  test("local Claude login appears in AI accounts without a shared token, and priority is hidden for single-account CLIs", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const st = { ...status, hosts: [{ ...status.hosts[0], caps: [...status.hosts[0].caps, "cli:claude", "cli:opencode"], accounts: [
+      { cli: "claude", name: "default", auth: "oauth", mode: "auto", state: "cooldown", until: ts(120) },
+      { cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok", active: true },
+      { cli: "opencode", name: "default", auth: "oauth", mode: "auto", state: "ok", active: true },
+    ] }] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: st },
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [] } }),
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-default");
+    await app.waitFor("id:account-status-default-cooldown");
+    await app.waitFor("id:account-status-codex.default-ok");
+    await app.waitFor("id:account-status-opencode.default-ok");
+    expect(app.shows("text:Add Claude account")).toBe(true);
+    expect(app.shows("text:OpenCode · each machine's own login")).toBe(true);
+    expect(app.shows("text:/priority 0/")).toBe(false);
+  });
+
+  test("Models & fallback configures fallback order and models for all four roles", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    let view: Record<string, any> = {
+      current: { claude_accounts: { "codex.default": { enabled: false } } },
+      effective: {
+        agents: [],
+        autonomy: "onboarding",
+        routines: [],
+        max_parallel: 2,
+        installed_clis: ["claude", "codex", "agy", "opencode", "devin"],
+        fallbacks: {
+          chat: [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }, { cli: "agy", model: "" }],
+          execution: [{ cli: "claude", model: "claude-opus-5-5" }, { cli: "codex", model: "" }, { cli: "agy", model: "" }],
+          planner: [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }],
+          judge: [{ cli: "claude", model: "claude-opus-5-5" }, { cli: "codex", model: "" }],
+        },
+        fallback_defaults: {
+          chat: [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }, { cli: "agy", model: "" }],
+          execution: [{ cli: "claude", model: "claude-opus-5-5" }, { cli: "codex", model: "" }, { cli: "agy", model: "" }],
+          planner: [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }],
+          judge: [{ cli: "claude", model: "claude-opus-5-5" }, { cli: "codex", model: "" }],
+        },
+      },
+      options: { clis: [], autonomy: [] },
+    };
+    const st = { ...status, hosts: [{ ...status.hosts[0], caps: [...status.hosts[0].caps, "cli:claude", "cli:codex", "cli:agy", "cli:opencode", "cli:devin"], accounts: [
+      { cli: "claude", name: "default", auth: "oauth", mode: "auto", state: "cooldown", until: ts(120) },
+      { cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok" },
+      { cli: "agy", name: "default", auth: "oauth", mode: "auto", state: "ok" },
+    ] }] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: st },
+      [`GET ${URL}/api/settings`]: () => ({ body: view }),
+      [`PUT ${URL}/api/settings`]: (r: { body?: string | null }) => {
+        const p = JSON.parse(r.body!);
+        puts.push(p);
+        if (p.fallbacks) {
+          const nextCur = { ...(view.current.fallbacks ?? {}) };
+          for (const [k, v] of Object.entries(p.fallbacks)) {
+            if (v === null) delete nextCur[k];
+            else nextCur[k] = v;
+          }
+          view = { ...view, current: { ...view.current, fallbacks: nextCur } };
+        }
+        return { body: view };
+      },
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-models");
+    await app.waitFor("id:fallback-chat-0");
+    await app.waitFor("id:fallback-execution-0");
+    await app.waitFor("id:fallback-planner-0");
+    await app.waitFor("id:fallback-judge-0");
+    // live badges: claude cooling, codex paused, agy active for chat
+    expect(app.shows("id:fallback-badge-chat-0 >> text:/^Cooling down/")).toBe(true);
+    expect(app.shows("id:fallback-badge-chat-1 >> text:Paused")).toBe(true);
+    expect(app.shows("id:fallback-badge-chat-2 >> text:Active")).toBe(true);
+    // reorder chat step 0 down
+    await app.press("id:fallback-chat-0-down");
+    await app.waitUntil(() => puts.length === 1);
+    expect(puts[0]).toEqual({ fallbacks: { chat: [{ cli: "codex", model: "gpt-6-luna" }, { cli: "claude", model: "claude-haiku-5-5" }, { cli: "agy", model: "" }] } });
+    await app.waitUntil(() => !app.shows("id:settings-toast"));
+    // edit planner step 0 via dialog
+    await app.press("id:fallback-planner-0-edit");
+    await app.waitFor("id:fallback-editor");
+    await app.clear("id:fallback-model");
+    await app.type("id:fallback-model", "claude-sonnet-5-5");
+    await app.press("id:fallback-save");
+    await app.waitUntil(() => puts.length === 2);
+    expect(puts[1]).toEqual({ fallbacks: { planner: [{ cli: "claude", model: "claude-sonnet-5-5" }, { cli: "codex", model: "gpt-6-luna" }] } });
+    await app.waitUntil(() => !app.shows("id:settings-toast"));
+    // add step to judge
+    await app.press("id:fallback-judge-add");
+    await app.waitFor("id:fallback-editor");
+    await app.press("id:fallback-pick-cli-agy");
+    await app.clear("id:fallback-model");
+    await app.press("id:fallback-save");
+    await app.waitUntil(() => puts.length === 3);
+    expect(puts[2]).toEqual({ fallbacks: { judge: [{ cli: "claude", model: "claude-opus-5-5" }, { cli: "codex", model: "" }, { cli: "agy", model: "" }] } });
+    await app.waitUntil(() => !app.shows("id:settings-toast"));
+    // remove step from judge
+    await app.press("id:fallback-judge-2-del");
+    await app.waitUntil(() => puts.length === 4);
+    expect(puts[3]).toEqual({ fallbacks: { judge: [{ cli: "claude", model: "claude-opus-5-5" }, { cli: "codex", model: "" }] } });
+    await app.waitUntil(() => !app.shows("id:settings-toast"));
+    // reset chat to defaults
+    await app.press("id:fallback-chat-reset");
+    await app.waitUntil(() => puts.length === 5);
+    expect(puts[4]).toEqual({ fallbacks: { chat: null } });
+  });
+
+  test("AI accounts show remaining quota, refresh sends POST /api/fleet/quota, and per-model cooldown only cools matching step", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    let quotaRefreshes = 0;
+    const futureReset = new Date(ts(180)).toISOString();
+    const view: Record<string, any> = {
+      current: {},
+      effective: {
+        agents: [],
+        autonomy: "onboarding",
+        routines: [],
+        max_parallel: 2,
+        installed_clis: ["claude", "codex", "agy", "opencode"],
+        fallbacks: {
+          chat: [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }],
+          execution: [{ cli: "claude", model: "claude-opus-5-5" }, { cli: "codex", model: "" }],
+          planner: [{ cli: "claude", model: "claude-haiku-5-5" }],
+          judge: [{ cli: "claude", model: "claude-opus-5-5" }],
+        },
+        fallback_defaults: {
+          chat: [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }],
+          execution: [{ cli: "claude", model: "claude-opus-5-5" }, { cli: "codex", model: "" }],
+          planner: [{ cli: "claude", model: "claude-haiku-5-5" }],
+          judge: [{ cli: "claude", model: "claude-opus-5-5" }],
+        },
+      },
+      options: { clis: [], autonomy: [] },
+    };
+    const st = {
+      ...status,
+      hosts: [{
+        ...status.hosts[0],
+        caps: [...status.hosts[0].caps, "cli:claude", "cli:codex", "cli:agy", "cli:opencode"],
+        accounts: [
+          {
+            cli: "claude", name: "default", auth: "oauth", mode: "auto", state: "ok", active: true,
+            cooling_models: [{ model: "claude-haiku-5-5", until: new Date(ts(90)).toISOString() }],
+            quota: {
+              source: "api", updated_at: new Date().toISOString(), status: "warning",
+              windows: [
+                { id: "five_hour", label: "5h", used_pct: 73, reset_at: futureReset },
+                { id: "weekly", label: "7d", used_pct: 90, reset_at: futureReset },
+              ],
+            },
+          },
+          {
+            cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok",
+            quota: {
+              source: "api", updated_at: new Date().toISOString(), status: "ok",
+              windows: [
+                { id: "primary", label: "5h", used_pct: 36, reset_at: futureReset },
+                { id: "secondary", label: "7d", used_pct: 18, reset_at: futureReset },
+              ],
+            },
+          },
+          {
+            cli: "agy", name: "default", auth: "oauth", mode: "auto", state: "ok",
+            quota: {
+              source: "cli", updated_at: new Date().toISOString(), status: "ok",
+              windows: [
+                { id: "gemini-3-pro", label: "Gemini 3 Pro", used_pct: 55, reset_at: futureReset },
+                { id: "claude-sonnet", label: "Claude", used_pct: 0 },
+              ],
+            },
+          },
+          {
+            cli: "opencode", name: "default", auth: "oauth", mode: "auto", state: "ok",
+            quota: {
+              source: "cli", updated_at: new Date().toISOString(), plan: "Go", status: "ok",
+              windows: [
+                { id: "five_hour", label: "5h", used_pct: 0, reset_at: futureReset },
+                { id: "weekly", label: "7d", used_pct: 12, reset_at: futureReset },
+                { id: "monthly", label: "30d", used_pct: 40, reset_at: futureReset },
+              ],
+            },
+          },
+        ],
+      }],
+    };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: st },
+      [`GET ${URL}/api/settings`]: () => ({ body: view }),
+      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [] } }),
+      [`POST ${URL}/api/fleet/quota`]: () => { quotaRefreshes++; return { body: { ok: true, results: [] } }; },
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-quota-default");
+    expect(app.shows("id:account-default >> text:/5h 27% left/")).toBe(true);
+    expect(app.shows("id:account-default >> text:/7d 10% left/")).toBe(true);
+    expect(app.shows("id:account-default >> text:/claude-haiku-5-5/")).toBe(true);
+    expect(app.shows("id:account-codex.default >> text:/5h 64% left/")).toBe(true);
+    expect(app.shows("id:account-agy.default >> text:/Gemini 3 Pro 45% left/")).toBe(true);
+    expect(app.shows("id:account-opencode.default >> text:/Go · 5h 100% left · 7d 88% left · 30d 60% left/")).toBe(true);
+    await app.press("id:account-refresh-quota");
+    await app.waitUntil(() => quotaRefreshes === 1);
+    await app.press("id:settings-tab-models");
+    await app.waitFor("id:fallback-chat-0");
+    expect(app.shows("id:fallback-badge-chat-0 >> text:/^Cooling down/")).toBe(true);
+    expect(app.shows("id:fallback-badge-chat-1 >> text:Active")).toBe(true);
+    expect(app.shows("id:fallback-badge-execution-0 >> text:Active")).toBe(true);
   });
 
   test("OpenCode's account row appears when a machine reports it in its capabilities, ordered after Codex", async () => {
@@ -3120,7 +3362,8 @@ describe("commands", () => {
     await app.press("id:settings");
     await app.press("id:settings-tab-claude");
     await app.waitFor("id:account-opencode.default");
-    expect(app.shows("text:OpenCode · each machine's own login · priority 0")).toBe(true);
+    expect(app.shows("text:OpenCode · each machine's own login")).toBe(true);
+    expect(app.shows("text:/priority 0/")).toBe(false);
     expect(app.layout("id:account-codex.default")!.y).toBeLessThan(app.layout("id:account-opencode.default")!.y);
     await app.press("id:account-opencode.default");
     await app.waitFor("id:account-editor");
@@ -3148,7 +3391,7 @@ describe("commands", () => {
     await app.press("id:settings");
     await app.press("id:settings-tab-claude");
     await app.waitFor("id:account-opencode.default");
-    await app.waitFor("id:account-status-opencode.default-active");
+    await app.waitFor("id:account-status-opencode.default-ok");
   });
 
   test("an account's cooldown names the machines cooling and drops one already over", async () => {
@@ -3174,7 +3417,7 @@ describe("commands", () => {
     await app.press("id:settings");
     await app.press("id:settings-tab-claude");
     await app.waitFor("id:account-status-gw-cooldown");
-    expect(app.shows("text:In use · mac-box")).toBe(true);
+    expect(app.shows("text:Active · mac-box")).toBe(true);
     expect(app.shows("text:/^Cooling down · linux-box until /")).toBe(true);
     // the heartbeat still says "cooldown" but its time is over: no badge claiming a past time
     expect(app.count("id:account-status-old-cooldown")).toBe(0);

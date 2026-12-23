@@ -4,30 +4,14 @@
 // support, so the system instructions lead the first user turn instead.
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { type Account, accountEnv, accounts, classify, reportFailure, usable } from "./accounts";
+import { type Account, accountEnv } from "./accounts";
 import { acpUpdate } from "./acp-run";
-import { FallbackModel, type Model } from "./brain";
-import { HOME_DIR, loadConfig } from "./core";
+import { DEVIN_CHAT_MODEL, HOME_DIR } from "./core";
 import { devinRunConfig } from "./devin-config";
 import { accountArgv } from "./runner";
+import type { Model } from "./brain";
 
 const BRAIN_DIR = join(HOME_DIR, "brain");
-export const DEVIN_CHAT_MODEL = "swe-2-flash-medium";
-export const DEVIN_CHAT_FALLBACKS = ["swe-2-flash-high"];
-export const CLAUDE_CHAT_MODEL = "claude-haiku-5-5";
-export const CLAUDE_CHAT_FALLBACKS = ["claude-sonnet-5-5"];
-
-/** The chat brain's default model and same-CLI fallback models for the configured CLI. */
-export function chatModelDefaults(cli: string): { model: string; fallbacks: string[] } {
-  return cli === "devin" ? { model: DEVIN_CHAT_MODEL, fallbacks: DEVIN_CHAT_FALLBACKS } : { model: CLAUDE_CHAT_MODEL, fallbacks: CLAUDE_CHAT_FALLBACKS };
-}
-
-/** One `router.fallback` entry. Bare model names keep the original same-CLI meaning; `claude:<model>` or
- * `devin:<model>` crosses CLIs, so a Devin brain can still use Claude as its last backup (or the reverse). */
-export function parseChatModel(defaultCli: string, entry: string): { cli: string; model: string } {
-  const m = /^(claude|devin):(.+)$/.exec(entry);
-  return m ? { cli: m[1]!, model: m[2]! } : { cli: defaultCli, model: entry };
-}
 
 type Child = ReturnType<typeof Bun.spawn>;
 type Spawned = { proc: Child; system: string; dir: string; exited: () => boolean; stderr: () => string; close: () => void };
@@ -74,8 +58,11 @@ export class DevinProcessModel implements Model {
       const kill = setTimeout(() => signal("SIGKILL"), 2000); // a wedged ACP server must not survive its turn timeout
       kill.unref();
     };
-    // the config and hook files belong to the process until it is really gone: shutdown can still read them
-    void proc.exited.then(() => { exited = true; if (dir) rmSync(dir, { recursive: true, force: true }); });
+    // the config and hook files belong to the process until it is really gone: shutdown can still read them.
+    // A daemon exit is synchronous, so the exited callback never runs there; the exit listener removes the spare's copy.
+    const cleanup = () => { if (dir) rmSync(dir, { recursive: true, force: true }); };
+    if (dir) process.on("exit", cleanup);
+    void proc.exited.then(() => { exited = true; if (dir) process.off("exit", cleanup); cleanup(); });
     return { proc, system, dir, exited: () => exited, stderr: () => stderr, close };
   }
 
@@ -184,52 +171,5 @@ export class DevinProcessModel implements Model {
         void pump.catch(() => {});
       },
     };
-  }
-}
-
-/** Chat shares the task runner's Devin account priority, cooldowns, and assisted login. */
-export class DevinModel implements Model {
-  private processes = new Map<string, DevinProcessModel>();
-  constructor(private model = DEVIN_CHAT_MODEL, private timeoutMs = 45_000) {}
-  private candidates() {
-    const list = accounts(loadConfig(), "devin").filter(usable);
-    const live = new Set(list.map((a) => `${a.name}:${a.auth ?? "default"}`));
-    for (const [key, model] of this.processes) if (!live.has(key)) {
-      model.shutdown();
-      this.processes.delete(key);
-    }
-    return list;
-  }
-  private process(a: Account) {
-    const key = `${a.name}:${a.auth ?? "default"}`;
-    let model = this.processes.get(key);
-    if (!model) {
-      model = new DevinProcessModel(this.model, this.timeoutMs, a);
-      this.processes.set(key, model);
-    }
-    return model;
-  }
-  warm(system: string) {
-    const a = this.candidates()[0];
-    if (a) this.process(a).warm(system);
-  }
-  async open(system: string) {
-    const cfg = loadConfig();
-    const models: Model[] = this.candidates().map((a) => ({ open: async (prompt: string) => {
-      const session = await this.process(a).open(prompt);
-      return {
-        close: () => session.close(),
-        send: async (text: string) => {
-          try { return await session.send(text); }
-          catch (error) {
-            const kind = classify(String(error));
-            if (kind) await reportFailure(a, kind, String(error), cfg);
-            throw error;
-          }
-        },
-      };
-    } }));
-    if (!models.length) throw new Error("No Devin account available");
-    return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null).open(system);
   }
 }
