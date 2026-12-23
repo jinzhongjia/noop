@@ -992,7 +992,8 @@ export async function tick(cfg: Cfg, background = false) {
   const queuedNow = list(P("tasks", "inbox"), /^T-.*\.md$/).length;
   if (queuedNow) await sharedSecrets(cfg, fetch, 15 * 60_000).catch(() => {});
   const jobs: Promise<void>[] = [];
-  const tried = new Set<string>();
+  const tried = new Set<string>(); // ids whose claim failed this tick: the next pick skips them
+  let failedClaims = 0;
   const queued = queuedNow;
   const coordinatorOnly = workerDisabled(cfg);
   let stall = ""; // why this tick started nothing, for the journal below
@@ -1016,11 +1017,21 @@ export async function tick(cfg: Cfg, background = false) {
       return startable.get(k)!;
     };
     const benchBusy = running > 0 && !!benchRunning(host, runningIds);
-    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, canStart, benchBusy);
+    // An excluded exclusive task waits until the tasks started after it finish; its claim just failed anyway.
+    const untried = (m: Record<string, string>) => !tried.has(m.id);
+    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, (m) => untried(m) && canStart(m), benchBusy);
+    if (!t && tried.size) break; // keep the "could not claim" stall below
     if (!t && running === 0 && pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running)) { stall = L("no usable AI account for the queued tasks' CLIs", "排队任务允许的 CLI 在本机都没有可用账户"); break; }
     if (!t) { stall = running > 0 ? L("no queued task this host can run now (an exclusive task may be waiting for this host to drain)", "队列里没有本机现在能跑的任务（可能有独占任务在等本机空闲）") : L("no queued task this host can run now", "队列里没有本机现在能跑的任务"); break; }
     const active = await claim(t, host);
-    if (!active) { if (tried.has(t)) { stall = L(`could not claim ${t}`, `无法领取 ${t}`); break; } tried.add(t); continue; } // e.g. offline: don't spin on the same task
+    if (!active) {
+      // One task that cannot be claimed must not hold up the rest of the queue. When the Hub itself is failing every
+      // claim fails, so stop after two to keep the request count of such a tick where it was.
+      tried.add(basename(t, ".md"));
+      stall = L(`could not claim ${[...tried].join(", ")}`, `无法领取 ${[...tried].join("、")}`);
+      if (++failedClaims >= 2) break; // counted apart from tried: a file named apart from its id is picked again
+      continue;
+    }
     running++;
     const tid = basename(active, ".md");
     runningIds.add(tid);
