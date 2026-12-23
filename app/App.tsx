@@ -833,7 +833,7 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
 }
 
 /** Says that copying or saving an image failed: the menu it was asked from has closed, so nothing else would show it. */
-const imageFailed = (title: string) => void AlertDialog.show({ title, actions: [{ id: "ok", label: L("OK", "好"), role: "cancel" }] });
+const imageFailed = (title: string) => void showAlert({ title, actions: [{ id: "ok", label: L("OK", "好"), role: "cancel" }] });
 
 /** Puts an image (by URL) on the system clipboard as an image, not as its link. */
 async function copyImage(src: string): Promise<void> {
@@ -1123,6 +1123,38 @@ function MediaStrip(props: { hub: Hub; paths: string[]; gap: number }) {
   );
 }
 
+/** The dialogs and system alerts on screen, newest last. Escape is the top one's: the page's own binding (a pending reply, the sidebar) stands back. */
+type Layer = {
+  /** Closes it where NSH does not (`appCloses`); a system alert has none. */
+  close?: () => void;
+  appCloses: boolean;
+};
+const layers = signal<Layer[]>([]);
+/** Puts a layer on top; the result takes it away. */
+function addLayer(layer: Layer) {
+  layers.set([...untracked(layers), layer]);
+  return () => layers.set(untracked(layers).filter((l) => l !== layer));
+}
+/**
+ * Tells Escape about a `Dialog` or `Sheet`. NSH closes the newest one itself, but not on a hardware keyboard on Android, nor
+ * (before NSH 0.11, longbridge/nsh#6374) on Windows while one of its fields has the focus (`fields`): there the app does.
+ */
+function dialogLayer(open: () => boolean, close: () => void, fields = false) {
+  effect(() => {
+    if (!open()) return;
+    cleanup(addLayer({ close: () => untracked(close), appCloses: touch || (fields && platform.os === "windows") }));
+  });
+}
+/** `AlertDialog.show`, on top of the layers while it shows. */
+const showAlert: typeof AlertDialog.show = async (options) => {
+  const done = addLayer({ appCloses: false });
+  try {
+    return await AlertDialog.show(options);
+  } finally {
+    done();
+  }
+};
+
 /**
  * The full-size viewer's Dialog. Phones show it like the system photo viewer: full screen on black, no inset, border or
  * shadow. Desktops keep it inset over the scrim.
@@ -1151,6 +1183,7 @@ const zoomButton = (off: boolean): ViewStyle => ({
  * thumbnails both open it, so it takes ready URLs rather than hub paths.
  */
 function ImagePager(props: { urls: string[]; /** The file names to save the images under, by page (by default the ones in the URLs). */ names?: string[]; start: () => number; /** The viewer is open: a video's player exists only then. */ shown?: () => boolean; onClose: () => void }) {
+  dialogLayer(() => true, () => props.onClose()); // mounted only while its Dialog is open
   const index = signal(props.start());
   // the viewer stays mounted between openings: follow the image the caller last pressed
   effect(() => index.set(props.start()));
@@ -3230,7 +3263,7 @@ function SideEmpty(props: { text: string }) {
 /** Ask before ending a task: cancel it, or mark it done when the owner finished it himself. */
 async function confirmEndTask(id: string, done: boolean, running: boolean): Promise<boolean> {
   const r = done
-    ? await AlertDialog.show({
+    ? await showAlert({
       title: L(`Mark ${id} as done?`, `把 ${id} 标记为完成？`),
       description: running ? L("The running agent will be stopped and the task marked done.", "正在运行的 agent 会被停下，任务记为完成。") : L("The task will be marked done and won’t run again.", "任务记为完成，不再执行。"),
       actions: [
@@ -3238,7 +3271,7 @@ async function confirmEndTask(id: string, done: boolean, running: boolean): Prom
         { id: "end", label: L("Mark as done", "标记完成") },
       ],
     })
-    : await AlertDialog.show({
+    : await showAlert({
       title: L(`Cancel ${id}?`, `取消 ${id}？`),
       description: running ? L("The running agent will be stopped. Changes it already made stay in the repository.", "正在运行的 agent 会被停下，已经做了的改动保留在仓库里。") : L("This task won’t run again.", "这个任务不会再执行。"),
       actions: [
@@ -3602,6 +3635,7 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
     /** There was something to mark as read when the sheet opened: read then, so the row does not go as the sheet closes. */
     const unread = signal(false);
     const show = () => { Keyboard.dismiss(); page.set("menu"); unread.set(props.reads.main().length > 0); open.set(true); };
+    dialogLayer(open, () => open.set(false));
     /** Closes the sheet, then does what the row is for. */
     const then = (work: () => void) => () => { open.set(false); work(); };
     const icon = (name: IconName) => <Icon name={name} size={20} tint={colors.muted} />;
@@ -5112,7 +5146,7 @@ function AccountRows(props: { settings: Settings }) {
   const removeHost = async () => {
     const r = cur();
     if (!r) return;
-    const res = await AlertDialog.show({
+    const res = await showAlert({
       title: L("Delete Host?", "删除 Host？"),
       description: L("Machines call the official Anthropic API with this key within a minute.", "各机器一分钟内改用这个 Key 直连 Anthropic 官方 API。"),
       actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
@@ -5123,7 +5157,7 @@ function AccountRows(props: { settings: Settings }) {
     for (const h of hosts) if (!(await st.putSecret(h.name, null))) return;
   };
   const remove = async (r: AccountRow) => {
-    const res = await AlertDialog.show({
+    const res = await showAlert({
       title: L(`Delete account ${shown(r)}?`, `删除账号 ${shown(r)}？`),
       description: L("Machines stop using it at their next key refresh (within a minute).", "各机器在下次刷新密钥时（一分钟内）停止使用它。"),
       actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
@@ -6706,7 +6740,7 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
   const eff = () => view()?.effective;
   const is = (s: PhoneSection) => props.section === s;
   async function logout() {
-    const r = await AlertDialog.show({
+    const r = await showAlert({
       title: L("Sign out?", "退出登录？"),
       description: L("Notifications will be turned off on this device, and you’ll need to sign in again next time.", "这台设备会关闭通知，下次打开需要重新登录。"),
       actions: [
@@ -7140,6 +7174,7 @@ const SHORTCUTS = (): [string, string][] => [
 
 /** The keyboard shortcuts, in a `Dialog`: Escape, the backdrop and the close button close it. */
 function HelpSheet(props: { open: boolean; onClose: () => void }) {
+  dialogLayer(() => props.open, () => props.onClose());
   return (
     <Dialog
       testID="help"
@@ -7377,6 +7412,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     });
   }
   const shownDoc = () => { const d = reading(); return d && d.at === readerAt() ? d : null; };
+  dialogLayer(() => !!shownDoc(), () => reading.set(null));
   /** Every report the team attached to a message (main chat, channels and tasks), newest first, for the Reports page. */
   const allReports = computed(() => recentDocs(hub.events(), Date.now(), Infinity).map((d) => ({ src: mediaUrl(hub.cfg.url, hub.cfg.token, d.path), name: d.name, ts: d.ts })));
   const toggleReaderWide = () => { if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.create(180, "easeInEaseOut")); readerWide.set(!untracked(readerWide)); };
@@ -8052,15 +8088,22 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     },
     { when: "always" },
   );
-  keymap.bind("escape", () => {
-    if (help()) help.set(false);
-    else if (shownDoc()) reading.set(null);
-    else if (drawer()) drawer.set(false);
-    else if (replyTo()) replyTo.set(null);
-    else if (focused()) composer?.blur();
-    else if (dialogStack.length) dialogStack[dialogStack.length - 1](); // close the top dialog, never the page under it
-    else if (nav.routes().length > 1) nav.pop();
-  }, { when: "always" });
+  // Escape is NSH's: it closes the newest menu, alert or dialog, else leaves the focused field, else goes back a page. A
+  // binding takes the key from all of them, so it exists only while there is something NSH does not do by itself. The command
+  // list has its own. Touch devices with a hardware keyboard do not leave a field or a page by themselves.
+  const cancel = (): (() => void) | undefined => {
+    const top = layers().at(-1);
+    if (top) return top.appCloses ? top.close : undefined;
+    if (slash() != null) return undefined;
+    if (drawer()) return () => drawer.set(false);
+    if (replyTo()) return () => replyTo.set(null);
+    if (touch && focused()) return () => composer?.blur();
+    if (touch && nav.routes().length > 1) return () => nav.pop();
+  };
+  effect(() => {
+    const run = cancel();
+    if (run) cleanup(keymap.bind("escape", run, { when: "always" }));
+  });
 
   const sidebar = (inDrawer: boolean) => (
     <Sidebar
@@ -8860,8 +8903,6 @@ function DropTarget(props: { files: string[] }) {
  * the footer's actions: a destructive one (`danger`) on the leading side, as quiet text, Cancel and the main action
  * on the trailing side.
  */
-/** Close callbacks of the open FormDialogs, newest last: the page-level Escape closes the top one first. */
-const dialogStack: (() => void)[] = [];
 function FormDialog(props: {
   testID: string;
   open: boolean;
@@ -8876,12 +8917,7 @@ function FormDialog(props: {
   scroll?: boolean;
   children: JSX.Element;
 }) {
-  effect(() => {
-    if (!props.open) return;
-    const close = () => untracked(() => props.onClose());
-    dialogStack.push(close);
-    cleanup(() => { const i = dialogStack.indexOf(close); if (i >= 0) dialogStack.splice(i, 1); });
-  });
+  dialogLayer(() => props.open, () => props.onClose(), true);
   const body = <View style={{ gap: 18, paddingHorizontal: 24, paddingTop: 18, paddingBottom: 4 }}>{props.children}</View>;
   return (
     <Dialog
