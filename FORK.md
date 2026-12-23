@@ -19,6 +19,22 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
   unset.
 - The Cloudflare free-plan budget in `AGENTS.md` still applies.
 
+## Upstream sync
+
+Upstream commits are reviewed up to **`51b1a1b`** (huacnlee/noop `main`, 2026-12-23). The next review starts from
+`git log 51b1a1b..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
+(`Ported from upstream huacnlee/noop@<hash>`).
+
+From `5783df7..51b1a1b`, taken: `385e100`, `7c12221`, `c8cc933`, `b2eea3d`, `c63fbb8`, `975c646`, `cf0dfbb`,
+`0bae03c`, `9751081`, `f0e1235`, `f5d1135`. Skipped: `a157e6b` (moves the server into `backend/`; this fork keeps
+`src/`), the Slack / Discord changes (`94458ce`, `e1558c6`, `0b2c9a8`, `3e3fb8c`, `4b433fc`, `3250e55`, `149d560`,
+`ac249fa`, `9f08283`, `51b1a1b`), self-update and medic (`c2d173b`, `b5e54d5`, removed here) and test-layout fixes for
+`backend/` (`ce03d4b`, `fc2b4d2`).
+
+Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
+`backend/test/*.spec.ts` → `test/*.test.ts`, `App.tsx` and `src/state/` → `app/`, `src/ui/` → `app/ui/`;
+`backend/test/e2e.sh` is the `test:e2e` task in `mise.toml`.
+
 ## What differs from upstream
 
 - OpenCode v2, Devin CLI and Antigravity CLI (`agy`) as agent CLIs, after Claude and Codex: tasks, MCP, guests,
