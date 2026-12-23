@@ -263,7 +263,7 @@ bun src/cli.ts run
 
 ## 3. 原生 GUI 客户端
 
-[GitHub Releases](https://github.com/jinzhongjia/noop/releases) 里每个版本都有 `Noop-<版本>-macos-arm64.dmg`（Apple 芯片），可以直接下载安装。也可以自己构建：
+[GitHub Releases](https://github.com/jinzhongjia/noop/releases) 里每个版本都有 `Noop-<版本>-macos-arm64.dmg`（Apple 芯片）和 `Noop-<版本>-android.apk`（Android 8 及以上，arm64 和 armv7），可以直接下载安装；macOS 也可以 `brew install --cask jinzhongjia/tap/noop-app`。Android 上安装 APK 要先允许浏览器或文件管理器「安装未知应用」。也可以自己构建：
 
 原生客户端和 Worker、守护进程都没有关系，可以在任何装了 mise 和 Xcode 命令行工具的 Mac 上构建。在仓库根目录运行（`nsh.json` 在那里）：
 
@@ -272,6 +272,7 @@ mise run build:macos      # nsh package 打包，本机临时（ad-hoc）签名�
 ```
 
 - 本机临时签名的 App 没有经过公证，第一次打开时要右键 →「打开」，或者在「系统设置 → 隐私与安全性」里允许。
+- Android：`mise run setup:android` 先装好 NSH 的 Android 运行时和 Rust 的 Android 目标，再 `mise run build:android` 输出 `dist/Noop.apk`。需要 Android SDK（`platforms;android-35` 和 build tools，`ANDROID_HOME`）、Android NDK（`ANDROID_NDK_HOME`）和 JDK。设置 `NOOP_ANDROID_KEYSTORE`、`NSH_KEYSTORE_PASSWORD`（和可选的 `NOOP_ANDROID_KEY_ALIAS`，默认 `noop`）时用发布密钥签名，否则用调试密钥，调试密钥签的包不能覆盖安装发布版。
 - 其他平台：用 `nsh package app --target windows`（或 `linux`、`ios`、`android`）打包，各平台需要的 NSH 组件和工具链见 NSH 的文档。iOS 包装到设备前，用 `mise run check:ios-sdk <App 里的可执行文件>` 确认它链接的是 iOS SDK 27 或更新版本。
 - 构建出来的 App **不会自动更新**（`nsh.json` 里没有 `updater`），客户端也没有自动更新器，要更新就重新构建并覆盖安装。
 - 正式发版前，先把版本号写进 `app/version.ts`，否则设置里会显示 "dev"。
@@ -287,7 +288,7 @@ mise run build:macos      # nsh package 打包，本机临时（ad-hoc）签名�
 
 ## 发布新版本
 
-守护进程二进制和 macOS 客户端通过 GitHub Actions 发布（`.github/workflows/release.yml`）。Worker 不在这里部署，仍然用 `mise run deploy:worker`。
+守护进程二进制、macOS 客户端和 Android 客户端通过 GitHub Actions 发布（`.github/workflows/release.yml`）。Worker 不在这里部署，仍然用 `mise run deploy:worker`。
 
 ```bash
 gh release create v1.3.0 --draft --notes-file notes.md   # 可选：先写好发布说明，不写就按提交自动生成
@@ -296,9 +297,14 @@ git tag v1.3.0 && git push origin v1.3.0
 
 推送 `v*` 标签后，CI 会：
 
-1. 在 macOS 上运行 `check`、`test`、`test:e2e`，然后用标签名作版本号构建五个平台的守护进程，并打包成压缩包（`build:daemon`、`package:daemon`）；
+1. 运行 `check`、`test`、`test:e2e`，然后用标签名作版本号构建五个平台的守护进程，并打包成压缩包（`build:daemon`、`package:daemon`）；
 2. 构建 macOS 客户端（`build:macos --version <标签去掉 v> --build <运行编号>`），版本号同时写进 Info.plist 和设置页；
-3. 生成 `SHA256SUMS`，把所有文件上传到这个标签的 GitHub Release。已有同名的草稿就上传到它并正式发布，没有就新建一个。
+3. 在 Linux 上构建 Android APK（`setup:android`、`build:android`），用仓库 secrets 里的发布密钥库签名（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`，别名 `noop`）；
+4. 生成 `SHA256SUMS`，把所有文件上传到这个标签的 GitHub Release。已有同名的草稿就上传到它并正式发布，没有就新建一个。
+
+在 GitHub 的 Actions 页面手动运行 release（`workflow_dispatch`）时只构建、不发布，可以勾选只构建 Android。
+
+Android 发布密钥库的原件在维护者机器的 `~/.config/noop-release/` 里，要另外备份：Android 只允许同一把密钥签名的 APK 覆盖升级，密钥丢了，已安装的 App 就只能卸载重装。
 
 发布的二进制和 DMG 都只有本机临时（ad-hoc）签名，没有公证：DMG 第一次打开要右键 →「打开」，下载的二进制要去掉隔离属性（见「安装二进制」）。
 

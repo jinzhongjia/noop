@@ -17,6 +17,8 @@ on:
 permissions:
   contents: read
 env:
+  # each job installs only the tools it names (mise-action install_args); `mise run` must not install the rest
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
   # the tag on a release; a by-hand run builds as v0.0.0
   VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.0' }}
 jobs:
@@ -79,7 +81,9 @@ jobs:
       - name: check the APK's signature
         run: |
           tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          "$tools/apksigner" verify --print-certs dist/Noop.apk | grep -E "Signer #1 certificate (DN|SHA-256)"
+          # the release keystore's certificate is CN=Noop (a debug-signed APK says CN=Android Debug)
+          "$tools/apksigner" verify --print-certs dist/Noop.apk | tee "$RUNNER_TEMP/certs.txt"
+          grep -q "CN=Noop" "$RUNNER_TEMP/certs.txt"
       - run: mv dist/Noop.apk "dist/Noop-${VERSION}-android.apk"
       - uses: actions/upload-artifact@v4
         with: { name: android, path: dist/Noop-*.apk, if-no-files-found: error }

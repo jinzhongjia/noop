@@ -12,7 +12,8 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
   `wrangler secret put`), the daemon (a single binary built with `mise run build:daemon`), and the native clients
   (`mise run build:macos`). There are no installer scripts, no Deploy to Cloudflare template and no project website.
 - **Releases:** pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, builds and publishes the daemon
-  binaries for every platform and the macOS DMG (both ad-hoc signed, not notarized) to this fork's GitHub Releases.
+  binaries for every platform, the macOS DMG (both ad-hoc signed, not notarized) and the Android APK (signed with
+  the fork's release keystore, kept in secrets) to this fork's GitHub Releases.
 - The Worker's IP allow-list (`HUB_ALLOW_IPS`) is set only with `wrangler secret put HUB_ALLOW_IPS` and a redeploy;
   it is read-only in the apps. The Worker generates and stores its own VAPID keys when the `HUB_VAPID_*` secrets are
   unset.
