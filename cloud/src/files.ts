@@ -16,7 +16,8 @@
 // History keeps ≤ 90 days, ≤ 20k rows and ≤ 30 versions per path, but always the latest row of each path.
 // Journals, logs and heartbeats keep no history (their history view is the current row): each write was a full copy,
 // and an append-only journal rewritten every minute alone grew history past a gigabyte. Past TARGET.storageBytes the
-// daily prune keeps only the latest row of every path.
+// daily prune keeps only the latest row of every path. reports/ (evidence, written once and by far the largest prefix)
+// then keeps no history either: that latest row is a second copy of the current file and doubled the database.
 // A deleted path stays as a tombstone row (machines behind it learn the delete from `changes?since=`), and every task
 // move leaves one in the folder it left: tasks/inbox/ and tasks/active/ hold a row for every task ever run. Directory
 // listings (`path` range AND deleted = 0) walk the files_live partial index, so they read the live rows only; on the
@@ -29,6 +30,9 @@ export const MAX_FILE = 1_500_000;          // bytes per file (SQLite row limit 
 const PAGE_BYTES = 8_000_000;               // response budget for one changes page
 const PAGE_ROWS = 1000;
 const HISTORY_DAYS = 90, HISTORY_ROWS = 20_000, HISTORY_PER_PATH = 30;
+/** reports/ history rows dropped per daily prune past TARGET.storageBytes, largest first. Each costs two billed rows
+ *  written (row and index): a backlog of 100k at once would use up the free plan's day and stop every write. */
+export const REPORTS_PER_PRUNE = 2000;
 export { latestOnly };
 const LATEST_ONLY_SQL = `(path LIKE 'journal/%' OR path LIKE 'logs/%' OR path LIKE 'fleet/%' OR path IN ('memory/lessons.md', 'memory/judge-feedback.md'))`;
 
@@ -84,6 +88,7 @@ function applyCas(sql: FilesSql, items: Prepared[], actor: string, msg: string):
   if (conflicts.length) return json({ conflicts }, 409);
   let rev = curRev(sql);
   const ts = new Date().toISOString();
+  const over = (sql.databaseSize ?? 0) > TARGET.storageBytes;
   const out: { path: string; version: number; hash: string | null; deleted: boolean }[] = [];
   for (const it of items) {
     const r = rowOf(sql, it.path);
@@ -98,7 +103,7 @@ function applyCas(sql: FilesSql, items: Prepared[], actor: string, msg: string):
       ON CONFLICT(path) DO UPDATE SET content = excluded.content, hash = excluded.hash, version = excluded.version,
         updated = excluded.updated, by = excluded.by, deleted = excluded.deleted, rev = excluded.rev`,
       it.path, it.content ? blob(it.content) : null, it.hash, version, ts, actor, it.content ? 0 : 1, rev);
-    if (!latestOnly(it.path)) sql.exec("INSERT INTO history (path, version, hash, content, ts, by, msg) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    if (!latestOnly(it.path) && !(over && it.path.startsWith("reports/"))) sql.exec("INSERT INTO history (path, version, hash, content, ts, by, msg) VALUES (?, ?, ?, ?, ?, ?, ?)",
       it.path, version, it.hash, it.content ? blob(it.content) : null, ts, actor, msg);
     out.push({ path: it.path, version, hash: it.hash, deleted: !it.content });
   }
@@ -120,6 +125,8 @@ export function pruneHistory(sql: FilesSql, now = Date.now(), dbBytes = 0) {
   sql.exec(`DELETE FROM history WHERE seq IN (SELECT seq FROM (SELECT seq,
       ROW_NUMBER() OVER (PARTITION BY path ORDER BY seq DESC) AS rn FROM history) WHERE rn > ?)`,
     dbBytes > TARGET.storageBytes ? 1 : HISTORY_PER_PATH);
+  if (dbBytes > TARGET.storageBytes) sql.exec(`DELETE FROM history WHERE seq IN (SELECT seq FROM history
+    WHERE path >= 'reports/' AND path < 'reports0' ORDER BY LENGTH(content) DESC LIMIT ?)`, REPORTS_PER_PRUNE);
 }
 
 /** Prefixes the owner session may read (rules, memory, agent profiles, closed decisions). Never config / secrets. */
@@ -204,9 +211,10 @@ export async function handleFiles(sql: FilesSql, req: Request, url: URL, actor: 
     if (!validPath(path)) return json({ error: "path required" }, 400);
     const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50));
     const withContent = url.searchParams.get("content") === "1";
-    const rows = latestOnly(path) // no history kept: the current version is all there is
-      ? sql.exec("SELECT 0 AS seq, version, hash, CASE WHEN deleted THEN NULL ELSE content END AS content, updated AS ts, by, '' AS msg FROM files WHERE path = ?", path).toArray()
-      : sql.exec("SELECT seq, version, hash, content, ts, by, msg FROM history WHERE path = ? ORDER BY seq DESC LIMIT ?", path, limit).toArray();
+    const rows = latestOnly(path) ? [] : sql.exec("SELECT seq, version, hash, content, ts, by, msg FROM history WHERE path = ? ORDER BY seq DESC LIMIT ?", path, limit).toArray();
+    // no history row for the current version (journals always, reports/ past the storage target): show it from files
+    const cur = sql.exec("SELECT 0 AS seq, version, hash, CASE WHEN deleted THEN NULL ELSE content END AS content, updated AS ts, by, '' AS msg FROM files WHERE path = ?", path).toArray()[0];
+    if (cur && Number(rows[0]?.version) !== Number(cur.version)) { rows.unshift(cur); rows.splice(limit); }
     return json({
       history: rows.map((r) => {
         const c = r.content == null ? null : bytes(r.content);

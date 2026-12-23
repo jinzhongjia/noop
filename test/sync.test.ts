@@ -157,6 +157,37 @@ test("worker API: a journal keeps no history; its history view is the current ve
   expect(Buffer.from(h[0].content, "base64").toString()).toBe("- a\n- b\n- c\n");
 });
 
+test("worker API: past the storage target reports/ keeps no second copy in history; other files keep theirs", async () => {
+  const { handleFiles, initFilesSchema, pruneHistory, REPORTS_PER_PRUNE } = await import("../cloud/src/files");
+  const { TARGET } = await import("../cloud/src/budget");
+  const { Database } = await import("bun:sqlite");
+  const db = new Database(":memory:");
+  const sql = { databaseSize: 0, exec: (q: string, ...b: any[]) => { if (!b.length && q.includes(";")) { db.exec(q); return { toArray: () => [] }; } const rows = db.query(q).all(...b); return { toArray: () => rows as any[] }; } };
+  initFilesSchema(sql);
+  const call = async (path: string, body?: unknown) => (await handleFiles(sql, new Request(`http://x${path}`, body ? { method: "POST", body: JSON.stringify(body) } : {}), new URL(`http://x${path}`), "a"))!.json() as any;
+  const put = (path: string, base_version: number, text: string) => call("/api/files/commit", { msg: "m", changes: [{ path, base_version, content: Buffer.from(text).toString("base64") }] });
+  const versions = async (path: string) => (await call(`/api/files/history?path=${path}`)).history.map((h: any) => h.version);
+  const kept = () => sql.exec("SELECT path, version FROM history ORDER BY path, version").toArray().map((r) => `${r.path}@${r.version}`);
+
+  await put("reports/T-1/a.md", 0, "one"); await put("tasks/done/T-1.md", 0, "one");
+  expect(kept()).toEqual(["reports/T-1/a.md@1", "tasks/done/T-1.md@1"]); // under the target: undo works everywhere
+  sql.databaseSize = TARGET.storageBytes + 1;
+  await put("reports/T-1/a.md", 1, "two"); await put("tasks/done/T-1.md", 1, "two");
+  expect(kept()).toEqual(["reports/T-1/a.md@1", "tasks/done/T-1.md@1", "tasks/done/T-1.md@2"]);
+  expect(await versions("reports/T-1/a.md")).toEqual([2, 1]); // the current version still leads the history view
+  expect(await versions("tasks/done/T-1.md")).toEqual([2, 1]);
+
+  // the backlog goes in bounded batches, largest first; the files themselves stay
+  for (let i = 0; i < REPORTS_PER_PRUNE; i++) sql.exec("INSERT INTO history (path, version, content, ts) VALUES (?, 1, ?, ?)", `reports/x/${i}`, Buffer.from("larger"), new Date().toISOString());
+  const day = 86_400_000;
+  pruneHistory(sql, Date.now() + 2 * day, sql.databaseSize);
+  expect(kept()).toEqual(["reports/T-1/a.md@1", "tasks/done/T-1.md@2"]);
+  pruneHistory(sql, Date.now() + 4 * day, sql.databaseSize);
+  expect(kept()).toEqual(["tasks/done/T-1.md@2"]);
+  expect(await versions("reports/T-1/a.md")).toEqual([2]);
+  expect(sql.exec("SELECT COUNT(*) AS n FROM files").toArray()[0]!.n).toBe(2);
+});
+
 test("own commit echoing back on the next pull does not clobber newer local edits", async () => {
   as("a"); put("a", "config.toml", "v1\n"); expect(await sync.commitPush("a")).toBe(true);
   put("a", "config.toml", "v2 local\n");
