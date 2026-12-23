@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Cfg } from "../src/core";
-import { type Answered, answered, batchBody, cardShows, who, named, checkReply, checkSend, contactId, contacts, checkSlack, concernsOwner, explain, fromSocket, isOurs, MARK, ownerSpoke, modelLabel, nameChannels, replyBlocks, signature, SLACK_MANIFEST, slackOn, slackTokens, type SlackEvent, type SlackState, socketOnce } from "../src/slack";
+import { type Answered, answered, batchBody, cardShows, who, named, checkPost, checkReply, checkSend, contactId, contacts, checkSlack, concernsOwner, explain, fromSocket, isOurs, MARK, ownerSpoke, modelLabel, nameChannels, replyBlocks, signature, SLACK_MANIFEST, slackOn, slackTokens, type SlackEvent, type SlackState, socketOnce } from "../src/slack";
 
 const ev = (o: Record<string, unknown> = {}) => fromSocket({ type: "message", channel: "C1", channel_type: "channel", ts: "2.2", thread_ts: "1.1", user: "U2", text: "fyi", ...o }, "U1") as SlackEvent;
 
@@ -118,6 +118,36 @@ test("where the owner already answered, only a card that showed them the thread 
   expect(check({}, {}, { ...s, threads: { "D5ABC:1797990270.751659": { task: "T-1", replied: "2.0" } } })).toContain("one reply per thread");
   expect(check({ thread: "9.9" })).toContain("did not come in");
   expect(cardShows({ ...r, channel: "D5" }, card)).toBe(false);
+});
+
+test("a channel message goes out only as a card showed it: channel, text, image, and the option the owner picked (D-1743)", () => {
+  const text = "其实也是经历了这样失败的过程的", image = "/tmp/a/1.png", at = Date.parse("2026-12-23T09:09:58Z");
+  const body = `## Context\n图还没发到 #general。\n\n收件频道：#nsh\n\n拟发原文（配这张图）：\n\n${text}\n\n选 A 的话要重新授权。\n\n## Options\n- A\n\n## Answer (owner(chat))\nA\n`;
+  const card: Answered = { answer: "A", task: "T-2", by: "owner(chat)", created: "2026-12-23T09:09:58Z", options: "A: 由 Noop 发送：加上发图功能，以后也能由 Noop 发 | B: 您自己发：Noop 不改", body, attachments: image };
+  const on = { slack: { enabled: true } } as Cfg;
+  const check = (o: object = {}, c: object = {}, state = st(), name = "nsh", changed: number | undefined = at - 5000) =>
+    checkPost({ channel: "C1", text, image, decision: "D-1", ...o }, name, changed, state, on, { ...card, ...c });
+  expect(check()).toBeNull();
+  expect(check({ image: undefined }, { attachments: undefined })).toBeNull();
+  expect(check({}, { body: body.replace("收件频道：#nsh", "Channel: #nsh") })).toBeNull();
+  // another channel, text or image than the owner saw
+  expect(check({}, {}, st(), "general")).toContain("did not show the owner");
+  expect(check({}, { body: body.replace("#nsh", "#nsh\nChannel: #general") })).toContain("did not show the owner");
+  for (const t of [`${text}。`, "其实也是", "A"]) expect(check({ text: t })).toContain("did not show the owner");
+  expect(check({}, { body: body.replace(text, "x") + text })).toContain("did not show the owner"); // added after they looked
+  expect(check({ image: "/tmp/a/2.png" })).toContain("showed the owner /tmp/a/1.png");
+  expect(check({ image: undefined })).toContain("showed the owner /tmp/a/1.png");
+  expect(check({}, { attachments: undefined })).toContain("showed the owner no image");
+  expect(check({}, {}, st(), "nsh", at + 60_000)).toContain("changed after");
+  expect(checkPost({ channel: "C1", text, image, decision: "D-1" }, "nsh", undefined, st(), on, card)).toContain("does not exist");
+  expect(check({ image: "/etc/passwd" }, { attachments: "/etc/passwd" })).toContain("is not a PNG");
+  // no card, no owner, another option, a spent card, Slack off
+  expect(check({ decision: undefined })).toContain("on a card");
+  expect(check({}, { by: "judge" })).toContain("not the owner");
+  expect(check({}, { answer: undefined })).toContain("no owner answer");
+  for (const answer of ["B", "A 但换句话"]) expect(check({}, { answer })).toContain("did not pick the option");
+  expect(check({}, {}, { ...st(), cards: ["D-1"] })).toContain("already sent");
+  expect(checkPost({ channel: "C1", text, image, decision: "D-1" }, "nsh", at, st(), { slack: { enabled: false } } as Cfg, card)).toContain("turned off");
 });
 
 test("the batch task tells the agent to post only through noop slack reply", () => {

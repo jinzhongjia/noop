@@ -45,7 +45,7 @@ import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel }
 import { shellBash } from "./shell";
 import { watchSimulator } from "./simulator";
 import { refreshModelCatalogs } from "./models";
-import { replyCmd, sendCmd, superviseSlack, threadCmd } from "./slack";
+import { checkSlack, postCmd, replyCmd, sendCmd, superviseSlack, threadCmd } from "./slack";
 import * as discord from "./discord";
 import { strayWorkspaces, taskWorkspace, workspaceRoot } from "./workspaces";
 
@@ -1823,11 +1823,21 @@ async function main() {
       return void console.log(L(`✓ Revoked ${revoked} login(s) (phones, browsers, MCP connectors). Log in again with an email code.\n  If you suspect the mailbox is compromised, change its password first, then consider rotating the machine key.`, `✓ 已撤销 ${revoked} 个登录（手机、浏览器、MCP 连接器）。需要重新用邮箱验证码登录。\n  如果怀疑邮箱被盗，先改邮箱密码，再考虑轮换机器密钥。`));
     }
     case "slack": { // noop slack thread --channel C --thread T | noop slack reply --channel C --thread T --text … (--kind fact|precedent --evidence … | --decision D-…)
-      const { values: v, positionals: words } = parseArgs({ args: rest.slice(1), allowPositionals: true, options: { channel: { type: "string" }, thread: { type: "string" }, text: { type: "string" }, kind: { type: "string" }, evidence: { type: "string" }, decision: { type: "string" }, to: { type: "string" } } });
+      const { values: v, positionals: words } = parseArgs({ args: rest.slice(1), allowPositionals: true, options: { channel: { type: "string" }, thread: { type: "string" }, text: { type: "string" }, kind: { type: "string" }, evidence: { type: "string" }, decision: { type: "string" }, to: { type: "string" }, image: { type: "string" } } });
       const text = rest[0] === "send" && !v.text ? words.join(" ") : v.text;
       // words outside --text only make up a send's message; anywhere else they are a quoting mistake, not text to drop
       if (words.length && (rest[0] !== "send" || v.text)) { console.error(`unexpected words: ${words.join(" ")} (quote the message as one --text)`); process.exitCode = 2; return; }
-      if (rest[0] === "send" && v.to && text) { // noop slack send --to <contact> --text …: only to [slack] contacts
+      if (rest[0] === "check") { // the permission check of Settings → Slack, one "<item> <status>" per line
+        const { items } = await checkSlack(cfg);
+        for (const i of items) console.log(`${i.id} ${i.status}${i.code ? ` ${i.code}` : ""}`);
+        if (items.some((i) => i.status !== "ok")) process.exitCode = 1;
+        return;
+      }
+      if (rest[0] === "send" && v.channel && !v.to && text) { // a new message in a channel, as an owner's card showed it
+        try { console.log((await postCmd(cfg, { channel: v.channel, text, image: v.image, decision: v.decision }, hostName(cfg))) || "sent, but Slack does not list it yet: look in the channel; answers under it may not reach Noop"); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
+        return;
+      }
+      if (rest[0] === "send" && v.to && text && !v.channel && !v.image) { // noop slack send --to <contact> --text …: only to [slack] contacts
         try { console.log(await sendCmd(cfg, { to: v.to, text }, hostName(cfg))); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
         return;
       }
@@ -1835,7 +1845,7 @@ async function main() {
         try { console.log(await threadCmd(cfg, v.channel, v.thread)); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
         return;
       }
-      if (rest[0] !== "reply" || !v.channel || !v.thread || !v.text) { console.error("usage: noop slack thread --channel <c> --thread <ts>\n       noop slack reply --channel <c> --thread <ts> --text <reply> (--kind fact|precedent --evidence <link> | --decision <D-id>)\n       noop slack send --to <contact name or user ID> --text <message>"); process.exitCode = 2; return; }
+      if (rest[0] !== "reply" || !v.channel || !v.thread || !v.text) { console.error("usage: noop slack thread --channel <c> --thread <ts>\n       noop slack reply --channel <c> --thread <ts> --text <reply> (--kind fact|precedent --evidence <link> | --decision <D-id>)\n       noop slack send --to <contact name or user ID> --text <message>\n       noop slack send --channel <c> --text <message> [--image <path>] --decision <D-id>\n       noop slack check"); process.exitCode = 2; return; }
       try { console.log(await replyCmd(cfg, v as any, hostName(cfg))); } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
       return;
     }

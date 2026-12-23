@@ -16,8 +16,8 @@
 // noop.toml / config.toml [slack] and NOOP_SLACK_APP_TOKEN / NOOP_SLACK_USER_TOKEN still work for headless setups.
 
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { type Cfg, HOME_DIR, journal, loadConfig, newTask, now, P, readDoc, writeDoc } from "./core";
+import { extname, join } from "node:path";
+import { type Cfg, HOME_DIR, isPrimary, journal, loadConfig, newTask, now, P, readDoc, writeDoc } from "./core";
 import { cachedSecrets, sharedSecrets } from "./secrets";
 
 export type SlackEvent = { channel: string; ts: string; thread: string; user: string; dm: boolean; mention: boolean; self: boolean; text: string };
@@ -270,14 +270,14 @@ export function ownerAnswered(k: string, s: SlackState): boolean {
   return !said || !t.asked || Number(said) > Number(t.asked);
 }
 
-export type Answered = { answer?: string; task?: string; by?: string; created?: string; options?: string; body?: string };
+export type Answered = { answer?: string; task?: string; by?: string; created?: string; options?: string; body?: string; attachments?: string };
 /** The owner's answer on a card, read from decisions/closed (undefined without an id, {} when still open or unknown). */
 export function answeredCard(id?: string): Answered | undefined {
   if (!id) return undefined;
   const f = /^D-[A-Z]?\d+$/.test(id) ? P("decisions", "closed", `${id}.md`) : "";
   if (!f || !existsSync(f)) return {};
   const { meta, body } = readDoc(f);
-  return { answer: meta.answer, task: meta.task, by: meta.answered_by, created: meta.created, options: meta.options, body };
+  return { answer: meta.answer, task: meta.task, by: meta.answered_by, created: meta.created, options: meta.options, body, attachments: meta.attachments };
 }
 /** Why a card does not allow sending the reply it asked about, or null when the owner chose to send one. */
 export function cardRefusal(id: string, d: Answered | undefined, task: string | undefined, used: string[] = []): string | null {
@@ -291,22 +291,31 @@ export function cardRefusal(id: string, d: Answered | undefined, task: string | 
   return null;
 }
 
-const CARD_FORM = `the summary holds the thread's link (…/archives/<channel>/p<thread without the dot>) and the exact reply as a paragraph of its own, and option A, the only one that sends, starts with "由 Noop 发送" or "Noop sends it"`;
+const OPTION_FORM = `option A, the only one that sends, starts with "由 Noop 发送" or "Noop sends it"`;
+const CARD_FORM = `the summary holds the thread's link (…/archives/<channel>/p<thread without the dot>) and the exact reply as a paragraph of its own, and ${OPTION_FORM}`;
+const POST_FORM = `the summary has the line "收件频道：#<name>" or "Channel: #<name>" and the exact text as a paragraph of its own, the image is the card's only attachment, and ${OPTION_FORM}`;
 /** An option that has Noop send: "A: 由 Noop 发送…", "B: Noop sends it…"; never "不用由 Noop 发送" or "before Noop replies". */
 const SENDS_RE = /(?:^[A-Z]:|[，。；,;])\s*[^不别无免勿没，。；,;]{0,6}由\s*Noop\s*(?:代?发|回复)|^[A-Z]:\s*Noop (?:sends|posts|replies)\b(?! no)/i;
 
-/** Whether an answered card shows the owner exactly what goes out: the link of this thread, the whole reply as its own
- *  paragraph (a line ending in a colon may introduce it), and one option that has Noop send it, which the owner picked
- *  with its bare letter (extra words may change it). */
-export function cardShows(r: ReplyReq, d: Answered | undefined): boolean {
+/** Whether the owner picked, with its bare letter (extra words may change it), the card's one option that has Noop send. */
+function pickedSend(d: Answered | undefined): boolean {
   const pick = d?.answer?.trim().match(/^([A-Z])$/i)?.[1]?.toUpperCase();
   const sending = (d?.options ?? "").split(" | ").map((o) => o.trim()).filter((o) => SENDS_RE.test(o));
-  if (!pick || sending.length !== 1 || !sending[0]!.toUpperCase().startsWith(`${pick}:`)) return false;
-  // the owner's correction or a judge's note is appended after the answer: what the owner was shown is above it
-  const shown = d!.body?.split(/^## Answer \(/m)[0] ?? "";
-  if (!new RegExp(`/archives/${r.channel}/p${r.thread.replace(".", "")}(?!\\d)`).test(shown)) return false;
-  const lines = shown.split("\n").map((l) => l.trim()), reply = r.text.trim().split("\n").map((l) => l.trim());
-  return lines.some((_, i) => reply.every((l, j) => lines[i + j] === l) && !lines[i + reply.length] && (!lines[i - 1] || /[:：]$/.test(lines[i - 1]!)));
+  return !!pick && sending.length === 1 && sending[0]!.toUpperCase().startsWith(`${pick}:`);
+}
+/** The lines of a card the owner was shown: a correction or a judge's note is appended after the answer. */
+const shownLines = (d: Answered | undefined) => (d?.body?.split(/^## Answer \(/m)[0] ?? "").split("\n").map((l) => l.trim());
+/** Whether the whole text is a paragraph of its own there (a line ending in a colon may introduce it). */
+function showsText(lines: string[], text: string): boolean {
+  const want = text.trim().split("\n").map((l) => l.trim());
+  return lines.some((_, i) => want.every((l, j) => lines[i + j] === l) && !lines[i + want.length] && (!lines[i - 1] || /[:：]$/.test(lines[i - 1]!)));
+}
+
+/** Whether an answered card shows the owner exactly what goes out: the link of this thread, the whole reply, and one
+ *  option that has Noop send it, which the owner picked. */
+export function cardShows(r: ReplyReq, d: Answered | undefined): boolean {
+  const lines = shownLines(d);
+  return pickedSend(d) && new RegExp(`/archives/${r.channel}/p${r.thread.replace(".", "")}(?!\\d)`).test(lines.join("\n")) && showsText(lines, r.text);
 }
 
 /** Whether the owner's last line in the thread (and, in a DM, in the conversation) is older than the card: they knew they
@@ -371,6 +380,29 @@ export function checkSend(r: SendReq, s: SlackState, cfg: Cfg, today: string): s
   return null;
 }
 
+/** A new message in a channel, with an image or not. `name` is what Slack calls the channel; `changed` is when the image
+ *  file was last changed (ms), undefined when it is not there. */
+export type PostReq = { channel: string; text: string; image?: string; decision?: string };
+
+/** Returns why a new channel message may not be posted, or null when it may. Everyone in the channel reads it, so there is
+ *  no automatic kind: the owner saw this channel, text and image on a card and picked its option that sends (D-1743). */
+export function checkPost(r: PostReq, name: string, changed: number | undefined, s: SlackState, cfg: Cfg, d?: Answered): string | null {
+  if (!slackOn(cfg.slack)) return "Slack is turned off in Settings → Slack";
+  if (!r.text.trim()) return "empty message";
+  if (r.image && !IMAGE_RE.test(r.image)) return `${r.image} is not a PNG, JPEG, GIF or WebP image`;
+  if (r.image && changed === undefined) return `${r.image} does not exist`;
+  if (!r.decision) return `a channel message needs the owner's choice on a card: ${POST_FORM}`;
+  const no = cardRefusal(r.decision, d, undefined, s.cards);
+  if (no) return no;
+  const lines = shownLines(d);
+  const to = lines.flatMap((l) => l.match(/^(?:收件频道|Channel)\s*[:：]\s*#(\S+)$/i)?.[1] ?? []);
+  if (!pickedSend(d) || to.length !== 1 || to[0] !== name || !showsText(lines, r.text)) return `${r.decision} did not show the owner this text for #${name}, or they did not pick the option that sends it; the card needs: ${POST_FORM}`;
+  if ((d!.attachments ?? "") !== (r.image ?? "")) return `${r.decision} showed the owner ${d!.attachments || "no image"}, not ${r.image || "a message without an image"}`;
+  if (r.image && !(changed! < Date.parse(d!.created ?? "") + 1000)) return `${r.image} changed after ${r.decision} showed it to the owner`; // `created` has no milliseconds
+  return null;
+}
+const IMAGE_RE = /\.(?:png|jpe?g|gif|webp)$/i;
+
 type Msg = { ts: string; user: string; text: string };
 
 // ------------------------------------------------------------------ talking to Slack
@@ -430,6 +462,10 @@ export function posted(s: SlackState, ts: string, before: SlackState) {
   }
 }
 
+/** Whether Slack turned the post down, so nothing was posted. Any other failure may have posted it: no answer, or one of
+ *  the errors Slack says can come after part of the work was done. */
+const notPosted = (e: unknown) => /^slack (?:chat\.postMessage|files\.completeUploadExternal): (?!internal_error|fatal_error|service_unavailable|request_timeout|\d)/.test(String((e as Error)?.message));
+
 /** `noop slack reply`: the only way an agent posts to Slack. */
 export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string): Promise<string> {
   await sharedSecrets(cfg);
@@ -462,8 +498,8 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string): Promise<str
   if (why) { journal(host, `🚫 Slack reply refused in ${k}: ${why}`); throw new Error(`refused: ${why}`); }
   // the run that calls this is told its agent and model (runAgent), so the signature names them as on GitHub
   const ts = await c.send(r.channel, replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL)), r.thread).catch((e) => {
-    // Slack said no: nothing was posted. Any other failure may have posted it, so the thread stays closed to Noop
-    if (/^slack chat\.postMessage:/.test(String((e as Error)?.message))) updateState((s) => { if (s.threads[k]?.replied === sending) delete s.threads[k]!.replied; });
+    // a reply that may be there keeps the thread closed to Noop
+    if (notPosted(e)) updateState((s) => { if (s.threads[k]?.replied === sending) delete s.threads[k]!.replied; });
     throw e;
   });
   updateState((s) => {
@@ -477,8 +513,8 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string): Promise<str
   return ts;
 }
 
-/** `noop slack send`: a new DM to one of the owner's contacts (release news to the person who posts it, …), the only
- *  way an agent starts a Slack conversation. Signed like a reply. */
+/** `noop slack send --to`: a new DM to one of the owner's contacts (release news to the person who posts it, …). Signed
+ *  like a reply. */
 export async function sendCmd(cfg: Cfg, r: SendReq, host: string): Promise<string> {
   await sharedSecrets(cfg);
   const s = readState();
@@ -498,6 +534,68 @@ export async function sendCmd(cfg: Cfg, r: SendReq, host: string): Promise<strin
     now.replies = { [today]: (now.replies?.[today] ?? 0) + 1 };
   });
   journal(host, `💬 Slack message sent to ${contacts(cfg)[id] || id}`);
+  return ts;
+}
+
+/** When the file was last written or moved there (ms; a move or `cp -p` keeps the old mtime), undefined when it is not there. */
+const changedAt = (f: string) => { const st = statSync(f, { throwIfNoEntry: false }); return st && Math.max(st.mtimeMs, st.ctimeMs); };
+
+/** Uploads an image for `files.completeUploadExternal` to share; nobody sees it until then. Returns its file ID. */
+async function upload(user: string, bytes: Uint8Array<ArrayBuffer>, filename: string): Promise<string> {
+  const u = await slackApi(user, "files.getUploadURLExternal", { filename, length: bytes.length }).catch((e) => {
+    throw /missing_scope/.test(String(e)) ? new Error("the Slack app may not upload images yet: the owner adds files:write under OAuth & Permissions → User Token Scopes on api.slack.com/apps, then Reinstall to Workspace") : e;
+  });
+  const r = await fetch(u.upload_url, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: bytes });
+  if (!r.ok) throw new Error(`slack image upload: HTTP ${r.status}`);
+  return u.file_id;
+}
+
+/** `noop slack send --channel`: a new message in a channel, with an image or not, only as an owner's card showed it.
+ *  Returns its ts, or "" when Slack took it but does not list it yet. */
+export async function postCmd(cfg: Cfg, r: PostReq, host: string, every = 1000): Promise<string> {
+  // spent cards and the threads the listener follows are kept on the primary only
+  if (!isPrimary(cfg, host)) throw new Error("refused: only the primary machine posts to channels; run this there");
+  await sharedSecrets(cfg);
+  const c = client(cfg), user = slackTokens(cfg).user!;
+  const self = await c.self();
+  const room = (await slackApi(user, "conversations.info", { channel: r.channel })).channel ?? {};
+  const decision = answeredCard(r.decision);
+  // the card is spent in the same step that checks it, before the post: two runs cannot both send
+  const why = updateState((s) => {
+    const no = checkPost(r, room.name ?? "", r.image ? changedAt(r.image) : undefined, s, cfg, decision);
+    if (!no) s.cards = [...(s.cards ?? []), r.decision!].slice(-500);
+    return no;
+  });
+  if (why) { journal(host, `🚫 Slack message to #${room.name ?? r.channel} refused: ${why}`); throw new Error(`refused: ${why}`); }
+  const m = replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL));
+  let ts = "", publishing = false;
+  try {
+    const file = r.image ? await upload(user, new Uint8Array(readFileSync(r.image)), `image${extname(r.image).toLowerCase()}`) : "";
+    publishing = true;
+    if (!file) ts = await c.send(r.channel, m);
+    else {
+      await slackApi(user, "files.completeUploadExternal", { files: JSON.stringify([{ id: file, title: "image" }]), channel_id: r.channel, blocks: JSON.stringify(m.blocks) });
+      // Slack shares the file a moment later and does not say as which message
+      for (let i = 0; i < 15 && !ts; i++) {
+        if (i) await Bun.sleep(every);
+        const h = await slackApi(user, "conversations.history", { channel: r.channel, limit: 20 }).catch(() => ({}));
+        ts = (h.messages ?? []).find((x: any) => x.files?.some((f: any) => f.id === file))?.ts ?? "";
+      }
+    }
+  } catch (e) {
+    // nothing was posted: the card may be used again. For a post that may be there it stays spent
+    if (!publishing || notPosted(e)) updateState((s) => { s.cards = s.cards?.filter((x) => x !== r.decision); });
+    throw e;
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  updateState((s) => {
+    s.replies = { [day]: (s.replies?.[day] ?? 0) + 1 };
+    if (!ts) return;
+    s.ours = [...(s.ours ?? []), ts].slice(-500);
+    // the owner had it posted: answers under it concern them, like answers under their own message
+    ownerSpoke({ channel: r.channel, thread: ts, ts, user: self, dm: false, mention: false, self: true, text: "" }, s);
+  });
+  journal(host, `💬 Slack message sent to #${room.name}${ts ? ` (${r.channel}:${ts})` : ""} (${r.decision})`);
   return ts;
 }
 
@@ -704,7 +802,7 @@ export function superviseSlack(host: string, hub: (fn: () => void) => Promise<un
  *  message events, and no bot user. */
 export const SLACK_MANIFEST = {
   display_information: { name: "Noop", description: "Brings Slack messages that need you to your Noop team" },
-  oauth_config: { scopes: { user: ["channels:history", "groups:history", "im:history", "mpim:history", "chat:write", "channels:read", "groups:read", "users:read"] } },
+  oauth_config: { scopes: { user: ["channels:history", "groups:history", "im:history", "mpim:history", "chat:write", "files:write", "channels:read", "groups:read", "users:read"] } },
   settings: {
     event_subscriptions: { user_events: ["message.channels", "message.groups", "message.im", "message.mpim"] },
     socket_mode_enabled: true, org_deploy_enabled: false, token_rotation_enabled: false,
