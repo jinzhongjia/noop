@@ -11,6 +11,13 @@ test("invented spellings of a tag map to the shared word", () => {
   expect(normalizeRequires("Android,host:Mac-Mini")).toBe("android,host:Mac-Mini");
 });
 
+test("a bare operating system name becomes its tag; a tag for a real device is never mapped or dropped", () => {
+  for (const w of ["macos", "mac", "macOS", "darwin", "os:mac"]) expect(normalizeRequires(w)).toBe("os:macos");
+  expect(normalizeRequires("macos,os:macos,bench")).toBe("os:macos,bench");
+  expect(normalizeRequires("linux")).toBe("os:linux");
+  expect(normalizeRequires("iPhone 真机,ios")).toBe("iphone 真机,ios");
+});
+
 test("the owner's tags join this machine's caps and can hide a detected one", () => {
   const cfg: any = { host: {}, fleet: { host_tags: {} } };
   const me = hostName(cfg);

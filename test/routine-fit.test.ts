@@ -21,4 +21,10 @@ describe("unrunnableReason", () => {
   test("a routine with no requirements always runs", () => {
     expect(unrunnableReason([], [mac])).toBe("");
   });
+  test("reports the whole set when each tag has a host but no single host has them all", () => {
+    const fleet = [["os:linux", "windows-vm", "gpu"], ["os:macos", "ios", "bench"], ["os:macos", "ios"]];
+    expect(unrunnableReason(["windows-vm", "bench"], fleet)).toBe("windows-vm+bench");
+    expect(unrunnableReason(["macos", "bench"], fleet)).toBe("");
+    expect(unrunnableReason(["iphone 真机", "ios"], fleet)).toBe("iphone 真机");
+  });
 });

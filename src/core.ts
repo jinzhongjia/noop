@@ -4,6 +4,7 @@ import { OFFLINE_AFTER_MINUTES } from "../cloud/src/budget";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { homedir, networkInterfaces } from "node:os";
 import { machineName } from "./machine";
+import { simulatorFault } from "./simulator";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import * as sync from "./sync";
 import { recoverMemory, snapshotMemory } from "./integrity";
@@ -208,6 +209,8 @@ const TAG_ALIASES: Record<string, string> = {
   "os:android": "android", "android-emulator": "android", emulator: "android",
   "os:ios": "ios", "ios-simulator": "ios", simulator: "ios", "cli:xcodebuild": "xcode",
   "windows": "os:windows|windows-vm", "os:windows": "os:windows|windows-vm",
+  macos: "os:macos", mac: "os:macos", osx: "os:macos", darwin: "os:macos", "os:mac": "os:macos", "os:darwin": "os:macos",
+  linux: "os:linux",
 };
 /** Rewrites each requirement through the alias table ("os:android" → "android"); unknown words stay as written. */
 export function normalizeRequires(req?: string): string {
@@ -242,12 +245,14 @@ export function detectedTags(): string[] {
 }
 
 /** Capabilities of this machine: os:<linux|macos|windows>, host:<name>, detected tags (android, ios…), config [host].caps,
- *  and the owner's tags for it; "-tag" in the owner's list removes a detected one that is wrong. */
+ *  and the owner's tags for it; "-tag" in the owner's list removes a detected one that is wrong. `ios` is left out while
+ *  the simulators do not answer (backend/src/simulator.ts), even when the owner set it. */
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
   const clis = [...AGENT_CLIS, "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
   const owner = ownerTags(cfg, hostName(cfg));
   const hidden = owner.filter((t) => t.startsWith("-")).map((t) => t.slice(1));
+  if (simulatorFault()) hidden.push("ios");
   const extra = [...detectedTags(), ...(cfg.host?.caps ?? []), ...owner.filter((t) => !t.startsWith("-"))].filter((t) => !hidden.includes(t));
   return [...new Set([`os:${os}`, `host:${hostName(cfg)}`, `arch:${process.arch}`, ...clis, ...extra])];
 }
@@ -255,10 +260,29 @@ export function hostCaps(cfg: Cfg): string[] {
 /** One requirement; "a|b" means either cap will do (e.g. cli:bun|cli:node). */
 export const capOk = (req: string, caps: string[]) => req.split("|").some((r) => caps.includes(r.trim()));
 
-/** The first requirement no known host satisfies, or "" when the fleet cannot establish a missing capability. */
+/** The first requirement no known host satisfies, all of them ("a+b") when each has a host but no single host has the set,
+ *  or "" when the fleet cannot establish a missing capability. */
 export function unrunnableReason(reqs: string[], hostCapsList: string[][]): string {
   if (!hostCapsList.length) return "";
-  return reqs.find((r) => !hostCapsList.some((caps) => capOk(r, caps))) ?? "";
+  const norm = normalizeRequires(reqs.join(",")).split(",").filter(Boolean);
+  return norm.find((r) => !hostCapsList.some((caps) => capOk(r, caps)))
+    ?? (hostCapsList.some((caps) => norm.every((r) => capOk(r, caps))) ? "" : norm.join("+"));
+}
+
+/** Why no machine in `hosts` can take a task, for the people and agents who have to correct it: the tags nobody has, or
+ *  which machine has which part of the set, plus any tag a machine has paused. "" when one of them, online or not, can. */
+export function whyUnservable(meta: Record<string, string>, hosts: Pick<HostBeat, "host" | "caps" | "paused">[]): string {
+  if (!hosts.length || hosts.some((h) => matches(meta, h.caps))) return "";
+  const reqs = taskReqs(meta);
+  const having = (r: string) => hosts.filter((h) => capOk(r, h.caps)).map((h) => h.host);
+  const nobody = reqs.filter((r) => !having(r).length);
+  const why = nobody.length
+    ? L(`no machine has ${nobody.map((r) => `"${r}"`).join(", ")}`, `没有机器带${nobody.map((r) => `「${r}」`).join("、")}标签`)
+    : L(`no single machine has all of ${reqs.map((r) => `"${r}" (${having(r).join(", ")})`).join(", ")}`,
+      `没有一台机器同时带${reqs.map((r) => `「${r}」（${having(r).join("、")}）`).join("和")}`);
+  const paused = hosts.flatMap((h) => Object.entries(h.paused ?? {}).filter(([t]) => reqs.some((r) => r.split("|").includes(t)))
+    .map(([t, reason]) => L(`${h.host} has "${t}" paused: ${reason}`, `${h.host} 的「${t}」已暂停：${reason}`)));
+  return [why, ...paused].join(L("; ", "；"));
 }
 
 /** Toolchain a repo needs, read from its manifest files. Empty when the repo dir is not on this machine. */
@@ -272,12 +296,13 @@ export function repoRequires(repo?: string): string[] {
   return out;
 }
 
+/** Everything a task needs of its machine: its tags, its host, and what its local repo needs. */
+const taskReqs = (meta: Record<string, string>): string[] =>
+  [...new Set([meta.requires, meta.host && meta.host !== "any" ? `host:${meta.host}` : "", ...repoRequires(meta.repo)]
+    .join(",").split(",").map((s) => s.trim()).filter(Boolean))];
+
 /** A task matches if every comma-separated requirement is in the host's caps (plus what its local repo needs). */
-export function matches(meta: Record<string, string>, caps: string[]): boolean {
-  const reqs = [meta.requires, meta.host && meta.host !== "any" ? `host:${meta.host}` : "", ...repoRequires(meta.repo)]
-    .join(",").split(",").map((s) => s.trim()).filter(Boolean);
-  return reqs.every((r) => capOk(r, caps));
-}
+export const matches = (meta: Record<string, string>, caps: string[]): boolean => taskReqs(meta).every((r) => capOk(r, caps));
 
 /** Hook set by the CLI so core stays free of policy imports. */
 export let approvalGate: (source: string) => boolean = () => false;
@@ -493,6 +518,7 @@ export const workerDisabled = (cfg: Cfg): boolean =>
   (cfg.host?.max_parallel ?? 1) <= 0;
 
 export type HostBeat = { host: string; caps: string[]; seen: string; busy: number; version: string; stats?: any;
+  /** Tags this machine should have but leaves out of `caps` for now, each with the reason. */ paused?: Record<string, string>;
   /** True when this host has disabled task execution; older heartbeats omit it. */ worker_disabled?: boolean;
   /** The noop code this host runs: its commit and that commit's page. */ rev?: string; rev_url?: string;
   /** Its private IPv4 address on the local network; absent when none can be found. */ lan?: string;
@@ -536,6 +562,12 @@ export function lanAddress(ifaces: Record<string, Iface[] | undefined> = network
   return found.sort((a, b) => physical(a.name) - physical(b.name) || a.name.localeCompare(b.name, "en", { numeric: true }))[0]?.address;
 }
 
+/** Tags this machine leaves out of its caps for now, with the reason; undefined when none. */
+export const pausedTags = (): Record<string, string> | undefined => {
+  const fault = simulatorFault();
+  return fault ? { ios: fault } : undefined;
+};
+
 let beatAccounts: ((cfg: Cfg) => unknown[]) | null = null;
 /** accounts.ts imports core, so it hands its reporter in instead of being imported here. */
 export const setBeatAccounts = (fn: (cfg: Cfg) => unknown[]) => { beatAccounts = fn; };
@@ -548,14 +580,15 @@ export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts } satisfies HostBeat, null, 2));
+  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts } satisfies HostBeat, null, 2));
 }
 
-/** Caps of every machine that has ever written a heartbeat. Offline hosts stay listed, so a routine pinned to a
- *  capability only they have (a Linux build host that is asleep) is not mistaken for one nobody can satisfy. */
-export function knownHostCaps(): string[][] {
-  return list(P("fleet", "hosts"), /\.json$/).map((p) => (JSON.parse(readFileSync(p, "utf8")) as HostBeat).caps ?? []);
-}
+/** Caps of every machine that has ever written a heartbeat, paused ones included. Offline hosts stay listed, so a routine
+ *  pinned to a capability only they have (a Linux build host that is asleep) is not mistaken for one nobody can satisfy. */
+export const knownHostCaps = (): string[][] => knownHosts().map((h) => (h.paused ? [...h.caps, ...Object.keys(h.paused)] : h.caps));
+const knownHosts = (): HostBeat[] => list(P("fleet", "hosts"), /\.json$/).map((p) => ({ caps: [], ...JSON.parse(readFileSync(p, "utf8")) }) as HostBeat);
+/** Every known machine that runs tasks, online or not. */
+export const knownWorkers = (): HostBeat[] => knownHosts().filter((h) => !h.worker_disabled);
 
 export function onlineHosts(cfg: Cfg): HostBeat[] {
   // heartbeats go up lazily (LAZY_PUSH_MS), so a shorter window would flap machines offline
@@ -684,7 +717,7 @@ async function _claim(path: string, host: string): Promise<string | null> {
   const raw = readFileSync(path);
   const { meta, body } = readDoc(path);
   const dest = P("tasks", "active", `${meta.id}.md`);
-  writeDoc(dest, { ...meta, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
+  writeDoc(dest, { ...meta, parked: undefined, unservable_since: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
   unlinkSync(path);
   if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) return dest;
   // undo only our claim (other pending local results stay queued); after a lost race the pull already applied the winner

@@ -5,6 +5,7 @@ import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem
 import { dirname, join, resolve } from "node:path";
 import { $ } from "bun";
 import { type Cfg, L, P, homeDir, journal } from "./core";
+import { simulatorFault } from "./simulator";
 
 export type Stats = {
   cores: number; load1: number; loadRatio: number;
@@ -186,9 +187,10 @@ function macSteps(staleDays: number, rm: (p: string) => Promise<number>): Step[]
       return Math.max(0, before - await sizeOf(dir)); } },
     { name: "unavailable iOS simulators", run: async () => {
       const devs = join(homedir(), "Library/Developer/CoreSimulator/Devices");
-      if (!existsSync(devs) || !Bun.which("xcrun")) return 0;
+      if (!existsSync(devs) || !Bun.which("xcrun") || simulatorFault()) return 0;
       const before = await sizeOf(devs);
-      await $`xcrun simctl delete unavailable`.quiet().nothrow();
+      // the daemon tick waits for this step, and simctl can hang
+      await Bun.spawn(["xcrun", "simctl", "delete", "unavailable"], { stdout: "ignore", stderr: "ignore", timeout: 120_000, killSignal: "SIGKILL" }).exited;
       return Math.max(0, before - await sizeOf(devs)); } },
     { name: "Xcode module caches", run: async () => {
       if (await xcodeBuilding()) return 0;

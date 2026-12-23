@@ -1,0 +1,121 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import { noteUnservable, unrunnableReason } from "../src/cli";
+import { hostCaps, hostName, HOME_DIR, knownHostCaps, matches, P, pausedTags, readDoc, whyUnservable, writeDoc } from "../src/core";
+import { probeSimulator, simulatorFault } from "../src/simulator";
+
+// The fleet as it was on 2026-12-23, when T-H0232..T-H0234 and T-16469 sat in the queue with nothing but a "parked" line.
+const linux = { host: "linux-box", caps: ["os:linux", "host:linux-box", "docker", "windows-vm", "gpu", "windows"] };
+const macbook = { host: "macbook", caps: ["os:macos", "host:macbook", "xcode", "ios", "android", "gpu", "mac", "bench"] };
+const mini = { host: "mini", caps: ["os:macos", "host:mini", "xcode", "ios", "android", "mac"] };
+const cfg: any = { host: { name: "linux-box" }, fleet: { primary: "linux-box" }};
+
+const beat = (h: { host: string; caps: string[] }, ageMinutes = 0, extra = {}) => {
+  mkdirSync(P("fleet", "hosts"), { recursive: true });
+  writeFileSync(P("fleet", "hosts", `${h.host}.json`), JSON.stringify({ ...h, busy: 0, version: "1", seen: ago(ageMinutes), ...extra }));
+};
+const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+const inbox = (id: string) => P("tasks", "inbox", `${id}.md`);
+/** A queued card, parked and impossible for `minutes`. */
+const add = (id: string, requires: string, minutes?: number, extra = {}) => writeDoc(inbox(id), { id, title: `Title of ${id}`, agent: "lead", host: "any", requires,
+  created: new Date().toISOString(), ...(minutes === undefined ? {} : { parked: ago(minutes), unservable_since: ago(minutes) }), ...extra }, "body");
+const fixes = () => readdirSync(P("tasks", "inbox")).filter((f) => f.startsWith("T-")).map((f) => readDoc(inbox(basename(f, ".md")))).filter((d) => d.meta.source === "unservable");
+const journalText = () => readdirSync(P("journal")).map((f) => readFileSync(P("journal", f), "utf8")).join("");
+
+const wipe = () => { for (const d of ["tasks", "fleet", "journal"]) rmSync(P(d), { recursive: true, force: true }); rmSync(`${HOME_DIR}/simulator.json`, { force: true }); };
+beforeEach(() => { wipe(); mkdirSync(P("journal"), { recursive: true }); mkdirSync(P("logs"), { recursive: true }); beat(linux); beat(macbook); beat(mini); });
+afterEach(wipe);
+
+test("the reason names which machine has which part of the set", () => {
+  expect(whyUnservable({ requires: "windows-vm,bench" }, [linux, macbook, mini])).toBe("没有一台机器同时带「windows-vm」（linux-box）和「bench」（macbook）");
+});
+
+test("a queued card with a misspelled tag is corrected in place", () => {
+  add("T-0001", "macos,os:macos,bench");
+  noteUnservable(cfg, "linux-box");
+  expect(readDoc(inbox("T-0001")).meta.requires).toBe("os:macos,bench");
+  expect(matches(readDoc(inbox("T-0001")).meta, macbook.caps)).toBe(true);
+  expect(readDoc(inbox("T-0001")).meta.parked).toBeFalsy();
+});
+
+test("tasks no machine can take go to lead once, in one task, with the reason", () => {
+  add("T-0001", "iphone 真机,ios,bench", 11);
+  add("T-0002", "windows-vm,bench", 11);
+  add("T-0003", "iphone 真机", 2); // too fresh: a heartbeat with the tag may still be on its way
+  noteUnservable(cfg, "linux-box");
+  noteUnservable(cfg, "linux-box");
+  expect(fixes()).toHaveLength(1);
+  const { meta, body } = fixes()[0]!;
+  expect(meta.agent).toBe("lead");
+  expect(body).toContain("- T-0001 Title of T-0001");
+  expect(body).toContain("「iphone 真机」");
+  expect(body).toContain("「windows-vm」（linux-box）");
+  expect(body).toContain("- macbook: os:macos");
+  expect(body).not.toContain("T-0003");
+  expect(journalText()).toContain("🚫 T-0002");
+  expect(readDoc(inbox("T-0001")).meta.requires).toBe("iphone 真机,ios,bench"); // nothing dropped
+});
+
+test("tags that are still impossible after a correction reach the owner, not another task", () => {
+  add("T-0001", "windows-vm,ios", 11, { unservable: "windows-vm,bench" });
+  const told: string[] = [];
+  for (let i = 0; i < 2; i++) noteUnservable(cfg, "linux-box", (text) => told.push(text));
+  expect(fixes()).toHaveLength(0);
+  expect(told).toHaveLength(1);
+  expect(told[0]).toContain("- T-0001 Title of T-0001：没有一台机器同时带「windows-vm」（linux-box）和「ios」（macbook、mini）");
+});
+
+test("an offline machine that has the tags is a normal wait; one that runs no tasks is not", () => {
+  beat(macbook, 3 * 24 * 60);
+  add("T-0001", "os:macos,bench", undefined, { parked: ago(600) });
+  noteUnservable(cfg, "linux-box");
+  expect(fixes()).toHaveLength(0);
+  expect(readDoc(inbox("T-0001")).meta.unservable_since).toBeUndefined();
+  // it stops having them: the grace starts now, not when the task was parked
+  beat(macbook, 0, { worker_disabled: true });
+  noteUnservable(cfg, "linux-box");
+  expect(fixes()).toHaveLength(0);
+  const { meta, body } = readDoc(inbox("T-0001"));
+  expect(meta.unservable_since).toBeTruthy();
+  writeDoc(inbox("T-0001"), { ...meta, unservable_since: ago(11) }, body);
+  noteUnservable(cfg, "linux-box");
+  expect(fixes()).toHaveLength(1);
+});
+
+test("a paused tag still counts as known, so a routine that needs it waits instead of being retired", () => {
+  beat({ host: "mini", caps: ["os:macos", "host:mini"] }, 0, { paused: { ios: "simctl did not answer in 60 s" } });
+  expect(unrunnableReason(["host:mini", "ios"], knownHostCaps())).toBe("");
+  add("T-0001", "host:mini,ios", 11);
+  noteUnservable(cfg, "linux-box");
+  expect(fixes()[0]!.body).toContain("mini 的「ios」已暂停：simctl did not answer in 60 s");
+});
+
+test("a planner's host pin that will be relaxed is not reported", () => {
+  beat(mini, 60);
+  add("T-0001", "host:gone,ios", 11, { soft_pins: "host:gone" });
+  beat(macbook, 60);
+  noteUnservable(cfg, "linux-box");
+  expect(fixes()).toHaveLength(0);
+});
+
+test("a hanging simctl takes ios off this machine, the owner's tag included, until it answers", async () => {
+  const c: any = { host: {}, fleet: { host_tags: {} } };
+  c.fleet.host_tags[hostName(c)] = ["ios", "bench"];
+  expect(hostCaps(c)).toContain("ios");
+  const started = Date.now();
+  expect(await probeSimulator([process.execPath, "-e", "setTimeout(() => {}, 60000)"], 1000)).toBe(true);
+  expect(Date.now() - started).toBeLessThan(20_000);
+  expect(simulatorFault()).toBe("simctl did not answer in 1 s");
+  expect(hostCaps(c)).not.toContain("ios");
+  expect(hostCaps(c)).toContain("bench");
+  expect(pausedTags()).toEqual({ ios: "simctl did not answer in 1 s" });
+  expect(whyUnservable({ requires: "host:mini,ios" }, [macbook, { ...mini, caps: ["host:mini"], paused: pausedTags() }]))
+    .toContain("simctl did not answer in 1 s");
+  expect(await probeSimulator([process.execPath, "-e", "process.exit(3)"])).toBe(false); // still down, another reason
+  expect(simulatorFault()).toBe("simctl failed with exit code 3");
+  expect(await probeSimulator([process.execPath, "-e", ""])).toBe(true);
+  expect(hostCaps(c)).toContain("ios");
+  await probeSimulator(["/nonexistent/xcrun"]);
+  expect(simulatorFault()).toContain("simctl did not start");
+});

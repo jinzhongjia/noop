@@ -36,13 +36,14 @@ import { isWrite, runTool } from "../cloud/src/tools";
 import { startCloudBridge } from "./cloud";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
-import { AGENT_CLIS, L, cliName, allowedClis, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, unrunnableReason, runningRev, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
+import { AGENT_CLIS, L, cliName, allowedClis, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, knownWorkers, pausedTags, unrunnableReason, whyUnservable, runningRev, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { acpRun } from "./acp-run";
 import { devinGate } from "./devin-gate";
 import { versionLine } from "./version";
 import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
+import { watchSimulator } from "./simulator";
 import { replyCmd, sendCmd, superviseSlack, threadCmd } from "./slack";
 import * as discord from "./discord";
 import { strayWorkspaces, taskWorkspace, workspaceRoot } from "./workspaces";
@@ -656,16 +657,28 @@ export function reapStale(cfg: Cfg, host: string, ownOnly = false) {
   }
 }
 
+/** How long a queued task may lack any capable machine before it is reported. A worker's heartbeat reaches the primary
+ *  every ~5 minutes, so tags the owner just moved from one machine to another look missing for that long. */
+const UNSERVABLE_MS = 10 * 60_000;
+
 /** Note queued tasks with no eligible online worker. After the grace period, relax only planner-added host pins
- *  and only if a worker can meet the task's remaining requirements. */
-function noteUnservable(cfg: Cfg, host: string) {
-  const workers = onlineWorkers(cfg);
+ *  and only if a worker can meet the task's remaining requirements. A task no known machine can take, online or not, would
+ *  wait forever: a lead task corrects it, once; if it is still impossible after that, the owner is told. */
+export function noteUnservable(cfg: Cfg, host: string, tellOwner: (text: string) => unknown = (text) => notify(text, cfg, { kind: "notice" })) {
+  const workers = onlineWorkers(cfg), known = knownWorkers();
+  const impossible: Impossible[] = [];
   const graceMs = (cfg.fleet?.host_pin_wait_minutes ?? 20) * 60_000;
   for (const p of list(P("tasks", "inbox"), /^T-.*\.md$/)) {
     const { meta, body } = readDoc(p);
     const pins = relaxablePins(meta);
+    const fixed = normalizeRequires(meta.requires); // a card edited by hand, or made before the spelling was known
+    if (meta.requires && fixed !== meta.requires) {
+      journal(host, `🏷 ${meta.id} requires ${meta.requires} → ${fixed}`);
+      meta.requires = fixed;
+      writeDoc(p, meta, body);
+    }
     if (workers.some((h) => matches(meta, h.caps))) {
-      if (meta.parked) writeDoc(p, { ...meta, parked: undefined }, body);
+      if (meta.parked || meta.unservable_since) writeDoc(p, { ...meta, parked: undefined, unservable_since: undefined }, body);
       continue;
     }
     if (pins.length) {
@@ -679,10 +692,47 @@ function noteUnservable(cfg: Cfg, host: string) {
     }
     const req = [meta.host !== "any" ? meta.host : "", meta.requires].filter(Boolean).join("+");
     if (req && !meta.parked) {
-      writeDoc(p, { ...meta, parked: now() }, body);
+      meta.parked = now();
+      writeDoc(p, meta, body);
       journal(host, `🅿️ ${meta.id} parked until a worker can satisfy ${req}`);
     }
+    const hard = (meta.requires ?? "").split(",").filter((r) => !pins.includes(r)).join(",");
+    const why = whyUnservable({ ...meta, requires: hard }, known);
+    if (!why || !meta.unservable_since) { // no reason: a machine that is offline now can take it, a normal wait
+      if (why || meta.unservable_since) writeDoc(p, { ...meta, unservable_since: why ? now() : undefined }, body);
+      continue;
+    }
+    if (meta.unservable === req || Date.now() - Date.parse(meta.unservable_since) < UNSERVABLE_MS) continue;
+    // the marker stays on the card, so the same tags are reported once even if a machine comes and goes
+    writeDoc(p, { ...meta, unservable: req }, body);
+    impossible.push({ id: meta.id!, title: meta.title!, why, again: !!meta.unservable });
   }
+  reportUnservable(host, impossible, tellOwner);
+}
+
+type Impossible = { id: string; title: string; why: string; /** Reported before, with other tags. */ again: boolean };
+function reportUnservable(host: string, tasks: Impossible[], tellOwner: (text: string) => unknown) {
+  const lines = (ts: Impossible[]) => ts.map((t) => `- ${t.id} ${t.title}${L(": ", "：")}${t.why}`).join("\n");
+  const first = tasks.filter((t) => !t.again), again = tasks.filter((t) => t.again);
+  let fix = "";
+  if (first.length) {
+    const machines = knownWorkers().map((h) => `- ${h.host}: ${h.caps.join(",")}`).join("\n");
+    fix = newTask(L(`Correct the machine tags of queued tasks no machine can take: ${first.map((t) => t.id).join(", ")}`, `改正没有机器能做的任务的机器标签：${first.map((t) => t.id).join("、")}`),
+      `${L("These queued tasks can never start:", "这些排队的任务永远不会开始：")}
+${lines(first)}
+
+Machines that run tasks, online or not:
+${machines}
+
+For each task, edit \`requires\` in tasks/inbox/<id>.md so that one machine above has every tag.
+- Read the task first. Do not drop or swap a tag when that changes what is measured or verified (a real phone is not an emulator, Windows is not the Mac) unless you write in the task body what changed and how its result must be labelled.
+- If the work needs a device the fleet does not have, or a tag only the owner can give a machine in Settings → Machines, return needs_decision and name the device or tag. Never edit settings.json.
+Done when each task above is running, can run on a listed machine, or waits on the owner's answer.`,
+      { agent: "lead", priority: "high", source: "unservable" });
+  }
+  for (const t of tasks) journal(host, `🚫 ${t.id} ${L("cannot start", "无法开始")}${L(": ", "：")}${t.why}${t.again ? "" : ` → ${fix}`}`);
+  if (again.length) void tellOwner(`${L("These tasks still cannot start after their machine tags were changed:", "这些任务改过机器标签后，仍然没有机器能做：")}\n${lines(again)}\n${
+    L("Add the missing tag to a machine that can do them in Settings → Machines, or close them.", "请在「设置 → 机器」给能做的机器补上标签，或者关闭这些任务。")}`);
 }
 
 let running = 0;
@@ -1147,7 +1197,8 @@ For each task decide:
 - channels: zero to three slugs from the channel goals below, or {"name":"...","goal":"..."} for a new work topic.
 - requires: host capabilities it truly needs, comma-separated, from the hosts' caps below (e.g. "os:macos" for macOS builds
   or screenshots; "ios" for iOS simulators; "android" for an Android emulator; "os:windows|windows-vm" for Windows; "a|b" = either;
-  "" when any host will do). Only require what the work cannot be done without, and only words some host below has.
+  "" when any host will do). Only require what the work cannot be done without, and only words some host below has;
+  one single host must have all of them, including those the task already requires.
   Tags: ${Object.entries(TAG_GLOSSARY).map(([k, d]) => `${k} = ${d}`).join("; ")}.
 - cli: "claude" for engineering, debugging, design, UI or judgement; "codex" for routine triage, monitoring, reports, first-pass reviews${clis.filter((c) => !["claude", "codex"].includes(c)).map((c) => `; "${c}" only when the task asks for ${cliName(c)}`).join("")}.
   A suggestion only — never pick against an agent's fixed CLI below. Installed in this fleet: ${clis.join(", ") || "(unknown)"}; never suggest another.
@@ -1385,6 +1436,7 @@ async function daemon(cfg: Cfg) {
     if (adoptCloudUrl(c.cloud?.url)) journal(host, `☁️ hub moved: now syncing with ${c.cloud.url}`);
     await locked(() => guardMemory(host)); // damage sync reported since the last tick; the daily memory snapshot
     if (!draining) void usageHeartbeat(c).catch(() => null);
+    void watchSimulator(hostCaps(c).includes("ios"), (fault) => journal(host, fault ? `📵 ios paused on this machine: ${fault}` : "📱 ios is back: simctl answers again")).catch((e) => console.error("simulator probe", e));
     try { await tick(c, true); failures = 0; } catch (e) {
       console.error("tick failed", e);
       if (++failures >= 3 && Date.now() - failureNoticedAt > 60 * 60_000) {
@@ -1465,6 +1517,7 @@ async function status(cfg: Cfg, brief = false) {
   const disk = (s.diskFreeGB < 5 ? C.red : s.diskFreeGB < 20 ? C.yellow : C.green)(`${s.diskFreeGB}GB`);
   row("this host", `load ${s.load1}/${s.cores} · mem free ${mem} · disk free ${disk} → parallel ${allowedParallel(s, cfg, 0)}`);
   row("caps", C.dim(hostCaps(cfg).join(", ")));
+  for (const [tag, why] of Object.entries(pausedTags() ?? {})) row("", C.yellow(`${tag} paused: ${why}`));
   row("autonomy", `${level(cfg)}  ${C.dim(`shadow judge ${JSON.stringify(judgeAccuracy())}`)}`);
   const accts = accountsStatus(cfg);
   row("accounts", accts.length ? "" : C.dim("none"));
