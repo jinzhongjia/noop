@@ -1037,7 +1037,7 @@ export async function tick(cfg: Cfg, background = false) {
     runningIds.add(tid);
     const job = processTask(active, cfg, host)
       .catch((e) => { console.error(e); journal(host, `💥 worker crashed on ${active}: ${e}`); })
-      .finally(() => { running--; runningIds.delete(tid); });
+      .finally(() => { running--; runningIds.delete(tid); cancelled.delete(tid); });
     jobs.push(job);
   }
   // A fleet that holds work and starts none must leave a trace: on 2026-11-24 four tasks waited 10 h while every tick
@@ -1148,6 +1148,41 @@ async function foreground(cfg: Cfg) {
   return daemon(cfg);
 }
 
+/** The owner cancelled a task or marked it done: stop its run here, close it with its sub-tasks and open cards. */
+export const closeTask = (host: string, tid: string, done = false) => locked(async () => {
+  await _pull();
+  const where = ["inbox", "waiting", "blocked", "proposed", "active"].find((d) => existsSync(P("tasks", d, `${tid}.md`)));
+  if (!where) return "not found";
+  const f = P("tasks", where, `${tid}.md`);
+  const { meta, body } = readDoc(f);
+  if (where === "active" && meta.claimed_by && meta.claimed_by !== host) return `running on ${meta.claimed_by}`;
+  if (runningIds.has(tid)) cancelled.add(tid); // with no run alive the mark would drop the next one after a reopen
+  agentProcs.get(tid)?.kill("SIGTERM");
+  if (done) writeDoc(P("tasks", "done", `${tid}.md`), { ...meta, claimed_by: undefined, finished: now(), wake_at: undefined },
+    `${body}\n\n## Done ${now()}\nThe owner marked this task done (finished it himself).\n`);
+  else writeDoc(P("tasks", "rejected", `${tid}.md`), { ...meta, claimed_by: undefined, cancelled: now(), wake_at: undefined },
+    `${body}\n\n## Cancelled ${now()}\nThe owner cancelled this task.\n`);
+  unlinkSync(f);
+  for (const kid of (meta.children ?? "").split(",").filter(Boolean)) { // its sub-tasks go with it
+    const k = ["inbox", "waiting", "blocked", "proposed"].find((d) => existsSync(P("tasks", d, `${kid}.md`)));
+    if (!k) continue;
+    const kd = readDoc(P("tasks", k, `${kid}.md`));
+    if (done) writeDoc(P("tasks", "done", `${kid}.md`), { ...kd.meta, finished: now() }, `${kd.body}\n\n## Done ${now()}\nParent ${tid} was marked done by the owner.\n`);
+    else writeDoc(P("tasks", "rejected", `${kid}.md`), { ...kd.meta, cancelled: now() }, `${kd.body}\n\n## Cancelled ${now()}\nParent ${tid} was cancelled.\n`);
+    unlinkSync(P("tasks", k, `${kid}.md`));
+  }
+  for (const d of list(P("decisions", "open"))) { // its open cards go too: nothing is left to answer
+    const dd = readDoc(d);
+    if (dd.meta.task !== tid) continue;
+    writeDoc(P("decisions", "closed", basename(d)), { ...dd.meta, answer: done ? L("Done", "已完成") : L("Cancelled", "已取消"), answered_by: "owner(app)", answered: now() },
+      `${dd.body}\n## Closed (owner)\nTask ${tid} was ${done ? "marked done" : "cancelled"} by the owner.\n`);
+    unlinkSync(d);
+  }
+  journal(host, done ? L(`✅ ${tid} marked done by you`, `✅ ${tid} 你已标记为完成`) : L(`🛑 ${tid} cancelled as you asked`, `🛑 ${tid} 已按你的要求取消`));
+  await _commitPush(`[${host}] ${done ? "finish" : "cancel"} ${tid}`);
+  return done ? "done" : "cancelled";
+});
+
 async function daemon(cfg: Cfg) {
   const host = hostName(cfg);
   const every = (cfg.host?.tick_seconds ?? 60) * 1000;
@@ -1188,39 +1223,7 @@ async function daemon(cfg: Cfg) {
     }
     return "";
   });
-  setCancelTask((tid, done) => locked(async () => {
-    await _pull();
-    const where = ["inbox", "waiting", "blocked", "proposed", "active"].find((d) => existsSync(P("tasks", d, `${tid}.md`)));
-    if (!where) return "not found";
-    const f = P("tasks", where, `${tid}.md`);
-    const { meta, body } = readDoc(f);
-    if (where === "active" && meta.claimed_by && meta.claimed_by !== host) return `running on ${meta.claimed_by}`;
-    cancelled.add(tid);
-    agentProcs.get(tid)?.kill("SIGTERM");
-    if (done) writeDoc(P("tasks", "done", `${tid}.md`), { ...meta, claimed_by: undefined, finished: now(), wake_at: undefined },
-      `${body}\n\n## Done ${now()}\nThe owner marked this task done (finished it himself).\n`);
-    else writeDoc(P("tasks", "rejected", `${tid}.md`), { ...meta, claimed_by: undefined, cancelled: now(), wake_at: undefined },
-      `${body}\n\n## Cancelled ${now()}\nThe owner cancelled this task.\n`);
-    unlinkSync(f);
-    for (const kid of (meta.children ?? "").split(",").filter(Boolean)) { // its sub-tasks go with it
-      const k = ["inbox", "waiting", "blocked", "proposed"].find((d) => existsSync(P("tasks", d, `${kid}.md`)));
-      if (!k) continue;
-      const kd = readDoc(P("tasks", k, `${kid}.md`));
-      if (done) writeDoc(P("tasks", "done", `${kid}.md`), { ...kd.meta, finished: now() }, `${kd.body}\n\n## Done ${now()}\nParent ${tid} was marked done by the owner.\n`);
-      else writeDoc(P("tasks", "rejected", `${kid}.md`), { ...kd.meta, cancelled: now() }, `${kd.body}\n\n## Cancelled ${now()}\nParent ${tid} was cancelled.\n`);
-      unlinkSync(P("tasks", k, `${kid}.md`));
-    }
-    for (const d of list(P("decisions", "open"))) { // its open cards go too: nothing is left to answer
-      const dd = readDoc(d);
-      if (dd.meta.task !== tid) continue;
-      writeDoc(P("decisions", "closed", basename(d)), { ...dd.meta, answer: done ? L("Done", "已完成") : L("Cancelled", "已取消"), answered_by: "owner(app)", answered: now() },
-        `${dd.body}\n## Closed (owner)\nTask ${tid} was ${done ? "marked done" : "cancelled"} by the owner.\n`);
-      unlinkSync(d);
-    }
-    journal(host, done ? L(`✅ ${tid} marked done by you`, `✅ ${tid} 你已标记为完成`) : L(`🛑 ${tid} cancelled as you asked`, `🛑 ${tid} 已按你的要求取消`));
-    await _commitPush(`[${host}] ${done ? "finish" : "cancel"} ${tid}`);
-    return done ? "done" : "cancelled";
-  }));
+  setCancelTask((tid, done) => closeTask(host, tid, done));
   // A new task from the owner's chat (created by the chat brain, or by create_task over MCP). It carries the channel's
   // recent conversation and the task it continues, so terse follow-ups ("不行，…", "这个细节记下来") keep their meaning.
   let chatNow: { text: string; chat: string[]; reply?: string; thread?: boolean; channel?: string } | null = null; // the owner message the brain is handling
