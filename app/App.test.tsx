@@ -422,14 +422,46 @@ describe("channel", () => {
     const before = onScreen();
     await app.type("id:composer", "顺带一句");
     await app.keyboard.press("mod+enter");
-    await app.wait(300);
-    expect(app.shows("id:send-status")).toBe(false); // the hold for Undo is not shown as "Sending…"
-    await app.waitUntil(() => posts.length === 1, { timeout: 10000 });
-    await app.waitFor("id:send-status >> text:Sent", { timeout: 8000 });
+    // it says so at once, as the bubble does, not after the hold for Undo and the hub's answer
+    await app.waitFor("id:send-status >> text:Sent", { timeout: 1000 });
+    expect(posts.length).toBe(0);
     expect(app.shows("label:Back to bottom")).toBe(true); // still reading where it was
     expect(app.shows("text:/new messages/")).toBe(false); // the owner's own message is not news to them
     expect(onScreen().filter((t) => !before.includes(t))).toEqual([]);
     await app.waitUntil(() => !app.shows("id:send-status"), { timeout: 4000 });
+    // a second one, sent while the first one's status still shows, gets its own and that one goes away too
+    for (const text of ["再来一句", "还有一句"]) {
+      await app.type("id:composer", text);
+      await app.keyboard.press("mod+enter");
+      await app.waitFor("id:send-status >> text:Sent", { timeout: 1000 });
+    }
+    await app.waitUntil(() => !app.shows("id:send-status"), { timeout: 4000 });
+    await app.waitUntil(() => posts.length === 3, { timeout: 10000 });
+  });
+  test("a message that could not be delivered says so while the reader is up in the history", async () => {
+    const many = Array.from({ length: 120 }, (_, i) => ({ id: `lost-${i}`, ts: ts(10 + i / 100), from: "agent", kind: "notice", text: `Lost message ${i}` }));
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: { ...hub([], many), [`POST ${URL}/api/messages`]: { status: 500, body: {} } } });
+    await app.waitFor("Lost message 119");
+    await app.wait(300);
+    await app.scroll("id:timeline", -2500);
+    await app.waitFor("label:Back to bottom");
+    await app.type("id:composer", "发不出去的一句");
+    await app.keyboard.press("mod+enter");
+    await app.waitFor("id:send-status >> text:Failed to send", { timeout: 10000 });
+  });
+  for (const platform of ["ios", "macos"] as const) test(`a sent message is the last one at once, though the device's clock is behind the hub's (${platform})`, async () => {
+    const posts: { text: string }[] = [];
+    const ahead = Array.from({ length: 60 }, (_, i) => ({ id: `ahead-${i}`, ts: new Date(Date.now() + 90_000 - (60 - i) * 1000).toISOString(), from: "agent", kind: "notice", text: `Ahead message ${i}` }));
+    const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 800, platform, network: hub(posts, ahead) });
+    await app.waitFor("Ahead message 59");
+    await app.wait(300);
+    for (const text of ["马上出现", "紧接着也出现"]) {
+      await app.type("id:composer", text);
+      if (platform === "ios") await app.press("label:Send");
+      else await app.keyboard.press("mod+enter");
+      await app.waitFor(`id:timeline >> text:${text}`, { timeout: 1000 });
+      expect(posts.length).toBe(0); // before the hub has it
+    }
   });
   test("the channel shows the newest 200 messages; older ones load on request", async () => {
     const many = Array.from({ length: 250 }, (_, i) => ({ id: `page-${i}`, ts: ts(i / 5), from: "agent", kind: "notice", text: `Paged message ${i}` }));
@@ -1879,8 +1911,7 @@ describe("images", () => {
     await app.waitFor("id:attachment");
     await app.type("id:composer", "see this");
     await app.submit("id:composer");
-    // the hold for Undo is not shown; the status appears once the hub has the message
-    await app.waitFor("id:send-status >> text:Sent", { timeout: 8000 });
+    await app.waitFor("id:send-status >> text:Sent", { timeout: 1000 });
     expect(app.shows("text:/Channel line 59/")).toBe(false);
     await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
     expect(posts[0]).toMatchObject({ text: "see this", channel: "nsh-i18n", attachments: ["/media/shot-1.png"] });

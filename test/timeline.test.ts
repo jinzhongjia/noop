@@ -34,3 +34,16 @@ test("the first message in an initially empty loaded channel animates", () => {
   expect(window.update([event(1)], true, 200, true, 10)).toBe(0);
   expect(window.takeArrival("1", 10)).toBe(true);
 });
+
+test("the hub's copy of a message sent from here takes over its bubble without a second entrance", () => {
+  const window = createTimelineWindow(200);
+  const old = { id: "a", ts: "2026-12-23T01:00:00.000Z" };
+  window.update([old], true, 200, true, 0);
+  window.update([old, { id: "local:1", ts: "2026-12-23T01:00:01.000Z" }], true, 200, true, 1000);
+  expect(window.takeArrival("local:1", 1000)).toBe(true);
+  window.update([old, { id: "o1", ts: "2026-12-23T01:00:06.000Z", client_id: "local:1" }], true, 200, true, 6000);
+  expect(window.takeArrival("o1", 6000)).toBe(false);
+  // sent from another device, it does arrive
+  window.update([old, { id: "o1", ts: "2026-12-23T01:00:06.000Z", client_id: "local:1" }, { id: "o2", ts: "2026-12-23T01:00:07.000Z", client_id: "local:2" }], true, 200, true, 7000);
+  expect(window.takeArrival("o2", 7000)).toBe(true);
+});

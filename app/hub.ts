@@ -308,6 +308,14 @@ export function merge(events: HubEvent[], incoming: HubEvent[]): HubEvent[] {
   return all;
 }
 
+/** The time of a message sent now: the device's clock, but never before the newest message shown. A device a little behind
+ *  the hub would otherwise sort what was just sent above it, out of sight, until the hub's own copy arrives. */
+export function sentAt(events: readonly { ts: string }[], now = Date.now()): string {
+  let newest = 0;
+  for (const e of events) newest = Math.max(newest, Date.parse(e.ts) || 0);
+  return new Date(Math.max(now, newest + 1)).toISOString();
+}
+
 /** Decisions waiting for the owner (held decisions and proposals). */
 export const waiting = (s: Status | null) => (s?.decisions ?? []).filter(isWaiting);
 

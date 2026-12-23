@@ -224,6 +224,7 @@ import {
   type UpdateLine,
   isQueued,
   taskConversation,
+  sentAt,
   type TaskInfo,
   type SecurityAlert,
   type AccountQuota,
@@ -1566,12 +1567,12 @@ const noticeGlass = (cornerRadius: number): ViewStyle => ({
   boxShadow: "0 4px 16px rgba(0,0,0,0.08)",
 });
 
-type SendState = "sending" | "sent" | "failed";
+type SendState = "sent" | "failed";
 /** How long the floating status stays once the message is sent (or failed), fade-out included. */
 const SEND_STATUS_MS = 1600;
 /**
- * Above the composer while the reader is up in the history: 已发送 (or 发送失败) once the hub answers, then fades away.
- * Glass like the back-to-bottom pill; it rises in, and the check pops in when the hub confirms.
+ * Above the composer while the reader is up in the history: 已发送 as soon as the message joins the timeline below (or
+ * 发送失败 when it could not be delivered), then fades away. Glass like the back-to-bottom pill; it rises in, and the check pops in.
  */
 function SendStatusPill(props: { state: SendState }) {
   const still = reduceMotion();
@@ -1586,8 +1587,8 @@ function SendStatusPill(props: { state: SendState }) {
   cleanup(() => clearTimeout(fadeTimer));
   effect(() => {
     const st = props.state;
-    if (st === "sending") return;
     untracked(() => {
+      if (st === "failed") show.timing(1, { duration: 0 }); // it may have begun to fade as 已发送
       if (st === "sent") pop.timing(1, { duration: still ? 0 : 200, easing: "easeOut" });
       clearTimeout(fadeTimer);
       fadeTimer = setTimeout(() => show.timing(0, { duration: still ? 0 : 260, easing: "easeIn" }), SEND_STATUS_MS - 300);
@@ -1597,7 +1598,7 @@ function SendStatusPill(props: { state: SendState }) {
   return (
     <View
       testID="send-status"
-      accessibilityLabel={props.state === "sending" ? L("Sending…", "发送中…") : props.state === "sent" ? L("Sent", "已发送") : L("Failed to send", "发送失败")}
+      accessibilityLabel={props.state === "sent" ? L("Sent", "已发送") : L("Failed to send", "发送失败")}
       style={{
         flexDirection: "row",
         alignItems: "center",
@@ -1612,10 +1613,9 @@ function SendStatusPill(props: { state: SendState }) {
       <If when={props.state === "sent"}>
         <View style={{ opacity: pop, transform: [{ scale: pop }] }}><Icon name="check" size={14} weight={2.2} tint={colors.text} /></View>
       </If>
-      <If when={props.state === "sending"}><Spinner size={12} tint={colors.muted} /></If>
       <If when={props.state === "failed"}><Icon name="close" size={14} tint={colors.danger} /></If>
       <Text style={{ fontSize: 13, fontWeight: "500", color: tint() }}>
-        {props.state === "sending" ? L("Sending…", "发送中…") : props.state === "sent" ? L("Sent", "已发送") : L("Failed to send", "发送失败")}
+        {props.state === "sent" ? L("Sent", "已发送") : L("Failed to send", "发送失败")}
       </Text>
     </View>
   );
@@ -2776,7 +2776,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     if (!v && !sent.length) return;
     // reads as sent at once; only a failure brings the words back to the box, with the reason
     const id = `local:${++said}`;
-    saying.update((l) => [...l, { id, ts: new Date().toISOString(), from: "owner", kind: "owner", ref: props.id, thread: true, text: v, ...(sent.length ? { attachments: sent.map((f) => f.preview) } : {}) }]);
+    saying.update((l) => [...l, { id, ts: sentAt(untracked(conversation)), from: "owner", kind: "owner", ref: props.id, thread: true, text: v, ...(sent.length ? { attachments: sent.map((f) => f.preview) } : {}) }]);
     text.set("");
     note.set("");
     files.note.set(null);
@@ -7486,20 +7486,19 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   // A message reads as sent at once but leaves a few seconds later, so 撤回 (or Mod+Z) can still take it back.
   const UNDO_MS = 5000;
   const holds = new Map<string, ReturnType<typeof setTimeout>>();
-  /** The message the floating send status follows, sent while the reader was up in the history. */
+  /** The message the floating send status is about, sent while the reader was up in the history. Like its bubble, it reads
+   *  as sent at once: the hold before delivery is ours (it keeps Undo open), so waiting for the hub would look like lag. */
   const statusId = signal<string | null>(null);
   let statusTimer: ReturnType<typeof setTimeout>;
   cleanup(() => clearTimeout(statusTimer));
   const sendStatus = computed((): SendState | null => {
     const id = statusId();
     if (!id) return null;
-    const o = outbox().find((x) => x.id === id);
-    return !o ? "sent" : o.state === "failed" ? "failed" : "sending";
+    return outbox().some((x) => x.id === id && x.state === "failed") ? "failed" : "sent";
   });
   effect(() => {
-    const st = sendStatus();
-    if (st === "sent" || st === "failed") {
-      const id = untracked(statusId);
+    const id = statusId();
+    if (sendStatus()) {
       clearTimeout(statusTimer);
       statusTimer = setTimeout(() => { if (untracked(statusId) === id) statusId.set(null); }, SEND_STATUS_MS);
     }
@@ -7507,13 +7506,14 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   // Back at the end, the message itself is in sight.
   effect(() => { if (atEnd()) untracked(() => statusId.set(null)); });
   function send(text: string, ref: string | null, id = `local:${crypto.randomUUID()}`, files: Attachment[] = [], silent = false) {
-    const ts = new Date().toISOString();
+    const ts = sentAt(untracked(shown));
     const channel = untracked(scope) ?? undefined;
     outbox.update((o) => [...o.filter((x) => x.id !== id), { id, ts, text, ref, files, state: "held", channel }]);
     // answering a card is a quiet act: the reader stays where the card is. Reading further up, the
-    // reader stays too, and a status above the composer follows the message from sending to sent.
+    // reader stays too, and a status above the composer says at once that the message is in the timeline.
     if (!silent) {
-      if (untracked(atEnd)) jumpToEnd();
+      // The list follows its end in the same frame; no glide on top, which would hold the message back.
+      if (untracked(atEnd)) { cancelJump(); unseen.set(0); toEnd(); }
       else { clearTimeout(statusTimer); statusId.set(id); }
     }
     holds.set(id, setTimeout(() => { holds.delete(id); void deliver(id); }, UNDO_MS));
@@ -7561,6 +7561,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     const o = outbox().find((x) => x.id === id);
     if (!o || o.state === "sending") return;
     const { text, ref, files, channel } = o;
+    if (o.state === "failed" && untracked(statusId) === id) statusId.set(null); // retried: nothing to say until it is known
     outbox.update((l) => l.map((x) => (x.id === id ? { ...x, state: "sending" } : x)));
     try {
       markSent(await hub.send(text, ref, files, false, id, channel));
@@ -7568,6 +7569,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       outbox.update((o) => o.filter((x) => x.id !== id));
     } catch {
       outbox.update((o) => o.map((x) => (x.id === id ? { ...x, state: "failed" } : x)));
+      // its bubble says so too, but the reader up in the history cannot see it
+      if (!untracked(atEnd) && untracked(outbox).some((x) => x.id === id) && (channel ?? null) === untracked(scope)) statusId.set(id);
     }
   }
   // Commands: a draft of "/<query>" lists the built-in and saved commands; Return runs the first one.
@@ -8092,11 +8095,12 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                     const arriving = timelineWindow.takeArrival(row.event.id) && !reduceMotion();
                     if (row.event.kind === "owner") {
                       const out = () => outbox().find((o) => o.id === row.event.id);
-                      // Just sent from the composer below: the bubble rises out of the input into its place.
+                      // Just sent: readable in its place from the first frame, with only a small settle. Fading in, or
+                      // rising from behind the composer, leaves an empty gap where the message should be: it looks like lag.
                       const sent = arriving && untracked(out) !== undefined;
                       const entrance = arriving ? createMotion({
                         enter: sent
-                          ? { keyframes: { opacity: [0, 1], translateY: [Math.min(composerHeight(), 120), 0], scale: [0.92, 1] }, duration: 260, easing: "easeOut" }
+                          ? { keyframes: { translateY: [10, 0], scale: [0.97, 1] }, duration: 160, easing: "easeOut" }
                           : { keyframes: { opacity: [0, 1], translateY: [8, 0] }, duration: 180, easing: "easeOut" },
                       }) : undefined;
                       return <View testID={sent ? "sent-entrance" : undefined} style={[entrance?.style ?? null, { transformOrigin: "right bottom" }]}><OwnerBubble hub={hub} event={row.event} out={out()} onRetry={() => void deliver(row.event.id)} onRecall={() => undo(row.event.id)} onRef={pick} /></View>;
@@ -8158,12 +8162,12 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
               </View>
             </If>
 
-            {/* No "Sending…": the hold before delivery is ours (it keeps Undo open), so only the outcome shows. */}
-            <If when={sendStatus() && sendStatus() !== "sending"}>
+            {/* keyed by the message: a second one sent while this shows gets its own */}
+            <Each of={statusId() ? [statusId()!] : []} key={(id) => id}>{() => (
               <View style={{ position: "absolute", left: 0, right: 0, bottom: composerHeight() + (!atEnd() && shown().length > 0 ? 50 : 4), paddingVertical: 4, alignItems: "center", pointerEvents: "none" }}>
-                <SendStatusPill state={sendStatus()!} />
+                <SendStatusPill state={sendStatus() ?? "sent"} />
               </View>
-            </If>
+            )}</Each>
 
           {/* The composer floats over the timeline, which scrolls on under its glass. */}
           <View

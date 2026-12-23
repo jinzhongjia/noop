@@ -7,10 +7,12 @@ export function createTimelineWindow(pageSize: number) {
   let latest = "";
   const arrivals = new Map<string, number>();
   return {
-    update(events: readonly { id: string; ts: string }[], loaded: boolean, limit: number, animate: boolean, now = Date.now()) {
+    update(events: readonly { id: string; ts: string; client_id?: string }[], loaded: boolean, limit: number, animate: boolean, now = Date.now()) {
       for (const [id, until] of arrivals) if (until < now) arrivals.delete(id);
       if (start !== undefined && animate) {
         for (const event of events) {
+          // The hub's copy of a message this device sent (its client_id) takes over the bubble already shown: nothing arrives.
+          if (event.client_id && previous.has(event.client_id)) continue;
           if (!previous.has(event.id) && event.ts > latest) arrivals.set(event.id, now + 500);
         }
       }

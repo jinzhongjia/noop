@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { taskConversation, type TaskInfo, type HubEvent } from "./hub";
+import { sentAt, taskConversation, type TaskInfo, type HubEvent } from "./hub";
 
 test("task request, intervening results and follow-ups share chronological order", () => {
   const task: TaskInfo = { id: "T-1004", title: "Thread", agent: "lead", created: "2026-11-08T01:00:00Z", request: "Original request", runs: [
@@ -27,4 +27,11 @@ test("a waiting notice already carrying a run's summary is not shown twice", () 
   const events: HubEvent[] = [{ id: "notice", ts: "2026-11-08T02:00:01Z", from: "lead@linux", kind: "notice", ref: "T-1005", text: "Still reviewing\n等待: 下一轮评审" },
     { id: "titled", ts: "2026-11-08T03:00:00Z", from: "lead@linux", kind: "notice", ref: "T-1005", text: "Parked\nStill reviewing\n等待: 下一轮评审" }];
   expect(taskConversation(task, events).map((e) => e.id)).toEqual(["notice", "titled"]);
+});
+
+test("a message sent now sorts after everything shown, though the device's clock is behind", () => {
+  const now = Date.parse("2026-12-23T01:00:00.000Z");
+  expect(sentAt([], now)).toBe("2026-12-23T01:00:00.000Z");
+  expect(sentAt([{ ts: "2026-12-23T00:59:00.000Z" }], now)).toBe("2026-12-23T01:00:00.000Z");
+  expect(sentAt([{ ts: "2026-12-23T01:01:30.000Z" }, { ts: "bad" }], now)).toBe("2026-12-23T01:01:30.001Z");
 });
