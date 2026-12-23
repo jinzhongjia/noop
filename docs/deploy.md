@@ -263,7 +263,7 @@ bun src/cli.ts run
 
 ## 3. 原生 GUI 客户端
 
-[GitHub Releases](https://github.com/jinzhongjia/noop/releases) 里每个版本都有 `Noop-<版本>-macos-arm64.dmg`（Apple 芯片）、`Noop-app-<版本>-windows-x64.zip`（解压后运行 `Noop.exe`）、`Noop-app-<版本>-linux-x64.tar.gz`（GTK 4，解压后运行 `Noop`）和 `Noop-<版本>-android.apk`（Android 8 及以上，arm64 和 armv7），可以直接下载安装；macOS 也可以 `brew install --cask jinzhongjia/tap/noop-app`。Android 上安装 APK 要先允许浏览器或文件管理器「安装未知应用」。也可以自己构建：
+[GitHub Releases](https://github.com/jinzhongjia/noop/releases) 里每个版本都有 `noop-desktop-<版本>-macos-arm64.dmg`（Apple 芯片）、`noop-desktop-<版本>-windows-x64.zip`（解压后运行 `Noop.exe`）、`noop-desktop-<版本>-linux-x64.tar.gz`（GTK 4，解压后运行 `Noop`）和 `Noop-<版本>-android.apk`（Android 8 及以上，arm64 和 armv7），可以直接下载安装；macOS 也可以 `brew install --cask jinzhongjia/tap/noop-app`。Android 上安装 APK 要先允许浏览器或文件管理器「安装未知应用」。也可以自己构建：
 
 原生客户端和 Worker、守护进程都没有关系，可以在任何装了 mise 和 Xcode 命令行工具的 Mac 上构建。在仓库根目录运行（`nsh.json` 在那里）：
 

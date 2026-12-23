@@ -162,7 +162,7 @@ gh release view "$tag" --json tagName >/dev/null || { echo "no release $tag yet:
 [ -z "$(git status --porcelain)" ] || { echo "the working tree is not clean"; exit 1; }
 mise run build:macos --version "${tag#v}"
 REL=$(mktemp -d); trap 'rm -rf "$REL"' EXIT
-dmg="Noop-$tag-macos-arm64.dmg"
+dmg="noop-desktop-$tag-macos-arm64.dmg"
 gh release download "$tag" -D "$REL" --skip-existing
 rm -f "$REL/SHA256SUMS"; cp dist/Noop.dmg "$REL/$dmg"
 (cd "$REL" && shasum -a 256 -- * > SHA256SUMS && cat SHA256SUMS)
