@@ -8,3 +8,6 @@ node_modules/
 .claude/
 .dev.vars
 dist/
+
+# temporary files of bun build --compile
+.*.bun-build
