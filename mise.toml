@@ -154,6 +154,8 @@ shell = "bash -c"
 run = '''
 set -euo pipefail
 tag="$usage_version"; [[ "$tag" == v* ]] || tag="v$tag"
+# this fork's releases, whatever gh's default repository for this checkout is (upstream, with that remote)
+export GH_REPO="${GH_REPO:-jinzhongjia/noop}"
 gh release view "$tag" --json tagName >/dev/null || { echo "no release $tag yet: push the tag and wait for CI to publish it"; exit 1; }
 # build from the tagged commit, so the DMG matches the rest of the release
 [ "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")" ] || { echo "HEAD is not $tag: git checkout $tag first"; exit 1; }
