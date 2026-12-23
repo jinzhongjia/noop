@@ -3404,7 +3404,7 @@ describe("commands", () => {
     expect(app.shows("id:allow-add")).toBe(false);
     expect(app.shows("id:allow-save")).toBe(false);
     expect(app.shows("id:allow-remove-198.51.100.0/24")).toBe(false);
-    expect(app.shows("text:wrangler secret put HUB_ALLOW_IPS")).toBe(true);
+    expect(app.shows("text:/wrangler secret put HUB_ALLOW_IPS/")).toBe(true);
   });
 });
 
