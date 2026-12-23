@@ -1,5 +1,5 @@
 // Past the follow-up depth limit a result's followups are not created: the run is told so up front, and what it still
-// asked for is recorded instead of vanishing (the finish path itself is covered by test/e2e.sh).
+// asked for is recorded instead of vanishing (the finish path itself is covered by `mise run test:e2e`).
 import { expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { P, readDoc, writeDoc } from "../src/core";

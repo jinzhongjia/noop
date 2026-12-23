@@ -4,13 +4,13 @@ Noop 由三个相互独立的部分组成，没有一键部署脚本，也没有
 
 | 组成 | 代码 | 怎么部署 |
 |---|---|---|
-| **Cloudflare Worker（API + 网页面板）** | `cloud/`，网页版由 `app/` 编译 | 第 1 部分：`sh app/build-web.sh` + `bunx wrangler deploy` |
-| **本地守护进程（primary + worker，单一二进制）** | `src/`，由 `scripts/build-daemon.sh` 编译 | 第 2 部分：复制二进制并运行 |
-| **原生 GUI 客户端（可选）** | `app/` | 第 3 部分：`nsh package app` |
+| **Cloudflare Worker（API + 网页面板）** | `cloud/`，网页版由 `app/` 编译 | 第 1 部分：`mise run deploy:worker` |
+| **本地守护进程（primary + worker，单一二进制）** | `src/`，由 `mise run build:daemon` 编译 | 第 2 部分：复制二进制并运行 |
+| **原生 GUI 客户端（可选）** | `app/` | 第 3 部分：`mise run build:macos` |
 
 这三部分各自部署、互不代管：**没有任何机器（包括守护进程）会部署 Worker**；守护进程也不会自动更新。客户端和网页面板使用同一个 Worker API：客户端只需要 Worker 地址，不直接依赖主机。
 
-外部依赖：Cloudflare 账号（免费版就够）；构建用的机器需要 [Bun](https://bun.sh)；运行守护进程的机器需要 `git` 和至少一个已登录的 agent CLI（claude、codex、opencode、devin、agy），不需要 Bun。
+外部依赖：Cloudflare 账号（免费版就够）；构建用的机器需要 [mise](https://mise.jdx.dev)，构建工具和任务都在仓库根目录的 `mise.toml` 里；运行守护进程的机器需要 `git` 和至少一个已登录的 agent CLI（claude、codex、opencode、devin、agy），不需要 Bun。
 
 ## 1. Cloudflare Worker（API + Web 面板）
 
@@ -18,41 +18,30 @@ Worker 负责 API、Durable Object（SQLite）存储、邮件登录和 Web Push�
 
 ### 准备
 
-- **Bun**，比如 `brew install oven-sh/bun/bun`。
-- **NSH** v0.10.0 和 `nsh-web` 运行时：从 [longbridge/nsh 的 Release](https://github.com/longbridge/nsh/releases/tag/v0.10.0) 下载，并核对校验和。macOS（Apple 芯片）：
+构建工具全部由 mise 安装，版本锁定在 `mise.toml` 里：Bun、NSH v0.10.0、带 `wasm32-unknown-unknown` 目标的 Rust，以及和 NSH v0.10.0 匹配的 `wasm-bindgen-cli` 0.2.129。这个 App 用了 NSH 的额外模块，网页版的运行时要从源码编译，所以需要 Rust 和 wasm-bindgen。在仓库根目录运行：
 
-  ```bash
-  mkdir -p ~/.local/nsh && cd ~/.local/nsh
-  gh release download v0.10.0 -R longbridge/nsh -p 'nsh-macos-arm64.tar.gz*' -p 'nsh-web.tar.gz*'
-  shasum -a 256 -c nsh-macos-arm64.tar.gz.sha256 nsh-web.tar.gz.sha256
-  tar -xzf nsh-macos-arm64.tar.gz && tar -xzf nsh-web.tar.gz   # 都解压到 ./nsh
-  export PATH="$HOME/.local/nsh/nsh/bin:$PATH"                  # 或者用 NSH=<路径> 指定
-  nsh --version
-  ```
+```bash
+mise trust          # 第一次使用这个仓库时信任 mise.toml
+mise install        # 安装上面这些工具
+mise run install    # 安装 JavaScript 依赖（只用 lockfile 里锁定的版本）
+```
 
-- **编译网页版要用的 Rust 工具**：这个 App 用了 NSH 的额外模块，网页版的运行时只能从源码编译，不能用预编译的。`wasm-bindgen-cli` 的版本必须和 NSH v0.10.0 锁定的一致：
+另外还需要 LLVM：网页运行时里的 C 代码要用 `llvm-ar` 和支持 wasm 的 clang 编译。macOS 上运行 `brew install llvm`，`build:web` 任务会自动把 Homebrew 的 llvm 加进 PATH。Linux 上安装发行版的 `clang`、`llvm`。
 
-  ```bash
-  rustup target add wasm32-unknown-unknown
-  cargo install wasm-bindgen-cli --version 0.2.129 --locked
-  brew install llvm                                   # 编译 wasm 里的 C 代码要用 llvm-ar 和支持 wasm 的 clang
-  export PATH="/opt/homebrew/opt/llvm/bin:$PATH"      # Homebrew 的 llvm 默认不在 PATH 里
-  ```
+### 域名
 
-- **wrangler**：不用单独安装，用 `bunx wrangler` 运行。
+`cloud/wrangler.toml` 里写的是这个 fork 自己的部署：Worker 只通过自定义域名 `noop.nvimer.org` 访问（`routes` 里的 `custom_domain = true`），并且用 `workers_dev = false` 关掉了 `*.workers.dev` 地址。部署时 Cloudflare 会自动创建 DNS 记录和证书，前提是这个域名在你的 Cloudflare 账号里。换成别的域名就改 `routes` 里的 `pattern`；不用自定义域名的话，删掉 `routes`，并把 `workers_dev` 改回 `true`。
 
 ### 编译网页并部署
 
 在仓库根目录运行：
 
 ```bash
-sh app/build-web.sh          # 从当前代码编译网页版，输出到 app/dist/web/noop
-cd cloud
-bunx wrangler login          # 登录你自己的 Cloudflare 账号，只需要一次
-bunx wrangler deploy         # 部署 cloud/，同时上传 app/dist/web/noop 作为静态资源
+bunx wrangler login --cwd cloud   # 登录你自己的 Cloudflare 账号，只需要一次
+mise run deploy:worker            # 先编译网页版（build:web，输出到 app/dist/web/noop），再在 cloud/ 里 wrangler deploy
 ```
 
-如果账号还没有 `workers.dev` 子域名，`wrangler deploy` 会提示你注册一次。部署成功后会打印 Worker 地址，类似 `https://noop.<你的账号>.workers.dev`，浏览器打开它就是网页面板。
+只想编译网页版、不部署的话，运行 `mise run build:web`。部署成功后，wrangler 会打印 Worker 的地址，浏览器打开它就是网页面板。
 
 ### 设置密钥
 
@@ -100,9 +89,7 @@ Worker 不会自动更新。改了 `cloud/` 或 `app/` 的代码，或者增删�
 
 ```bash
 cd /path/to/noop
-sh app/build-web.sh
-cd cloud
-bunx wrangler deploy
+mise run deploy:worker
 ```
 
 Durable Object 里的数据（聊天、文件、任务、登录会话等）保存在 Cloudflare 账号里，重新部署不会清空。
@@ -116,17 +103,17 @@ Durable Object 里的数据（聊天、文件、任务、登录会话等）保�
 在仓库根目录：
 
 ```bash
-bun install
-bash scripts/build-daemon.sh        # 或者：bun run build:daemon
+mise run install
+mise run build:daemon
 ```
 
-脚本用 `bun build --compile` 构建全部目标，输出在 `dist/daemon/`：
+任务用 `bun build --compile` 构建全部目标，输出在 `dist/daemon/`：
 
 - `noop-darwin-arm64`、`noop-darwin-x64`
 - `noop-linux-x64`、`noop-linux-arm64`
 - `noop-windows-x64.exe`
 
-版本号默认取 `git describe --tags --always`，也可以作为参数传入：`bash scripts/build-daemon.sh v1.2.3`。`noop --version` 会打印版本、提交和构建时间。
+版本号默认取 `git describe --tags --always`，也可以作为参数传入：`mise run build:daemon v1.2.3`。`noop --version` 会打印版本、提交和构建时间。
 
 ### 安装二进制
 
@@ -163,7 +150,7 @@ noop --version
 主机是一台常开的 macOS 或 Linux 机器，整个系统只能有一台。它负责定时任务、调度、聊天处理和对接 Worker。
 
 ```bash
-noop init --primary https://noop.<你>.workers.dev --token <HUB_TOKEN>
+noop init --primary https://noop.nvimer.org --token <HUB_TOKEN>
 noop 2fa setup
 noop 2fa confirm <6 位数字>
 noop install
@@ -190,14 +177,14 @@ noop doctor             # 检查依赖（agent CLI、gh、无头 GUI 工具等�
 工作机只领任务、跑任务，可以有多台（macOS、Linux、Windows）。在每台工作机上复制并安装好同样的二进制后：
 
 ```bash
-noop init https://noop.<你>.workers.dev
+noop init https://noop.nvimer.org
 noop install
 ```
 
 `noop init <url>` 会按提示让你输入主人邮箱、邮箱验证码和验证器上的 6 位数字，通过 `/api/host/join` 换取这台机器自己的令牌并镜像数据。也可以显式指定已有的机器令牌，跳过登录提示：
 
 ```bash
-noop init https://noop.<你>.workers.dev --token <machine-token>
+noop init https://noop.nvimer.org --token <machine-token>
 ```
 
 之后同样用 `noop install` 注册为服务，或者用 `noop run` 前台运行。工作机不需要运行 `noop 2fa setup`（2FA 只在主机上绑定一次）。Windows 上用 `noop.exe` 执行同样的命令。
@@ -215,7 +202,7 @@ noop guest invite "shared-win-1"
 在访客机器上，在将要运行它的账号里安装同样的二进制（见上面的「安装二进制」），然后：
 
 ```bash
-noop guest join https://noop.<你>.workers.dev <加入码>   # 不带加入码时从标准输入读取
+noop guest join https://noop.nvimer.org <加入码>   # 不带加入码时从标准输入读取
 noop guest install                                       # 后台服务；或 noop guest run 前台运行
 ```
 
@@ -236,38 +223,33 @@ noop restart            # 等正在运行的任务结束后重启（--force 跳�
 
 ### 从源码运行（开发用）
 
-不编译二进制也可以直接运行源码，需要本机有 Bun：
+不编译二进制也可以直接运行源码，需要本机有 Bun（`mise install` 会装好）：
 
 ```bash
-bun install
-bin/noop --version
-bin/noop init --primary https://noop.<你>.workers.dev --token <HUB_TOKEN>
-bin/noop run
+mise run install
+bun src/cli.ts --version
+bun src/cli.ts init --primary https://noop.nvimer.org --token <HUB_TOKEN>
+bun src/cli.ts run
 ```
 
-`bin/noop` 等价于 `bun src/cli.ts`；Windows 上用 `bin\noop.cmd`。`noop install` 在源码模式下注册的服务会调用 Bun 运行当前源码目录，不适用于只想部署二进制的机器。
+`noop install` 在源码模式下注册的服务会调用 Bun 运行当前源码目录，不适用于只想部署二进制的机器。
 
 ## 3. 原生 GUI 客户端
 
-原生客户端和 Worker、守护进程都没有关系，可以在任何装了 NSH 的 Mac 上构建。在仓库根目录运行（`nsh.json` 在那里）：
+原生客户端和 Worker、守护进程都没有关系，可以在任何装了 mise 和 Xcode 命令行工具的 Mac 上构建。在仓库根目录运行（`nsh.json` 在那里）：
 
 ```bash
-nsh package app --target macos                 # 输出 .nsh/out/Noop.app（未签名）
-rm -rf /tmp/noop-dmg && mkdir -p /tmp/noop-dmg && cp -R .nsh/out/Noop.app /tmp/noop-dmg/
-codesign --force --deep -s - --entitlements .nsh/out/Noop.entitlements /tmp/noop-dmg/Noop.app   # 本机临时（ad-hoc）签名
-codesign --verify --deep /tmp/noop-dmg/Noop.app
-ln -s /Applications /tmp/noop-dmg/Applications
-hdiutil create -volname Noop -srcfolder /tmp/noop-dmg -ov -format UDZO ~/Desktop/Noop.dmg
+mise run build:macos      # nsh package 打包，本机临时（ad-hoc）签名并校验，输出 dist/Noop.dmg
 ```
 
 - 本机临时签名的 App 没有经过公证，第一次打开时要右键 →「打开」，或者在「系统设置 → 隐私与安全性」里允许。
-- 其他平台：把 `--target` 换成 `windows`、`linux`、`ios`、`android`，各平台需要的 NSH 组件和工具链见 NSH 的文档。
+- 其他平台：用 `nsh package app --target windows`（或 `linux`、`ios`、`android`）打包，各平台需要的 NSH 组件和工具链见 NSH 的文档。iOS 包装到设备前，用 `mise run check:ios-sdk <App 里的可执行文件>` 确认它链接的是 iOS SDK 27 或更新版本。
 - 构建出来的 App **不会自动更新**（`nsh.json` 里没有 `updater`），客户端也没有自动更新器，要更新就重新构建并覆盖安装。
 - 正式发版前，先把版本号写进 `app/version.ts`，否则设置里会显示 "dev"。
 
 **首次登录**：打开 App 后依次填写：
 
-1. **服务器地址（Worker 地址）**：`https://noop.<你的账号>.workers.dev`（`wrangler deploy` 会打印出来）。
+1. **服务器地址（Worker 地址）**：`https://noop.nvimer.org`（`wrangler deploy` 会打印出来）。
 2. **邮箱**：`HUB_OWNER_EMAIL` 里的主人邮箱，点「发送验证码」。
 3. **邮箱验证码**：收到的验证码；如果 Worker 没有配置 `HUB_SMTP` / `HUB_MAIL_FROM`，验证码不会发邮件，改为在主机终端运行 `noop login` 查看。
 4. **两步验证码**：验证器 App 上的 6 位数字（先在主机运行 `noop 2fa setup` 绑定）。
@@ -279,7 +261,7 @@ hdiutil create -volname Noop -srcfolder /tmp/noop-dmg -ov -format UDZO ~/Desktop
 守护进程（主机）启动后，在任意机器上验证 Worker 收到的状态：
 
 ```bash
-curl https://noop.<你>.workers.dev/api/status -H "Authorization: Bearer $HUB_TOKEN"
+curl https://noop.nvimer.org/api/status -H "Authorization: Bearer $HUB_TOKEN"
 ```
 
-返回的 JSON 里应包含 `"hub":{"online":true,...}`（即 `hub.online: true`），表示主机已连上 Worker 并持续发送心跳。如果 `online` 是 `false` 或 `hub` 为空，检查主机上的 `noop status`、服务是否在运行，以及 `~/.noop/noop.toml` 里的 Worker 地址和令牌是否正确。注意把 `<你>.workers.dev` 换成你的 Worker 地址，`$HUB_TOKEN` 换成第 1 部分生成的密钥值（或在当前 shell 里 `export HUB_TOKEN=...`）。
+返回的 JSON 里应包含 `"hub":{"online":true,...}`（即 `hub.online: true`），表示主机已连上 Worker 并持续发送心跳。如果 `online` 是 `false` 或 `hub` 为空，检查主机上的 `noop status`、服务是否在运行，以及 `~/.noop/noop.toml` 里的 Worker 地址和令牌是否正确。注意把 `$HUB_TOKEN` 换成第 1 部分生成的密钥值（或在当前 shell 里 `export HUB_TOKEN=...`）。

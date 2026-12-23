@@ -10,10 +10,8 @@
     "start": "bun src/cli.ts start --foreground",
     "tick": "bun src/cli.ts tick",
     "status": "bun src/cli.ts status",
-    "demo": "bun scripts/demo-server.ts",
     "check": "bunx tsc --noEmit",
-    "test": "bun test",
-    "build:daemon": "bash scripts/build-daemon.sh"
+    "test": "bun test"
   },
   "devDependencies": {
     "@types/bun": "latest",

@@ -5,11 +5,11 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 
 ## How it is maintained
 
-- **`main` is the release channel.** Run `bunx tsc --noEmit`, `bun test` and `bash test/e2e.sh` before every push.
+- **`main` is the release channel.** Run `mise run check`, `mise run test` and `mise run test:e2e` before every push.
   Machines do not self-update: update one by replacing its binary and running `noop restart`.
 - **Deploying** is three independent parts, written out in [docs/deploy.md](docs/deploy.md): the standalone Worker
-  with its web client (`sh app/build-web.sh`, then `cd cloud && bunx wrangler deploy`, secrets with
-  `wrangler secret put`), the daemon (a single binary built with `scripts/build-daemon.sh`), and the native clients
+  with its web client (`mise run deploy:worker`, secrets with
+  `wrangler secret put`), the daemon (a single binary built with `mise run build:daemon`), and the native clients
   (`nsh package app`). There are no installer scripts, no Deploy to Cloudflare template, no project website and no
   release CI.
 - The Worker's IP allow-list (`HUB_ALLOW_IPS`) is set only with `wrangler secret put HUB_ALLOW_IPS` and a redeploy;
@@ -22,9 +22,9 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 - OpenCode v2, Devin CLI and Antigravity CLI (`agy`) as agent CLIs, after Claude and Codex: tasks, MCP, guests,
   router and judge, `noop learn`, sign-in links, several accounts and gateways, account pins.
 - Split into independent parts. The Worker is standalone: it serves the web client built from this repository
-  (`sh app/build-web.sh`) and its own deployment, deployed only with `wrangler deploy`; nothing is downloaded from a
+  (`mise run build:web`) and its own deployment, deployed only with `wrangler deploy`; nothing is downloaded from a
   release. **No machine deploys the Worker**: not on `noop init`, not from the CLI or the apps. The daemon is a single
-  compiled binary (`src/self.ts`, `src/version.ts`, `scripts/build-daemon.sh`) containing its runtime, templates and
+  compiled binary (`src/self.ts`, `src/version.ts`, the `build:daemon` task in `mise.toml`) containing its runtime, templates and
   hidden subcommands; target machines need no source checkout or Bun.
 - **Removed:** the old Worker deploy command, `noop cloud` (its `deploy` subcommand used to build and deploy the
   Worker), daemon self-update

@@ -30,7 +30,7 @@ Keep fixes focused on the existing behavior. A bug fix, security fix, or perform
 ```bash
 bun install
 bun test                 # unit + sync tests
-bash test/e2e.sh         # offline end to end (fake CLI, HUB_SYNC_FAKE store)
+mise run test:e2e        # offline end to end (fake CLI, HUB_SYNC_FAKE store)
 bunx tsc --noEmit
 ```
 
@@ -41,21 +41,21 @@ cd cloud && bunx wrangler dev --port 8799 --var HUB_TOKEN:test
 bun cloud/test/run.ts http://127.0.0.1:8799      # file sync harness (see cloud/test)
 ```
 
-The app is built with NSH v0.10.0 (the version CI's `nsh test` pins): install it from its GitHub release as [docs/deploy.md](docs/deploy.md) shows. The client's `nsh.json` is at the repository root, beside `package.json`, and names its entry (`"entry": "app/App.tsx"`; this needs an NSH nightly with `nsh.json` `entry`): run `nsh run` and `nsh test` from the root. Run `sh app/build-web.sh` (from any directory). `app/dist` is not in git: `wrangler dev` and `wrangler deploy` need that build first.
+The app is built with NSH v0.10.0 (the version CI's `nsh test` pins): `mise install` installs it, with the rest of the toolchain pinned in `mise.toml` (see [docs/deploy.md](docs/deploy.md)). The client's `nsh.json` is at the repository root, beside `package.json`, and names its entry (`"entry": "app/App.tsx"`; this needs an NSH nightly with `nsh.json` `entry`): run `nsh run` and `nsh test` from the root. Build the web client with `mise run build:web`. `app/dist` is not in git: `wrangler dev` and `wrangler deploy` need that build first.
 
 Daemon binary:
 
 ```bash
-bash scripts/build-daemon.sh        # or: bun run build:daemon
+mise run build:daemon
 ./dist/daemon/noop-$(uname -s | tr A-Z a-z)-$(uname -m | sed 's/x86_64/x64/') --version
 ```
 
-The build script targets all five platforms (`dist/daemon/noop-<os>-<arch>`); `NOOP_BINARY=dist/daemon/noop-linux-x64 bun test` runs the optional compiled-binary smoke test.
+The task builds all five platforms (`dist/daemon/noop-<os>-<arch>`); `NOOP_BINARY=dist/daemon/noop-linux-x64 bun test` runs the optional compiled-binary smoke test.
 
 ## Deploying
 
 Deploying the standalone Worker (with its web client), installing the daemon binary and building the native clients
 are three independent steps, written out in [docs/deploy.md](docs/deploy.md). There is no installer script and no
-release CI. No machine deploys the Worker; update the Worker with `sh app/build-web.sh` and `cd cloud && bunx wrangler deploy`, and update the daemon by replacing the binary and running `noop restart`.
+release CI. No machine deploys the Worker; update the Worker with `mise run deploy:worker`, and update the daemon by replacing the binary and running `noop restart`.
 
 Do not run tests against a production Worker or a live `DATA` directory.

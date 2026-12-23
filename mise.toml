@@ -1,12 +1,120 @@
-#!/usr/bin/env bash
-# End-to-end: sandbox data mirror synced to an offline fake of the Worker files API
-# (HUB_SYNC_FAKE = the real cloud/src/files.ts over a local SQLite file), fake agent CLIs, run ticks.
+# Toolchain and build/deploy tasks. `mise install` sets up the tools; `mise tasks` lists the tasks.
+# The three parts are built and deployed on their own (docs/deploy.md):
+#   mise run deploy:worker   Cloudflare Worker with the web client (build:web first)
+#   mise run build:daemon    daemon binaries in dist/daemon
+#   mise run build:macos     native macOS client, dist/Noop.dmg
+
+[tools]
+bun = "1.4.5"
+nsh = "0.10.0"
+# the web client's runtime is compiled from source: Rust with the wasm target, and the wasm-bindgen that NSH 0.10.0 pins
+rust = { version = "1.100.1", targets = ["wasm32-unknown-unknown"] }
+"cargo:wasm-bindgen-cli" = "0.2.129"
+
+[tasks.install]
+description = "Install the JavaScript dependencies from the lockfile"
+run = "bun install --frozen-lockfile"
+
+[tasks.check]
+description = "Typecheck"
+run = "bunx tsc --noEmit"
+
+[tasks.test]
+description = "Unit and integration tests"
+run = "bun test"
+
+[tasks."build:web"]
+description = "Build the web client the Worker serves (app/dist/web/noop)"
+shell = "bash -c"
+run = '''
 set -euo pipefail
-trap 'echo "FAIL: e2e.sh line $LINENO: $BASH_COMMAND" >&2' ERR
-SRC=$(cd "$(dirname "$0")/.." && pwd)
+# QuickJS's C code is compiled to wasm with llvm-ar and a wasm-capable clang; Homebrew keeps its llvm off PATH
+if command -v brew >/dev/null && [ -d "$(brew --prefix)/opt/llvm/bin" ]; then PATH="$(brew --prefix)/opt/llvm/bin:$PATH"; fi
+OUT=app/dist/web/noop TMP=app/dist/.web-build
+rm -rf "$TMP"
+nsh package --target web -o "$TMP"
+rm -rf "$OUT" app/dist/web/.release
+mkdir -p app/dist/web
+mv "$TMP"/* "$OUT" && rmdir "$TMP"
+# what `nsh package` has no place for: the push service worker at the site's root (its scope is the whole app),
+# a stable icon URL for notifications, and the manifest's colors
+cp app/web/sw.js "$OUT/sw.js"
+cp "$OUT"/icons/192.*.png "$OUT/icons/192.png"
+sed -i.bak 's/"background_color": "[^"]*"/"background_color": "#f7f7f4"/; s/"theme_color": "[^"]*"/"theme_color": "#f7f7f4"/' "$OUT/manifest.webmanifest"
+rm -f "$OUT/manifest.webmanifest.bak"
+echo "✓ web client in $OUT"
+'''
+
+[tasks."deploy:worker"]
+description = "Build the web client and deploy the Worker with it (secrets: bunx wrangler secret put, in cloud/)"
+depends = ["build:web"]
+dir = "{{config_root}}/cloud"
+run = "bunx wrangler deploy"
+
+[tasks."build:daemon"]
+description = "Build the self-contained daemon binaries (dist/daemon/noop-<os>-<arch>)"
+usage = 'arg "[version]" help="version to embed; defaults to git describe"'
+shell = "bash -c"
+run = '''
+set -euo pipefail
+trap 'rm -f .*.bun-build' EXIT
+VERSION="${usage_version:-$(git describe --tags --always 2>/dev/null || echo dev)}"
+REV="$(git rev-parse HEAD 2>/dev/null || true)"
+BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+mkdir -p dist/daemon
+for target in bun-darwin-arm64 bun-darwin-x64 bun-linux-x64 bun-linux-arm64 bun-windows-x64; do
+  name="noop-${target#bun-}"
+  [[ "$name" == noop-windows-* ]] && name="$name.exe"
+  echo "==> $target -> dist/daemon/$name"
+  bun build --compile --minify --sourcemap --target="$target" \
+    --define "NOOP_VERSION=\"$VERSION\"" --define "NOOP_REV=\"$REV\"" --define "NOOP_BUILT_AT=\"$BUILT_AT\"" \
+    src/cli.ts --outfile "dist/daemon/$name"
+done
+ls -lh dist/daemon/noop-* | grep -v '\.map$'
+'''
+
+[tasks."build:macos"]
+description = "Build the native macOS client, ad-hoc signed, as dist/Noop.dmg"
+shell = "bash -c"
+run = '''
+set -euo pipefail
+nsh package app --target macos
+STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
+cp -R .nsh/out/Noop.app "$STAGE/"
+codesign --force --deep -s - --entitlements .nsh/out/Noop.entitlements "$STAGE/Noop.app"
+codesign --verify --deep --strict "$STAGE/Noop.app"
+ln -s /Applications "$STAGE/Applications"
+mkdir -p dist
+hdiutil create -volname Noop -srcfolder "$STAGE" -ov -format UDZO dist/Noop.dmg
+echo "✓ dist/Noop.dmg"
+'''
+
+[tasks."check:ios-sdk"]
+description = "Check that an iOS executable links against iOS SDK 27 or newer (Glass)"
+usage = 'arg "<executable>" help="the packaged app executable"'
+shell = "bash -c"
+run = '''
+set -euo pipefail
+# inspect the linked runtime itself, not Info.plist or the packaging machine's SDK
+build=$(xcrun vtool -show-build "$usage_executable")
+printf '%s\n' "$build"
+printf '%s\n' "$build" | awk '
+  $1 == "platform" { platform = $2 }
+  $1 == "sdk" { count++; if (platform != "IOS" || $2 + 0 < 27) invalid = 1 }
+  END { if (!count || invalid) { print "Expected an iOS device binary linked with SDK 27 or newer; rebuild the native runtime." > "/dev/stderr"; exit 1 } }
+'
+'''
+
+[tasks."test:e2e"]
+description = "Offline end to end: a sandbox mirror synced to a local fake of the Worker files API, fake agent CLIs, ticks"
+shell = "bash -c"
+run = '''
+set -euo pipefail
+trap 'echo "FAIL: test:e2e line $LINENO: $BASH_COMMAND" >&2' ERR
+SRC=$(pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 export NOOP_HOME="$W" HUB_DATA="$W/data" HUB_HOST=pc HUB_SYNC_FAKE="$W/worker.sqlite"
-cd "$SRC"; hub() { bun "$SRC/src/cli.ts" "$@"; }
+hub() { bun "$SRC/src/cli.ts" "$@"; }
 hub init --primary >/dev/null
 cd "$W/data"
 cat > "$W/fake-agent" <<'F'
@@ -99,3 +207,4 @@ NOOP_HOME="$W/w2" HUB_DATA="$W/w2/data" HUB_HOST=w2 bun "$SRC/src/cli.ts" init -
 cmp tasks/done/T-0001.md "$W/w2/data/tasks/done/T-0001.md"
 test ! -e "$W/w2/data/config.local.toml.pc" && ! grep -q fake-agent "$W/w2/data/config.local.toml"
 echo "E2E OK"; cat journal/*.md
+'''

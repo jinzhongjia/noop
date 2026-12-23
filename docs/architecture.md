@@ -14,7 +14,7 @@
        routines, triage, judge, agents      claim tasks when online
 ```
 
-- Three independent parts, each deployed on its own ([deploy.md](deploy.md)): the standalone Worker on Cloudflare with its web client (built by `sh app/build-web.sh` and deployed with `cd cloud && bunx wrangler deploy`; no machine ever deploys the Worker), the daemon on machines (one self-contained binary built by `scripts/build-daemon.sh`, updated by replacing the binary and running `noop restart`, never auto-updated), and the native clients (`nsh package app`).
+- Three independent parts, each deployed on its own ([deploy.md](deploy.md)): the standalone Worker on Cloudflare with its web client (built and deployed with `mise run deploy:worker`; no machine ever deploys the Worker), the daemon on machines (one self-contained binary built by `mise run build:daemon`, updated by replacing the binary and running `noop restart`, never auto-updated), and the native clients (`nsh package app`).
 - Machines never need inbound connections; they call the Worker. The primary's local API (`src/server.ts`, `:8787`) listens on `127.0.0.1` unless `[server] host` opens it, and serves no web client.
 - Shared state is a set of files. Each machine keeps a local mirror (`DATA`) so agents read and write plain Markdown; `src/sync.ts` syncs it with the Worker (`cloud/src/files.ts`).
 - Commits are compare-and-swap per path (`base_version`). A 409 means another host won; task claims rely on this, so exactly one host claims a task.
@@ -41,9 +41,9 @@
 | `src/notify.ts`, `src/server.ts`, `src/cloud.ts` | events, local API (127.0.0.1 by default), Worker bridge |
 | `src/sessions.ts` | learning the owner from local Claude/Codex/OpenCode/Devin/Antigravity history (redacted, never uploaded raw) |
 | `src/setup.ts` | init, join, install as a service |
-| `src/self.ts`, `src/version.ts`, `scripts/build-daemon.sh` | single-binary dispatch, version/build identity, daemon build script (`dist/daemon/noop-<os>-<arch>`) |
+| `src/self.ts`, `src/version.ts`, `mise.toml` `build:daemon` | single-binary dispatch, version/build identity, daemon build task (`dist/daemon/noop-<os>-<arch>`) |
 | `cloud/` | the Worker: `index.ts` (routes, auth, feed), `files.ts`, `smtp.ts`, `push.ts` |
-| `app/` | the NSH client: `nsh package app` builds the native apps, `sh app/build-web.sh` the web package the Worker serves (`app/dist/web/noop`) |
+| `app/` | the NSH client: `nsh package app` builds the native apps, `mise run build:web` the web package the Worker serves (`app/dist/web/noop`) |
 | `templates/` | default config, agents, policies and memory seeded into a new install |
 
 Machine-local files live in `HOME_DIR` (`$NOOP_HOME`, else `~/.noop`, falling back to an existing `~/.agent-hub`): `noop.toml` (Worker URL + machine token), `sync.json`, `sync-base/` (last synced content of each file), `memory-snapshots/<day>/` (one copy of the memory files per day, newest 14 kept, never synced), `data/` (the mirror), accounts, logs.

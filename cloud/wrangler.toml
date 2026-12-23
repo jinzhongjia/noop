@@ -4,7 +4,9 @@
 name = "noop"
 main = "src/index.ts"
 compatibility_date = "2026-10-01"
-workers_dev = true
+# Served only at the custom domain; Cloudflare creates its DNS record and certificate on deploy.
+workers_dev = false
+routes = [{ pattern = "noop.nvimer.org", custom_domain = true }]
 # Required secret:
 #   HUB_TOKEN        machine (fleet) credential
 # Optional secrets:

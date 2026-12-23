@@ -1,5 +1,5 @@
 // noop's service worker: Web Push notifications for the owner's phone and desktop.
-// Shipped next to the web package's index.html (build-web.sh copies it), so its scope is the whole app.
+// Shipped next to the web package's index.html (the build:web task in mise.toml copies it), so its scope is the whole app.
 // The page's host (host.js) registers it and keeps the login session in IndexedDB for it.
 
 const DB = "noop";
