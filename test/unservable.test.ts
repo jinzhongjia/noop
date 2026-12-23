@@ -31,6 +31,14 @@ test("the reason names which machine has which part of the set", () => {
   expect(whyUnservable({ requires: "windows-vm,bench" }, [linux, macbook, mini])).toBe("没有一台机器同时带「windows-vm」（linux-box）和「bench」（macbook）");
 });
 
+test("a machine named in host takes a bench task without the bench tag, but nothing else it lacks", () => {
+  expect(matches({ requires: "bench", host: "linux-box" }, linux.caps)).toBe(true);
+  expect(matches({ requires: "bench", host: "linux-box" }, macbook.caps)).toBe(false);
+  expect(matches({ requires: "bench,os:macos", host: "linux-box" }, linux.caps)).toBe(false);
+  expect(matches({ requires: "bench", host: "any" }, linux.caps)).toBe(false);
+  expect(matches({ requires: "bench" }, macbook.caps)).toBe(true);
+});
+
 test("a queued card with a misspelled tag is corrected in place", () => {
   add("T-0001", "macos,os:macos,bench");
   noteUnservable(cfg, "linux-box");

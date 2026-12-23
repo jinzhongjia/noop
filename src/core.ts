@@ -297,10 +297,14 @@ export function repoRequires(repo?: string): string[] {
   return out;
 }
 
-/** Everything a task needs of its machine: its tags, its host, and what its local repo needs. */
-const taskReqs = (meta: Record<string, string>): string[] =>
-  [...new Set([meta.requires, meta.host && meta.host !== "any" ? `host:${meta.host}` : "", ...repoRequires(meta.repo)]
-    .join(",").split(",").map((s) => s.trim()).filter(Boolean))];
+/** Everything a task needs of its machine: its tags, its host, and what its local repo needs. The `bench` tag says where
+ *  measurements go by default, not what a machine can do, so a machine named in `host` takes the task without it
+ *  (T-H0252: the owner moved a benchmark to another machine and it waited for the tagged one). */
+const taskReqs = (meta: Record<string, string>): string[] => {
+  const named = !!meta.host && meta.host !== "any";
+  return [...new Set([meta.requires, named ? `host:${meta.host}` : "", ...repoRequires(meta.repo)]
+    .join(",").split(",").map((s) => s.trim()).filter((s) => s && !(named && s === "bench")))];
+};
 
 /** A task matches if every comma-separated requirement is in the host's caps (plus what its local repo needs). */
 export const matches = (meta: Record<string, string>, caps: string[]): boolean => taskReqs(meta).every((r) => capOk(r, caps));
