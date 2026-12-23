@@ -51,6 +51,15 @@ jobs:
       - uses: jdx/mise-action@v5
         with: { install_args: bun nsh rust }
       - run: mise run install
+      - name: pin nsh-core to this nsh's version
+        # nsh-icon asks for nsh-core ">=0.7", so a fresh resolve takes the newest (0.11.0 since 2026-12-23) beside the
+        # 0.10 that nsh 0.10 and nsh-extra use, and the app's native modules fail to build with two Registry types.
+        # Patch the registry to this nsh's nsh-core so there is one; drop this step when nsh moves to that version.
+        env: { NSH_CORE: "0.10.0" }
+        run: |
+          curl -sSfL "https://static.crates.io/crates/nsh-core/nsh-core-$NSH_CORE.crate" | tar xz -C "$RUNNER_TEMP"
+          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+          printf '[patch.crates-io]\nnsh-core = { path = "%s" }\n' "$RUNNER_TEMP/nsh-core-$NSH_CORE" >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       - run: mise run build:macos --version "${VERSION#v}" --build "$GITHUB_RUN_NUMBER"
       - run: mv dist/Noop.dmg "dist/Noop-${VERSION}-macos-arm64.dmg"
       - uses: actions/upload-artifact@v4
@@ -64,6 +73,15 @@ jobs:
       - uses: jdx/mise-action@v5
         with: { install_args: bun nsh rust }
       - run: mise run install
+      - name: pin nsh-core to this nsh's version
+        # nsh-icon asks for nsh-core ">=0.7", so a fresh resolve takes the newest (0.11.0 since 2026-12-23) beside the
+        # 0.10 that nsh 0.10 and nsh-extra use, and the app's native modules fail to build with two Registry types.
+        # Patch the registry to this nsh's nsh-core so there is one; drop this step when nsh moves to that version.
+        env: { NSH_CORE: "0.10.0" }
+        run: |
+          curl -sSfL "https://static.crates.io/crates/nsh-core/nsh-core-$NSH_CORE.crate" | tar xz -C "$RUNNER_TEMP"
+          mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+          printf '[patch.crates-io]\nnsh-core = { path = "%s" }\n' "$RUNNER_TEMP/nsh-core-$NSH_CORE" >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
       - run: mise run setup:android
       - name: Android SDK platform and build tools, and the NDK
         run: |
