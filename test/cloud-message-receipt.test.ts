@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, mock, test } from "bun:test";
 
-mock.module("cloudflare:workers", () => ({ DurableObject: class {} }));
+mock.module("cloudflare:workers", () => ({ DurableObject: class { ctx: unknown; env: unknown; constructor(ctx: unknown, env: unknown) { this.ctx = ctx; this.env = env; } } }));
 mock.module("cloudflare:email", () => ({ EmailMessage: class {} }));
 mock.module("cloudflare:sockets", () => ({ connect: () => { throw new Error("No network in this test"); } }));
 // The Worker has its own runtime types; Bun supplies the bindings above.
