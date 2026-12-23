@@ -32,6 +32,7 @@ import { sharedSecrets } from "./secrets";
 import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onSettingsSaved, startServer, status as hubStatus } from "./server";
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ClaudeModel, FallbackModel, systemPrompt, dataActs, localStore, githubItem, logBrain, think } from "./brain";
+import { DevinModel, chatModelDefaults, parseChatModel } from "./chat-devin";
 import { isWrite, runTool } from "../cloud/src/tools";
 import { startCloudBridge } from "./cloud";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
@@ -1250,13 +1251,18 @@ async function daemon(cfg: Cfg) {
     },
   });
   setApplyOp((op) => runTool(store, op?.tool, op));
-  // the chat model, then fallbacks (router.fallback: model names, default Sonnet): a stuck or out-of-quota model no longer
-  // turns the owner's message into a "chat assistant unavailable" note while another model would have answered
+  // the chat model, then fallbacks (router.fallback: model names of the same CLI, or `claude:model` / `devin:model`):
+  // a stuck or out-of-quota model no longer turns the owner's message into a "chat assistant unavailable" note
   const routerCli = String(cfg.router?.cli ?? "claude"), routerTimeout = (cfg.router?.timeout_seconds ?? 45) * 1000;
-  const primaryModel = new ClaudeModel(String(cfg.router?.model ?? "claude-haiku-5-5"), routerCli, routerTimeout);
-  const fallbackNames: string[] = Array.isArray(cfg.router?.fallback) ? cfg.router.fallback.map(String) : ["claude-sonnet-5-5"];
-  const model = new FallbackModel([primaryModel, ...fallbackNames.map((n) => new ClaudeModel(n, routerCli, routerTimeout))],
-    (from, err) => console.error(`chat brain: model ${from === 0 ? String(cfg.router?.model ?? "claude-haiku-5-5") : fallbackNames[from - 1]} failed (${err}); trying the next one`));
+  const chatDefaults = chatModelDefaults(routerCli);
+  const chatModel = (cli: string, name: string) => cli === "devin" ? new DevinModel(name, routerTimeout) : new ClaudeModel(name, cli, routerTimeout);
+  const routerModel = String(cfg.router?.model ?? chatDefaults.model);
+  const primaryModel = chatModel(routerCli, routerModel);
+  const fallbackNames: string[] = Array.isArray(cfg.router?.fallback) ? cfg.router.fallback.map(String) : chatDefaults.fallbacks;
+  const fallbackRefs = fallbackNames.map((n) => parseChatModel(routerCli, n));
+  const label = (cli: string, name: string) => `${cli}:${name}`;
+  const model = new FallbackModel([primaryModel, ...fallbackRefs.map((r) => chatModel(r.cli, r.model))],
+    (from, err) => console.error(`chat brain: model ${from === 0 ? label(routerCli, routerModel) : label(fallbackRefs[from - 1]!.cli, fallbackRefs[from - 1]!.model)} failed (${err}); trying the next one`));
   if (isPrimary(cfg, host) && Bun.which(routerCli)) primaryModel.warm(systemPrompt());
   if (isPrimary(cfg, host)) startServer(cfg, async (text, { reply, answered, sentAt, thread, channel }) => {
     const got = Date.now();

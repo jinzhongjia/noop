@@ -1,10 +1,10 @@
 // Chat brain: the owner's main channel, ChatGPT-style. Every owner message that isn't a bare decision answer ("D-0012 A")
-// goes to a fast model (Claude Haiku via the local `claude` CLI, on the primary daemon) that runs a short agent loop over
+// goes to a fast model (Claude Haiku via the local `claude` CLI, or the configured Devin CLI, on the primary daemon) that runs a short agent loop over
 // noop's own tools (cloud/src/tools.ts — the same tools the MCP server offers): it can answer directly, look things up,
 // create/amend/cancel/reprioritise/reassign tasks, answer decisions and write memory. No canned replies: when it has
 // nothing useful to say it posts nothing.
 //
-// Credential locality: the model runs here, under the owner's own `claude` login. The Cloudflare Worker never sees it:
+// Credential locality: the model runs here, under the owner's own CLI login. The Cloudflare Worker never sees it:
 // owner messages reach this daemon over the existing owner→fleet inbox (long-polled, so within milliseconds), and the
 // reply goes back as a normal feed event.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";

@@ -260,21 +260,23 @@ test("learn reads Devin's sessions database and Antigravity's prompt history", (
     d.run("CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, chat_message TEXT NOT NULL, created_at INTEGER NOT NULL)");
     const old = Math.floor(Date.now() / 1000) - 3600;
     const msg = (role: string, content: string, typed?: boolean) => JSON.stringify({ role, content, metadata: { is_user_input: typed ?? null } });
-    d.run("INSERT INTO sessions VALUES ('s1', '/Users/x/code/proj', ?, 0), ('s2', '/w', ?, 0), ('s3', '/w', ?, 1), ('live', '/w', ?, 0)", [old, old, old, Math.floor(Date.now() / 1000)]);
+    d.run("INSERT INTO sessions VALUES ('s1', '/Users/x/code/proj', ?, 0), ('s2', '/w', ?, 0), ('s3', '/w', ?, 1), ('s4', '/w', ?, 0), ('live', '/w', ?, 0)", [old, old, old, old, Math.floor(Date.now() / 1000)]);
     const add = (s: string, m: string, at = old) => d.run("INSERT INTO message_nodes (session_id, chat_message, created_at) VALUES (?, ?, ?)", [s, m, at]);
     add("s1", msg("system", "rules")); add("s1", msg("user", "fix the flaky login test please", true)); add("s1", msg("assistant", "Done, it was a race."));
     add("s1", msg("user", "tool output", null as any)); add("s1", msg("user", "no, don't skip the test, find the race", true));
     add("s2", msg("user", "You are **maintainer**, a permanent member of the fleet", true)); add("s2", msg("user", "later text", true));
+    add("s4", msg("user", "You are Noop: the front of the owner's AI agent team, answering in the team chat channel\n\nthe owner's first chat words", true));
     add("s3", msg("user", "hidden session words", true)); add("live", msg("user", "still typing", true));
     d.close();
     const got = readDevin(db, () => 0);
-    expect(got.map((s) => s.id).sort()).toEqual(["s1", "s2"]);
+    expect(got.map((s) => s.id).sort()).toEqual(["s1", "s2", "s4"]);
     const s1 = got.find((s) => s.id === "s1")!;
     expect(s1.turns.map((t) => t.text)).toEqual(["fix the flaky login test please", "no, don't skip the test, find the race"]);
     expect(s1.turns[1]!.prev).toBe("Done, it was a race.");
     expect(s1.turns[0]!.project).toBe("proj");
     expect(s1.turns[0]!.tool).toBe("devin");
-    expect(got.find((s) => s.id === "s2")!.turns).toEqual([]); // a Noop run
+    expect(got.find((s) => s.id === "s2")!.turns).toEqual([]); // a Noop task run
+    expect(got.find((s) => s.id === "s4")!.turns).toEqual([]); // a Noop chat-brain run
     expect(readDevin(db, () => old).every((s) => !s.turns.length)).toBe(true);
     expect(readDevin(join(dir, "missing.db"), () => 0)).toEqual([]);
 
