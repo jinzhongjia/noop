@@ -17,7 +17,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Cfg, HOME_DIR, journal, loadConfig, newTask, now, P, readDoc, writeDoc, watchCli } from "./core";
+import { type Cfg, HOME_DIR, journal, loadConfig, newTask, now, P, readDoc, writeDoc } from "./core";
 import { cachedSecrets, sharedSecrets } from "./secrets";
 
 export type SlackEvent = { channel: string; ts: string; thread: string; user: string; dm: boolean; mention: boolean; self: boolean; text: string };
@@ -156,9 +156,8 @@ export function flush(cfg: Cfg, host: string): string | null {
     return null;
   }
   let id: string;
-  const cli = watchCli(cfg.slack?.cli);
   if (!dir) {
-    id = newTask(title(events.length), batchBody(events, cfg), { agent: "lead", cli, source: "routine:slack-watch", priority: "normal", extra: { origin: "owner" } });
+    id = newTask(title(events.length), batchBody(events, cfg), { agent: "lead", source: "routine:slack-watch", priority: "normal", extra: { origin: "owner" } });
   } else {
     id = s.task!;
     const f = P("tasks", dir, `${id}.md`);
@@ -166,10 +165,10 @@ export function flush(cfg: Cfg, host: string): string | null {
     if (dir === "inbox" || dir === "proposed" || dir === "blocked") {
       // a blocked one keeps its card: the owner's answer resumes it with these messages too
       const n = Number(meta.title?.match(/(\d+) 条/)?.[1] ?? 0) + events.length;
-      writeDoc(f, { ...meta, title: title(n), cli }, `${body}\n\n## More Slack messages ${now()}\n${rows(events).join("\n")}\n`);
+      writeDoc(f, { ...meta, title: title(n), cli: "auto" }, `${body}\n\n## More Slack messages ${now()}\n${rows(events).join("\n")}\n`);
     } else {
       // done, failed or waiting: back to the queue under the same id, with only the new messages as its request
-      writeDoc(P("tasks", "inbox", `${id}.md`), { ...meta, title: title(events.length), cli, claimed_by: undefined, status: undefined, finished: undefined, wake_at: undefined, decision: undefined, attempt: undefined, resumed: "yes" },
+      writeDoc(P("tasks", "inbox", `${id}.md`), { ...meta, title: title(events.length), cli: "auto", claimed_by: undefined, status: undefined, finished: undefined, wake_at: undefined, decision: undefined, attempt: undefined, resumed: "yes" },
         `${batchBody(events, cfg)}\n\nThis is the standing Slack task: its earlier runs handled earlier messages. Handle only the messages above.\n`);
       unlinkSync(f);
     }

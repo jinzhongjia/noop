@@ -3941,7 +3941,7 @@ const AUTONOMY_DETAIL = (): Record<string, string> => ({
   autonomous: L("Decides on its own, asks only about high-risk things", "自己拿主意，只有高风险的事才问你"),
 });
 const cliDetail = (c: string[]) => {
-  const name = (x: string) => cliLabel([x]).replace(/^(仅|only)\s*/i, "");
+  const name = (x: string) => cliLabel([x]).replace(/^仅\s*|\s*only$/i, "");
   return c.length === 1
     ? L(`Only ${name(c[0]!)}`, `只用 ${name(c[0]!)}`)
     : L(`${name(c[0]!)} first, then ${c.slice(1).map(name).join(", ")} in turn on failure or when out of quota`, `先用 ${name(c[0]!)}，失败或额度用尽时依次换 ${c.slice(1).map(name).join("、")}`);
@@ -6002,6 +6002,35 @@ function SetRow(props: {
   );
 }
 
+/** Settings → Slack / Discord: which AI handles its messages, first choice first, apart from the lead's own order in
+ *  Members. Hidden while the primary is too old to report it. */
+function WatchAgentRow(props: { id: "slack" | "discord"; settings: Settings; order?: string[]; hint: string; save: (cli: string[]) => void }) {
+  const lead = () => props.settings.view()?.effective.agents.find((a) => a.id === "lead")?.clis;
+  const follow = () => L(`Same as ${displayName("lead")}`, `跟随${displayName("lead")}`);
+  const options = (): DropdownOption[] => [
+    { id: "", label: follow(), detail: lead() ? L(`Now ${cliLabel(lead()!)}, set in Members`, `当前：${cliLabel(lead()!)}，在「成员」里设置`) : undefined, testID: `${props.id}-agent-default` },
+    ...(props.settings.view()?.options.clis ?? []).map((c) => ({ id: cliKey(c), label: cliLabel(c), detail: cliDetail(c), testID: `${props.id}-agent-${cliKey(c)}` })),
+  ];
+  return (
+    <If when={props.order}>
+      <SettingsItem testID={`${props.id}-agent`} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("Agent priority", "Agent 优先级")}</Text>
+          <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 2 }}>{props.hint}</Text>
+        </View>
+        <Dropdown
+          testID={`${props.id}-agent-menu`}
+          label={L("Use", "使用")}
+          value={props.order!.length ? cliLabel(props.order!) : follow()}
+          options={options()}
+          selected={cliKey(props.order!)}
+          onPick={(id) => props.save(id ? id.split(",") : [])}
+        />
+      </SettingsItem>
+    </If>
+  );
+}
+
 /** The two tokens Slack gives, stored as the team's shared keys (src/slack.ts reads them on the primary). */
 const SLACK_KEYS = [
   { name: "SLACK_APP_TOKEN", prefix: "xapp-", label: () => L("App token", "App 令牌"), hint: () => L("Basic Information → App-Level Tokens, scope connections:write", "Basic Information → App-Level Tokens，权限选 connections:write") },
@@ -6263,6 +6292,8 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
               </View>
               <Switch testID="discord-enabled" label={L("Watch Discord", "关注 Discord")} checked={v().rules.enabled} onChange={(on) => void save(patches.discord({ enabled: on }))} />
             </SettingsItem>
+            <WatchAgentRow id="discord" settings={st} order={v().rules.cli} save={(cli) => void save(patches.discord({ cli }))}
+              hint={L("For answers and the daily digest", "用于解答和每日汇总")} />
           </W>
           <W title={L("Connect your bot", "连接 Bot")} hint={L(
             "A bot of your own, in the servers you invite it to. It only asks for View Channels, Read Message History, Send Messages and Send Messages in Threads. The token is sealed and stays with your machines; Noop never shows it again.",
@@ -6431,6 +6462,8 @@ function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title:
               </View>
               <Switch testID="slack-enabled" label={L("Watch Slack", "关注 Slack")} checked={v().rules.enabled} onChange={(on) => void save(patches.slack({ enabled: on }))} />
             </SettingsItem>
+            <WatchAgentRow id="slack" settings={st} order={v().rules.cli} save={(cli) => void save(patches.slack({ cli }))}
+              hint={L("Handles your Slack messages", "处理 Slack 消息和代答")} />
             <If when={v().rules.enabled}>
               <SlackCheckRows hub={props.hub} view={v} reload={st.load} />
             </If>

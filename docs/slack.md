@@ -24,6 +24,8 @@ The two tokens are stored as the team's sealed shared keys (`SLACK_APP_TOKEN`, `
 3. Once a minute, if messages are waiting and the previous batch's task is closed, Noop starts one `lead` task for all of them. No messages, no task, no tokens spent.
 4. The agent reads threads with `noop slack thread` and never posts to Slack itself. Every reply goes through `noop slack reply`, which checks it in code and posts with your user token — never through the Slack connector (MCP) of Claude or Codex, which appends its own footer to each message.
 
+**Agent priority** at the top of Settings → Slack picks the AI for these tasks: Claude or Codex only, or one first and the other when the first is out of quota. By default they follow the `lead`'s own order in Members. Settings → Discord has the same setting for its answers and daily digest.
+
 Changes made in the app (turning it off, new tokens, rules) reach the primary within a minute; no restart.
 
 ## What may be sent without you
@@ -49,6 +51,7 @@ app_token = "xapp-…"      # or NOOP_SLACK_APP_TOKEN
 user_token = "xoxp-…"     # or NOOP_SLACK_USER_TOKEN
 channels = ["C0123ABCD"]
 daily_limit = 10
+# cli = ["codex", "claude"]  # Agent priority; empty or unset = the lead's own order
 # signature = "…"       # replaces "🤖 Noop (lead) · Opus 5.5 acting for @you"
 # enabled = false
 ```

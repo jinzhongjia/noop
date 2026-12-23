@@ -3776,6 +3776,60 @@ describe("commands", () => {
     expect(puts[4].discord.guilds[0].channels).toEqual([FORUM]);
   });
 
+  for (const [layout, size] of [["wide", { width: 1200, height: 800, platform: "macos" }], ["phone", { width: 390, height: 844, platform: "ios" }]] as const) {
+    test(`${layout}: settings pick the agent order of Slack and Discord separately, apart from the lead's own`, async () => {
+      const puts: any[] = [];
+      const current: any = { slack: {}, discord: {} };
+      const base = { received: 4, replied: 1, waiting: 0 };
+      // an older primary reports no `cli`: the row stays hidden there
+      let known: object = { cli: [] };
+      const view = () => ({ current, options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"]], autonomy: [] }, effective: {
+        agents: [{ id: "lead", clis: ["claude"], autonomy: "assisted" }], autonomy: "assisted", routines: [], max_parallel: 2,
+        slack: { ...base, state: "connected", team: "Acme", user: "you", rules: { enabled: true, channels: [], daily_limit: 10, signature: "", ...known }, manifest: {} },
+        discord: { ...base, state: "connected", bot: "acme-bot", app: "123", permissions: "1", guilds: [], rules: { enabled: true, guilds: [], daily_limit: 20, signature: "", keywords: [], ...known } },
+      } });
+      const network = {
+        ...hub([]),
+        [`GET ${URL}/api/settings`]: () => ({ body: view() }),
+        [`PUT ${URL}/api/settings`]: (r: { body?: string | null }) => {
+          const p = JSON.parse(r.body!); puts.push(p);
+          for (const k of ["slack", "discord"]) current[k] = { ...current[k], ...p[k] };
+          return { body: view() };
+        },
+        [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [] } }),
+      };
+      const start = async (id: string) => {
+        const app = await open("./App.tsx", { storage: STORAGE, ...size, network });
+        if (layout === "wide") { await app.press("id:user-menu"); await app.press("id:settings"); await app.press(`id:settings-tab-${id}`); }
+        else { await app.press("id:settings-top"); await app.press(`id:settings-section-${id}`); }
+        await app.waitFor(`id:${id}-status`);
+        return app;
+      };
+      for (const id of ["slack", "discord"]) {
+        const app = await start(id);
+        await app.waitFor(`id:${id}-agent-menu >> text:Same as Tripitaka`);
+        await app.press(`id:${id}-agent-menu`);
+        await app.waitFor(`id:${id}-agent-default >> text:Now Claude only, set in Members`);
+        await app.waitFor(`id:${id}-agent-codex >> text:Only Codex`);
+        await app.waitFor(`id:${id}-agent-codex,claude >> text:Codex first, then Claude on failure or when out of quota`);
+        await app.press(`id:${id}-agent-codex,claude`);
+        await app.waitFor(`id:${id}-agent-menu >> text:Codex → Claude`);
+        // the closing menu still covers its button
+        await app.waitUntil(() => !app.shows(`id:${id}-agent-default`));
+        expect(puts.pop()).toEqual({ [id]: { cli: ["codex", "claude"] } });
+        // the other one keeps its own
+        expect(current[id === "slack" ? "discord" : "slack"].cli).toEqual(id === "slack" ? undefined : []);
+        await app.press(`id:${id}-agent-menu`);
+        await app.press(`id:${id}-agent-default`);
+        await app.waitFor(`id:${id}-agent-menu >> text:Same as Tripitaka`);
+        expect(puts.pop()).toEqual({ [id]: { cli: [] } });
+      }
+      known = {};
+      const app = await start("slack");
+      expect(app.count("id:slack-agent")).toBe(0);
+    });
+  }
+
   for (const platform of ["ios", "android"] as const) {
     test(`${platform}: the phone settings open Discord, with its state on the index`, async () => {
       const puts: any[] = [];

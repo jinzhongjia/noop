@@ -17,7 +17,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Cfg, HOME_DIR, journal, loadConfig, newTask, now, P, readDoc, writeDoc, watchCli } from "./core";
+import { type Cfg, HOME_DIR, journal, loadConfig, newTask, now, P, readDoc, writeDoc, watchClis } from "./core";
 import { cachedSecrets, sharedSecrets } from "./secrets";
 import { answeredCard, type Answered, cardRefusal, COMMIT_RE, modelLabel } from "./slack";
 
@@ -26,7 +26,7 @@ export type DiscordEvent = {
   id: string; author: string; name: string; bot: boolean; text: string; at: string; /** message it replies to */ ref?: string;
 };
 export type DiscordGuild = { id: string; name?: string; channels: string[] };
-export type DiscordRules = { enabled: boolean; guilds: DiscordGuild[]; daily_limit: number; signature: string; cli?: string;
+export type DiscordRules = { enabled: boolean; guilds: DiscordGuild[]; daily_limit: number; signature: string; cli?: string[];
   /** only messages whose text contains one of these (case-insensitive; mentions read as @name) reach the spool; empty = all */
   keywords: string[] };
 /** Owner rule (T-16643): only messages with a configured keyword get a follow-up; everything else is dropped in code. */
@@ -54,7 +54,7 @@ export function discordRules(v: any, full = false): Partial<DiscordRules> {
   if (v?.daily_limit !== undefined && Number.isFinite(Number(v.daily_limit))) o.daily_limit = Math.max(0, Math.min(100, Math.round(Number(v.daily_limit))));
   else if (full) o.daily_limit = 20;
   if (typeof v?.signature === "string") o.signature = v.signature.slice(0, 120); else if (full) o.signature = "";
-  if (v?.cli !== undefined) o.cli = watchCli(v.cli);
+  if (v?.cli !== undefined || full) o.cli = watchClis(v?.cli);
   if (Array.isArray(v?.keywords)) o.keywords = [...new Set(v.keywords.map((x: any) => String(x).trim().slice(0, 60)).filter(Boolean))].slice(0, 30) as string[];
   else if (full) o.keywords = DEFAULT_KEYWORDS;
   return o;
@@ -203,17 +203,16 @@ export function flush(host: string): string | null {
   const events = lines.slice(s.acked).filter((e) => !e.bot);
   if (!events.length) { if (s.acked !== lines.length) { s.acked = lines.length; writeState(s); } return null; }
   let id: string;
-  const cli = watchCli(loadConfig().discord?.cli);
-  if (!dir) id = newTask(title(events.length), batchBody(events), { agent: "lead", cli, source: DISCORD_SOURCE, priority: "normal", host }) // the spool is local to this (primary) machine;
+  if (!dir) id = newTask(title(events.length), batchBody(events), { agent: "lead", source: DISCORD_SOURCE, priority: "normal", host }) // the spool is local to this (primary) machine;
   else {
     id = s.task!;
     const f = P("tasks", dir, `${id}.md`);
     const { meta, body } = readDoc(f);
     if (dir === "inbox" || dir === "proposed" || dir === "blocked") {
       const n = Number(meta.title?.match(/(\d+) 条/)?.[1] ?? 0) + events.length;
-      writeDoc(f, { ...meta, title: title(n), cli }, `${body}\n\n## More Discord messages ${now()}\n${rows(events).join("\n")}\n`);
+      writeDoc(f, { ...meta, title: title(n), cli: "auto" }, `${body}\n\n## More Discord messages ${now()}\n${rows(events).join("\n")}\n`);
     } else {
-      writeDoc(P("tasks", "inbox", `${id}.md`), { ...meta, title: title(events.length), cli, claimed_by: undefined, status: undefined, finished: undefined, wake_at: undefined, decision: undefined, attempt: undefined, resumed: "yes" },
+      writeDoc(P("tasks", "inbox", `${id}.md`), { ...meta, title: title(events.length), cli: "auto", claimed_by: undefined, status: undefined, finished: undefined, wake_at: undefined, decision: undefined, attempt: undefined, resumed: "yes" },
         `${batchBody(events)}\n\nThis is the standing Discord task: its earlier runs handled earlier messages. Handle only the messages above.\n`);
       unlinkSync(f);
     }

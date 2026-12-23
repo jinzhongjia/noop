@@ -27,7 +27,7 @@ test("the bot asks for the minimum: Guilds, Guild Messages, Message Content; Vie
 test("settings keep only valid rules, never a token", () => {
   expect(discordRules({ enabled: true, token: "x", guilds: [{ id: G, channels: [CH, "bad", CH] }, { id: "nope" }], daily_limit: 500 }))
     .toEqual({ enabled: true, guilds: [{ id: G, channels: [CH] }], daily_limit: 100 });
-  expect(discordRules({}, true)).toEqual({ enabled: false, guilds: [], daily_limit: 20, signature: "", keywords: ["@NSH", "@huacnlee"] });
+  expect(discordRules({}, true)).toEqual({ enabled: false, guilds: [], daily_limit: 20, signature: "", cli: [], keywords: ["@NSH", "@huacnlee"] });
 });
 
 test("a reply passes only for a watched, spooled, human message, with a cited source", () => {
