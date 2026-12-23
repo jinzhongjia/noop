@@ -2,7 +2,8 @@
 # The three parts are built and deployed on their own (docs/deploy.md):
 #   mise run deploy:worker   Cloudflare Worker with the web client (build:web first)
 #   mise run build:daemon    daemon binaries in dist/daemon
-#   mise run build:macos     native macOS client, dist/Noop.dmg
+#   mise run build:macos     native macOS client, dist/Noop.dmg (release:macos adds it to a release)
+#   mise run build:linux / build:windows   native clients, on those systems (CI)
 
 [tools]
 bun = "1.4.5"
@@ -100,6 +101,71 @@ ln -s /Applications "$STAGE/Applications"
 mkdir -p dist
 hdiutil create -volname Noop -srcfolder "$STAGE" -ov -format UDZO dist/Noop.dmg
 echo "✓ dist/Noop.dmg"
+'''
+
+[tasks."build:linux"]
+description = "Build the native Linux client (GTK, x86_64) as dist/Noop-linux-x64.tar.gz; runs on Linux only"
+usage = '''
+flag "--version <version>" help="app version, e.g. 1.3.0; also shown in Settings"
+flag "--build <build>" help="build number"
+'''
+shell = "bash -c"
+run = '''
+set -euo pipefail
+args=()
+if [ -n "${usage_version:-}" ]; then
+  args+=(--app-version "$usage_version")
+  cp app/version.ts app/version.ts.orig
+  trap 'mv app/version.ts.orig app/version.ts' EXIT
+  printf 'export const CLIENT_VERSION = "%s";\n' "$usage_version" > app/version.ts
+fi
+[ -n "${usage_build:-}" ] && args+=(--build "$usage_build")
+nsh package app --target linux ${args[@]+"${args[@]}"}
+mkdir -p dist && cp .nsh/out/Noop.tar.gz dist/Noop-linux-x64.tar.gz
+echo "✓ dist/Noop-linux-x64.tar.gz"
+'''
+
+[tasks."build:windows"]
+description = "Build the native Windows client (x86_64) as dist/Noop-windows-x64.zip; runs on Windows only"
+usage = '''
+flag "--version <version>" help="app version, e.g. 1.3.0; also shown in Settings"
+flag "--build <build>" help="build number"
+'''
+shell = "bash -c"
+run = '''
+set -euo pipefail
+args=()
+if [ -n "${usage_version:-}" ]; then
+  args+=(--app-version "$usage_version")
+  cp app/version.ts app/version.ts.orig
+  trap 'mv app/version.ts.orig app/version.ts' EXIT
+  printf 'export const CLIENT_VERSION = "%s";\n' "$usage_version" > app/version.ts
+fi
+[ -n "${usage_build:-}" ] && args+=(--build "$usage_build")
+nsh package app --target windows ${args[@]+"${args[@]}"}
+mkdir -p dist && cp .nsh/out/Noop.zip dist/Noop-windows-x64.zip
+echo "✓ dist/Noop-windows-x64.zip"
+'''
+
+[tasks."release:macos"]
+description = "Build the macOS DMG here and add it to a published GitHub release, with SHA256SUMS redone"
+usage = 'arg "<version>" help="the release tag, e.g. v1.4.4"'
+shell = "bash -c"
+run = '''
+set -euo pipefail
+tag="$usage_version"; [[ "$tag" == v* ]] || tag="v$tag"
+gh release view "$tag" --json tagName >/dev/null || { echo "no release $tag yet: push the tag and wait for CI to publish it"; exit 1; }
+# build from the tagged commit, so the DMG matches the rest of the release
+[ "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")" ] || { echo "HEAD is not $tag: git checkout $tag first"; exit 1; }
+[ -z "$(git status --porcelain)" ] || { echo "the working tree is not clean"; exit 1; }
+mise run build:macos --version "${tag#v}"
+REL=$(mktemp -d); trap 'rm -rf "$REL"' EXIT
+dmg="Noop-$tag-macos-arm64.dmg"
+gh release download "$tag" -D "$REL" --skip-existing
+rm -f "$REL/SHA256SUMS"; cp dist/Noop.dmg "$REL/$dmg"
+(cd "$REL" && shasum -a 256 -- * > SHA256SUMS && cat SHA256SUMS)
+gh release upload "$tag" "$REL/$dmg" "$REL/SHA256SUMS" --clobber
+echo "✓ $dmg uploaded to $tag"
 '''
 
 [tasks."package:daemon"]

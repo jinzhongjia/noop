@@ -1,0 +1,24 @@
+name: Pin nsh-core
+description: >
+  nsh-icon asks for nsh-core ">=0.7", so a fresh resolve takes the newest (0.11.0 since 2026-12-23) beside the 0.10
+  that nsh 0.10 and nsh-extra use, and the app's native modules fail to build with two Registry types. Patch the
+  registry to this nsh's nsh-core so there is one; drop this when nsh moves to that version.
+inputs:
+  version:
+    description: the nsh-core version of this nsh
+    default: "0.10.0"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env: { NSH_CORE: "${{ inputs.version }}" }
+      run: |
+        tmp="$RUNNER_TEMP"; home="${CARGO_HOME:-$HOME/.cargo}"
+        # GNU tar takes `D:\...` for a remote host: give the Windows paths in this shell's form
+        if [ "$RUNNER_OS" = Windows ]; then tmp="$(cygpath -u "$tmp")"; home="$(cygpath -u "$home")"; fi
+        curl -sSfL "https://static.crates.io/crates/nsh-core/nsh-core-$NSH_CORE.crate" | tar xz -C "$tmp"
+        mkdir -p "$home"
+        dir="$tmp/nsh-core-$NSH_CORE"
+        # cargo reads the path as TOML: forward slashes, and a drive letter on Windows
+        [ "$RUNNER_OS" != Windows ] || dir="$(cygpath -m "$dir")"
+        printf '[patch.crates-io]\nnsh-core = { path = "%s" }\n' "$dir" >> "$home/config.toml"
