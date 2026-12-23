@@ -6,7 +6,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { P } from "../src/core";
-import { readState, replyCmd, sendCmd, slackDir, slackStatus, superviseSlack } from "../src/slack";
+import { readState, updateState, replyCmd, sendCmd, slackDir, slackStatus, superviseSlack } from "../src/slack";
 
 const OWNER = "U1", PEER = "U2";
 const threads: Record<string, { ts: string; user: string; text: string }[]> = {};
@@ -17,6 +17,7 @@ let server: ReturnType<typeof Bun.serve>;
 let stop: () => void;
 const realFetch = globalThis.fetch;
 let n = 100;
+let down = false; // posts to D8 fail without an answer from Slack
 
 const until = async (cond: () => boolean, ms = 10_000) => {
   for (let t = 0; t < ms; t += 20) { if (cond()) return; await Bun.sleep(20); }
@@ -53,11 +54,13 @@ beforeAll(async () => {
     if (method === "apps.connections.open") return auth === "Bearer xapp-test" ? ok({ url: `ws://127.0.0.1:${server.port}/` }) : Response.json({ ok: false, error: "not_allowed_token_type" });
     if (method === "conversations.replies") return ok({ messages: threads[`${p.channel}:${p.ts}`] ?? [] });
     if (method === "chat.postMessage") {
+      if (p.channel === "D8" && down) throw new Error("connection reset");
       const ts = `${++n}.0`;
       posted.push({ channel: p.channel, thread: p.thread_ts, text: p.text, ts });
       (threads[`${p.channel}:${p.thread_ts}`] ??= []).push({ ts, user: OWNER, text: p.text });
       // Slack echoes the owner-token post back as the owner's own message event
       for (const ws of sockets) ws.send(JSON.stringify({ type: "events_api", envelope_id: `e${ts}`, payload: { event: { type: "message", channel: p.channel, ts, thread_ts: p.thread_ts, user: OWNER, text: p.text } } }));
+      if (p.channel === "D6") await Bun.sleep(200); // the echo reaches the listener before the sender knows the ts
       return ok({ ts });
     }
     return Response.json({ ok: false, error: "unknown_method" });
@@ -140,6 +143,46 @@ test("a card that showed the exact reply sends it where the owner already answer
   expect(posted.at(-1)).toMatchObject({ channel: "D7", thread: at });
   await expect(replyCmd(cfg, { ...r, decision: "D-9901" }, "test-host")).rejects.toThrow("one reply per thread");
   expect(posted).toHaveLength(before + 1);
+});
+
+test("Noop's own post, echoed before its ts is known, is recorded as Noop's, not as the owner speaking", async () => {
+  // a signature of the owner's own: nothing in the text tells the echo is Noop's
+  const cfg = { slack: { channels: ["C1"], daily_limit: 50, signature: "🤖 for the owner" } };
+  const at = push({ channel: "D6", channel_type: "im", user: PEER, text: "Is #20 merged?" });
+  await until(() => !!readState().threads[`D6:${at}`]);
+  const r = { channel: "D6", thread: at, kind: "fact", evidence: "#20", text: "#20 was merged today." }, before = posted.length;
+  const both = await Promise.allSettled([replyCmd(cfg, r, "test-host"), replyCmd(cfg, r, "test-host")]);
+  expect(both.map((x) => x.status).sort()).toEqual(["fulfilled", "rejected"]); // two runs at once still send one reply
+  expect(posted).toHaveLength(before + 1);
+  await Bun.sleep(100);
+  const s = readState(), ts = posted.at(-1)!.ts;
+  expect(s.threads[`D6:${at}`]).toMatchObject({ replied: ts });
+  expect(s.threads[`D6:${at}`]!.owner).toBeUndefined();
+  expect(s.ours).toContain(ts);
+  expect([s.said?.[`D6:${at}`], s.said?.D6]).toEqual([undefined, undefined]);
+});
+
+test("a reply cut off before Slack answered can be sent again later, but not at once", async () => {
+  const cfg = { slack: { channels: ["C1"], daily_limit: 50 } };
+  const at = push({ channel: "D8", channel_type: "im", user: PEER, text: "Is #21 merged?" }), k = `D8:${at}`;
+  await until(() => !!readState().threads[k]);
+  const r = { channel: "D8", thread: at, kind: "fact", evidence: "#21", text: "#21 was merged today." }, before = posted.length;
+  down = true;
+  await expect(replyCmd(cfg, r, "test-host")).rejects.toThrow("connection reset");
+  down = false;
+  await expect(replyCmd(cfg, r, "test-host")).rejects.toThrow("another run is sending"); // it may still arrive
+  updateState((s) => { s.threads[k]!.replied = `sending:${Date.now() - 180_000}`; });
+  await replyCmd(cfg, r, "test-host");
+  expect(posted).toHaveLength(before + 1);
+  expect(readState().threads[k]!.replied).toBe(posted.at(-1)!.ts);
+});
+
+test("two processes changing the state at once lose nothing", async () => {
+  const code = `import { updateState } from ${JSON.stringify(join(import.meta.dir, "../src/slack.ts"))}; for (let i = 0; i < 100; i++) updateState((s) => { s.sent.race = (s.sent.race ?? 0) + 1; }); process.exit(0);`;
+  const runs = [1, 2].map(() => Bun.spawn([process.execPath, "-e", code], { env: process.env as any, stdout: "ignore", stderr: "inherit" }));
+  expect(await Promise.all(runs.map((x) => x.exited))).toEqual([0, 0]);
+  expect(readState().sent.race).toBe(200);
+  updateState((s) => { delete s.sent.race; });
 });
 
 test("later messages go to the same Slack task instead of a new one each time", async () => {

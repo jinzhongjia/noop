@@ -15,7 +15,7 @@
 //
 // noop.toml / config.toml [slack] and NOOP_SLACK_APP_TOKEN / NOOP_SLACK_USER_TOKEN still work for headless setups.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Cfg, HOME_DIR, journal, loadConfig, newTask, now, P, readDoc, writeDoc } from "./core";
 import { cachedSecrets, sharedSecrets } from "./secrets";
@@ -119,6 +119,24 @@ export function writeState(s: SlackState) {
   writeFileSync(STATE(), JSON.stringify(s, null, 2));
 }
 
+const LOCK_STALE_MS = 5_000;
+/** One read-change-write of the state at a time. The listener (daemon) and `noop slack reply|send` (an agent's process)
+ *  both write it, and Slack echoes a reply to the listener at the very moment the reply is recorded: without the lock one
+ *  overwrote the other, and Noop forgot it had replied. `fn` gets the state as it is now and must not wait on anything. */
+export function updateState<T>(fn: (s: SlackState) => T): T {
+  mkdirSync(slackDir(), { recursive: true });
+  const lock = join(slackDir(), "state.lock");
+  for (;;) {
+    try { closeSync(openSync(lock, "wx")); break; } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      // held for milliseconds; an old one was left by a process that died
+      try { if (Math.abs(Date.now() - statSync(lock).mtimeMs) > LOCK_STALE_MS) rmSync(lock, { force: true }); } catch {}
+      Bun.sleepSync(5);
+    }
+  }
+  try { const s = readState(), out = fn(s); writeState(s); return out; } finally { rmSync(lock, { force: true }); }
+}
+
 /** Writes the event to disk before anything else happens to it, so a crash or restart never loses a message. */
 export function spool(e: SlackEvent, s: SlackState) {
   mkdirSync(slackDir(), { recursive: true });
@@ -152,7 +170,7 @@ export function flush(cfg: Cfg, host: string): string | null {
   // the owner answered these after they arrived: drop them instead of asking the agent to look again
   const events = all.filter((e) => !answered(e, s));
   if (!events.length) {
-    if (all.length) { s.acked = total; writeState(s); journal(host, `💬 Slack: ${all.length} message(s) skipped, the owner already answered`); }
+    if (all.length) { updateState((now) => { now.acked = total; }); journal(host, `💬 Slack: ${all.length} message(s) skipped, the owner already answered`); }
     return null;
   }
   let id: string;
@@ -173,9 +191,10 @@ export function flush(cfg: Cfg, host: string): string | null {
       unlinkSync(f);
     }
   }
-  for (const e of events) s.threads[key(e)] = { ...s.threads[key(e)], task: id };
-  s.acked = total; s.task = id;
-  writeState(s);
+  updateState((now) => {
+    for (const e of events) now.threads[key(e)] = { ...now.threads[key(e)], task: id };
+    now.acked = total; now.task = id;
+  });
   journal(host, `💬 Slack: ${events.length} new message(s) → ${id}`);
   return id;
 }
@@ -206,9 +225,7 @@ export async function learnNames(user: string, e: Pick<SlackEvent, "channel" | "
     try { const n = (await slackApi(user, "conversations.info", { channel: e.channel })).channel?.name; if (n) rooms[e.channel] = n; } catch {}
   }
   if (!Object.keys(people).length && !Object.keys(rooms).length) return;
-  const s = readState(); // re-read: the listener may have written meanwhile
-  s.people = { ...s.people, ...people }; s.rooms = { ...s.rooms, ...rooms };
-  writeState(s);
+  updateState((s) => { s.people = { ...s.people, ...people }; s.rooms = { ...s.rooms, ...rooms }; });
 }
 
 export function batchBody(events: SlackEvent[], cfg: Cfg): string {
@@ -303,6 +320,7 @@ function askedAfterOwner(r: ReplyReq, s: SlackState, d: Answered | undefined): b
 export function checkReply(r: ReplyReq, s: SlackState, cfg: Cfg, today: string, decision?: Answered): string | null {
   const t = s.threads[`${r.channel}:${r.thread}`];
   if (!t) return "this thread did not come in through the Slack listener; Noop only replies where it was asked";
+  if (t.replied?.startsWith(SENDING)) return "another run is sending a reply in this thread; try again in two minutes if it is not there";
   if (t.replied) return `Noop already replied in this thread (${t.replied}); one reply per thread`;
   // the owner may still want something added where they answered: only a card that showed them this very reply says so (D-J0382)
   const shown = !!r.decision && cardShows(r, decision) && askedAfterOwner(r, s, decision);
@@ -398,34 +416,63 @@ export async function threadCmd(cfg: Cfg, channel: string, thread: string): Prom
   return msgs.map((m) => `${m.ts} ${who(m.user, s)}: ${named(m.text, s)}`).join("\n");
 }
 
+/** `replied` while the post is on its way: "sending:<ms>". One older than this was cut off (killed, network). */
+const SENDING = "sending:", SENDING_STALE_MS = 120_000;
+/** Records Noop's own post. Slack may have echoed it to the listener before its ts was known here, and it posts as the
+ *  owner: what the listener then noted as the owner speaking goes back to what it was `before`. */
+export function posted(s: SlackState, ts: string, before: SlackState) {
+  s.ours = [...(s.ours ?? []), ts].slice(-500);
+  for (const [k, at] of Object.entries(s.said ?? {})) {
+    if (at !== ts) continue;
+    if (before.said?.[k]) s.said![k] = before.said[k]!; else delete s.said![k];
+    if (s.threads[k] && !before.threads[k]?.owner) delete s.threads[k]!.owner;
+    if (s.threads[k] && !before.threads[k] && !Object.keys(s.threads[k]!).length) delete s.threads[k];
+  }
+}
+
 /** `noop slack reply`: the only way an agent posts to Slack. */
 export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string): Promise<string> {
   await sharedSecrets(cfg);
-  const s = readState();
+  const k = `${r.channel}:${r.thread}`;
   const today = new Date().toISOString().slice(0, 10);
   const decision = answeredCard(r.decision);
-  const t = s.threads[`${r.channel}:${r.thread}`];
   // re-read the thread right before sending: if the owner answered meanwhile, Noop stays quiet
   const c = client(cfg);
   const self = await c.self();
-  if (t) {
-    const msgs = await c.thread(r.channel, r.thread);
-    const last = msgs.filter((m) => m.user === self && !isOurs(s, m)).at(-1);
-    const asked = msgs.filter((m) => m.user !== self && !isOurs(s, m)).at(-1);
-    if (asked && (!t.asked || Number(t.asked) < Number(asked.ts))) t.asked = asked.ts;
-    if (last) { ownerSpoke({ channel: r.channel, thread: r.thread, ts: last.ts, user: self, dm: false, mention: false, self: true, text: "" }, s); writeState(s); }
-  }
-  const why = checkReply(r, s, cfg, today, decision);
-  if (why) { journal(host, `🚫 Slack reply refused in ${r.channel}:${r.thread}: ${why}`); throw new Error(`refused: ${why}`); }
-  writeState(readState()); // unwritable state fails here, before the post: an unrecorded post would be sent again on retry
+  const msgs = readState().threads[k] ? await c.thread(r.channel, r.thread) : [];
+  // checked and marked as sending in one step, before the post: two runs cannot both send, and an unwritable state fails
+  // here instead of leaving an unrecorded post that a retry would send again
+  let before!: SlackState;
+  const sending = `${SENDING}${Date.now()}`;
+  const why = updateState((s) => {
+    const t = s.threads[k];
+    if (t) {
+      // cut off before it was recorded: if it did reach Slack, it is in the thread read above and counts as answered below
+      if (t.replied?.startsWith(SENDING) && Date.now() - Number(t.replied.slice(SENDING.length)) > SENDING_STALE_MS) delete t.replied;
+      const last = msgs.filter((m) => m.user === self && !isOurs(s, m)).at(-1);
+      const asked = msgs.filter((m) => m.user !== self && !isOurs(s, m)).at(-1);
+      if (asked && (!t.asked || Number(t.asked) < Number(asked.ts))) t.asked = asked.ts;
+      if (last) ownerSpoke({ channel: r.channel, thread: r.thread, ts: last.ts, user: self, dm: false, mention: false, self: true, text: "" }, s);
+    }
+    const no = checkReply(r, s, cfg, today, decision);
+    before = structuredClone(s);
+    if (!no) s.threads[k] = { ...s.threads[k], replied: sending };
+    return no;
+  });
+  if (why) { journal(host, `🚫 Slack reply refused in ${k}: ${why}`); throw new Error(`refused: ${why}`); }
   // the run that calls this is told its agent and model (runAgent), so the signature names them as on GitHub
-  const ts = await c.send(r.channel, replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL)), r.thread);
-  s.ours = [...(s.ours ?? []), ts].slice(-500);
-  s.threads[`${r.channel}:${r.thread}`] = { ...s.threads[`${r.channel}:${r.thread}`], replied: ts };
-  if (r.decision) s.cards = [...(s.cards ?? []), r.decision].slice(-500);
-  else s.sent[today] = (s.sent[today] ?? 0) + 1;
-  s.replies = { [today]: (s.replies?.[today] ?? 0) + 1 };
-  writeState(s);
+  const ts = await c.send(r.channel, replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL)), r.thread).catch((e) => {
+    // Slack said no: nothing was posted. Any other failure may have posted it, so the thread stays closed to Noop
+    if (/^slack chat\.postMessage:/.test(String((e as Error)?.message))) updateState((s) => { if (s.threads[k]?.replied === sending) delete s.threads[k]!.replied; });
+    throw e;
+  });
+  updateState((s) => {
+    posted(s, ts, before);
+    s.threads[k] = { ...s.threads[k], replied: ts };
+    if (r.decision) s.cards = [...(s.cards ?? []), r.decision].slice(-500);
+    else s.sent[today] = (s.sent[today] ?? 0) + 1;
+    s.replies = { [today]: (s.replies?.[today] ?? 0) + 1 };
+  });
   journal(host, `💬 Slack reply sent in ${r.channel}:${r.thread}${r.decision ? ` (${r.decision})` : ` (${r.kind})`}`);
   return ts;
 }
@@ -441,14 +488,15 @@ export async function sendCmd(cfg: Cfg, r: SendReq, host: string): Promise<strin
   const id = contactId(cfg, r.to)!;
   const c = client(cfg);
   const self = await c.self();
-  writeState(readState()); // unwritable state fails here, before the post: an unrecorded post would be sent again on retry
+  const before = updateState((now) => structuredClone(now)); // unwritable state fails here, before the post: an unrecorded post would be sent again on retry
   // a user ID as the channel posts in the owner's DM with that person, opening it if needed (chat:write is enough;
   // conversations.open would need im:write, which tokens made from older manifests lack)
   const ts = await c.send(id, replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL)));
-  s.ours = [...(s.ours ?? []), ts].slice(-500);
-  s.sent[today] = (s.sent[today] ?? 0) + 1;
-  s.replies = { [today]: (s.replies?.[today] ?? 0) + 1 };
-  writeState(s);
+  updateState((now) => {
+    posted(now, ts, before);
+    now.sent[today] = (now.sent[today] ?? 0) + 1;
+    now.replies = { [today]: (now.replies?.[today] ?? 0) + 1 };
+  });
   journal(host, `💬 Slack message sent to ${contacts(cfg)[id] || id}`);
   return ts;
 }
@@ -578,13 +626,15 @@ function connectLoop(cfg: Cfg, host: string, tok: { app: string; user: string },
     const id = `${e.channel}:${e.ts}`;
     if (seen.has(id)) return;
     seen.add(id); if (seen.size > 5000) seen.delete(seen.values().next().value!);
-    const s = readState();
-    if (e.self && !isOurs(s, e)) { // the owner spoke: remember the thread, and that it is handled
-      ownerSpoke(e, s); writeState(s); return;
-    }
-    const mine = new Set(Object.entries(s.threads).filter(([, v]) => v.owner || v.replied).map(([k]) => k));
-    if (!concernsOwner(e, mine)) return;
-    spool(e, s); writeState(s); onSpool();
+    const concerns = updateState((s) => {
+      if (e.self && !isOurs(s, e)) { ownerSpoke(e, s); return false; } // the owner spoke: remember the thread, and that it is handled
+      const mine = new Set(Object.entries(s.threads).filter(([, v]) => v.owner || v.replied).map(([k]) => k));
+      if (!concernsOwner(e, mine)) return false;
+      spool(e, s);
+      return true;
+    });
+    if (!concerns) return;
+    onSpool();
     void learnNames(tok.user, e).catch(() => {}); // before the next minute's batch names the sender
   };
   (async () => {
