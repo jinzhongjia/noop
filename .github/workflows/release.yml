@@ -1,15 +1,27 @@
 name: release
-# Push a tag such as v1.3.0 to publish a GitHub release with the daemon binaries (every platform) and the macOS
-# client (DMG, Apple silicon). Both are ad-hoc signed and not notarized. The Worker is not deployed from here:
-# deploy it with `mise run deploy:worker` (docs/deploy.md). Release notes: write them into a draft release with the
-# tag's name beforehand, or GitHub generates them from the commits.
+# Push a tag such as v1.3.0 to publish a GitHub release with the daemon binaries (every platform), the macOS client
+# (DMG, Apple silicon) and the Android client (APK). The binaries and the DMG are ad-hoc signed and not notarized; the
+# APK is signed with the fork's release keystore (secrets ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD). The
+# Worker is not deployed from here: deploy it with `mise run deploy:worker` (docs/deploy.md). Release notes: write
+# them into a draft release with the tag's name beforehand, or GitHub generates them from the commits.
+# Run it by hand (workflow_dispatch) to build without publishing anything.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      android_only:
+        description: "Build only the Android APK"
+        type: boolean
+        default: false
 permissions:
   contents: read
+env:
+  # the tag on a release; a by-hand run builds as v0.0.0
+  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.0' }}
 jobs:
   daemon:
+    if: ${{ !inputs.android_only }}
     # Bun cross-compiles every platform and ad-hoc signs the macOS arm64 binary itself, so Linux will do (hosted
     # macOS arm64 runners are often short; only the DMG needs one)
     runs-on: ubuntu-latest
@@ -22,27 +34,59 @@ jobs:
       - run: mise run check
       - run: mise run test
       - run: git config --global user.name ci && git config --global user.email ci@ci && mise run test:e2e
-      - run: mise run build:daemon "$GITHUB_REF_NAME"
+      - run: mise run build:daemon "$VERSION"
       - name: smoke test the binary for this runner
-        run: dist/daemon/noop-linux-x64 --version | grep -F "$GITHUB_REF_NAME"
-      - run: mise run package:daemon "$GITHUB_REF_NAME"
+        run: dist/daemon/noop-linux-x64 --version | grep -F "$VERSION"
+      - run: mise run package:daemon "$VERSION"
       - uses: actions/upload-artifact@v4
         with: { name: daemon, path: dist/archives/*, if-no-files-found: error }
 
   macos:
+    if: ${{ !inputs.android_only }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
         with: { install_args: bun nsh rust }
       - run: mise run install
-      - run: mise run build:macos --version "${GITHUB_REF_NAME#v}" --build "$GITHUB_RUN_NUMBER"
-      - run: mv dist/Noop.dmg "dist/Noop-${GITHUB_REF_NAME}-macos-arm64.dmg"
+      - run: mise run build:macos --version "${VERSION#v}" --build "$GITHUB_RUN_NUMBER"
+      - run: mv dist/Noop.dmg "dist/Noop-${VERSION}-macos-arm64.dmg"
       - uses: actions/upload-artifact@v4
         with: { name: macos, path: dist/Noop-*.dmg, if-no-files-found: error }
 
+  android:
+    # the runner image has the Android SDK, the NDK and a JDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+        with: { install_args: bun nsh rust }
+      - run: mise run install
+      - run: mise run setup:android
+      - name: Android SDK platform and build tools, and the NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}" >> "$GITHUB_ENV"
+      - name: release keystore
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "NOOP_ANDROID_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+      - run: mise run build:android --version "${VERSION#v}" --build "$GITHUB_RUN_NUMBER"
+        env:
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      - name: check the APK's signature
+        run: |
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$tools/apksigner" verify --print-certs dist/Noop.apk | grep -E "Signer #1 certificate (DN|SHA-256)"
+      - run: mv dist/Noop.apk "dist/Noop-${VERSION}-android.apk"
+      - uses: actions/upload-artifact@v4
+        with: { name: android, path: dist/Noop-*.apk, if-no-files-found: error }
+
   publish:
-    needs: [daemon, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [daemon, macos, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -55,9 +99,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" assets/* --clobber
-            gh release edit "$GITHUB_REF_NAME" --draft=false
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" assets/* --clobber
+            gh release edit "$VERSION" --draft=false
           else
-            gh release create "$GITHUB_REF_NAME" assets/* --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+            gh release create "$VERSION" assets/* --verify-tag --generate-notes --title "$VERSION"
           fi
