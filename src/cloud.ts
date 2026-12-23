@@ -9,6 +9,7 @@ import { briefFeedback } from "./briefing";
 import { checkSlack, slackStatus } from "./slack";
 import { discordStatus } from "./discord";
 import { refreshAllQuotas } from "./quota";
+import { refreshModelCatalogs } from "./models";
 import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setMirror, settingsView, status, cancelTask, setHostAuth } from "./server";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -124,7 +125,12 @@ export function startCloudBridge(cfg: Cfg) {
     } else if (it.type === "auth") {
       await setHostAuth(it.host, it.cli, it.mode);
     } else if (it.type === "quota") {
-      await refreshAllQuotas(loadConfig()).catch((e) => console.error(`quota refresh: ${e}`));
+      const [quota, models] = await Promise.allSettled([
+        refreshAllQuotas(loadConfig()),
+        refreshModelCatalogs(join(HOME_DIR, "run", "models.json"), { force: true }),
+      ]);
+      if (quota.status === "rejected") console.error(`quota refresh: ${quota.reason}`);
+      if (models.status === "rejected") console.error(`model refresh: ${models.reason}`);
       await pushStatus(true);
     } else if (it.type === "brief" && typeof it.agent === "string") {
       await locked(async () => { briefFeedback(it.agent, it.useful === true); await _commitPush(`briefing feedback ${it.agent}`); });

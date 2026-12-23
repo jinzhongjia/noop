@@ -80,6 +80,8 @@ export type HostInfo = {
   /** Its private IPv4 address on the local network, when the machine found one. */
   lan?: string;
   clis?: string[];
+  /** Model ids each installed CLI reports on that machine (read from its heartbeat). */
+  models?: Record<string, { id: string; name?: string }[]>;
   accounts?: { cli: string; name: string; label?: string; state: "ok" | "cooldown" | "login" | "off"; until?: string; model?: string;
     /** How it signs in, as whom (email or API host, never a secret), the owner's pinned mode, and whether the next run uses it. */
     auth?: "oauth" | "api"; identity?: string; mode?: "auto" | "oauth" | "api"; active?: boolean;
@@ -449,6 +451,22 @@ export const MODEL_PRESETS: Record<string, string[]> = {
   opencode: [],
   devin: ["swe-2-flash-medium", "swe-2-flash-high"],
 };
+
+/** Model choices for a CLI: the union across online machines, then static presets not already reported. */
+export function modelOptionsFor(cli: string, hosts: { models?: Record<string, { id: string; name?: string }[]> }[] = []): { id: string; name?: string }[] {
+  const out: { id: string; name?: string }[] = [];
+  const seen = new Set<string>();
+  const add = (id: string, name?: string) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(name ? { id, name } : { id });
+  };
+  for (const h of hosts) {
+    for (const m of h.models?.[cli] ?? []) add(m?.id ?? "", m?.name);
+  }
+  for (const id of MODEL_PRESETS[cli] ?? []) add(id);
+  return out;
+}
 
 function sanitizeFallbackList(raw: unknown, uniqueCli: boolean): FallbackStep[] | null {
   if (!Array.isArray(raw)) return null;

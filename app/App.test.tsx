@@ -3313,7 +3313,9 @@ describe("commands", () => {
       },
       options: { clis: [], autonomy: [] },
     };
-    const st = { ...status, hosts: [{ ...status.hosts[0], caps: [...status.hosts[0].caps, "cli:claude", "cli:codex", "cli:agy", "cli:opencode", "cli:devin"], accounts: [
+    const st = { ...status, hosts: [{ ...status.hosts[0], caps: [...status.hosts[0].caps, "cli:claude", "cli:codex", "cli:agy", "cli:opencode", "cli:devin"], models: {
+      claude: [{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" }, { id: "claude-special-9" }],
+    }, accounts: [
       { cli: "claude", name: "default", auth: "oauth", mode: "auto", state: "cooldown", until: ts(120) },
       { cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok" },
       { cli: "agy", name: "default", auth: "oauth", mode: "auto", state: "ok" },
@@ -3355,6 +3357,13 @@ describe("commands", () => {
     // edit planner step 0 via dialog
     await app.press("id:fallback-planner-0-edit");
     await app.waitFor("id:fallback-editor");
+    // the model picker combines models reported by machines with static presets
+    await app.press("id:fallback-model-pick");
+    await app.waitFor("id:fallback-model-option-claude-sonnet-5-5");
+    expect(app.shows("id:fallback-model-option-claude-opus-5-5")).toBe(true);
+    await app.press("id:fallback-model-option-claude-sonnet-5-5");
+    expect(app.value("id:fallback-model")).toBe("claude-sonnet-5-5");
+    expect(app.shows("id:fallback-model-pick >> text:Claude Sonnet 5.5")).toBe(true);
     await app.clear("id:fallback-model");
     await app.type("id:fallback-model", "claude-sonnet-5-5");
     await app.press("id:fallback-save");

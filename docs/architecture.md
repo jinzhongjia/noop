@@ -49,6 +49,8 @@
 
 Machine-local files live in `HOME_DIR` (`$NOOP_HOME`, else `~/.noop`, falling back to an existing `~/.agent-hub`): `noop.toml` (Worker URL + machine token), `sync.json`, `sync-base/` (last synced content of each file), `memory-snapshots/<day>/` (one copy of the memory files per day, newest 14 kept, never synced), `data/` (the mirror), accounts, logs.
 
+On each tick a machine writes a heartbeat to `data/fleet/hosts/<host>.json` with its capabilities, running activity, AI accounts and the model lists its installed CLIs expose. Model lists are discovered locally only (cached in `HOME_DIR/run/models.json`), refreshed about every 30 minutes with at most one CLI per ~8-minute check and on CLI binary changes or manual refresh; the list rides the existing heartbeat/status push and is pushed only when it changes, with no extra Worker requests or polling.
+
 ## Worker API
 
 Auth: the machine token (hosts) or an owner session from email login (clients). `?token=` is accepted only for WebSocket and media URLs.

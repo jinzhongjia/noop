@@ -233,6 +233,7 @@ import {
   ALL_CLIS,
   FALLBACK_ROLES,
   MODEL_PRESETS,
+  modelOptionsFor,
   fallbacksOf,
   isFallbackCustom,
   type FallbackRole,
@@ -4282,10 +4283,12 @@ function createSettings(hub: Hub) {
     const r = await hub.api("POST", "/api/secrets/reveal", { names }).catch(() => null);
     return r?.ok && r.data.values && typeof r.data.values === "object" ? (r.data.values as Record<string, string>) : {};
   };
+  /** Every online machine as the hub reports it. */
+  const hosts = () => hub.status()?.hosts ?? [];
   /** Every online machine's AI accounts as it last reported them (state, cooldown, which one is in use). */
-  const hostAccounts = () => (hub.status()?.hosts ?? []).flatMap((h) => (h.accounts ?? []).map((a) => ({ ...a, host: h.host })));
+  const hostAccounts = () => hosts().flatMap((h) => (h.accounts ?? []).map((a) => ({ ...a, host: h.host })));
   /** Whether any online machine reports a CLI, in its capabilities or its accounts. */
-  const hostHasCli = (cli: string) => (hub.status()?.hosts ?? []).some((h) => (h.caps ?? []).includes(`cli:${cli}`) || (h.accounts ?? []).some((a) => a.cli === cli));
+  const hostHasCli = (cli: string) => hosts().some((h) => (h.caps ?? []).includes(`cli:${cli}`) || (h.accounts ?? []).some((a) => a.cli === cli));
   const secretDraft = { editing: signal<string | undefined>(undefined), name: signal(""), value: signal(""), note: signal("") };
   /** Remote MCP servers signed in once for every machine (the Worker keeps and renews the tokens; none come here). */
   const oauth = signal<{ name: string; signed_in: boolean; expires_at?: number; renewable: boolean }[] | null>(null);
@@ -4331,7 +4334,7 @@ function createSettings(hub: Hub) {
     toast.show(L("Refreshing remaining quota…", "正在刷新剩余额度…"));
     setTimeout(() => quotaBusy.set(false), 3000);
   };
-  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, revealSecrets, hostAccounts, hostHasCli, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut, quotaBusy, refreshQuota };
+  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, revealSecrets, hosts, hostAccounts, hostHasCli, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut, quotaBusy, refreshQuota };
 }
 type Settings = ReturnType<typeof createSettings>;
 
@@ -5364,6 +5367,14 @@ function FallbackSettings(props: { settings: Settings; Wrap: (p: { title: string
     if (!ed || ed.role !== "execution") return false;
     return fallbacksOf(view()).execution.some((s, i) => i !== ed.index && s.cli === cli);
   };
+  const modelOptions = () => modelOptionsFor(draftCli(), st.hosts());
+  const modelOptionList = (): DropdownOption[] => modelOptions().map((m) => ({
+    id: m.id,
+    label: m.name || m.id,
+    detail: m.name && m.name !== m.id ? m.id : undefined,
+    testID: `fallback-model-option-${m.id}`,
+  }));
+  const pickedModelOption = () => modelOptionList().find((o) => o.id === draftModel());
   const submit = () => {
     const ed = editor();
     if (!ed) return;
@@ -5473,9 +5484,9 @@ function FallbackSettings(props: { settings: Settings; Wrap: (p: { title: string
           value={draftModel()}
           onChange={(v) => { draftModel.set(v); draftNote.set(""); }}
           placeholder={L("Leave blank for CLI default", "留空则使用 CLI 默认模型")}
-          hint={L("Optional model ID passed to the CLI. Leave blank to let the CLI use its own default.", "可选，传给 CLI 的模型 ID；留空则使用 CLI 自身默认模型。")}
+          hint={L("Optional model ID passed to the CLI. Leave blank to let the CLI use its own default. The list comes from what the machines' CLIs report; refresh it with “Refresh remaining quota” in AI accounts.", "可选，传给 CLI 的模型 ID；留空则使用 CLI 自身默认模型。下拉列表来自各机器 CLI 上报的模型；可在「AI 账号」点「刷新剩余额度」刷新。")}
         />
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
           <Button
             testID="fallback-preset-default"
             size="sm"
@@ -5483,17 +5494,16 @@ function FallbackSettings(props: { settings: Settings; Wrap: (p: { title: string
             label={L("CLI default", "CLI 默认")}
             onPress={() => draftModel.set("")}
           />
-          <Each of={MODEL_PRESETS[draftCli()] ?? []}>
-            {(p) => (
-              <Button
-                testID={`fallback-preset-${p()}`}
-                size="sm"
-                variant={draftModel().trim() === p() ? "secondary" : "ghost"}
-                label={p()}
-                onPress={() => draftModel.set(p())}
-              />
-            )}
-          </Each>
+          <If when={modelOptionList().length > 0}>
+            <Dropdown
+              testID="fallback-model-pick"
+              label={L("Pick a model", "选择模型")}
+              value={pickedModelOption()?.label ?? L("Pick a model", "选择模型")}
+              options={modelOptionList()}
+              selected={draftModel()}
+              onPick={(id) => { draftModel.set(id); draftNote.set(""); }}
+            />
+          </If>
         </View>
         <If when={draftNote()}>
           <Text testID="fallback-note" style={{ fontSize: 13, color: colors.danger }}>{draftNote()}</Text>

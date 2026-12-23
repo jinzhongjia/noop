@@ -10,6 +10,7 @@ import * as sync from "./sync";
 import { recoverMemory, snapshotMemory } from "./integrity";
 import { BUILTIN_ROUTINES } from "./builtin-routines";
 import { COMPILED } from "./self";
+import { type ModelOption, loadModelCatalog } from "./models";
 import { DEFAULT_REPO, REV } from "./version";
 
 /** Framework code (this repo). */
@@ -523,7 +524,8 @@ export type HostBeat = { host: string; caps: string[]; seen: string; busy: numbe
   /** The noop code this host runs: its commit and that commit's page. */ rev?: string; rev_url?: string;
   /** Its private IPv4 address on the local network; absent when none can be found. */ lan?: string;
   /** Per running task: when its agent last showed a sign of life and what it was doing. */ activity?: Record<string, Activity>;
-  /** Its AI accounts: how each signs in, as whom, its state, and which one runs next (src/accounts.ts accountsInfo). */ accounts?: unknown[] };
+  /** Its AI accounts: how each signs in, as whom, its state, and which one runs next (src/accounts.ts accountsInfo). */ accounts?: unknown[];
+  /** The model ids each installed agent CLI reports on this machine (src/models.ts). */ models?: Record<string, ModelOption[]> };
 
 /** A running agent's latest sign of life: any output; for Claude also the step it took ("Bash · gh pr checks 814"). */
 export type Activity = { at: string; step?: string; steps: number;
@@ -577,10 +579,12 @@ export const setBeatAccounts = (fn: (cfg: Cfg) => unknown[]) => { beatAccounts =
 export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   let accounts: unknown[] | undefined;
   try { accounts = beatAccounts?.(cfg); } catch {}
+  let models: Record<string, ModelOption[]> | undefined;
+  try { const catalog = loadModelCatalog(join(HOME_DIR, "run", "models.json")); if (Object.keys(catalog).length) models = catalog; } catch {}
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts } satisfies HostBeat, null, 2));
+  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
 }
 
 /** Caps of every machine that has ever written a heartbeat, paused ones included. Offline hosts stay listed, so a routine

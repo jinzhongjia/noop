@@ -7,7 +7,7 @@ import { $ } from "bun";
 import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
-  type Cfg, type HostBeat, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, guardMemory, heartbeat, hostCaps, hostName, journal,
+  type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, guardMemory, heartbeat, hostCaps, hostName, journal,
   list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
 } from "./core";
 import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, tellWithdrawn, withdrawDecision } from "./decisions";
@@ -19,7 +19,7 @@ import { backoffMinutes, CHECKED_FALLBACK_MIN, isNoChangeRoutine, MAX_WAKES, sam
 import { benchCmd, leaseHeld, recoverLease, resetAgents } from "./bench";
 import { allowedParallel, budget, canRunHeavy, ensureDisk, pressureOf, sample } from "./resources";
 import { homedir } from "node:os";
-import { basename, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { init } from "./setup";
 import { bridgeRestart, stayAwake } from "./awake";
 import { computeMetrics, evolutionMetrics } from "./metrics";
@@ -44,6 +44,7 @@ import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, 
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
 import { watchSimulator } from "./simulator";
+import { refreshModelCatalogs } from "./models";
 import { replyCmd, sendCmd, superviseSlack, threadCmd } from "./slack";
 import * as discord from "./discord";
 import { strayWorkspaces, taskWorkspace, workspaceRoot } from "./workspaces";
@@ -1435,7 +1436,15 @@ async function daemon(cfg: Cfg) {
   process.on("unhandledRejection", (e) => console.error("unhandled rejection", e));
   process.on("uncaughtException", (e) => console.error("uncaught exception", e));
   let failures = 0, failureNoticedAt = 0;
+  // Model catalogs are discovered locally only; startup does a full stale pass, the loop staggers one CLI at a time.
+  const modelsFile = join(HOME_DIR, "run", "models.json");
+  let modelsCheckedAt = Date.now();
+  void refreshModelCatalogs(modelsFile).catch((e) => console.error("model refresh", e));
   for (;;) {
+    if (Date.now() - modelsCheckedAt >= 8 * 60_000) {
+      modelsCheckedAt = Date.now();
+      void refreshModelCatalogs(modelsFile, { maxStale: 1 }).catch((e) => console.error("model refresh", e));
+    }
     const c = loadConfig();
     // restore the sleep block if its helper was killed; report only a change, never every tick
     const was = awake;
@@ -1595,6 +1604,7 @@ const HELP = `Noop — your own AI team
   noop metrics [days]         per-agent success, judge vs owner decisions (feeds self-evolution)
   noop usage                  weekly usage report (also posted every Monday by the built-in routine)
   noop quota [--json]         refresh and print remaining quota for installed AI accounts (on-demand only)
+  noop models [--refresh] [--json]  list models discovered from installed CLIs (--refresh re-discovers now)
   noop agents                 list fleet members
   noop workspaces             where task worktrees live (~/.noop/work) and any left outside it, e.g. next to your repos (lists only)
   noop pr merge <PR url> [--dry-run]  merge a green PR in a repo listed in [gates] agent_merge (gh pr merge stays denied to agents)
@@ -1694,6 +1704,21 @@ async function main() {
       await sharedSecrets(cfg).catch(() => {});
       const results = await refreshAllQuotas(cfg);
       console.log(rest.includes("--json") ? JSON.stringify(results, null, 2) : formatQuotaReport(results));
+      return;
+    }
+    case "models": {
+      const { loadModelCatalog, refreshModelCatalogs: refreshModels } = await import("./models");
+      const file = join(HOME_DIR, "run", "models.json");
+      const refreshed = rest.includes("--refresh") ? await refreshModels(file, { force: true }) : [];
+      const catalog = loadModelCatalog(file);
+      if (rest.includes("--json")) return void console.log(JSON.stringify(catalog, null, 2));
+      const entries = Object.entries(catalog);
+      if (!entries.length) console.log(L("No model lists yet. Run: noop models --refresh", "还没有模型列表。运行：noop models --refresh"));
+      for (const [cli, models] of entries) {
+        const preview = models.slice(0, 4).map((m) => m.id).join(", ") + (models.length > 4 ? ", …" : "");
+        console.log(`${cli.padEnd(9)} ${String(models.length).padStart(2)} models${preview ? `  (${preview})` : ""}`);
+      }
+      for (const r of refreshed) if (r.error) console.error(`${r.cli}: ${r.error}`);
       return;
     }
     case "agents":
