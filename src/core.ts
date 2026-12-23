@@ -564,6 +564,10 @@ export function onlineHosts(cfg: Cfg): HostBeat[] {
     .filter((h) => Date.now() - Date.parse(h.seen) < staleMs);
 }
 
+/** When each host last sent a heartbeat, online or not (ms). */
+export const lastSeen = (): Map<string, number> =>
+  new Map(list(P("fleet", "hosts"), /\.json$/).map((p) => JSON.parse(readFileSync(p, "utf8")) as HostBeat).map((h) => [h.host, Date.parse(h.seen)]));
+
 /** Online hosts with task execution enabled. Use the local config even if our last heartbeat is stale. */
 export function onlineWorkers(cfg: Cfg): HostBeat[] {
   const local = hostName(cfg);

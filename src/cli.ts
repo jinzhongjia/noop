@@ -8,7 +8,7 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "
 import { parseArgs } from "node:util";
 import {
   type Cfg, type HostBeat, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, guardMemory, heartbeat, hostCaps, hostName, journal,
-  list, loadConfig, locked, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
+  list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
 } from "./core";
 import { amendDecision, closeDecision, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
@@ -209,6 +209,7 @@ const pendingRoute: string[] = [];
 const cancelled = new Set<string>(); // tasks the owner cancelled while their agent ran // decisions opened by workers, routed by the next tick
 async function processTask(path: string, cfg: Cfg, host: string) {
   const { meta, body } = readDoc(path);
+  runStarted.set(meta.id, meta.started);
   const wanted = allowedClis(meta, cfg);
   const installed = (c: string) => !!Bun.which(c);
   const crossOk = failoverAllowed(meta, cfg);
@@ -307,6 +308,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
       if (stalls <= 2) {
         await locked(async () => {
           await _pull();
+          if (!holdsClaim(meta, host)) return;
           writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, stalls: String(stalls),
             requeue_note: `Your previous run was stopped: ${why}. Continue from where it got to: first check what is already done (branch agent/${meta.id}-*, commits, PRs, comments you posted) and don't redo it. If you are waiting on something slow, return "waiting" instead of sitting idle.` },
             body);
@@ -337,6 +339,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     }
     await locked(async () => { // nothing usable on this host → requeue
       await _pull();
+      if (!holdsClaim(meta, host)) return;
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, retried_after: failure }, body);
       if (existsSync(path)) unlinkSync(path);
       journal(host, `↻ ${meta.id} requeued (${cli}/${acct!.name}: ${failure})`);
@@ -347,6 +350,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   await locked(async () => {
   await _pull();
 
+  if (!holdsClaim(meta, host)) return void await _commitPush(`[${host}] ${meta.id}: result dropped`);
   remember(agent, res.lessons, meta.id);
   const depth = Number(meta.depth ?? 0) + 1;
   const capped = atFollowupLimit(meta, cfg);
@@ -581,16 +585,60 @@ async function answerReplies(cfg: Cfg, host: string, queued: ReturnType<typeof p
   }
 }
 
+/** Another host requeued tasks whose runs are still alive here (it judged this host offline): put each claim back as it
+ *  was, and drop a queued copy of a run that has already reported. Call inside `locked`, after a pull. True when it changed
+ *  anything. */
+function takeBack(host: string): boolean {
+  let any = false;
+  for (const queued of list(P("tasks", "inbox"), /^T-.*\.md$/)) {
+    const { meta, body } = readDoc(queued);
+    const { id, started } = meta;
+    if (!(Date.parse(meta.requeued) > Date.parse(started))) continue; // not requeued during its last run
+    if (runStarted.get(id) === started) {
+      const active = P("tasks", "active", `${id}.md`);
+      if (!existsSync(active)) writeDoc(active, { ...meta, claimed_by: host, requeued: undefined, requeue_note: undefined }, body);
+      journal(host, L(`↩️ took back ${id}: it was requeued while still running here`, `↩️ 收回 ${id}：它被重新排队时仍在本机运行`));
+    } else if (["waiting", "blocked", "done", "failed"].some((d) => {
+      const f = P("tasks", d, `${id}.md`);
+      if (!existsSync(f)) return false;
+      const reported = readDoc(f);
+      return reported.meta.started === started && reported.body.startsWith(body.trimEnd()); // else the owner added to the copy
+    })) journal(host, L(`↩️ dropped the queued copy of ${id}: that run has already reported`, `↩️ 删除 ${id} 的排队副本：那次运行已经交了结果`));
+    else continue;
+    unlinkSync(queued);
+    any = true;
+  }
+  return any;
+}
+
+/** Does this run still own its task? No once another run claimed it, even if that one has ended, or the owner closed the
+ *  requeued copy: only the claim's holder may write a result. Call once, as the run ends: inside `locked`, after a pull, with the result written in the same section. */
+function holdsClaim(meta: Record<string, string>, host: string): boolean {
+  takeBack(host);
+  runStarted.delete(meta.id); // from here a queued copy is a leftover, not a claim to restore
+  const at = (d: string) => P("tasks", d, `${meta.id}.md`);
+  const open = ["active", "inbox"].map(at).find(existsSync);
+  if (open) {
+    const { started, claimed_by = host } = readDoc(open).meta;
+    if (started === meta.started && claimed_by === host) return true;
+  } else if (!["waiting", "blocked", "done", "failed", "rejected"].map(at).some(existsSync)) return true; // nobody else has it
+  journal(host, L(`↩️ ${meta.id}: dropped this run's result, another run owns the task now`, `↩️ ${meta.id}：本次运行的结果不采用，任务已由另一次运行接手`));
+  return false;
+}
+
 /** Requeue tasks whose claiming host went silent (crash, sleep, network loss). */
 export function reapStale(cfg: Cfg, host: string, ownOnly = false) {
   const alive = new Set(onlineHosts(cfg).map((h) => h.host));
+  const seen = lastSeen();
   const graceMs = (cfg.fleet?.reap_after_minutes ?? 20) * 60_000;
   for (const p of list(P("tasks", "active"), /^T-.*\.md$/)) {
     const { meta, body } = readDoc(p);
     const own = meta.claimed_by === host;
     // own tasks not run by this process were orphaned by a crash/restart (we're alive, so no one else reaps them)
     if (own ? runningIds.has(meta.id) : ownOnly || alive.has(meta.claimed_by)) continue;
-    if (Date.now() - Date.parse(meta.started) < graceMs) continue;
+    // Another host is judged by its silence, not by the task's age: heartbeats go up every ~5 minutes, so one slow upload
+    // makes a busy host look offline for a moment, and every task older than the grace was requeued while it still ran.
+    if (Date.now() - Math.max(Date.parse(meta.started), own ? 0 : seen.get(meta.claimed_by) || 0) < graceMs) continue;
     // The task is queued again already (a failed claim or a stalled run put it back): this active copy is a stale
     // claim restored from the sync base. Drop it — requeueing would overwrite the queued copy's attempt and stall
     // counters, so the task could reset its retry budget forever (2026-11-25: 69 such lines in one day).
@@ -771,6 +819,8 @@ export function wakeParents(host: string, ready = new Set<string>()) {
   }
 }
 const runningIds = new Set<string>();
+/** The claim time of each run alive here: tells its claim from another host's claim of the same task. */
+const runStarted = new Map<string, string>();
 
 /** Waits with a wait_check: the daemon runs it itself (no agent) with backoff 5 → 10 → 20 → 40 minutes; once its exit
  * code differs from the first run, the wait is over. Human waits are checked too: that is how an event (PR merged) wakes them. */
@@ -953,14 +1003,15 @@ export async function tick(cfg: Cfg, background = false) {
   // Every host runs the checks of waits it parked (local files, Xcode); the primary also runs the rest.
   const ready = await checkWaits(Date.now(), undefined, host, primary).catch(() => new Set<string>());
   await locked(async () => {
-    await _pull();
+    const synced = await _pull();
     try { writeRules(); } catch (e) { console.error(`rules.md: ${e}`); }
     heartbeat(cfg, running, sample(cfg));
     warnClockSkew(host);
+    const back = takeBack(host);
     if (primary) {
       runRoutines(cfg, host, primary);
       try { const id = maybeCompactMemory(host); if (id) journal(host, `🗜 memory over budget → ${id} compaction`); } catch (e) { journal(host, `💥 memory compaction: ${e}`); }
-      reapStale(cfg, host);
+      reapStale(cfg, host, !synced); // without a sync every other host looks silent: judge only our own
       wakeParents(host, ready);
       maybeSupervise(cfg, host);
       await proposeBatch(cfg, host);
@@ -969,7 +1020,7 @@ export async function tick(cfg: Cfg, background = false) {
       reapStale(cfg, host, true);
       markWaitsReady(ready); // the primary wakes them on its next tick
     }
-    await _commitPush(`[${host}] tick`);
+    await _commitPush(`[${host}] tick`, { force: back }); // with the heartbeat, or the primary requeues them again
   });
   pruneMediaHourly(cfg);
   await retryLogins(cfg);
@@ -1017,9 +1068,10 @@ export async function tick(cfg: Cfg, background = false) {
       return startable.get(k)!;
     };
     const benchBusy = running > 0 && !!benchRunning(host, runningIds);
+    // a task still running here can be queued again by a host that thinks this one is offline: never start it twice
     // An excluded exclusive task waits until the tasks started after it finish; its claim just failed anyway.
     const untried = (m: Record<string, string>) => !tried.has(m.id);
-    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, (m) => untried(m) && canStart(m), benchBusy);
+    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, (m) => !runningIds.has(m.id) && untried(m) && canStart(m), benchBusy);
     if (!t && tried.size) break; // keep the "could not claim" stall below
     if (!t && running === 0 && pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running)) { stall = L("no usable AI account for the queued tasks' CLIs", "排队任务允许的 CLI 在本机都没有可用账户"); break; }
     if (!t) { stall = running > 0 ? L("no queued task this host can run now (an exclusive task may be waiting for this host to drain)", "队列里没有本机现在能跑的任务（可能有独占任务在等本机空闲）") : L("no queued task this host can run now", "队列里没有本机现在能跑的任务"); break; }
@@ -1037,7 +1089,7 @@ export async function tick(cfg: Cfg, background = false) {
     runningIds.add(tid);
     const job = processTask(active, cfg, host)
       .catch((e) => { console.error(e); journal(host, `💥 worker crashed on ${active}: ${e}`); })
-      .finally(() => { running--; runningIds.delete(tid); cancelled.delete(tid); });
+      .finally(() => { running--; runningIds.delete(tid); runStarted.delete(tid); cancelled.delete(tid); });
     jobs.push(job);
   }
   // A fleet that holds work and starts none must leave a trace: on 2026-11-24 four tasks waited 10 h while every tick

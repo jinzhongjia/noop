@@ -40,6 +40,23 @@ test("an own-host orphan with no queued copy is still requeued", () => {
   expect(existsSync(inbox)).toBe(true);
 });
 
+test("another host's task is requeued only after that host has been silent for the grace, however old the task is", () => {
+  const id = "T-9404";
+  const active = P("tasks", "active", `${id}.md`), inbox = P("tasks", "inbox", `${id}.md`), beat = P("fleet", "hosts", "h2.json");
+  mkdirSync(P("tasks", "active"), { recursive: true });
+  mkdirSync(P("fleet", "hosts"), { recursive: true });
+  clean.push(active, inbox, beat);
+  const silentFor = (minutes: number) => writeFileSync(beat, JSON.stringify({ host: "h2", caps: [], seen: hoursAgo(minutes / 60) }));
+  writeDoc(active, { id, title: "long run", claimed_by: "h2", started: hoursAgo(2) }, "body\n");
+  silentFor(10); // past the 8-minute offline mark: one late heartbeat, not a dead host
+  reapStale({} as never, "h1");
+  expect(existsSync(active)).toBe(true);
+  silentFor(25);
+  reapStale({} as never, "h1");
+  expect(existsSync(active)).toBe(false);
+  expect(existsSync(inbox)).toBe(true);
+});
+
 test("a failed claim does not restore a stale active copy of a task that is queued again", async () => {
   sync.setSyncData(DATA, HOME_DIR);
   const t = await sync.fakeTransport(":memory:", "test"); // in memory: Windows cannot remove a database file still open
