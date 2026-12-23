@@ -10,7 +10,7 @@ import { acpMessages } from "./acp-run";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, precedents, readPolicies, readMemory, readIf, unshim, readTail, recentJournal, signature,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, executionModel, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
 import { claudeDisallowed, opencodeDenies } from "./gates";
@@ -19,7 +19,8 @@ import { selfCommand } from "./self";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
 import { acpMcpServers, claudeMcpConfig, codexMcpLaunch, mcpServers, opencodeMcpLaunch, usableMcp, withOAuth } from "../app/mcp-servers";
-import { accountEnv, claudeAuthArgs, onAccounts } from "./accounts";
+import { type Account, accountEnv, accounts, claudeAuthArgs, classify, networkBlocked, onAccounts, recordObservedQuota, usable } from "./accounts";
+import { parseClaudeRateLimitEvent } from "./quota";
 import { sharedSecrets } from "./secrets";
 
 export type Result = {
@@ -192,9 +193,10 @@ export function sharedMcp(cfg: Cfg, env: Record<string, string | undefined> = pr
 export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs: string[] = []): string[] {
   const c = cfg.clis?.[cli] ?? {};
   if (Array.isArray(c.command)) return c.command;
+  const model = executionModel(cfg, cli);
   if (cli === "claude") {
     const cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", c.permission_mode ?? "bypassPermissions"];
-    cmd.push("--model", c.model ?? "claude-opus-5-5");
+    if (model) cmd.push("--model", model);
     // the agent signature is the only attribution; drop Claude Code's own "Generated with" / co-author lines
     cmd.push("--settings", JSON.stringify({ attribution: { commit: "", pr: "" }, includeCoAuthoredBy: false }));
     const deny = claudeDisallowed(cfg, gateOverride);
@@ -207,7 +209,7 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     const cmd = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write",
       "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.network_access=true"];
     for (const dir of codexWritableDirs(homedir(), [...(cfg.resources?.work_dirs ?? []), ...(cfg.resources?.workspace_dir ? [cfg.resources.workspace_dir] : [])])) cmd.push("--add-dir", dir);
-    if (c.model) cmd.push("-m", c.model);
+    if (model) cmd.push("-m", model);
     cmd.push(...mcpArgs);
     return [...cmd, "-"];
   }
@@ -215,7 +217,7 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     // --standalone: private server (not the user's shared one); --archived keeps scripted sessions out of their lists;
     // --auto approves permissions not explicitly denied (required headless). The prompt arrives on stdin.
     const cmd = ["opencode", "run", "--standalone", "--archived", "--auto", "--format", "json"];
-    if (c.model) cmd.push("-m", c.model);
+    if (model) cmd.push("-m", model);
     cmd.push(...mcpArgs);
     return cmd;
   }
@@ -226,9 +228,9 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     // command and MCP call, and the adapter answers each against the gates.
     const dash = mcpArgs.indexOf("--");
     const pre = dash < 0 ? mcpArgs : mcpArgs.slice(0, dash), post = dash < 0 ? [] : mcpArgs.slice(dash + 1);
-    const model = c.model ? ["--model", c.model] : [];
-    const bin = cli === "devin" ? ["devin", ...post, "acp", ...model]
-      : ["agy", ...model, "--settings", JSON.stringify(agyAcpSettings(claudeDisallowed(cfg, gateOverride))), ...post, "acp"];
+    const modelFlag = model ? ["--model", model] : [];
+    const bin = cli === "devin" ? ["devin", ...post, "acp", ...modelFlag]
+      : ["agy", ...modelFlag, "--settings", JSON.stringify(agyAcpSettings(claudeDisallowed(cfg, gateOverride))), ...post, "acp"];
     return selfCommand("acp-run", "--mode", cli === "devin" ? "bypass" : "accept-edits", ...pre, "--", ...bin);
   }
   throw new Error(`unknown cli ${cli}`);
@@ -501,7 +503,7 @@ export function opencodeEnv(cfg: Cfg, gateOverride = false, env: Record<string, 
 
 /** `retryEmpty` is internal: an empty completion gets exactly one rerun (see the end of the function). */
 export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
-  extraEnv: Record<string, string> = {}, retryEmpty = true): Promise<string> {
+  extraEnv: Record<string, string> = {}, retryEmpty = true, account?: Account): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const acp = cli === "devin" || cli === "agy" ? acpLaunch(cli, cfg, gateOverride) : { args: [] as string[], dir: undefined };
   const cmd = accountArgv(cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]), extraEnv);
@@ -599,9 +601,23 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
       if (ev.error && ev.error !== seenTurnError) { seenTurnError = ev.error; turnErrors += `ERROR: ${ev.error}\n`; }
       return line;
     }
+    if (e.type === "rate_limit_event") {
+      const obs = parseClaudeRateLimitEvent(e.rate_limit_info);
+      if (obs && account) recordObservedQuota(account, obs.quota, { rejected: obs.rejected, rejectedResetAt: obs.rejectedResetAt });
+      if (obs?.rejected) {
+        const msg = `[claude_error=rate_limit] Claude rate limit rejected${obs.rejectedResetAt ? ` (resets ${obs.rejectedResetAt})` : ""}`;
+        if (msg !== seenTurnError) { seenTurnError = msg; turnErrors += `ERROR: ${msg}\n`; }
+      }
+      return line;
+    }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
     if (e.type === "assistant") {
       if (e.message?.model && !e.parent_tool_use_id) act.model = String(e.message.model);
+      if (typeof e.error === "string" && e.error) {
+        const errText = (e.message?.content ?? []).map((c: any) => (c?.type === "text" && typeof c.text === "string" ? c.text : "")).filter(Boolean).join(" ").trim();
+        const msg = `[claude_error=${e.error}] ${errText || e.error}`;
+        if (msg !== seenTurnError) { seenTurnError = msg; turnErrors += `ERROR: ${msg}\n`; }
+      }
       for (const c of e.message?.content ?? []) {
         if (c.type === "tool_use") {
           inFlight.set(c.id, c.name); act.step = toolStep(c.name, c.input); act.steps++;
@@ -612,6 +628,13 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
     } else if (e.type === "user") {
       for (const c of e.message?.content ?? []) if (c.type === "tool_result") inFlight.delete(c.tool_use_id);
     } else if (e.type === "result") {
+      if (e.is_error === true || typeof e.api_error_status === "number") {
+        const marker = [
+          ...(typeof e.api_error_status === "number" ? [`[api_error_status=${e.api_error_status}]`] : []),
+          ...(typeof e.result === "string" && e.result ? [e.result] : [String(e.subtype ?? "error")]),
+        ].join(" ");
+        if (marker && marker !== seenTurnError) { seenTurnError = marker; turnErrors += `ERROR: ${marker}\n`; }
+      }
       // a background task finishing starts another turn with its own result, so keep every turn's text: the real report
       // may be followed by "that notification changes nothing"
       const text = typeof e.result === "string" ? e.result : "";
@@ -694,15 +717,37 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   // that moment, and the CLI exits non-zero having burnt no tokens and touched nothing, so replaying is free of side
   // effects. The second spawn re-resolves DNS and walks the CLI's own connect retries again.
   const nothingRan = !act.steps && !assistantText.trim();
-  const unreachable = nothingRan && !!code && UNREACHABLE.test(`${out}\n${err}`);
-  if (retryEmpty && nothingRan && (unreachable || (!out.trim() && !code))) {
+  const hasCliErr = !!(turnErrors || classify(err) || networkBlocked(err));
+  const unreachable = nothingRan && !hasCliErr && !!code && UNREACHABLE.test(`${out}\n${err}`);
+  if (retryEmpty && nothingRan && (unreachable || (!out.trim() && !code && !hasCliErr))) {
     const first = readFileSync(logFile, "utf8");
-    const again = await runAgent(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, false);
+    const again = await runAgent(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, false, account);
     const why = unreachable ? "an unreachable API" : "an empty response";
     writeFileSync(logFile, `${first}\n\n[retried after ${why}]\n${readFileSync(logFile, "utf8")}`); // keep both attempts
     return again;
   }
-  return out + (code ? `\n[exit ${code}] ${err.slice(-2000)}` : "");
+  if (code) return `${out}\n[exit ${code}] ${err.slice(-2000)}`;
+  if (err.trim() && !hasResultBlock(out) && (!out.trim() || classify(err) || networkBlocked(err)))
+    return `${out}\n[stderr] ${err.slice(-2000)}`;
+  return out;
+}
+
+/** True when `out` contains a valid structured task result block (fenced JSON or bare JSON object). */
+export function hasResultBlock(out: string): boolean {
+  const blocks = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].map((m) => m[1]).reverse();
+  for (const b of blocks) {
+    for (const text of [b, repairJson(b)]) if (parsed(text)) return true;
+  }
+  const bare = out.match(/\{[\s\S]*\}/);
+  if (bare && (parsed(bare[0]) ?? parsed(repairJson(bare[0])))) return true;
+  return false;
+}
+
+/** True only when a failed task appears caused by the CLI/API itself, not an agent intentionally reporting `status: "failed"`. */
+export function isCliFailure(out: string, res: Result): boolean {
+  if (res.status !== "failed") return false;
+  if (!hasResultBlock(out)) return true;
+  return /(?:^|\n)(?:ERROR: |\[exit \d+\]|\[stderr\])|\[claude_error=|\[api_error_status=/m.test(out);
 }
 
 export function parseResult(out: string): Result {
@@ -809,37 +854,65 @@ function oneShotAcp(cli: string, cfg: Cfg, model: string): { cmd: string[]; inpu
   return { cmd: cliCommand("devin", { ...cfg, clis: { ...cfg.clis, devin: { model } } }, false, run.args), input: (p) => p, read: acpMessages, dir: run.dir };
 }
 
-/** One quick structured call for routing (the fastest model available); null when none answered.
- * Uses `onAccounts` so shared keys (Settings → Claude) and account failover apply here just as in chat and judge. */
+/** Run one read-only / no-tools headless prompt on a specific CLI, model and account. */
+export async function runOneShot(o: {
+  cli: string;
+  model: string;
+  prompt: string;
+  cfg: Cfg;
+  account: Account;
+  timeoutMs: number;
+  cwd?: string;
+  lowReasoning?: boolean;
+}): Promise<{ out: string; err: string; exitCode: number; timedOut: boolean }> {
+  const env = accountEnv(o.account);
+  const model = o.model.trim();
+  const cmd = o.cli === "claude"
+    ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : []), ...claudeAuthArgs(env)]
+    : o.cli === "codex"
+      ? ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), ...(o.lowReasoning ? ["-c", 'model_reasoning_effort="low"'] : []), "-"]
+      // no read-only sandbox in OpenCode: the built-in plan agent is read-only
+      : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
+  const acp = oneShotAcp(o.cli, o.cfg, model);
+  try {
+    const input = promptStdin(acp ? acp.input(o.prompt) : o.prompt);
+    const proc = Bun.spawn(unshim(accountArgv(acp?.cmd ?? cmd, env)), {
+      cwd: o.cwd ?? ROOT,
+      stdin: input.stdin,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, ...env },
+    });
+    input.done();
+    const deadline = callDeadline(proc, o.timeoutMs);
+    let timedOut = false;
+    const timeoutMark = deadline.gaveUp.then(() => { timedOut = true; });
+    const [raw, err] = await readUntil(proc, deadline.gaveUp);
+    await Promise.race([proc.exited, timeoutMark]);
+    deadline.clear();
+    const out = acp ? acp.read(raw) : o.cli === "opencode" ? opencodeMessages(raw) : raw;
+    const exitCode = timedOut ? -1 : (proc.exitCode ?? (typeof proc.exitCode === "number" ? proc.exitCode : 0));
+    return { out, err, exitCode, timedOut };
+  } finally {
+    if (acp?.dir) rmSync(acp.dir, { recursive: true, force: true });
+  }
+}
+
+/** One quick structured call for routing (the planner's fallback chain in order); null when none answered.
+ * Uses `onAccounts` so shared keys (Settings → Keys) and account failover apply here just as in chat and judge. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const own = AGENT_CLIS.includes(String(cfg.router?.cli)) ? [{ cli: String(cfg.router.cli), model: String(cfg.router.model ?? "") }] : [];
+  const steps = roleChain(cfg, "planner").filter((s) => Bun.which(s.cli));
+  const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
+  const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
   let log = "";
   let result: any = null;
-  for (const r of [...own, ...ROUTERS.filter((x) => x.cli !== own[0]?.cli)]) {
-    if (!Bun.which(r.cli)) continue;
-    const model = r.model || (r.cli === "claude" ? "claude-haiku-5-5" : r.cli === "codex" ? "gpt-6-luna" : "");
-    result = await onAccounts(cfg, r.cli, async (a) => {
-      const env = accountEnv(a);
-      const cmd = r.cli === "claude"
-        ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : []), ...claudeAuthArgs(env)]
-        : r.cli === "codex"
-          ? ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), "-c", 'model_reasoning_effort="low"', "-"]
-          // no read-only sandbox in OpenCode: the built-in plan agent is read-only
-          : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
-      const acp = oneShotAcp(r.cli, cfg, model);
-      const input = promptStdin(acp ? acp.input(prompt) : prompt);
-      const proc = Bun.spawn(unshim(accountArgv(acp?.cmd ?? cmd, env)), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
-      input.done();
-      const deadline = callDeadline(proc, (cfg.router?.timeout_seconds ?? 45) * 1000);
-      const [raw, err] = await readUntil(proc, deadline.gaveUp);
-      await Promise.race([proc.exited, deadline.gaveUp]);
-      deadline.clear();
-      if (acp?.dir) rmSync(acp.dir, { recursive: true, force: true });
-      const out = acp ? acp.read(raw) : r.cli === "opencode" ? opencodeMessages(raw) : raw;
-      log += `${r.cli}/${a.name} ${model}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
+  for (const step of steps) {
+    result = await onAccounts(cfg, step.cli, async (a) => {
+      const { out, err } = await runOneShot({ cli: step.cli, model: step.model, prompt, cfg, account: a, timeoutMs, lowReasoning: true });
+      log += `${step.cli}/${a.name} ${step.model}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
       const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
       try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
-    });
+    }, { onlyUsable: anyUsable, model: step.model });
     if (result) break;
   }
   mkdirSync(P("logs", "runs"), { recursive: true });
@@ -847,39 +920,20 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
   return result;
 }
 
-/** One-shot structured call (used by the judge). It runs on the CLI's usable accounts in order, like a task: the bare
- * default login stayed on a cooldown that tasks failed over from (claude/default → claude/api), so every judge call
- * returned nothing and each card reached the owner as a judge "error" (D-J0079 onward, 2026-11-27). When every account
- * of the configured CLI fails or hits quota, it falls back to another installed CLI rather than dropping the ruling. */
+/** One-shot structured call (used by the judge). Walks the judge's configured fallback chain in order. */
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const primary = AGENT_CLIS.includes(String(cfg.judge?.cli)) ? String(cfg.judge.cli) : "claude";
-  const fallbacks = AGENT_CLIS.filter((c) => c !== primary && Bun.which(c));
-  const clis = Bun.which(primary) || !fallbacks.length ? [primary, ...fallbacks] : fallbacks;
+  const steps = roleChain(cfg, "judge").filter((s) => Bun.which(s.cli));
+  const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
+  const timeoutMs = (cfg.judge?.timeout_minutes ?? 10) * 60_000; // runs inside locked()
   let log = "";
   let result: any = null;
-  for (const cli of clis) {
-    result = await onAccounts(cfg, cli, async (a) => {
-      const env = accountEnv(a);
-      const model = cli === primary && cfg.judge?.model ? cfg.judge.model : cli === "claude" ? "claude-opus-5-5" : "";
-      const cmd = cli === "claude"
-        ? ["claude", "-p", "--output-format", "text", "--model", model, "--tools", "", ...claudeAuthArgs(env)]
-        : cli === "codex"
-          ? ["codex", "exec", "--skip-git-repo-check", "-"]
-          : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
-      const acp = oneShotAcp(cli, cfg, model);
-      const input = promptStdin(acp ? acp.input(prompt) : prompt);
-      const proc = Bun.spawn(unshim(accountArgv(acp?.cmd ?? cmd, env)), { cwd: ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
-      input.done();
-      const deadline = callDeadline(proc, (cfg.judge?.timeout_minutes ?? 10) * 60_000); // runs inside locked()
-      const [raw, err] = await readUntil(proc, deadline.gaveUp);
-      await Promise.race([proc.exited, deadline.gaveUp]);
-      deadline.clear();
-      if (acp?.dir) rmSync(acp.dir, { recursive: true, force: true });
-      const out = acp ? acp.read(raw) : cli === "opencode" ? opencodeMessages(raw) : raw;
-      log += `${cli}/${a.name}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
+  for (const step of steps) {
+    result = await onAccounts(cfg, step.cli, async (a) => {
+      const { out, err } = await runOneShot({ cli: step.cli, model: step.model, prompt, cfg, account: a, timeoutMs, lowReasoning: false });
+      log += `${step.cli}/${a.name}${step.model ? ` ${step.model}` : ""}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
       const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
       try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
-    });
+    }, { onlyUsable: anyUsable, model: step.model });
     if (result) break;
   }
   mkdirSync(P("logs", "runs"), { recursive: true });

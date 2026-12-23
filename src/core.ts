@@ -326,12 +326,125 @@ export function unshim(cmd: string[], platform: string = process.platform, find:
 /** The agent CLIs Noop can run tasks with, in the default order: Claude, Codex, Antigravity (`agy`), OpenCode, Devin. */
 export const AGENT_CLIS = ["claude", "codex", "agy", "opencode", "devin"];
 
+export type FallbackRole = "chat" | "execution" | "planner" | "judge";
+export const FALLBACK_ROLES: FallbackRole[] = ["chat", "execution", "planner", "judge"];
+export type FallbackStep = { cli: string; model: string };
+export type FallbacksMap = Record<FallbackRole, FallbackStep[]>;
+
+const MODEL_ID_RE = /^[\w.:/@+-]{0,80}$/;
+const DEFAULT_FAST: FallbackStep[] = [
+  { cli: "claude", model: "claude-haiku-5-5" },
+  { cli: "codex", model: "gpt-6-luna" },
+  { cli: "agy", model: "" },
+  { cli: "opencode", model: "" },
+  { cli: "devin", model: "" },
+];
+
+/** Clean and deduplicate a fallback step list from settings or config. Returns null when nothing valid remains. */
+export function cleanFallbackSteps(raw: unknown, opts?: { uniqueCli?: boolean }): FallbackStep[] | null {
+  if (!Array.isArray(raw)) return null;
+  const seen = new Set<string>();
+  const out: FallbackStep[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const cli = String((item as { cli?: unknown }).cli ?? "").trim();
+    const modelRaw = (item as { model?: unknown }).model;
+    const model = modelRaw == null ? "" : String(modelRaw).trim();
+    if (!AGENT_CLIS.includes(cli) || !MODEL_ID_RE.test(model)) continue;
+    const key = opts?.uniqueCli ? cli : `${cli}\0${model}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ cli, model });
+    if (out.length >= 12) break;
+  }
+  return out.length ? out : null;
+}
+
+/** The default fallback chain for a role, honoring legacy config.toml fields when present. */
+export function defaultFallbackChain(cfg: Cfg, role: FallbackRole): FallbackStep[] {
+  if (role === "execution") {
+    const pref = Array.isArray(cfg.clis?.preference) ? cfg.clis.preference.map(String).filter((c: string) => AGENT_CLIS.includes(c)) : [];
+    const order = [...new Set([...pref, ...AGENT_CLIS])];
+    return order.map((cli) => ({
+      cli,
+      model: typeof cfg.clis?.[cli]?.model === "string" ? cfg.clis[cli].model.trim() : (cli === "claude" ? "claude-opus-5-5" : ""),
+    }));
+  }
+  if (role === "planner") {
+    const rCli = String(cfg.router?.cli ?? "");
+    if (AGENT_CLIS.includes(rCli)) {
+      const m = typeof cfg.router?.model === "string" && cfg.router.model.trim()
+        ? cfg.router.model.trim()
+        : (rCli === "claude" ? "claude-haiku-5-5" : rCli === "codex" ? "gpt-6-luna" : "");
+      return [{ cli: rCli, model: m }, ...DEFAULT_FAST.filter((s) => s.cli !== rCli).map((s) => ({ ...s }))];
+    }
+    return DEFAULT_FAST.map((s) => ({ ...s }));
+  }
+  if (role === "judge") {
+    const primary = AGENT_CLIS.includes(String(cfg.judge?.cli)) ? String(cfg.judge.cli) : "claude";
+    const m = typeof cfg.judge?.model === "string" && cfg.judge.model.trim()
+      ? cfg.judge.model.trim()
+      : (primary === "claude" ? "claude-opus-5-5" : "");
+    return [
+      { cli: primary, model: m },
+      ...AGENT_CLIS.filter((c) => c !== primary).map((c) => ({ cli: c, model: c === "claude" ? "claude-opus-5-5" : "" })),
+    ];
+  }
+  // chat
+  const routerCli = AGENT_CLIS.includes(String(cfg.router?.cli)) ? String(cfg.router.cli) : "claude";
+  const primaryModel = typeof cfg.router?.model === "string" && cfg.router.model.trim()
+    ? cfg.router.model.trim()
+    : (routerCli === "claude" ? "claude-haiku-5-5" : routerCli === "codex" ? "gpt-6-luna" : "");
+  const sameFallbacks = Array.isArray(cfg.router?.fallback)
+    ? cfg.router.fallback.map(String).map((s: string) => s.trim()).filter(Boolean)
+    : (routerCli === "claude" ? ["claude-sonnet-5-5"] : []);
+  const raw: FallbackStep[] = [
+    { cli: routerCli, model: primaryModel },
+    ...sameFallbacks.map((model: string) => ({ cli: routerCli, model })),
+    ...DEFAULT_FAST.filter((s) => s.cli !== routerCli).map((s) => ({ ...s })),
+  ];
+  return cleanFallbackSteps(raw) ?? DEFAULT_FAST.map((s) => ({ ...s }));
+}
+
+export function roleChain(cfg: Cfg, role: FallbackRole): FallbackStep[] {
+  return cleanFallbackSteps(cfg.fallbacks?.[role], { uniqueCli: role === "execution" }) ?? defaultFallbackChain(cfg, role);
+}
+
+export function effectiveFallbacks(cfg: Cfg): FallbacksMap {
+  return {
+    chat: roleChain(cfg, "chat"),
+    execution: roleChain(cfg, "execution"),
+    planner: roleChain(cfg, "planner"),
+    judge: roleChain(cfg, "judge"),
+  };
+}
+
+export function defaultFallbacks(cfg: Cfg): FallbacksMap {
+  return {
+    chat: defaultFallbackChain(cfg, "chat"),
+    execution: defaultFallbackChain(cfg, "execution"),
+    planner: defaultFallbackChain(cfg, "planner"),
+    judge: defaultFallbackChain(cfg, "judge"),
+  };
+}
+
+export function executionClis(cfg: Cfg): string[] {
+  return [...new Set(roleChain(cfg, "execution").map((s) => s.cli))];
+}
+
+export function executionModel(cfg: Cfg, cli: string): string {
+  const custom = cleanFallbackSteps(cfg.fallbacks?.execution, { uniqueCli: true });
+  const entry = custom?.find((s) => s.cli === cli);
+  if (entry) return entry.model;
+  return typeof cfg.clis?.[cli]?.model === "string" ? cfg.clis[cli].model.trim() : (cli === "claude" ? "claude-opus-5-5" : "");
+}
+
 /** Which CLI runs a task, strongest first:
  *  1. a CLI pinned on the task itself (`noop add --cli …`, a routine's `cli`): the owner naming one for this task;
  *  2. the owner's per-member config (Settings → Members → `clis.agents`): policy for that agent, not a suggestion;
  *  3. `cli_hint`, what the planner (an AI call, see planInbox) suggested for this task — a hint, so it may not
  *     override policy. It used to be written into `cli`, which made every planned task look owner-pinned;
- *  4. otherwise either CLI, Claude first.
+ *  4. otherwise the execution fallback chain's CLIs in order.
  *  The per-member config is checked before the hint on purpose: an owner who sets a member to codex-only in the app
  *  must not have that silently undone by the planner picking Claude for a task it calls "hard". */
 export function allowedClis(meta: Record<string, string>, cfg: Cfg): string[] {
@@ -339,7 +452,7 @@ export function allowedClis(meta: Record<string, string>, cfg: Cfg): string[] {
   const per = cfg.clis?.agents?.[meta.agent || "lead"];
   if (Array.isArray(per) && per.length) return per;
   if (AGENT_CLIS.includes(meta.cli_hint ?? "")) return [meta.cli_hint!];
-  return [...AGENT_CLIS];
+  return executionClis(cfg);
 }
 
 /** What the planner may write back about the CLI: only a `cli_hint`, and only when the task is not pinned and its

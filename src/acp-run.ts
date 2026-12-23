@@ -20,6 +20,34 @@ export type AcpEvent =
   | { type: "text"; text: string } | { type: "tool"; name: string; input?: unknown } | { type: "plan"; entries: unknown[] }
   | { type: "thought" } | { type: "result"; stopReason?: string } | { type: "error"; message: string };
 
+const RESULT_STATUSES = new Set(["done", "needs_decision", "failed", "delegated", "waiting"]);
+const AGY_TURN_ERROR_PATTERNS = [
+  /^⚠\s*(?:RESOURCE_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|UNAUTHENTICATED|PERMISSION_DENIED|INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED|[A-Z_]+\s*\(code\s*\d+\))[^\n]*/im,
+  /^(?:⚠\s*)?(?:agent executor error|failed to construct executor|AGY_ERROR)\s*:[^\n]*/im,
+  /^⚠[^\n]*(?:code\s*(?:401|402|403|429|500|502|503|529)|quota|rate[ -]?limit|capacity exhausted|not logged in|api key not valid)[^\n]*/im,
+];
+
+function hasFencedTaskResult(text: string): boolean {
+  for (const m of text.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)) {
+    try {
+      const r = JSON.parse(m[1]!);
+      if (typeof r?.status === "string" && RESULT_STATUSES.has(r.status)) return true;
+    } catch {}
+  }
+  return false;
+}
+
+/** Detect fatal Antigravity errors embedded in assistant text when `agy acp` still ends with stopReason "end_turn". */
+export function parseAgyTurnError(text: string): string | null {
+  const trimmed = text.trim();
+  if (!trimmed || hasFencedTaskResult(trimmed)) return null;
+  for (const re of AGY_TURN_ERROR_PATTERNS) {
+    const m = trimmed.match(re);
+    if (m) return m[0].trim().slice(0, 500);
+  }
+  return null;
+}
+
 /** One ACP `session/update` as the event Noop reads, or null for one it ignores (usage, mode and title updates).
  *  Devin names a tool call by `title` and `rawInput`, Antigravity by `name` and `args`. */
 export function acpUpdate(u: any): AcpEvent | null {
@@ -185,6 +213,7 @@ export async function acpRun(argv: string[]) {
   });
   // Antigravity ends its turn when a permission is refused; the refusals of a turn go back as the next prompt
   const refused: string[] = [];
+  let turnText = "";
   const answer = (m: any) => {
     const options: any[] = m.params?.options ?? [];
     const blocked = opts.denyAll ? "(no tools in this run)" : rules ? permissionBlocked(m.params?.toolCall, rules) : null;
@@ -214,7 +243,10 @@ export async function acpRun(argv: string[]) {
         } else if (m.method === "session/request_permission") answer(m);
         else if (m.method === "session/update") {
           const e = acpUpdate(m.params?.update);
-          if (e) emit(e);
+          if (e) {
+            if (e.type === "text") turnText += e.text;
+            emit(e);
+          }
         } else if (m.id !== undefined) {
           // a client method this adapter does not offer (it declares no fs or terminal capability)
           send({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: `method not found: ${m.method}` } });
@@ -232,12 +264,20 @@ export async function acpRun(argv: string[]) {
     }
     const s = await call("session/new", { cwd: process.cwd(), mcpServers });
     if (opts.mode) await call("session/set_mode", { sessionId: s.sessionId, modeId: opts.mode });
+    turnText = "";
     let r = await call("session/prompt", { sessionId: s.sessionId, prompt: [{ type: "text", text: prompt }] });
     for (let n = 0; refused.length && n < 10 && r?.stopReason === "end_turn"; n++) {
       const note = `Noop refused these, so they did not run:\n${refused.splice(0).join("\n")}\n` +
         (opts.denyAll ? "This run has no tools: answer from what you know." : "They need the owner's approval. Do not try them another way. Carry on with the rest of the task; if it cannot be finished without them, say so in your result (status needs_decision).");
       emit({ type: "text", text: "\n\n" });
+      turnText = "";
       r = await call("session/prompt", { sessionId: s.sessionId, prompt: [{ type: "text", text: note }] });
+    }
+    const embeddedErr = r?.stopReason === "end_turn" ? parseAgyTurnError(turnText) : null;
+    if (embeddedErr) {
+      await shutdown(2000);
+      await Promise.race([pump, Bun.sleep(500)]);
+      fail(embeddedErr);
     }
     emit({ type: "result", stopReason: r?.stopReason });
     await shutdown(2000);

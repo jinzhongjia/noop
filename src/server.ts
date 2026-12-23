@@ -16,8 +16,9 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
+import { refreshAllQuotas } from "./quota";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, AGENT_CLIS, DATA, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc } from "./core";
+import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, cleanFallbackSteps, defaultFallbacks, effectiveFallbacks, executionClis, fleetClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -259,7 +260,7 @@ export function status() {
 }
 
 // ---------------------------------------------------------------- settings (UI-adjustable, shared via data repo)
-const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "discord", "claude_accounts"]; // claude_accounts: { <account>: { label, priority, enabled } }; whitelisted (fleet: only host_priority and host_tags; slack: only its rules, never a token) top-level keys
+const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "discord", "claude_accounts", "fallbacks"]; // claude_accounts: { <account>: { label, priority, enabled } }; fallbacks: { chat, execution, planner, judge }; whitelisted top-level keys
 
 /** What an agent is for, from its profile's first line: "# Name (中文名) — what it does". */
 /** Chinese titles and one-liners for the built-in roles (a profile's own Chinese "(标题)" and text still win where present). */
@@ -332,6 +333,10 @@ function slackRules(v: any, full = false) {
 export function settingsView() {
   const cfg = loadConfig();
   const agents = readdirSync(P("agents"), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+  const hosts = knownHosts();
+  const baseClis = [["claude", "codex", "agy", "opencode", "devin"], ["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"], ["claude", "codex", "opencode"], ["devin"], ["claude", "devin"], ["agy"], ["claude", "agy"]];
+  const execOrder = executionClis(cfg);
+  const cliOptions = baseClis.some((c) => c.join(",") === execOrder.join(",")) ? baseClis : [execOrder, ...baseClis];
   return {
     current: existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {},
     effective: {
@@ -340,12 +345,15 @@ export function settingsView() {
       routines: (cfg.routine ?? []).map((r: any) => ({ name: r.name, desc: routineDesc(r), every: r.every, agent: r.agent, enabled: r.enabled !== false })),
       max_parallel: cfg.host?.max_parallel ?? null,
       media_days: mediaDays(cfg),
+      fallbacks: effectiveFallbacks(cfg),
+      fallback_defaults: defaultFallbacks(cfg),
+      installed_clis: [...new Set([...fleetClis(hosts.map(beatCaps)), ...AGENT_CLIS.filter((c) => Bun.which(c))])],
       slack: { ...slackStatus(), rules: slackRules(cfg.slack ?? {}, true), manifest: SLACK_MANIFEST },
       discord: { ...discordStatus(), rules: discordRules(cfg.discord ?? {}, true), permissions: DISCORD_PERMISSIONS },
-      hosts: knownHosts().map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
+      hosts: hosts.map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
       tag_glossary: TAG_GLOSSARY,
     },
-    options: { clis: [["claude", "codex", "agy", "opencode", "devin"], ["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"], ["claude", "codex", "opencode"], ["devin"], ["claude", "devin"], ["agy"], ["claude", "agy"]], autonomy: ["onboarding", "assisted", "autonomous"] },
+    options: { clis: cliOptions, autonomy: ["onboarding", "assisted", "autonomous"] },
   };
 }
 
@@ -373,6 +381,19 @@ export function accountPrefsPatch(v: unknown): Record<string, unknown> {
   return out;
 }
 
+/** Sanitize a `fallbacks` settings patch: only known roles, valid CLIs/models, or null to reset a role to defaults. */
+export function fallbacksPatch(v: unknown): Record<string, FallbackStep[] | null> {
+  const out: Record<string, FallbackStep[] | null> = {};
+  if (!v || typeof v !== "object" || Array.isArray(v)) return out;
+  for (const [role, val] of Object.entries(v as Record<string, unknown>)) {
+    if (!(FALLBACK_ROLES as string[]).includes(role)) continue;
+    if (val === null) { out[role] = null; continue; }
+    const cleaned = cleanFallbackSteps(val, { uniqueCli: role === "execution" });
+    if (cleaned) out[role] = cleaned;
+  }
+  return out;
+}
+
 export async function saveSettings(patch: Record<string, unknown>) {
   const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
   const deep = (a: any, b: any): any => {
@@ -396,6 +417,10 @@ export async function saveSettings(patch: Record<string, unknown>) {
   if ("slack" in clean) clean.slack = slackRules(clean.slack);
   if ("discord" in clean) clean.discord = discordRules(clean.discord); // rules only; the bot token is a shared key
   if ("claude_accounts" in clean) clean.claude_accounts = accountPrefsPatch(clean.claude_accounts);
+  if ("fallbacks" in clean) {
+    const fb = fallbacksPatch(clean.fallbacks);
+    if (Object.keys(fb).length) clean.fallbacks = fb; else delete clean.fallbacks;
+  }
   if ("mcp_servers" in clean) {
     // the whole list replaces the saved one. The app checks each entry first; here an entry that still fails
     // (a literal secret above all: the data repo syncs through the cloud) is left out rather than failing the save,
@@ -405,6 +430,10 @@ export async function saveSettings(patch: Record<string, unknown>) {
     clean.mcp_servers = list;
   }
   const next = deep(cur, clean);
+  if (next.fallbacks && typeof next.fallbacks === "object" && !Array.isArray(next.fallbacks)) {
+    for (const [k, v] of Object.entries(next.fallbacks)) if (v === null) delete next.fallbacks[k];
+    if (!Object.keys(next.fallbacks).length) delete next.fallbacks;
+  }
   writeFileSync(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
   await settingsHook?.(JSON.stringify(clean));
   return settingsView();
@@ -657,6 +686,11 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const b = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; mode?: unknown };
         const r = await setHostAuth(b.host, b.cli, b.mode);
         return r === "ok" ? json({ ok: true }) : json({ error: r }, 400);
+      }
+      if (url.pathname === "/api/fleet/quota" && req.method === "POST") {
+        const results = await refreshAllQuotas(loadConfig());
+        pushStatus(true);
+        return json({ ok: true, results });
       }
       if (url.pathname === "/api/media" && req.method === "POST") {
         const f = (await req.formData()).get("file") as File | null;

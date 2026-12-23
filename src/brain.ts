@@ -8,12 +8,14 @@
 // owner messages reach this daemon over the existing owner→fleet inbox (long-polled, so within milliseconds), and the
 // reply goes back as a normal feed event.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { type Account, accountEnv, accounts, claudeAuthArgs, classify, reportFailure, sharedKeyId, usable } from "./accounts";
+import { type Account, accountEnv, accounts, claudeAuthArgs, classify, recordObservedQuota, reportFailure, sharedKeyId, usable } from "./accounts";
+import { parseClaudeRateLimitEvent } from "./quota";
 import { sharedSecrets } from "./secrets";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { DATA, HOME_DIR, L, P, loadConfig, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { runOneShot } from "./runner";
 import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
 
 // ---------------------------------------------------------------- the local tool store (the data repo on this machine)
@@ -161,15 +163,15 @@ const BRAIN_DIR = join(HOME_DIR, "brain"); // empty cwd: no project CLAUDE.md, n
 
 /** `claude -p` in stream-json mode, spawned ahead of time so a message only pays for the model call (~1.5 s), not the
  * CLI start (~2 s). One process per conversation (no history carries over); the next one is spawned as this one is used. */
-class ClaudeProcessModel implements Model {
+export class ClaudeProcessModel implements Model {
   private next: { proc: ReturnType<typeof Bun.spawn>; system: string } | null = null;
   constructor(private model = "claude-haiku-5-5", private cli = "claude", private timeoutMs = 45_000, private account?: Account) {}
   private spawn(system: string) {
     mkdirSync(BRAIN_DIR, { recursive: true });
     const authEnv = this.account ? accountEnv(this.account) : {};
     const proc = Bun.spawn([this.cli, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-      "--model", this.model, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
-      "--no-session-persistence", "--system-prompt", system, ...claudeAuthArgs(authEnv)], { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "ignore", env: { ...process.env, ...userSettingsEnv(), ...authEnv } });
+      ...(this.model ? ["--model", this.model] : []), "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
+      "--no-session-persistence", "--system-prompt", system, ...claudeAuthArgs(authEnv)], { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...userSettingsEnv(), ...authEnv } });
     return { proc, system };
   }
   /** Spawn the next process now (the daemon calls this at start), so the first message is fast too. */
@@ -181,19 +183,59 @@ class ClaudeProcessModel implements Model {
     setTimeout(() => this.warm(system), 0); // the one after
     const stdin = proc.stdin as import("bun").FileSink;
     const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+    let stderrTail = "";
+    const stderrDone = (async () => {
+      const s = proc.stderr as ReadableStream<Uint8Array> | null;
+      if (!s) return;
+      const errReader = s.getReader();
+      const errDec = new TextDecoder();
+      try {
+        for (;;) {
+          const { value, done } = await errReader.read();
+          if (done) break;
+          stderrTail = (stderrTail + errDec.decode(value, { stream: true })).slice(-4096);
+        }
+      } catch {}
+    })();
     const dec = new TextDecoder();
     let buf = "";
+    let pendingError = "";
     const nextResult = async (): Promise<string> => {
       for (;;) {
         const nl = buf.indexOf("\n");
         if (nl >= 0) {
           const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
           let m: any; try { m = JSON.parse(line); } catch { continue; }
-          if (m.type === "result") { if (m.is_error) throw new Error(String(m.result ?? m.subtype)); return String(m.result ?? ""); }
+          if (m.type === "rate_limit_event") {
+            const obs = parseClaudeRateLimitEvent(m.rate_limit_info);
+            if (obs && this.account) recordObservedQuota(this.account, obs.quota, { rejected: obs.rejected, rejectedResetAt: obs.rejectedResetAt });
+            if (obs?.rejected) pendingError = `[claude_error=rate_limit] rate limit rejected${obs.rejectedResetAt ? ` resets ${obs.rejectedResetAt}` : ""}`;
+            continue;
+          }
+          if (m.type === "assistant" && typeof m.error === "string" && m.error) {
+            const errText = (m.message?.content ?? []).map((c: any) => (c?.type === "text" && typeof c.text === "string" ? c.text : "")).filter(Boolean).join(" ").trim();
+            pendingError = `[claude_error=${m.error}] ${errText || m.error}`;
+            continue;
+          }
+          if (m.type === "result") {
+            if (m.is_error) {
+              const parts = [
+                typeof m.api_error_status === "number" ? `[api_error_status=${m.api_error_status}]` : "",
+                pendingError,
+                String(m.result ?? m.subtype),
+                stderrTail.trim(),
+              ].filter(Boolean);
+              throw new Error(parts.join(" | "));
+            }
+            return String(m.result ?? "");
+          }
           continue;
         }
         const { value, done } = await reader.read();
-        if (done) throw new Error("model process ended");
+        if (done) {
+          await Promise.race([stderrDone, Bun.sleep(100)]);
+          throw new Error([pendingError, stderrTail.trim(), "model process ended"].filter(Boolean).join(" | "));
+        }
         buf += dec.decode(value, { stream: true });
       }
     };
@@ -216,7 +258,7 @@ export class ClaudeModel implements Model {
   private processes = new Map<string, ClaudeProcessModel>();
   constructor(private model = "claude-haiku-5-5", private cli = "claude", private timeoutMs = 45_000) {}
   private candidates() {
-    return accounts(loadConfig(), "claude").filter(usable);
+    return accounts(loadConfig(), "claude").filter((a) => usable(a, this.model));
   }
   private process(a: Account) {
     // The shared token is part of the key: a process spawned with an old (or no) token keeps that env for good.
@@ -244,7 +286,7 @@ export class ClaudeModel implements Model {
           try { return await session.send(text); }
           catch (error) {
             const kind = classify(String(error));
-            if (kind) await reportFailure(a, kind, String(error), cfg);
+            if (kind) await reportFailure(a, kind, String(error), cfg, { model: this.model });
             throw error;
           }
         },
@@ -252,6 +294,127 @@ export class ClaudeModel implements Model {
     } }));
     if (!models.length) throw new Error("No Claude account available");
     return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null).open(system);
+  }
+}
+
+/** Multi-turn chat backed by a one-shot headless CLI (Codex, Antigravity, OpenCode, Devin). */
+export class OneShotCliModel implements Model {
+  private run: typeof runOneShot;
+  constructor(private opts: { cli: string; model: string; timeoutMs: number; account: Account; cfg: Cfg; run?: typeof runOneShot }) {
+    this.run = opts.run ?? runOneShot;
+  }
+  async open(system: string) {
+    const history: { role: "user" | "assistant"; text: string }[] = [];
+    return {
+      send: async (text: string) => {
+        mkdirSync(BRAIN_DIR, { recursive: true });
+        const transcript = history.map((h) => `${h.role === "user" ? "User" : "Assistant"}:\n${h.text}`).join("\n\n");
+        const prompt = `${system}${transcript ? `\n\n# Conversation so far\n${transcript}` : ""}\n\n# User message\n${text}`;
+        const { out, err, exitCode, timedOut } = await this.run({
+          cli: this.opts.cli,
+          model: this.opts.model,
+          prompt,
+          cfg: this.opts.cfg,
+          account: this.opts.account,
+          timeoutMs: this.opts.timeoutMs,
+          cwd: BRAIN_DIR,
+          lowReasoning: true,
+        });
+        const combined = `${out}\n${err}`.trim();
+        const kind = classify(combined);
+        if (kind) {
+          await reportFailure(this.opts.account, kind, combined, this.opts.cfg, { model: this.opts.model });
+          throw new Error(`${this.opts.cli}/${this.opts.account.name} ${kind}: ${combined.slice(-200)}`);
+        }
+        if (timedOut) throw new Error("model timeout");
+        const trimmed = out.trim();
+        if (!trimmed) throw new Error(`${this.opts.cli}/${this.opts.account.name} empty output`);
+        if (exitCode !== 0 && !parseTurn(trimmed)) throw new Error(`${this.opts.cli}/${this.opts.account.name} exited ${exitCode}: ${combined.slice(-200)}`);
+        history.push({ role: "user", text }, { role: "assistant", text: trimmed });
+        return trimmed;
+      },
+      close: () => {},
+    };
+  }
+}
+
+/** Dynamic multi-CLI chat brain: reloads `fallbacks.chat` on every message, keeps warm Claude processes,
+ *  and falls back across both accounts and CLIs (Claude -> Codex -> Antigravity -> OpenCode -> Devin). */
+export class ChatBrainModel implements Model {
+  private processes = new Map<string, ClaudeProcessModel>();
+  private load: () => Cfg;
+  private which: (cli: string) => boolean;
+  private run: typeof runOneShot;
+  constructor(opts?: { load?: () => Cfg; which?: (cli: string) => boolean; run?: typeof runOneShot }) {
+    this.load = opts?.load ?? loadConfig;
+    this.which = opts?.which ?? ((c) => !!Bun.which(c));
+    this.run = opts?.run ?? runOneShot;
+  }
+  private process(modelName: string, a: Account, timeoutMs: number) {
+    const k = `${modelName}:${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}`;
+    let p = this.processes.get(k);
+    if (!p) {
+      p = new ClaudeProcessModel(modelName, "claude", timeoutMs, a);
+      this.processes.set(k, p);
+    }
+    return p;
+  }
+  warm(system: string) {
+    const cfg = this.load();
+    void sharedSecrets(cfg).catch(() => {}).then(() => {
+      const steps = roleChain(cfg, "chat").filter((s) => this.which(s.cli));
+      const first = steps[0];
+      if (!first || first.cli !== "claude") return;
+      const acct = accounts(cfg, "claude").find((a) => usable(a, first.model));
+      if (acct) this.process(first.model, acct, (cfg.router?.timeout_seconds ?? 45) * 1000).warm(system);
+    });
+  }
+  async open(system: string) {
+    const cfg = this.load();
+    await sharedSecrets(cfg).catch(() => {});
+    const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
+    const steps = roleChain(cfg, "chat").filter((s) => this.which(s.cli));
+    const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
+    const candidates: Model[] = [];
+    const labels: string[] = [];
+    for (const step of steps) {
+      const list = accounts(cfg, step.cli);
+      const tries = anyUsable ? list.filter((a) => usable(a, step.model)) : list.slice(0, 1);
+      for (const a of tries) {
+        labels.push(`${step.cli}/${step.model || "default"} (${a.name})`);
+        if (step.cli === "claude") {
+          candidates.push({
+            open: async (prompt: string) => {
+              if (anyUsable && !usable(a, step.model)) throw new Error(`claude/${a.name} unavailable`);
+              const session = await this.process(step.model, a, timeoutMs).open(prompt);
+              return {
+                close: () => session.close(),
+                send: async (text: string) => {
+                  try { return await session.send(text); }
+                  catch (error) {
+                    const kind = classify(String(error));
+                    if (kind) await reportFailure(a, kind, String(error), cfg, { model: step.model });
+                    throw error;
+                  }
+                },
+              };
+            },
+          });
+        } else {
+          const oneShot = new OneShotCliModel({ cli: step.cli, model: step.model, timeoutMs, account: a, cfg, run: this.run });
+          candidates.push({
+            open: async (prompt: string) => {
+              if (anyUsable && !usable(a, step.model)) throw new Error(`${step.cli}/${a.name} unavailable`);
+              return oneShot.open(prompt);
+            },
+          });
+        }
+      }
+    }
+    if (!candidates.length) throw new Error("No chat AI account available");
+    return new FallbackModel(candidates, (from, err) => {
+      console.error(`chat brain: ${labels[from] ?? "model"} failed (${err}); trying the next one`);
+    }).open(system);
   }
 }
 

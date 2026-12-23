@@ -26,6 +26,45 @@ export type HubEvent = {
 /** A security alert's parts: its facts as label and value, the raw User-Agent behind the device, what to do. */
 export type SecurityAlert = { level: "info" | "warn" | "danger"; title: string; lead?: string; facts: [string, string][]; ua?: string; advice: string[] };
 
+export type QuotaWindow = {
+  id: string;
+  label: string;
+  used_pct: number;
+  reset_at?: string;
+  window_mins?: number;
+};
+export type AccountQuota = {
+  source: "stream" | "api" | "cli";
+  updated_at: string;
+  plan?: string;
+  windows: QuotaWindow[];
+  credits?: string;
+  status?: "ok" | "warning" | "exhausted";
+  error?: string;
+};
+
+/** Compact remaining-quota summary for account rows, e.g. "5h 剩余 27% · 7d 剩余 10% (19:20 恢复)". */
+export function formatQuotaSummary(q?: AccountQuota): { text: string; tone: "neutral" | "warn" | "danger" } | null {
+  if (!q?.windows?.length) return null;
+  const shown = q.windows.slice(0, 3);
+  const mins = shown.map((w) => Math.max(0, 100 - w.used_pct));
+  const minLeft = Math.min(...mins);
+  const tightIdx = mins.indexOf(minLeft);
+  const parts = shown.map((w, i) => {
+    const left = Math.max(0, 100 - w.used_pct);
+    const base = L(`${w.label} ${left}% left`, `${w.label} 剩余 ${left}%`);
+    if (i === tightIdx && left <= 20 && w.reset_at && Date.parse(w.reset_at) > Date.now()) {
+      const t = new Date(w.reset_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      return L(`${base} (resets ${t})`, `${base}（${t} 恢复）`);
+    }
+    return base;
+  });
+  if (q.credits) parts.push(q.credits);
+  const tone: "neutral" | "warn" | "danger" = q.status === "exhausted" || minLeft <= 5 ? "danger"
+    : q.status === "warning" || minLeft <= 20 ? "warn" : "neutral";
+  return { text: q.plan ? `${q.plan} · ${parts.join(" · ")}` : parts.join(" · "), tone };
+}
+
 export type HostInfo = {
   host: string;
   caps: string[];
@@ -41,7 +80,8 @@ export type HostInfo = {
   clis?: string[];
   accounts?: { cli: string; name: string; label?: string; state: "ok" | "cooldown" | "login" | "off"; until?: string; model?: string;
     /** How it signs in, as whom (email or API host, never a secret), the owner's pinned mode, and whether the next run uses it. */
-    auth?: "oauth" | "api"; identity?: string; mode?: "auto" | "oauth" | "api"; active?: boolean }[];
+    auth?: "oauth" | "api"; identity?: string; mode?: "auto" | "oauth" | "api"; active?: boolean;
+    quota?: AccountQuota; cooling_models?: { model: string; until: string }[] }[];
   running?: { id: string; title: string; agent: string; started?: string; activity?: Activity }[];
   recent?: { id: string; title: string; state?: string; finished?: string }[];
   /** The code the machine runs: its git commit, and that commit on GitHub. */
@@ -352,6 +392,90 @@ export function filePath(uri: string): string {
 
 // ---------------------------------------------------------------- team settings (GET / PUT /api/settings)
 
+export type FallbackRole = "chat" | "execution" | "planner" | "judge";
+export const FALLBACK_ROLES: FallbackRole[] = ["chat", "execution", "planner", "judge"];
+export const ALL_CLIS = ["claude", "codex", "agy", "opencode", "devin"] as const;
+export type FallbackStep = { cli: string; model: string };
+export type FallbacksMap = Record<FallbackRole, FallbackStep[]>;
+export const DEFAULT_FALLBACKS: FallbacksMap = {
+  chat: [
+    { cli: "claude", model: "claude-haiku-5-5" },
+    { cli: "claude", model: "claude-sonnet-5-5" },
+    { cli: "codex", model: "gpt-6-luna" },
+    { cli: "agy", model: "" },
+    { cli: "opencode", model: "" },
+    { cli: "devin", model: "" },
+  ],
+  execution: [
+    { cli: "claude", model: "claude-opus-5-5" },
+    { cli: "codex", model: "" },
+    { cli: "agy", model: "" },
+    { cli: "opencode", model: "" },
+    { cli: "devin", model: "" },
+  ],
+  planner: [
+    { cli: "claude", model: "claude-haiku-5-5" },
+    { cli: "codex", model: "gpt-6-luna" },
+    { cli: "agy", model: "" },
+    { cli: "opencode", model: "" },
+    { cli: "devin", model: "" },
+  ],
+  judge: [
+    { cli: "claude", model: "claude-opus-5-5" },
+    { cli: "codex", model: "" },
+    { cli: "agy", model: "" },
+    { cli: "opencode", model: "" },
+    { cli: "devin", model: "" },
+  ],
+};
+export const MODEL_PRESETS: Record<string, string[]> = {
+  claude: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+  codex: ["gpt-6-luna"],
+  agy: [],
+  opencode: [],
+  devin: [],
+};
+
+function sanitizeFallbackList(raw: unknown, uniqueCli: boolean): FallbackStep[] | null {
+  if (!Array.isArray(raw)) return null;
+  const seen = new Set<string>();
+  const out: FallbackStep[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const cli = String((item as { cli?: unknown }).cli ?? "").trim();
+    const modelRaw = (item as { model?: unknown }).model;
+    const model = modelRaw == null ? "" : String(modelRaw).trim();
+    if (!(ALL_CLIS as readonly string[]).includes(cli) || !/^[\w.:/@+-]{0,80}$/.test(model)) continue;
+    const key = uniqueCli ? cli : `${cli}\0${model}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ cli, model });
+    if (out.length >= 12) break;
+  }
+  return out.length ? out : null;
+}
+
+export function fallbacksOf(view: SettingsView | null | undefined): FallbacksMap {
+  const cur = (view?.current as { fallbacks?: Partial<Record<FallbackRole, unknown>> } | undefined)?.fallbacks;
+  const eff = view?.effective?.fallbacks;
+  const def = view?.effective?.fallback_defaults;
+  const pick = (role: FallbackRole): FallbackStep[] => {
+    const uniqueCli = role === "execution";
+    if (cur && role in cur) {
+      if (cur[role] === null) return def?.[role] ?? DEFAULT_FALLBACKS[role];
+      const cleaned = sanitizeFallbackList(cur[role], uniqueCli);
+      if (cleaned) return cleaned;
+    }
+    return sanitizeFallbackList(eff?.[role], uniqueCli) ?? sanitizeFallbackList(def?.[role], uniqueCli) ?? DEFAULT_FALLBACKS[role];
+  };
+  return { chat: pick("chat"), execution: pick("execution"), planner: pick("planner"), judge: pick("judge") };
+}
+
+export function isFallbackCustom(view: SettingsView | null | undefined, role: FallbackRole): boolean {
+  const cur = (view?.current as { fallbacks?: Partial<Record<FallbackRole, unknown>> } | undefined)?.fallbacks;
+  return !!cur && Array.isArray(cur[role]) && (cur[role] as unknown[]).length > 0;
+}
+
 export type Autonomy = "onboarding" | "assisted" | "autonomous" | (string & {});
 export type SettingsView = {
   current: Record<string, unknown>;
@@ -361,6 +485,9 @@ export type SettingsView = {
     routines: { name: string; desc?: string; every: string; agent: string; enabled: boolean }[];
     max_parallel: number | null;
     media_days?: number;
+    fallbacks?: Partial<FallbacksMap>;
+    fallback_defaults?: Partial<FallbacksMap>;
+    installed_clis?: string[];
     /** Machines and their task priority (higher takes tasks first; 0 by default). */
     hosts?: { host: string; priority: number; primary?: boolean; tags?: string[]; caps?: string[] }[];
     /** The primary's Slack connection and rules (src/slack.ts); absent on an older primary. */
@@ -418,6 +545,7 @@ export function settingsShown(v: SettingsView): SettingsView {
     routines?: Record<string, { enabled?: boolean; every?: string }>;
     host?: { max_parallel?: number };
     media_days?: number;
+    fallbacks?: Partial<Record<FallbackRole, FallbackStep[] | null>>;
     fleet?: { host_priority?: Record<string, number>; host_tags?: Record<string, string[]> };
     slack?: Partial<SlackRules>;
     discord?: Partial<DiscordRules>;
@@ -431,11 +559,22 @@ export function settingsShown(v: SettingsView): SettingsView {
   // turned on or off but the primary hasn't answered yet: say so instead of the old state
   const state = e.slack && typeof saved.enabled === "boolean" && saved.enabled !== e.slack.rules.enabled
     ? (saved.enabled ? "connecting" : "off") : e.slack?.state;
+  const shownFallbacks: Partial<FallbacksMap> = { ...e.fallbacks };
+  if (current.fallbacks) {
+    for (const role of FALLBACK_ROLES) {
+      if (!(role in current.fallbacks)) continue;
+      const val = current.fallbacks[role];
+      shownFallbacks[role] = val === null
+        ? (e.fallback_defaults?.[role] ?? DEFAULT_FALLBACKS[role])
+        : (sanitizeFallbackList(val, role === "execution") ?? shownFallbacks[role] ?? DEFAULT_FALLBACKS[role]);
+    }
+  }
   return { ...v, effective: { ...e,
     agents: e.agents.map((a) => ({ ...a, clis: current.clis?.agents?.[a.id] ?? a.clis, autonomy: current.autonomy?.agents?.[a.id] ?? a.autonomy })),
     routines: e.routines.map((r) => ({ ...r, ...current.routines?.[r.name] })),
     max_parallel: current.host?.max_parallel ?? e.max_parallel,
     media_days: current.media_days ?? e.media_days,
+    fallbacks: e.fallbacks || current.fallbacks ? shownFallbacks : e.fallbacks,
     // the cloud answers a save with the saved `current` but the previous `effective` until the primary pushes again
     hosts: e.hosts?.map((h) => ({ ...h, priority: current.fleet?.host_priority?.[h.host] ?? h.priority, tags: current.fleet?.host_tags?.[h.host] ?? h.tags })),
     slack: e.slack && { ...e.slack, state: state!, rules: { ...e.slack.rules, ...rules } },
@@ -506,6 +645,7 @@ export const patches = {
   maxParallel: (n: number) => ({ host: { max_parallel: n } }),
   mediaDays: (days: number) => ({ media_days: days }),
   hostPriority: (host: string, priority: number) => ({ fleet: { host_priority: { [host]: priority } } }),
+  fallbacks: (role: FallbackRole, steps: FallbackStep[] | null) => ({ fallbacks: { [role]: steps } }),
   /** The whole list: an array replaces the saved one. */
   commands: (list: Command[]) => ({ commands: list }),
 };

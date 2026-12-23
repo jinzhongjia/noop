@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
-import { classify, networkBlocked, quotaCooldownUntil } from "../src/accounts";
+import { classify, isTransientOverload, networkBlocked, quotaCooldownUntil, reportFailure, statedReset, usable } from "../src/accounts";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { HOME_DIR, P } from "../src/core";
 import { failureKind } from "../src/cli";
+import { isCliFailure, parseResult } from "../src/runner";
 
 test("a gateway 5xx that says 'try again in a moment' is not a quota wall", () => {
   // What Claude Code prints when its API endpoint answers 502: no usage limit anywhere, only a vague retry hint.
@@ -114,4 +118,97 @@ test("a ChatGPT web-page 403 is the network, not the medic", () => {
   // an ordinary 403 or an unrelated page mention is not a network refusal
   expect(networkBlocked("unexpected status 403 Forbidden: forbidden")).toBe(false);
   expect(networkBlocked("page says Unable to load site for our status check")).toBe(false);
+});
+
+test("Chinese gateway messages, structured error markers, and Antigravity capacity codes classify accurately", () => {
+  for (const msg of [
+    "今日 Claude 模型的用量已达上限 $600（分组 vip），明天 0 点恢复",
+    "额度已用完，请明天再试",
+    "账户余额不足，请充值",
+    "请求过于频繁，请稍后再试",
+    "触发限流",
+    "配额超限",
+    "RESOURCE_EXHAUSTED",
+    "MODEL_CAPACITY_EXHAUSTED",
+    "Server is currently at capacity",
+    "billing_hard_limit_reached",
+    "You are out of ACUs for this cycle",
+    "[api_error_status=429] throttled",
+    "[api_error_status=529] overloaded",
+    "[claude_error=rate_limit] limit hit",
+  ]) expect(classify(msg)).toBe("quota");
+
+  for (const msg of [
+    "[claude_error=authentication_failed] bad token",
+    "[api_error_status=401] denied",
+    "UNAUTHENTICATED: please sign in again",
+  ]) expect(classify(msg)).toBe("auth");
+
+  // bare numbers must not false-positive as HTTP 529
+  expect(classify("line 529 failed in parser.ts")).toBeNull();
+  expect(classify("529 tests passed")).toBeNull();
+});
+
+test("isTransientOverload separates brief congestion from real quota/billing exhaustion", () => {
+  expect(isTransientOverload("The server is overloaded")).toBe(true);
+  expect(isTransientOverload("API Error: 529 overloaded")).toBe(true);
+  expect(isTransientOverload("MODEL_CAPACITY_EXHAUSTED")).toBe(true);
+  expect(isTransientOverload("overloaded, usage limit reached")).toBe(false);
+  expect(isTransientOverload("overloaded · resets 3pm")).toBe(false);
+  expect(classify("The server is overloaded")).toBe("quota");
+});
+
+test("isCliFailure prevents false-positive cooldown on intentional failed task JSON", () => {
+  const intentional = '```json\n{"status":"failed","summary":"rate limit test failed in suite"}\n```';
+  expect(isCliFailure(intentional, parseResult(intentional))).toBe(false);
+
+  const noBlock = "ERROR: rate limit exceeded";
+  expect(isCliFailure(noBlock, parseResult(noBlock))).toBe(true);
+
+  const withMarker = `${intentional}\n[stderr] HTTP 429 too many requests`;
+  expect(isCliFailure(withMarker, parseResult(withMarker))).toBe(true);
+
+  const withClaudeMarker = `${intentional}\nERROR: [claude_error=rate_limit] hit`;
+  expect(isCliFailure(withClaudeMarker, parseResult(withClaudeMarker))).toBe(true);
+});
+
+test("OpenCode Go errors classify as quota, parse ISO resets, and distinguish plan-wide vs model-budget limits", async () => {
+  for (const msg of [
+    "provider.go-limit: OpenCode Go 5 hour usage limit reached",
+    "provider.go-access: subscription paused",
+    "provider.free-limit: Free usage limit reached",
+    "provider.budget-limit: Workspace usage limit reached",
+    "provider.model-budget-limit: spend limit for this model",
+    "GoUsageLimitError",
+  ]) expect(classify(msg)).toBe("quota");
+
+  const reset = statedReset("provider.go-limit: hit (resets 2030-01-01T12:00:00.000Z)", new Date("2030-01-01T10:00:00Z"));
+  expect(reset?.toISOString()).toBe("2030-01-01T12:01:00.000Z");
+  const jsonReset = statedReset('{"resetsAt":"2030-01-01T15:30:00Z"}', new Date("2030-01-01T10:00:00Z"));
+  expect(jsonReset?.toISOString()).toBe("2030-01-01T15:31:00.000Z");
+
+  const stateFile = join(HOME_DIR, "accounts", "state.json");
+  mkdirSync(join(HOME_DIR, "accounts"), { recursive: true });
+  mkdirSync(P("journal"), { recursive: true });
+  const prev = existsSync(stateFile) ? readFileSync(stateFile, "utf8") : null;
+  try {
+    writeFileSync(stateFile, JSON.stringify({ seq: 0, accounts: {} }));
+    const acct = { cli: "opencode", name: "oc-go-test", dir: "/tmp/oc-go-test" };
+    // per-model budget limit cools only that model
+    await reportFailure(acct, "quota", "provider.model-budget-limit: spend limit reached", {}, { model: "opencode-go/model-a" });
+    expect(usable(acct, "opencode-go/model-a")).toBe(false);
+    expect(usable(acct, "opencode-go/model-b")).toBe(true);
+    expect(usable(acct)).toBe(true);
+
+    // plan-wide Go limit cools the whole account until stated reset (+1m)
+    const future = new Date(Date.now() + 3 * 3600_000).toISOString();
+    await reportFailure(acct, "quota", `provider.go-limit: OpenCode Go 5 hour usage limit reached (resets ${future})`, {}, { model: "opencode-go/model-b" });
+    expect(usable(acct)).toBe(false);
+    expect(usable(acct, "opencode-go/model-c")).toBe(false);
+    const saved = JSON.parse(readFileSync(stateFile, "utf8"));
+    expect(Date.parse(saved.accounts["opencode-oc-go-test"].cooldown_until)).toBeGreaterThanOrEqual(Date.parse(future));
+  } finally {
+    if (prev === null) writeFileSync(stateFile, JSON.stringify({ seq: 0, accounts: {} }));
+    else writeFileSync(stateFile, prev);
+  }
 });

@@ -47,6 +47,14 @@ test("opencode errors reach classify (auth by type, quota by message)", () => {
   expect(classify(opencodeMessages(lines([{ type: "error", error: { type: "provider.no-route", message: "Model unavailable: nope/bad" } }])))).toBeNull();
   // the type is kept beside a message that says nothing about signing in
   expect(classify(opencodeMessages(lines([{ type: "error", error: { type: "provider.auth", message: "Request failed" } }])))).toBe("auth");
+  // OpenCode Go errors carry resetsAt / retryAfterMs so cooldown waits until reset
+  expect(opencodeTurnError({
+    type: "error",
+    error: { type: "provider.go-limit", message: "OpenCode Go 5 hour usage limit reached", response: { body: '{"resetsAt":"2030-01-01T12:00:00Z"}' } },
+  })).toBe("provider.go-limit: OpenCode Go 5 hour usage limit reached (resets 2030-01-01T12:00:00.000Z)");
+  const withRetry = opencodeTurnError({ type: "error", error: { type: "provider.go-limit", message: "Wait", retryAfterMs: 120_000 } });
+  expect(withRetry).toMatch(/^provider\.go-limit: Wait \(resets \d{4}-\d{2}-\d{2}T/);
+  expect(classify(withRetry!)).toBe("quota");
 });
 
 test("cliCommand for opencode is standalone, archived, auto-approved JSON output on stdin", () => {
