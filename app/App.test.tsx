@@ -156,6 +156,25 @@ describe("login", () => {
     await app.press("id:security-ua-toggle-sec1");
     await app.waitFor("id:security-ua-sec1");
     if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/security-card.png`);
+    await app.press("id:security-ua-toggle-sec1");
+    expect(app.shows("id:security-ua-sec1")).toBe(false);
+    // warn/danger alert with lead and an English "Device" label still matches under Chinese UI
+    const warn = { id: "sec2", ts: ts(51), from: "hub", kind: "notice", text: "🔐 Wrong 2FA code",
+      security: { level: "warn", title: "Wrong 2FA code", lead: "有人输对了邮箱验证码。", facts: [["IP", "198.51.100.42"], ["Device", "Safari 26 · iPhone"]],
+        ua: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Version/26.0 Safari/604.1", advice: ["请立即修改邮箱密码。"] } };
+    const danger = { id: "sec3", ts: ts(52), from: "hub", kind: "notice", text: "🔐 登录已锁定",
+      security: { level: "danger", title: "登录已锁定", lead: "今天验证错误次数过多。", facts: [["IP", "203.0.113.99"], ["Device", "curl 8.7.1"]],
+        ua: "curl/8.7.1", advice: ["已有的登录不受影响。"] } };
+    const levels = await open("./App.tsx", { storage: { ...STORAGE, "hub.lang": "zh" }, network: hub([], [warn, danger]), width: 1200, height: 800, platform: "macos" });
+    await levels.waitFor("id:security-sec2");
+    await levels.waitFor("id:security-sec3");
+    expect(levels.shows("text:有人输对了邮箱验证码。")).toBe(true);
+    expect(levels.shows("text:今天验证错误次数过多。")).toBe(true);
+    expect(levels.shows("id:security-ua-sec2")).toBe(false);
+    await levels.press("id:security-ua-toggle-sec2");
+    await levels.waitFor("id:security-ua-sec2");
+    await levels.press("id:security-ua-toggle-sec2");
+    expect(levels.shows("id:security-ua-sec2")).toBe(false);
     // a server too old to send `security` still reads as its text
     const plain = await open("./App.tsx", { storage: { ...STORAGE, "hub.lang": "zh" }, network: hub([], [{ ...alert, security: undefined }]), width: 1200, height: 800, platform: "macos" });
     await plain.waitFor("text:/账号：ceo@example.com/");
