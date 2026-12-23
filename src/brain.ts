@@ -575,7 +575,7 @@ export function context(st: ToolStore, m: BrainIn): string {
     "When calling create_task, set channels by these goals. Existing slugs or {name, goal} for a new work topic; [] for none.",
     `Routines: ${listRoutines(st).map((r) => `${r.name} (${r.every ?? r.at ?? "?"}, ${r.agent}${r.enabled ? "" : ", off"})`).join("; ") || "(none)"}`,
     `Machines online: ${(s.hosts ?? []).filter((h: any) => h.online !== false).map((h: any) => h.host).join(", ") || "unknown"}`,
-    `Open tasks:\n${open.map((t) => `- ${t.id} [${t.state}${t.agent ? `, ${t.agent}` : ""}${t.host ? ` on ${t.host}` : ""}${t.priority ? `, ${t.priority}` : ""}] ${t.title}`).join("\n") || "(none)"}`,
+    `Open tasks:\n${open.map((t) => `- ${t.id} [${t.state}${t.agent ? `, ${t.agent}` : ""}${t.host ? ` on ${t.host}` : ""}${t.priority ? `, ${t.priority}` : ""}] ${t.title}${liveness(s, t.id)}`).join("\n") || "(none)"}`,
     `Recently finished:\n${done.map((t) => `- ${t.id} ${t.title}`).join("\n") || "(none)"}`,
     `Decision cards waiting for the owner:\n${dec.map((d) => `- ${d.id}: ${d.question} — ${d.options.join(" / ")}${d.recommendation ? ` (recommended ${d.recommendation})` : ""}`).join("\n") || "(none)"}`,
     m.answered ? `The owner answered ${m.answered} a few minutes ago; this message may change that answer.` : "",
@@ -586,6 +586,16 @@ export function context(st: ToolStore, m: BrainIn): string {
     m.replyTo ? replyNote(st, m.replyTo) : "",
     `The owner's message:\n${m.text.slice(0, 4000)}`,
   ].filter(Boolean).join("\n\n");
+}
+
+/** A running task's latest sign of life from its machine's heartbeat. The task file only changes when a run ends, so
+ *  without this an agent busy for an hour looked silent since it started and the chat told the owner it was stuck. */
+function liveness(s: any, id: string): string {
+  const a = (s.active ?? []).find((x: any) => x.id === id)?.activity;
+  const at = Date.parse(a?.at ?? "");
+  if (!Number.isFinite(at)) return "";
+  const ago = Math.max(0, Math.round((Date.now() - at) / 60_000));
+  return ` — last activity ${ago} min ago${a.steps ? ` (${a.steps} steps)` : ""}${a.step ? `: ${String(a.step).slice(0, 120)}` : ""}`;
 }
 
 /** What the owner replied to. A decision card that is already answered is not being answered again: the message is a

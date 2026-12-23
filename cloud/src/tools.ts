@@ -269,7 +269,7 @@ export const TOOLS: Tool[] = [
       offset: int("Rows to skip, to read further pages", { minimum: 0 }) }),
     description: "List the fleet's tasks (id, title, state, agent, host, repo), newest first." },
   { name: "get_task", title: "Get task", annotations: RO, inputSchema: obj({ id: str("Task id, e.g. T-0184") }, ["id"]),
-    description: "One task in full: its metadata, its description/result notes, and the recent feed events about it." },
+    description: "One task in full: its metadata, its description/result notes, the recent feed events about it and, while it runs, its agent's latest activity (when and what step)." },
   { name: "list_decisions", title: "Open decisions", annotations: RO,
     inputSchema: obj({ which: str("open (default) or closed", { enum: ["open", "closed"] }), limit: int("Max rows (default 30)", { minimum: 1, maximum: 100 }) }),
     description: "Decision cards waiting for the owner (question, options, recommendation, context). Answer one with answer_decision." },
@@ -310,7 +310,7 @@ export const TOOLS: Tool[] = [
     description: "Hand a piece of work to the fleet. An agent picks it up, does it and reports back in the feed. Use for anything that takes more than a quick answer (code, reviews, releases, research)." },
   { name: "amend_task", title: "Add to a task", annotations: RW, write: true,
     inputSchema: obj({ id: str("A task, open or finished, e.g. T-0184"), text: str("What to add or change, in the owner's words") }, ["id", "text"]),
-    description: "Add the owner's follow-up to a task: an extra requirement, a correction, more context. The running agent gets it; a waiting task is woken; a finished task reopens under the same id; a task waiting on a decision card takes it as the answer." },
+    description: "Add the owner's follow-up to a task: an extra requirement, a correction, more context. A running task gets it only when its current run ends (it then reruns with it), so it cannot make a run report sooner; a waiting task is woken; a finished task reopens under the same id; a task waiting on a decision card takes it as the answer." },
   { name: "cancel_task", title: "Cancel a task", annotations: DESTRUCTIVE, write: true,
     inputSchema: obj({ id: str("Task id, e.g. T-0184") }, ["id"]),
     description: "Cancel a task (queued, waiting, blocked or running; its sub-tasks too). Only when the owner clearly asks to stop or drop it." },
@@ -438,7 +438,10 @@ export async function runTool(st: ToolStore, name: string, a: any, base = ""): P
       if (!t) return bad(`task ${id} not found`);
       const events = st.events(Math.max(0, st.lastSeq() - 2000), 2000).map((r) => r.ev)
         .filter((e) => e.ref === id || String(e.text ?? "").includes(id)).slice(-20);
-      return ok({ ...t, events });
+      // A running agent writes nothing to its task file until the run ends: its sign of life is the heartbeat's
+      // activity. Without it a busy hour-long run read as "no update since it started".
+      const activity = t.state === "active" ? (st.status()?.active ?? []).find((x: any) => x.id === id)?.activity : undefined;
+      return ok({ ...t, ...(activity ? { activity } : {}), events });
     }
     case "list_decisions": return ok({ decisions: listDecisions(st, a.which === "closed" ? "closed" : "open", Number(a.limit) || 30) });
     case "get_feed": return ok(feedView(st, a.cursor === undefined || a.cursor === null ? undefined : Number(a.cursor), Number(a.limit) || 50));

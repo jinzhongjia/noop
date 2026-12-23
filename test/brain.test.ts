@@ -299,3 +299,16 @@ test("system prompt: status questions look things up instead of narrating missin
   expect(p).toContain("github_status");
   expect(p).toMatch(/Never talk about your own lookup/);
 });
+
+test("a running task's heartbeat activity reaches get_task and the chat context", async () => {
+  const at = new Date(Date.now() - 3 * 60_000).toISOString();
+  const st = localStore({
+    status: () => ({ hosts: [{ host: "h1", online: true }], active: [{ id: "T-0184", activity: { at, step: "Bash · cargo test", steps: 26 } }] }),
+    feed: () => [], acts: {},
+  });
+  const t = await runTool(st, "get_task", { id: "T-0184" });
+  expect(t.ok && t.data.activity).toEqual({ at, step: "Bash · cargo test", steps: 26 });
+  const q = await runTool(st, "get_task", { id: "T-0190" }); // queued: no activity
+  expect(q.ok && q.data.activity).toBeUndefined();
+  expect(context(st, { text: "T-0184 进度？" } as any)).toContain("T-0184 [active, lead on h1] noop: MCP server — last activity 3 min ago (26 steps): Bash · cargo test");
+});
