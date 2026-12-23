@@ -3,7 +3,7 @@
 // gallery's), its shared UI layer (nsh-gallery-ui: palette, icons, tooltips, scroll bars), its
 // sidebar + toolbar layout; sized up for reading a chat all day (16 pt text, 40 pt controls).
 import { composerBeam } from "./ui/composer-beam";
-import { L, lang, LANG_KEY, LANGS } from "./i18n";
+import { L, lang, LANG_KEY, LANGS, systemLang } from "./i18n";
 
 /** A sender's name in the current language (agents localized, others without the @host). */
 const displayName = (from: string): string => agentDisplayName(from, lang() === "zh");
@@ -277,7 +277,7 @@ async function loadConfig(): Promise<Boot> {
     if (saved === "light" || saved === "dark") { setColorScheme(saved); themePref.set(saved); }
   }
   const saved = await Storage.getItem(LANG_KEY);
-  if (saved === "en" || saved === "zh") lang.set(saved);
+  lang.set(saved === "en" || saved === "zh" ? saved : systemLang());
   revealed.set((await Storage.getItem(PRIVATE_KEY)) === "1");
   let url = (await Storage.getItem(KEYS.url)) ?? "";
   const token = (await Storage.getItem(KEYS.token)) ?? "";
@@ -508,7 +508,7 @@ function pickLang(id: string) {
   Storage.setItem(LANG_KEY, id);
 }
 
-/** English or Chinese; the app speaks English until the owner picks. */
+/** English or Chinese; the app speaks the system's language until the owner picks. */
 function LangChoices() {
   return (
     <Choices

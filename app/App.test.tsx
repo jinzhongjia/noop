@@ -143,6 +143,17 @@ describe("login", () => {
     await noMail.waitFor("text:/can’t send email yet/");
   });
 
+  test("the language follows the system until the owner picks one", async () => {
+    const zh = await open("./App.tsx", { network: {}, locale: "zh-CN" });
+    await zh.waitFor("发送验证码");
+    const fr = await open("./App.tsx", { network: {}, localeSettings: { languages: ["fr-FR", "zh-Hans-CN", "en-US"] } });
+    await fr.waitFor("发送验证码");
+    const picked = await open("./App.tsx", { network: {}, locale: "zh-CN", storage: { "hub.lang": "en" } });
+    await picked.waitFor("Send code");
+    const other = await open("./App.tsx", { network: {}, locale: "fr-FR" });
+    await other.waitFor("Send code");
+  });
+
   test("an unreachable server is told apart", async () => {
     const app = await open("./App.tsx", { network: {} });
     await app.clear("id:url");

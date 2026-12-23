@@ -1,7 +1,10 @@
 import { expect, mock, test } from "bun:test";
 
 // app/hub.ts reaches "nsh" only through i18n's language signal; a plain stand-in is enough here
-mock.module("nsh", () => ({ signal: <T>(v: T) => Object.assign(() => v, { set: (n: T) => { v = n; } }) }));
+mock.module("nsh", () => ({
+  signal: <T>(v: T) => Object.assign(() => v, { set: (n: T) => { v = n; } }),
+  localeSettings: () => ({ languages: ["en-US"] }),
+}));
 const { settingsShown } = await import("../app/hub");
 
 // The cloud answers PUT /api/settings with the patch merged into `current` but the old `effective`

@@ -3,6 +3,7 @@
 // just what that path uses.
 declare module "nsh" {
   export function signal<T>(value: T): (() => T) & { set(value: T): void; update(f: (value: T) => T): void };
+  export const localeSettings: () => { languages: string[] };
   const rest: any;
   export default rest;
 }
