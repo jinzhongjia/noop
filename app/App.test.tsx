@@ -143,6 +143,25 @@ describe("login", () => {
     await noMail.waitFor("text:/can’t send email yet/");
   });
 
+  test("a security alert is a card: facts in rows, the raw User-Agent on request, the advice under them", async () => {
+    const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+    const alert = { id: "sec1", ts: ts(50), from: "hub", kind: "notice", text: "🔐 新登录\n账号：ceo@example.com",
+      security: { level: "info", title: "新登录", facts: [["账号", "ceo@example.com"], ["方式", "App / 浏览器登录"], ["IP", "56.10.4.176"], ["位置", "Singapore, SG"], ["网络", "Amazon.com, Inc."], ["设备", "Chrome 159 · macOS"]],
+        ua, advice: ["如果是你本人，无需处理。", "如果不是你：在你的主机上运行 `noop revoke-sessions`，立即踢掉所有登录。"] } };
+    const app = await open("./App.tsx", { storage: { ...STORAGE, "hub.lang": "zh" }, network: hub([], [alert]), width: 1200, height: 800, platform: "macos" });
+    await app.waitFor("id:security-sec1");
+    expect(app.shows("text:Chrome 159 · macOS")).toBe(true);
+    expect(app.shows("text:Amazon.com, Inc.")).toBe(true);
+    expect(app.shows("id:security-ua-sec1")).toBe(false);
+    await app.press("id:security-ua-toggle-sec1");
+    await app.waitFor("id:security-ua-sec1");
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/security-card.png`);
+    // a server too old to send `security` still reads as its text
+    const plain = await open("./App.tsx", { storage: { ...STORAGE, "hub.lang": "zh" }, network: hub([], [{ ...alert, security: undefined }]), width: 1200, height: 800, platform: "macos" });
+    await plain.waitFor("text:/账号：ceo@example.com/");
+    expect(plain.shows("id:security-sec1")).toBe(false);
+  });
+
   test("the language follows the system until the owner picks one", async () => {
     const zh = await open("./App.tsx", { network: {}, locale: "zh-CN" });
     await zh.waitFor("发送验证码");

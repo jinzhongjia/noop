@@ -19,7 +19,12 @@ export type HubEvent = {
   channel?: string;
   options?: string[];
   attachments?: string[];
+  /** A security alert from the server (a new login, a wrong 2FA code): drawn as a card; `text` says the same in words. */
+  security?: SecurityAlert;
 };
+
+/** A security alert's parts: its facts as label and value, the raw User-Agent behind the device, what to do. */
+export type SecurityAlert = { level: "info" | "warn" | "danger"; title: string; lead?: string; facts: [string, string][]; ua?: string; advice: string[] };
 
 export type HostInfo = {
   host: string;

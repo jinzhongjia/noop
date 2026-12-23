@@ -22,6 +22,7 @@ import { FREE, LEAN, SHED, TARGET, latestOnly } from "./budget";
 import { CHANNEL_SLUG, channelDigest, channelsView, taskHistory, taskInfo } from "./tools";
 import { CODE_RE, newCode, normCode } from "./authcode";
 import { newSecret, otpauthUri, totpMatch } from "./totp";
+import { deviceOf } from "./device";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "./uploads";
 import { sendMail, type SmtpCfg } from "./smtp";
 import { loginCodeMail, mimeBody } from "./codemail";
@@ -172,6 +173,10 @@ export const routeKey = (req: Request) => {
 };
 
 type Ev = { id: string; ts: string; from: string; kind: string; text: string; ref?: string; [k: string]: unknown };
+/** One line of a security alert: its label and value. */
+type Fact = [label: string, value: string];
+/** A security alert as the client draws it (the event's `security`); the event's text says the same for mail and older clients. */
+type Security = { level: "info" | "warn" | "danger"; title: string; lead?: string; facts: Fact[]; ua?: string; advice: string[] };
 
 export class Hub extends DurableObject<Env> {
   sql: SqlStorage;
@@ -256,8 +261,9 @@ export class Hub extends DurableObject<Env> {
       this.set("auth_fails", { day, n: failed + 1 });
       if (failed + 1 >= FAILS_PER_DAY) {
         this.sql.exec("DELETE FROM auth_codes");
-        this.alert(L("Login locked", "登录已锁定"), [L(`${FAILS_PER_DAY} failed verifications today, nobody can log in until 00:00 UTC.`, `今天验证已经错了 ${FAILS_PER_DAY} 次，到 UTC 0 点前任何人都无法登录。`), ...(ctx ? this.origin(ctx.req) : []),
-          "", L("If this was not you, someone is guessing your codes. Existing logins are not affected.", "如果不是你本人在试：有人在猜你的验证码。已有的登录不受影响。")]);
+        const o = ctx ? this.origin(ctx.req) : { facts: [], ua: "" };
+        this.alert({ level: "danger", title: L("Login locked", "登录已锁定"), lead: L(`${FAILS_PER_DAY} failed verifications today, nobody can log in until 00:00 UTC.`, `今天验证已经错了 ${FAILS_PER_DAY} 次，到 UTC 0 点前任何人都无法登录。`),
+          facts: o.facts, ua: o.ua, advice: [L("If this was not you, someone is guessing your codes. Existing logins are not affected.", "如果不是你本人在试：有人在猜你的验证码。已有的登录不受影响。")] });
       }
       return { error, status: 401 };
     };
@@ -265,16 +271,19 @@ export class Hub extends DurableObject<Env> {
     // the email code was right: a wrong TOTP keeps it (within its CODE_TRIES), so the owner can retype just the TOTP
     const step = await totpMatch(tf.secret, totp, tf.last ?? -1);
     if (step === null) {
-      if (ctx) this.alert(L("Wrong 2FA code", "两步验证码错误"), [L(`Someone entered the correct email code for ${email}, but the wrong 2FA code.`, `有人输对了 ${email} 的邮箱验证码，但两步验证码不对。`), ...this.origin(ctx.req),
-        "", L("If this was not you, your mailbox may be compromised: change its password now.", "如果不是你本人：你的邮箱可能已经被盗，请立即修改邮箱密码。")]);
+      if (ctx) this.alert({ level: "warn", title: L("Wrong 2FA code", "两步验证码错误"), lead: L(`Someone entered the correct email code for ${email}, but the wrong 2FA code.`, `有人输对了 ${email} 的邮箱验证码，但两步验证码不对。`),
+        ...this.origin(ctx.req), advice: [L("If this was not you, your mailbox may be compromised: change its password now.", "如果不是你本人：你的邮箱可能已经被盗，请立即修改邮箱密码。")] });
       return fail(L("The 2FA code is wrong (or already used), check the latest number in your authenticator app", "两步验证码不对（或已用过），请看验证器 App 上的最新数字"));
     }
     this.set("totp", { ...tf, last: step }); // each code works once
     this.sql.exec("DELETE FROM auth_codes WHERE email = ?", email);
     this.sql.exec("DELETE FROM kv WHERE k = 'cli_code'");
-    if (ctx) this.alert(L("New login", "新登录"), [L(`Account: ${email}`, `账号：${email}`), L(`Method: ${ctx.via}`, `方式：${ctx.via}`), ...this.origin(ctx.req),
-      "", L("If this was you, nothing to do.", "如果是你本人，无需处理。"),
-      L("If this was not you: run noop revoke-sessions on your host to sign out everything at once (phones, browsers, MCP connectors), then check whether this mailbox is compromised.", "如果不是你：在你的主机上运行 noop revoke-sessions，立即踢掉所有登录（手机、浏览器、MCP 连接器），再检查这个邮箱是否被盗。")]);
+    if (ctx) {
+      const o = this.origin(ctx.req);
+      this.alert({ title: L("New login", "新登录"), facts: [[L("Account", "账号"), email], [L("Method", "方式"), ctx.via], ...o.facts], ua: o.ua, advice: [
+        L("If this was you, nothing to do.", "如果是你本人，无需处理。"),
+        L("If this was not you: run `noop revoke-sessions` on your host to sign out everything at once (phones, browsers, MCP connectors), then check whether this mailbox is compromised.", "如果不是你：在你的主机上运行 `noop revoke-sessions`，立即踢掉所有登录（手机、浏览器、MCP 连接器），再检查这个邮箱是否被盗。")] });
+    }
     return { email };
   }
   /** The bound authenticator, or null (then nobody can sign in). */
@@ -296,21 +305,28 @@ export class Hub extends DurableObject<Env> {
     if (this.env.EMAIL && this.env.HUB_MAIL_FROM) return (to, subject, text, html) => cfMail(this.env.EMAIL!, this.env.HUB_MAIL_FROM!, to, subject, text, html);
     return null;
   }
-  /** Where a request came from, for an alert: time, IP and place (Cloudflare's view), device. */
-  origin(req: Request): string[] {
+  /** Where a request came from, for an alert: IP, place and network (Cloudflare's view), and the device. */
+  origin(req: Request): { facts: Fact[]; ua: string } {
     const cf = (req as Request & { cf?: Record<string, unknown> }).cf ?? {};
-    const place = [cf.country, cf.region, cf.city].filter(Boolean).join(" ");
-    return [alertTime(),
-      `IP: ${req.headers.get("cf-connecting-ip") ?? L("unknown", "未知")}${place ? ` (${place})` : ""}${cf.asOrganization ? ` · ${cf.asOrganization}` : ""}`,
-      `${L("Device", "设备")}: ${(req.headers.get("user-agent") ?? L("unknown", "未知")).slice(0, 200)}`];
+    const place = [...new Set([cf.city, cf.region, cf.country].filter((x): x is string => typeof x === "string" && !!x))].join(", ");
+    const ua = (req.headers.get("user-agent") ?? "").slice(0, 300);
+    const facts: Fact[] = [["IP", req.headers.get("cf-connecting-ip") ?? L("unknown", "未知")]];
+    if (place) facts.push([L("Location", "位置"), place]);
+    if (typeof cf.asOrganization === "string" && cf.asOrganization) facts.push([L("Network", "网络"), cf.asOrganization]);
+    facts.push([L("Device", "设备"), deviceOf(ua) || L("unknown", "未知")]);
+    return { facts, ua };
   }
-  /** A security event: mailed to every HUB_OWNER_EMAIL address and put in the feed. Never blocks or fails the request. */
-  alert(title: string, lines: string[]) {
-    this.append({ from: "hub", kind: "notice", text: `🔐 ${title}\n${lines.filter(Boolean).join("\n")}` });
+  /** A security event: mailed to every HUB_OWNER_EMAIL address and put in the feed, where the client draws `security` as
+   *  a card and older clients read the same words as text. Never blocks or fails the request. */
+  alert(a: Omit<Security, "level"> & { level?: Security["level"] }) {
+    const sec: Security = { level: a.level ?? "info", title: a.title, ...(a.lead ? { lead: a.lead } : {}), facts: a.facts, ...(a.ua ? { ua: a.ua } : {}), advice: a.advice };
+    const lines = [...(sec.lead ? [sec.lead] : []), ...sec.facts.map(([k, v]) => `${k}${L(": ", "：")}${v}`), alertTime(),
+      ...(sec.ua ? [`User-Agent: ${sec.ua}`] : []), ...(sec.advice.length ? ["", ...sec.advice] : [])];
+    this.append({ from: "hub", kind: "notice", text: `🔐 ${sec.title}\n${lines.filter(Boolean).join("\n")}`, security: sec });
     const send = this.mailer();
     if (!send) return;
-    const text = L(`Noop security alert: ${title}\n\n${lines.join("\n")}\n`, `Noop 安全提醒：${title}\n\n${lines.join("\n")}\n`);
-    this.ctx.waitUntil(Promise.all(this.owners().map((to) => send(to, L(`Noop security alert: ${title}`, `Noop 安全提醒：${title}`), text)
+    const text = L(`Noop security alert: ${sec.title}\n\n${lines.join("\n")}\n`, `Noop 安全提醒：${sec.title}\n\n${lines.join("\n")}\n`);
+    this.ctx.waitUntil(Promise.all(this.owners().map((to) => send(to, L(`Noop security alert: ${sec.title}`, `Noop 安全提醒：${sec.title}`), text)
       .catch((err) => console.error(`alert mail to ${to}: ${err}`)))));
   }
 
@@ -796,8 +812,8 @@ export class Hub extends DurableObject<Env> {
         const was = !!this.totp();
         this.set("totp", { secret: pend.secret, last: step, bound: Date.now() });
         this.sql.exec("DELETE FROM kv WHERE k = 'totp_pending'"); this.mem.delete("totp_pending");
-        this.alert(L(was ? "2FA re-bound" : "2FA turned on", was ? "两步验证已换绑" : "两步验证已开启"), [L(`By: ${host}`, `操作方：${host}`), alertTime(),
-          "", L(was ? "The old authenticator no longer works. If this was not you, someone has your machine key: check your host now." : "From now on, logging in needs the email code and the 2FA code from your authenticator app.", was ? "旧的验证器从现在起失效。如果不是你本人操作：有人拿到了你的机器密钥，立即检查你的主机。" : "从现在起，登录需要邮箱验证码 + 验证器 App 上的两步验证码。")]);
+        this.alert({ level: was ? "warn" : "info", title: L(was ? "2FA re-bound" : "2FA turned on", was ? "两步验证已换绑" : "两步验证已开启"), facts: [[L("By", "操作方"), host]],
+          advice: [L(was ? "The old authenticator no longer works. If this was not you, someone has your machine key: check your host now." : "From now on, logging in needs the email code and the 2FA code from your authenticator app.", was ? "旧的验证器从现在起失效。如果不是你本人操作：有人拿到了你的机器密钥，立即检查你的主机。" : "从现在起，登录需要邮箱验证码 + 验证器 App 上的两步验证码。")] });
         return json({ ok: true, replaced: was });
       }
       return json({ error: "not found" }, 404);
@@ -823,7 +839,8 @@ export class Hub extends DurableObject<Env> {
       this.sql.exec("DELETE FROM oauth_refresh");
       this.sql.exec("DELETE FROM oauth_codes");
       this.sql.exec("DELETE FROM auth_codes");
-      this.alert(L("All logins revoked", "所有登录已撤销"), [L(`${n} login(s) (phones, browsers, MCP connectors) were signed out and need to log in again with an email code.`, `${n} 个登录（手机、浏览器、MCP 连接器）已被踢下线，需要重新用邮箱验证码登录。`), L(`By: ${req.headers.get("x-noop-host") ?? "a host holding the machine key"}`, `操作方：${req.headers.get("x-noop-host") ?? "持有机器密钥的主机"}`)]);
+      this.alert({ level: "warn", title: L("All logins revoked", "所有登录已撤销"), lead: L(`${n} login(s) (phones, browsers, MCP connectors) were signed out and need to log in again with an email code.`, `${n} 个登录（手机、浏览器、MCP 连接器）已被踢下线，需要重新用邮箱验证码登录。`),
+        facts: [[L("By", "操作方"), req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机")]], advice: [] });
       return json({ ok: true, revoked: n });
     }
     // Moving the hub to another Cloudflare account, one page at a time (media blobs are large):

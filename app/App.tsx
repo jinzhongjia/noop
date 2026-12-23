@@ -228,6 +228,7 @@ import {
   isQueued,
   taskConversation,
   type TaskInfo,
+  type SecurityAlert,
 } from "./hub";
 import { notificationFor, type NotifyRules } from "./notify";
 import { type McpServer, mcpServers, mcpProblem, mcpVars, formatPairs, parsePairs, splitCommand, joinCommand } from "./mcp-servers";
@@ -2074,6 +2075,8 @@ function Message(props: {
             </>
             )}
           </View>
+        ) : isSecurity(e.security) ? (
+          <SecurityCard id={e.id} alert={e.security} />
         ) : (
           body
         )}
@@ -2084,6 +2087,58 @@ function Message(props: {
           <MsgActions id={e.id} text={e.text} show={() => touch || over()} unread={props.unread} onToggleRead={props.onToggleRead} onReply={e.ref && !(ask && !done()) ? () => props.onReply(e.ref!, replyable ? firstLine(e.text) : undefined) : undefined} />
         </If>
       </View>
+    </View>
+  );
+}
+
+/** A server security alert in a shape the card can draw; anything else falls back to its text. */
+const isSecurity = (s: unknown): s is SecurityAlert =>
+  !!s && typeof s === "object" && typeof (s as SecurityAlert).title === "string" && Array.isArray((s as SecurityAlert).facts) && Array.isArray((s as SecurityAlert).advice);
+
+/** A security alert (a new login, a wrong 2FA code, a lockout): its facts in rows, the raw User-Agent on request, what to do. */
+function SecurityCard(props: { id: string; alert: SecurityAlert }) {
+  const a = props.alert;
+  const tone = () => (a.level === "danger" ? colors.danger : a.level === "warn" ? colors.warn : colors.info);
+  const showUa = signal(false);
+  const device = L("Device", "设备");
+  return (
+    <View selectable testID={`security-${props.id}`} style={{ marginTop: 6, maxWidth: 560, borderRadius: radius.card, borderCurve: "continuous", borderWidth: 1, borderColor: colors.border, backgroundColor: seeThrough(colors.surface), overflow: "hidden" }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 16, paddingTop: 14 }}>
+        <View style={{ width: 28, height: 28, borderRadius: 14, backgroundColor: alpha(tone(), 0.14), alignItems: "center", justifyContent: "center" }}>
+          <Icon name="lock" size={15} tint={tone()} />
+        </View>
+        <Text style={{ fontSize: size.text, fontWeight: "600", color: colors.text }}>{a.title}</Text>
+      </View>
+      <If when={a.lead}>
+        <Text style={{ paddingHorizontal: 16, paddingTop: 10, fontSize: size.small, lineHeight: 21, color: colors.text }}>{a.lead}</Text>
+      </If>
+      <View style={{ gap: 6, paddingHorizontal: 16, paddingTop: 12, paddingBottom: 14 }}>
+        <Each of={a.facts}>
+          {(f) => (
+            <View style={{ flexDirection: "row", gap: 12, alignItems: "flex-start" }}>
+              <Text style={{ width: 64, flexShrink: 0, fontSize: size.small, lineHeight: 21, color: colors.muted }}>{f()[0]}</Text>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <Text style={{ fontSize: size.small, lineHeight: 21, color: colors.text, fontVariant: ["tabular-nums"] }}>{f()[1]}</Text>
+                  <If when={f()[0] === device && a.ua}>
+                    <Text testID={`security-ua-toggle-${props.id}`} role="button" onPress={() => showUa.set(!showUa())} style={{ fontSize: 12, color: colors.faint, cursor: "pointer" }}>
+                      {showUa() ? L("Hide details", "收起") : L("Details", "详情")}
+                    </Text>
+                  </If>
+                </View>
+                <If when={f()[0] === device && a.ua && showUa()}>
+                  <Text testID={`security-ua-${props.id}`} style={{ fontFamily: MONO, fontSize: 12, lineHeight: 18, color: colors.faint }}>{a.ua}</Text>
+                </If>
+              </View>
+            </View>
+          )}
+        </Each>
+      </View>
+      <If when={a.advice.length}>
+        <View style={{ gap: 4, paddingHorizontal: 16, paddingVertical: 12, borderTopWidth: 1, borderTopColor: colors.border, backgroundColor: a.level === "info" ? "transparent" : alpha(tone(), 0.06) }}>
+          <Each of={a.advice}>{(t) => <Rich text={t()} muted />}</Each>
+        </View>
+      </If>
     </View>
   );
 }
