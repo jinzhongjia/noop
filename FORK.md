@@ -43,6 +43,5 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
   README "Usage statistics" lists the switches that turn them off.
 - **Links and marks**: `app/app-menu.ts` homepage and issues, the Slack and Discord marks, the `src/core.ts`
   signature, `nsh.json` store and Linux metadata.
-- **Store identities and release scripts**: App Store, Mac App Store and Microsoft Store (`dev.huacnlee.noop`, team
-  `6K2XXVCSDD`, `nsh.json` `store` / `windows`), `scripts/release-*-app-store.sh` and `scripts/prepare-client-release.py`
-  are upstream's accounts and tooling; the store release sections of `AGENTS.md` do not apply here.
+- **Store identities**: App Store, Mac App Store and Microsoft Store (`dev.huacnlee.noop`, team `6K2XXVCSDD`,
+  `nsh.json` `store` / `windows`) are upstream's accounts. Their release scripts were removed from this fork.
