@@ -10,8 +10,9 @@ permissions:
   contents: read
 jobs:
   daemon:
-    # macOS, so the darwin binaries get Bun's ad-hoc signature; Bun cross-compiles the Linux and Windows ones
-    runs-on: macos-latest
+    # Bun cross-compiles every platform and ad-hoc signs the macOS arm64 binary itself, so Linux will do (hosted
+    # macOS arm64 runners are often short; only the DMG needs one)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
@@ -23,7 +24,7 @@ jobs:
       - run: git config --global user.name ci && git config --global user.email ci@ci && mise run test:e2e
       - run: mise run build:daemon "$GITHUB_REF_NAME"
       - name: smoke test the binary for this runner
-        run: dist/daemon/noop-darwin-arm64 --version | grep -F "$GITHUB_REF_NAME"
+        run: dist/daemon/noop-linux-x64 --version | grep -F "$GITHUB_REF_NAME"
       - run: mise run package:daemon "$GITHUB_REF_NAME"
       - uses: actions/upload-artifact@v4
         with: { name: daemon, path: dist/archives/*, if-no-files-found: error }
