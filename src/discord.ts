@@ -212,7 +212,7 @@ export function flush(host: string): string | null {
       const n = Number(meta.title?.match(/(\d+) 条/)?.[1] ?? 0) + events.length;
       writeDoc(f, { ...meta, title: title(n), cli: "auto" }, `${body}\n\n## More Discord messages ${now()}\n${rows(events).join("\n")}\n`);
     } else {
-      writeDoc(P("tasks", "inbox", `${id}.md`), { ...meta, title: title(events.length), cli: "auto", claimed_by: undefined, status: undefined, finished: undefined, wake_at: undefined, decision: undefined, attempt: undefined, resumed: "yes" },
+      writeDoc(P("tasks", "inbox", `${id}.md`), { ...meta, title: title(events.length), cli: "auto", claimed_by: undefined, status: undefined, finished: undefined, wake_at: undefined, decision: undefined, attempt: undefined, killed_runs: undefined, resumed: "yes" },
         `${batchBody(events)}\n\nThis is the standing Discord task: its earlier runs handled earlier messages. Handle only the messages above.\n`);
       unlinkSync(f);
     }

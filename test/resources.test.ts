@@ -40,6 +40,25 @@ test("allowedParallel still stops on low memory/disk and falls back to cores/3",
   expect(allowedParallel(s, {} as any, 0)).toBe(2); // max(2, floor(8/3))
 });
 
+// huacnlee-omarchy-lb, 2026-12-23: 24 cores and 33 GB started 8 and more agents; systemd-oomd killed the daemon 7 times.
+test("allowedParallel fits the default number of agents to the machine's memory", () => {
+  const s = { cores: 24, load1: 2, loadRatio: 0.08, cpuBusyPct: 10, memFreePct: 60, diskFreeGB: 1400, diskFreePct: 70 };
+  expect(allowedParallel(s, {} as any, 0)).toBe(8); // memory unknown: cores/3
+  expect(allowedParallel({ ...s, memTotalGB: 33 }, {} as any, 0)).toBe(5);
+  expect(allowedParallel({ ...s, memTotalGB: 128 }, {} as any, 0)).toBe(8);
+  expect(allowedParallel({ ...s, memTotalGB: 8 }, {} as any, 0)).toBe(2);
+  expect(allowedParallel({ ...s, memTotalGB: 33 }, { host: { max_parallel: 9 } } as any, 0)).toBe(9); // the owner's number wins
+  expect(allowedParallel({ ...s, memTotalGB: 33 }, { resources: { mem_per_agent_gb: 11 } } as any, 0)).toBe(3);
+});
+
+test("allowedParallel adds no agent while memory is low, and keeps those running", () => {
+  const s = { cores: 24, load1: 2, loadRatio: 0.08, cpuBusyPct: 10, memFreePct: 18, diskFreeGB: 1400, diskFreePct: 70, memTotalGB: 33 };
+  expect(allowedParallel(s, {} as any, 3)).toBe(3);
+  expect(allowedParallel(s, {} as any, 0)).toBe(1);
+  expect(allowedParallel({ ...s, memFreePct: 20 }, {} as any, 3)).toBe(5);
+  expect(allowedParallel(s, { host: { max_parallel: 0 } } as any, 0)).toBe(0);
+});
+
 test("allowedParallel honours max_parallel = 0 even under high CPU pressure", () => {
   const s = { cores: 2, load1: 0.2, loadRatio: 0.1, cpuBusyPct: 10, memFreePct: 70, diskFreeGB: 20, diskFreePct: 50 };
   const cfg = { host: { max_parallel: 0 } } as any;

@@ -13,7 +13,8 @@ import {
 import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, tellWithdrawn, withdrawDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
-import { RUN_LIMIT, STALLED, type Result, agentProcs, ask, atFollowupLimit, buildPrompt, isCliFailure, parseResult, quickAsk, runAgent, runLimits } from "./runner";
+import { startScopes } from "./scope";
+import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, atFollowupLimit, buildPrompt, isCliFailure, parseResult, quickAsk, runAgent, runLimits } from "./runner";
 import { maybeCompactMemory, writeRules } from "./rules";
 import { answersFollowUp, backoffMinutes, CHECKED_FALLBACK_MIN, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta } from "./waits";
 import { benchCmd, leaseHeld, recoverLease, resetAgents } from "./bench";
@@ -400,7 +401,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     children.push(id);
     journal(host, `  ↳ ${id} → ${f.agent ?? agent}: ${f.title}`);
   }
-  const done = { ...meta, channels: chans, cli_used: cli, finished: now(), status: res.status, gate_override: undefined, requeue_note: undefined, stalls: undefined };
+  const done = { ...meta, channels: chans, cli_used: cli, finished: now(), status: res.status, gate_override: undefined, requeue_note: undefined, stalls: undefined, killed_runs: undefined };
   // followups asked for but not created are recorded, never dropped silently; a rerun re-emitting them is not news
   const left = asked.slice(spawn.length);
   const dropped = droppedFollowups(left, capped);
@@ -798,9 +799,10 @@ async function drainAndExit(why: string, host: string) {
 
 /** What a failed run blames. A network the model API refuses is the exception: it is the owner's VPN or proxy, not
  *  this machine's tooling, so it is retried without blaming tooling. */
-export function failureKind(summary: string, out: string): "network" | "gateway" | "tooling" | "task" {
+export function failureKind(summary: string, out: string): "network" | "gateway" | "killed" | "tooling" | "task" {
   if (networkBlocked(out)) return "network";
   if (!/agent returned no result block/.test(summary)) return "task";
+  if (out.includes(`${KILLED}\n[exit 137]`)) return "killed";
   // The model API or its gateway answered 5xx ("a server-side issue, usually temporary", "No available accounts"):
   // nothing on this machine is broken. Just retry.
   const tail = out.slice(-4000);
@@ -823,7 +825,10 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
       `${meta.id} 在 ${host} 上没有返回结果（工具问题）。请检查 agent CLI（${meta.cli_used ?? "agent"}）及其登录状态。`),
       cfg, { kind: "notice", ref: meta.id, from: `hub@${host}` }).catch(() => {});
   }
-  if (attempt < (cfg.fleet?.max_attempts ?? 2)) {
+  // Being killed for memory says nothing about the task: up to three such runs do not use up its attempts
+  const kills = Number(meta.killed_runs ?? 0) + (kind === "killed" ? 1 : 0);
+  const free = kind === "killed" && kills <= 3;
+  if (free || attempt < (cfg.fleet?.max_attempts ?? 2)) {
     await locked(async () => {
       await _pull();
       const f = P("tasks", "failed", `${meta.id}.md`);
@@ -834,9 +839,13 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
       if (kept && kept.meta.started !== meta.started) return; // another run has it
       if (kept) unlinkSync(claim);
       unlinkSync(f);
-      writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, gate_override: (kept?.meta ?? meta).gate_override, claimed_by: undefined, status: undefined, attempt: String(attempt + 1) },
-        `${kept?.body ?? body}\n\n> Attempt ${attempt} failed: ${summary.slice(0, 300)}. Try a different approach.\n`);
-      journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : kind === "gateway" ? "model API outage" : tooling ? "tooling issue" : "task failure"})`);
+      writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, gate_override: (kept?.meta ?? meta).gate_override, claimed_by: undefined, status: undefined,
+        ...(free
+          ? { killed_runs: String(kills), requeue_note: `The last run on ${host} was killed, most likely because the machine ran out of memory. Check for partial work, and build and test with fewer parallel jobs.` }
+          : { attempt: String(attempt + 1) }) },
+        free ? (kept?.body ?? body) : `${kept?.body ?? body}\n\n> Attempt ${attempt} failed: ${summary.slice(0, 300)}. Try a different approach.\n`);
+      if (free) journal(host, `↻ ${meta.id} queued again: its run was killed, most likely for memory (${kills} of 3)`);
+      else journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : kind === "gateway" ? "model API outage" : tooling ? "tooling issue" : kind === "killed" ? "killed again" : "task failure"})`);
       await _commitPush(`[${host}] retry ${meta.id}`);
     });
     return;
@@ -1446,6 +1455,7 @@ async function daemon(cfg: Cfg) {
     } finally { chatNow = null; }
     logBrain(m, out, got);
   });
+  startScopes(); // before the recovery below: it ends agents a killed daemon left running
   await locked(async () => { // recover tasks this host was running when it died/restarted
     await _pull();
     guardMemory(host, { full: true }); // a crash may have zero-filled a memory file: restore it before anything reads it
