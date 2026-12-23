@@ -298,9 +298,19 @@ git tag v1.3.0 && git push origin v1.3.0
 推送 `v*` 标签后，CI 会：
 
 1. 运行 `check`、`test`、`test:e2e`，然后用标签名作版本号构建五个平台的守护进程，并打包成压缩包（`build:daemon`、`package:daemon`）；
-2. 构建 macOS 客户端（`build:macos --version <标签去掉 v> --build <运行编号>`），版本号同时写进 Info.plist 和设置页；
+2. 在 GitHub 托管的 `macos-15` 机器上构建 macOS 客户端（`build:macos --version <标签去掉 v> --build <运行编号>`），版本号同时写进 Info.plist 和设置页。这一步是可选的：GitHub 的 macOS arm64 机器经常排不上，排不上或构建失败时照样发布其余文件；
 3. 在 Linux 上构建 Android APK（`setup:android`、`build:android`），用仓库 secrets 里的发布密钥库签名（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`，别名 `noop`）；
 4. 生成 `SHA256SUMS`，把所有文件上传到这个标签的 GitHub Release。已有同名的草稿就上传到它并正式发布，没有就新建一个。
+
+Release 里缺 DMG 时，在一台 Mac 上补传（`SHA256SUMS` 要连同 DMG 重新生成）：
+
+```sh
+mise run build:macos --version <版本号，不带 v>
+mv dist/Noop.dmg dist/Noop-v<版本号>-macos-arm64.dmg
+gh release download v<版本号> -D dist/rel && cp dist/Noop-v<版本号>-macos-arm64.dmg dist/rel/
+(cd dist/rel && rm -f SHA256SUMS && shasum -a 256 -- * > SHA256SUMS)
+gh release upload v<版本号> dist/rel/Noop-v<版本号>-macos-arm64.dmg dist/rel/SHA256SUMS --clobber
+```
 
 在 GitHub 的 Actions 页面手动运行 release（`workflow_dispatch`）时只构建、不发布，可以勾选只构建 Android。
 

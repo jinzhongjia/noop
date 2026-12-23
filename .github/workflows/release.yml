@@ -45,7 +45,9 @@ jobs:
 
   macos:
     if: ${{ !inputs.android_only }}
-    runs-on: macos-latest
+    # macos-latest (macos-26-arm64) often finds no hosted runner: three tag runs on 2026-12-23 were cancelled after
+    # ~15 minutes of "not acquired". macos-15 is arm64 too. The DMG is optional: publish goes on without it.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
@@ -107,7 +109,9 @@ jobs:
         with: { name: android, path: dist/Noop-*.apk, if-no-files-found: error }
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # publishes the daemon binaries and the APK even when the macOS job failed or found no runner; the DMG is then
+    # built on a Mac (mise run build:macos) and uploaded with SHA256SUMS regenerated (docs/deploy.md)
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.daemon.result == 'success' && needs.android.result == 'success' }}
     needs: [daemon, macos, android]
     runs-on: ubuntu-latest
     permissions:
