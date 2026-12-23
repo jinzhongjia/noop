@@ -567,6 +567,12 @@ export function everyLabel(every: string): string {
 }
 export const intervalsWith = (every: string) => (INTERVALS.includes(every) ? INTERVALS : [...INTERVALS, every]);
 
+/** The rules the primary reported, with the saved ones over them. A primary from before the app had the agent order
+ *  reports `cli` as one name ("codex", "auto") and would save a list as "auto". `cli` is left out then, so the page
+ *  hides the row until that primary updates. */
+const withSaved = <T extends { cli?: string[] }>(reported: T, saved: object | undefined): T =>
+  ({ ...reported, ...saved, ...(Array.isArray(reported.cli) ? {} : { cli: undefined }) });
+
 /** The settings as the page shows them: what was saved (`current`) laid over what the primary last reported
  *  (`effective`). Through the cloud a save only updates `current` until the primary reports back, so every control
  *  that reads `effective` must find its saved value here, or it snaps back after "Saved". */
@@ -611,8 +617,8 @@ export function settingsShown(v: SettingsView): SettingsView {
     fallbacks: e.fallbacks || current.fallbacks ? shownFallbacks : e.fallbacks,
     // the cloud answers a save with the saved `current` but the previous `effective` until the primary pushes again
     hosts: e.hosts?.map((h) => ({ ...h, priority: current.fleet?.host_priority?.[h.host] ?? h.priority, tags: current.fleet?.host_tags?.[h.host] ?? h.tags })),
-    slack: e.slack && { ...e.slack, state: state!, rules: { ...e.slack.rules, ...rules } },
-    discord: e.discord && { ...e.discord, state: dstate!, rules: { ...e.discord.rules, ...drules } },
+    slack: e.slack && { ...e.slack, state: state!, rules: withSaved(e.slack.rules, rules) },
+    discord: e.discord && { ...e.discord, state: dstate!, rules: withSaved(e.discord.rules, drules) },
   } };
 }
 

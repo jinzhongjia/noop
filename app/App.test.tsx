@@ -3824,9 +3824,16 @@ describe("commands", () => {
         await app.waitFor(`id:${id}-agent-menu >> text:Same as Tripitaka`);
         expect(puts.pop()).toEqual({ [id]: { cli: [] } });
       }
-      known = {};
-      const app = await start("slack");
-      expect(app.count("id:slack-agent")).toBe(0);
+      // before the setting existed, a primary with `cli` in settings.json reported (and had saved) one name
+      for (const old of [{}, { cli: "codex" }, { cli: "auto" }]) {
+        known = old;
+        for (const id of ["slack", "discord"]) {
+          current[id] = { ...old };
+          const app = await start(id);
+          expect(app.count(`id:${id}-agent`)).toBe(0);
+          expect(app.count("text:not a function")).toBe(0);
+        }
+      }
     });
   }
 
