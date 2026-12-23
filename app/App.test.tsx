@@ -2422,6 +2422,34 @@ describe("notifications", () => {
     });
   });
 
+  test("a withdrawn card stops offering its options and shows why, in the chat and on its task's page", async () => {
+    const said = [
+      { id: "e31", ts: ts(31), from: "dev@linux-box", kind: "decision", ref: "D-0702", text: "App #12 怎么合并？", options: ["A: 合并 https://github.com/acme/app/pull/12", "B: 先不合并"] },
+      { id: "e32", ts: ts(32), from: "hub@linux-box", kind: "system", ref: "D-0702", text: "已撤回 D-0702，不用再回答：https://github.com/acme/app/pull/12 已关闭", withdrawn: "https://github.com/acme/app/pull/12 已关闭" },
+      { id: "e33", ts: ts(33), from: "dev@linux-box", kind: "notice", ref: "T-0005", text: "关闭了重复的 PR" },
+    ];
+    const old = [
+      { id: "o2", ts: ts(2), from: "dev@linux-box", kind: "decision", ref: "D-0701", text: "旧卡还合并吗？", options: ["A: 合并", "B: 等"] },
+      { id: "o3", ts: ts(3), from: "hub@linux-box", kind: "system", ref: "D-0701", text: "已撤回 D-0701，不用再回答：已被替代", withdrawn: "已被替代" },
+    ];
+    const app = await open("./App.tsx", { storage: STORAGE, network: {
+      ...hub([], said),
+      [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-0005", title: "t", agent: "dev", state: "done", decisions: ["D-0701", "D-0702"], events: old } },
+    }, width: 1200, height: 800, platform: "macos" });
+    await app.waitFor("id:withdrawn-D-0702");
+    expect(app.shows("id:withdrawn-reason-D-0702")).toBe(true);
+    expect(app.shows("id:replied-D-0702")).toBe(false);
+    expect(app.shows("id:other-D-0702")).toBe(false);
+    expect(app.shows("id:ignore-D-0702")).toBe(false);
+    expect(app.shows("id:other-D-0001")).toBe(true); // the open card is untouched
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/withdrawn-chat.png`);
+    await app.press("text:T-0005 >> nth=0");
+    await app.waitFor("id:withdrawn-D-0701"); // only the task's older messages carry this one
+    expect(app.shows("id:withdrawn-D-0702")).toBe(true);
+    expect(app.shows("text:D-0701 · Withdrawn")).toBe(true);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/withdrawn-task.png`);
+  });
+
   test("mark a message unread, the channel's unread count, and mark all as read", async () => {
     const app = await open("./App.tsx", {
       storage: { ...STORAGE, "hub.lastSeen": events[0].ts, "hub.notifyAsked": "1" },

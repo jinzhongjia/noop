@@ -40,6 +40,8 @@ export type Event = {
   channel?: string;
   /** In the owner's Briefing (src/briefing.ts): why this conclusion is worth reading. */
   brief?: Brief;
+  /** Why the card `ref` was withdrawn: nothing is left to answer. */
+  withdrawn?: string;
 };
 
 export const MEDIA = join(DATA, "..", "media");

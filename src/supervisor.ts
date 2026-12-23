@@ -4,6 +4,8 @@
 // Gates are never touched: a supervisor card never sets gate_override, so merge/release/external messages stay gated.
 import { existsSync, unlinkSync } from "node:fs";
 import { type Cfg, type HostBeat, L, P, journal, list, nextId, now, onlineHosts, readDoc, writeDoc } from "./core";
+import { withdrawDecision } from "./decisions";
+import { mergeCardPrs } from "./waits";
 
 export type Meta = Record<string, string>;
 export type Task = { meta: Meta; folder: "waiting" | "blocked"; body?: string };
@@ -239,7 +241,33 @@ export const approvalPending = (suites: { status?: string; conclusion?: string |
 const decisionState = (id: string) => existsSync(P("decisions", "open", `${id}.md`)) ? "open" as const
   : existsSync(P("decisions", "closed", `${id}.md`)) ? "closed" as const : undefined;
 
-export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = prState, needsApproval = ciNeedsApproval) {
+export type Withdrawn = { id: string; reason: string };
+/** Withdraw merge cards whose every PR was merged or closed after the card was sent: the owner acted on GitHub, or another
+ *  task closed the PR, and answering would change nothing (D-H0165). Settled before the card was sent → it asks something else
+ *  (`held`, not `created`: a task that asks again refreshes its open card, which keeps the first card's `created`).
+ *  Returns what it withdrew; the caller tells the chat once the hub has accepted it. */
+export function withdrawSettledCards(host: string, readPrState: (ref: string) => string): Withdrawn[] {
+  const out: Withdrawn[] = [];
+  for (const p of list(P("decisions", "open"), /^D-.*\.md$/)) {
+    const { meta, body } = readDoc(p);
+    const prs = meta.held ? mergeCardPrs(meta, body) : []; // not held: the judge still has it
+    if (!prs.length) continue;
+    const read = prs.map((r) => readPrState(r).split(" "));
+    if (!read.every(([s]) => s === "MERGED" || s === "CLOSED") || !read.some(([, at]) => Date.parse(at) > Date.parse(meta.held))) continue;
+    const reason = prs.map((r, i) => {
+      const url = `https://github.com/${r.replace("#", "/pull/")}`;
+      return read[i][0] === "MERGED" ? L(`${url} is already merged`, `${url} 已合并`) : L(`${url} is already closed`, `${url} 已关闭`);
+    }).join(L("; ", "；"));
+    if (withdrawDecision(meta.id, reason, "supervisor")) continue;
+    journal(host, L(`↩️ ${meta.id} withdrawn: ${reason}`, `↩️ ${meta.id} 已撤回：${reason}`));
+    out.push({ id: meta.id, reason });
+  }
+  return out;
+}
+
+export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = prState, needsApproval = ciNeedsApproval,
+  withdrawn: Withdrawn[] = []) {
+  withdrawn.push(...withdrawSettledCards(host, readPrState)); // first: the tasks it wakes are no longer blocked below
   const s = cfg.supervisor ?? {};
   const retired: string[] = s.retired_hosts ?? cfg.fleet?.retired_hosts ?? [];
   const ctx: Ctx = {

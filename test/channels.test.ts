@@ -83,8 +83,10 @@ test("channelDigest: the channel's own talk (incl. the team's replies) plus main
     { id: "3", from: "lead@x", kind: "notice", text: "result", ref: "T-0001" },
     { id: "4", from: "owner", kind: "owner", text: "other room", channel: "b", ref: "T-0001" },
     { id: "5", from: "hub", kind: "system", text: "ack", ref: "T-0001" },
+    { id: "6", from: "hub", kind: "system", text: "withdrew D-0001", ref: "D-0001", withdrawn: "closed" }, // without it the card looks unanswered here
   ];
   expect(digest2(evs, ["T-0001"], "a").map((e) => e.id)).toEqual(["1", "2", "3"]);
+  expect(digest2(evs, ["T-0001", "D-0001"], "a").map((e) => e.id)).toEqual(["1", "2", "3", "6"]);
   expect(digest2(evs, ["T-0001"], "b").map((e) => e.id)).toEqual(["3", "4"]);
 });
 

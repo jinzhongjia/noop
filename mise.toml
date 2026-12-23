@@ -191,6 +191,7 @@ description = "Offline end to end: a sandbox mirror synced to a local fake of th
 shell = "bash -c"
 run = '''
 set -euo pipefail
+unset NOOP_AGENT # an agent runs this too, and `noop decide` answers for the owner only
 trap 'echo "FAIL: test:e2e line $LINENO: $BASH_COMMAND" >&2' ERR
 SRC=$(pwd)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT

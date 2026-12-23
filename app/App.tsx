@@ -144,6 +144,7 @@ import {
 import {
   answeredIds,
   answerOf,
+  withdrawalOf,
   choiceLabel,
   choicesOf,
   dayLabel,
@@ -1972,6 +1973,8 @@ function Message(props: {
   hub: Hub;
   event: HubEvent;
   answered: () => Set<string>;
+  /** Where a card's answer or withdrawal is looked up; the live feed by default (a task's page adds its older messages). */
+  events?: () => HubEvent[];
   /** The pending ask the keyboard acts on. */
   target: () => string | null;
   onAnswer: (ref: string, choice: string) => void;
@@ -2006,7 +2009,8 @@ function Message(props: {
     </View>
   );
   const done = () => !!e.ref && props.answered().has(e.ref);
-  const picked = () => (e.ref && done() ? answerOf(props.hub.events(), e.ref) : null);
+  const picked = () => (e.ref && done() ? answerOf(props.events?.() ?? props.hub.events(), e.ref) : null);
+  const withdrawn = () => (ask && done() ? withdrawalOf(props.events?.() ?? props.hub.events(), e.ref!) : undefined);
   const targeted = () => ask && !done() && props.target() === e.ref;
   const rec = recommended(e);
   // a phone has no width to spare: the avatar sits in the name's row, and the message takes the whole column
@@ -2053,7 +2057,10 @@ function Message(props: {
               <Badge label={tag ?? L("Needs you", "需要你")} variant={done() ? "neutral" : "warn"} />
               <Text style={{ fontFamily: MONO, fontSize: 13, color: colors.muted }}>{e.ref}</Text>
               <View style={{ flex: 1 }} />
-              <If when={done()}>
+              <If when={withdrawn()}>
+                <Text testID={`withdrawn-${e.ref}`} style={{ fontSize: 13, color: colors.muted }}>{L("Withdrawn", "已撤回")}</Text>
+              </If>
+              <If when={done() && !withdrawn()}>
                 <View testID={`replied-${e.ref}`} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                   <Icon name="check" size={14} tint={colors.up} />
                   <Text style={{ fontSize: 13, color: colors.up }}>{L("Replied", "已回复")}</Text>
@@ -2083,6 +2090,9 @@ function Message(props: {
               {/* answered: the card is a record, not a second chance to send; a free-text answer shows as it was sent */}
               <If when={done() && picked() && !choicesOf(e).some((c) => c.toUpperCase() === picked()!.toUpperCase())}>
                 <Text testID={`answer-${e.ref}`} style={{ fontSize: size.small, color: colors.muted }}>{L(`Your reply: ${answerText(`${e.ref} ${picked()}`)}`, `你的回复：${answerText(`${e.ref} ${picked()}`)}`)}</Text>
+              </If>
+              <If when={withdrawn()}>
+                {(w) => <View testID={`withdrawn-reason-${e.ref}`} selectable><Rich text={w().withdrawn!} quiet /></View>}
               </If>
               <If when={!done()}>
                 <Button testID={`other-${e.ref}`} label={L("Other instructions…", "其他指示…")} variant="outline" onPress={() => props.onReply(e.ref!)} />
@@ -2733,8 +2743,10 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   const saying = signal<HubEvent[]>([]);
   const talk = computed(() => {
     const refs = new Set([props.id, ...(older()?.decisions ?? []), ...(t()?.decision ? [t()!.decision!] : [])]);
-    return merge(merge(older()?.events ?? [], props.hub.events()), saying()).filter((e) => !!e.ref && refs.has(e.ref) && (e.thread || !(isHub(e.from) && e.kind === "system")));
+    return merge(merge(older()?.events ?? [], props.hub.events()), saying()).filter((e) => !!e.ref && refs.has(e.ref) && (e.thread || e.withdrawn || !(isHub(e.from) && e.kind === "system")));
   });
+  /** The live feed with this task's older messages: where its cards' answers are looked up. */
+  const heard = computed(() => merge(props.hub.events(), talk()));
   /** What the task produced: the reports and files the team attached to it, newest first, each name once: a rewritten report is uploaded anew and only its newest copy lists (images stay in
    *  the conversation). The head lists them so a finished task's result is one press away, not a scroll down. */
   const outputs = computed(() => {
@@ -2748,11 +2760,12 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   /** The questions this task put to the owner, oldest first, each with its answer (or that it still waits), and the last run's
    *  result: the head sums up what was decided and where it ended, so the owner need not read the whole conversation. */
   const decisions = computed(() => {
-    const seen = new Set<string>(), all = talk(), out: { ref: string; ts: string; question: string; answer: string | null; ignored: boolean }[] = [];
+    const seen = new Set<string>(), all = talk(), feed = heard(), out: { ref: string; ts: string; question: string; answer: string | null; ignored: boolean }[] = [];
     for (const e of all) {
       if (!isAsk(e) || seen.has(e.ref!)) continue;
       seen.add(e.ref!);
-      const a = answerOf(merge(props.hub.events(), all), e.ref!);
+      const a = answerOf(feed, e.ref!);
+      if (a === null && withdrawalOf(feed, e.ref!)) { out.push({ ref: e.ref!, ts: e.ts, question: askLine(e.text) || e.ref!, answer: L("Withdrawn", "已撤回"), ignored: true }); continue; }
       const opt = a && a !== IGNORE ? optionText(e, a.split(/[\s,，]/)[0]) : "";
       out.push({ ref: e.ref!, ts: e.ts, question: askLine(e.text) || e.ref!, answer: a === null ? null : a === IGNORE ? L("Ignored", "忽略") : opt && opt !== choiceLabel(a) ? opt : answerText(`${e.ref} ${a}`), ignored: a === IGNORE });
     }
@@ -2761,7 +2774,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   const lastRun = computed(() => { const r = older()?.runs ?? t()?.runs ?? []; const x = r[r.length - 1]; return x && t()?.state !== "active" && x.summary ? x : null; });
   const conversation = computed(() => taskConversation({ ...older(), ...t(), id: props.id, title: t()?.title ?? "", agent: t()?.agent ?? "", request: older()?.request ?? t()?.request, runs: older()?.runs ?? t()?.runs }, talk()));
   const timeline = computed(() => rows(conversation()));
-  const settled = computed(() => answeredIds(merge(props.hub.events(), talk())));
+  const settled = computed(() => answeredIds(heard()));
   const text = signal("");
   let taskComposer: InputRef | undefined;
   let taskCaret: { start: number; end: number } | null = null;
@@ -2877,7 +2890,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     if ("day" in row) return <Text style={{ alignSelf: "center", fontSize: 13, color: colors.faint, marginTop: 22, marginBottom: 8 }}>{dayLabel(row.day)}</Text>;
     const e = row.event;
     if (e.from === "owner") return <OwnerBubble hub={props.hub} event={e} />;
-    return <Message hub={props.hub} event={e} answered={settled} target={() => null}
+    return <Message hub={props.hub} event={e} answered={settled} events={heard} target={() => null}
       onAnswer={(ref, choice) => void props.hub.send(`${ref} ${choice}`, ref, [], true).catch((err) => note.set(String((err as Error)?.message ?? err)))}
       onReply={() => hint.set(L("Write your instructions in the box below.", "在下面的输入框继续说。"))} />;
   };

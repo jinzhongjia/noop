@@ -6,7 +6,8 @@ import type { Brief } from "./briefing";
 import { appendEvent, type Event, forwardEvent, storeMedia, uploadMedia } from "./server";
 
 export type NotifyOpts = { kind?: Event["kind"]; ref?: string; options?: string[]; attachments?: string[]; from?: string;
-  /** Team channel only: no ntfy / Slack / Discord (agents' routine results). */ quiet?: boolean; brief?: Brief };
+  /** Team channel only: no ntfy / Slack / Discord (agents' routine results). */ quiet?: boolean; brief?: Brief;
+  /** Why the card `ref` was withdrawn: the apps close it. */ withdrawn?: string };
 
 
 async function slackUpload(n: Cfg, file: string, thread?: string) {
@@ -36,7 +37,7 @@ export async function notify(text: string, cfg: Cfg, o: NotifyOpts = {}): Promis
   const ids: string[] = [];
   const files = (o.attachments ?? []).filter((f) => existsSync(f));
   // 1) the hub's own chat timeline (primary-local; workers forward to the primary server)
-  const ev = { from: o.from ?? `hub@${hostName(cfg)}`, kind: o.kind ?? "notice", text, ref: o.ref, options: o.options, ...(o.brief ? { brief: o.brief } : {}) } as Omit<Event, "id" | "ts">;
+  const ev = { from: o.from ?? `hub@${hostName(cfg)}`, kind: o.kind ?? "notice", text, ref: o.ref, options: o.options, ...(o.brief ? { brief: o.brief } : {}), ...(o.withdrawn ? { withdrawn: o.withdrawn } : {}) } as Omit<Event, "id" | "ts">;
   if (isPrimary(cfg)) { appendEvent({ ...ev, attachments: files.map(storeMedia) }); ids.push("hub"); }
   else {
     const urls = (await Promise.all(files.map((f) => uploadMedia(f, cfg)))).filter(Boolean) as string[];

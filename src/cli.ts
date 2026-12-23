@@ -10,7 +10,7 @@ import {
   type Cfg, type HostBeat, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, guardMemory, heartbeat, hostCaps, hostName, journal,
   list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
 } from "./core";
-import { amendDecision, closeDecision, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision } from "./decisions";
+import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, tellWithdrawn, withdrawDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
 import { RUN_LIMIT, STALLED, type Result, agentProcs, ask, atFollowupLimit, buildPrompt, isCliFailure, parseResult, quickAsk, runAgent, runLimits } from "./runner";
@@ -24,7 +24,7 @@ import { init } from "./setup";
 import { bridgeRestart, stayAwake } from "./awake";
 import { computeMetrics, evolutionMetrics } from "./metrics";
 import { writeUsageReport } from "./usage-report";
-import { checkUnrunnable, supervise } from "./supervisor";
+import { checkUnrunnable, supervise, type Withdrawn } from "./supervisor";
 import { collect, LEARN_PROMPT } from "./sessions";
 import { githubStarved } from "./github";
 import { prMergeCmd, pushCmd } from "./merge";
@@ -578,6 +578,12 @@ async function answerReplies(cfg: Cfg, host: string, queued: ReturnType<typeof p
       journal(host, L(`↩️ ${r.id} was already answered; the owner's words went to the chat assistant`, `↩️ ${r.id} 已经答过；这段话交给聊天助手处理`));
       await handleOwnerMessage(`${r.id} ${r.answer}`, undefined, true);
     } else if (r.id.startsWith("D-") && existsSync(P("decisions", "closed", `${r.id}.md`)) && !/^override\b/i.test(r.answer)) {
+      const closed = readDoc(P("decisions", "closed", `${r.id}.md`)).meta;
+      if (closed.withdrawn) { // the answer crossed the withdrawal (or an older app still offers the options): say it was not used
+        journal(host, L(`↩️ ${r.id} was withdrawn before the owner's answer (${r.answer}), nothing was done with it`, `↩️ ${r.id} 在老板回答（${r.answer}）前已撤回，这个回答没有执行`));
+        await notify(L(`${r.id} was withdrawn before your answer was handled, so the answer was not used. ${closed.answer}`, `${r.id} 在处理你的回答前已撤回，这个回答没有执行。原因：${closed.answer.replace(/^withdrawn: /, "")}`), cfg);
+        continue;
+      }
       // the same answer again (a second tap): nothing new to do
       journal(host, L(`↩️ ${r.id} was already answered, this duplicate reply is ignored`, `↩️ ${r.id} 已经答过，这次的重复回复被忽略`));
     } else if (/^override\b/i.test(r.answer) && overrideJudge(r.id, r.answer.replace(/^override[\s:：]*/i, ""), r.source, host)) {
@@ -1036,12 +1042,14 @@ function pruneMediaHourly(cfg: Cfg) {
 
 /** Stall supervisor (T-0728): every [supervisor] every_minutes (30) chase waiting/blocked tasks like a team lead. */
 let lastSupervise = 0;
+/** Cards the last pass withdrew, told to the chat after the commit: another host's answer can still win it. */
+const withdrawnCards: Withdrawn[] = [];
 function maybeSupervise(cfg: Cfg, host: string) {
   if (cfg.supervisor?.enabled === false) return;
   const every = (cfg.supervisor?.every_minutes ?? 30) * 60_000;
   if (Date.now() - lastSupervise < every) return;
   lastSupervise = Date.now();
-  try { supervise(cfg, host); } catch (e) { journal(host, `💥 supervisor: ${e}`); }
+  try { supervise(cfg, host, undefined, undefined, undefined, withdrawnCards); } catch (e) { journal(host, `💥 supervisor: ${e}`); }
 }
 
 export async function tick(cfg: Cfg, background = false) {
@@ -1072,6 +1080,7 @@ export async function tick(cfg: Cfg, background = false) {
     }
     await _commitPush(`[${host}] tick`, { force: back }); // with the heartbeat, or the primary requeues them again
   });
+  for (const { id, reason } of withdrawnCards.splice(0)) if (isWithdrawn(id)) void track(tellWithdrawn(id, reason, cfg));
   pruneMediaHourly(cfg);
   await retryLogins(cfg);
   if (primary || pendingLoginIds().size) await handleReplies(cfg, host);
@@ -1580,7 +1589,8 @@ const HELP = `Noop — your own AI team
   noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy|exclusive] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex|agy|opencode|devin]
   (-w exclusive: starts only on an idle host and nothing else starts there while it runs; -r bench: one per host, beside other tasks)
   noop bench [--max 20] -- <cmd>  run one measurement with the other agents on this host paused (resumed after)
-  noop decide D-0001 "A"      answer a decision from the terminal
+  noop decide D-0001 "A"      answer a decision from the terminal (the owner only)
+  noop withdraw D-0001 "why"  take back an open card nobody needs to answer any more; approves nothing, wakes the task that asked
   noop learn [--full] [--dry]  learn the CEO from local Claude/Codex/OpenCode/Devin/Antigravity sessions (digest stays local; principles go to memory)
   noop metrics [days]         per-agent success, judge vs owner decisions (feeds self-evolution)
   noop usage                  weekly usage report (also posted every Monday by the built-in routine)
@@ -1636,6 +1646,8 @@ async function main() {
     }
     case "decide": {
       const [id, ...ans] = rest;
+      // an answer from here counts as the owner's and opens the merge gate, so a running agent may not give one
+      if (process.env.NOOP_AGENT) { console.error('only the owner answers a card; if nobody needs to answer it any more: noop withdraw D-0001 "<reason>"'); process.exitCode = 1; return; }
       // the apps mark a card answered from the owner's messages (app/hub.ts answeredIds): post the answer as a tap would
       const echo = async () => {
         const ev = { from: "owner", kind: "owner", text: `${id} ${ans.join(" ")}` } as const;
@@ -1648,6 +1660,20 @@ async function main() {
       } else journal(host, `✔ ${id} owner answered via cli: ${ans.join(" ")}`);
       await commitPush(`[${host}] decide ${id}`);
       return void (await echo());
+    }
+    case "withdraw": { // an agent takes back a card nobody needs to answer any more; it can never answer one
+      const [id = "", ...words] = rest;
+      const reason = words.join(" ").replace(/\s+/g, " ").trim(), by = process.env.NOOP_AGENT || `owner(cli@${host})`;
+      const fail = (why: string) => { console.error(`not withdrawn: ${why}`); process.exitCode = 1; };
+      if (!id || !reason) { console.error('usage: noop withdraw D-0001 "<one-line reason>"'); process.exitCode = 2; return; }
+      if (!(await pull())) return fail("could not sync with the hub, so the owner may have answered already; try again");
+      const no = withdrawDecision(id, reason, by);
+      if (no) return fail(no);
+      const lost = await commitWithdrawal(id, reason, by, () => commitPush(`[${host}] withdraw ${id}`));
+      if (lost) return fail(lost);
+      journal(host, L(`↩️ ${id} withdrawn by ${by}: ${reason}`, `↩️ ${id} 已由 ${by} 撤回：${reason}`));
+      await tellWithdrawn(id, reason, cfg);
+      return void console.log(`withdrew ${id}; the task that asked wakes up with the reason`);
     }
     case "status": return void (await status(cfg, rest.includes("--brief")));
     case "learn": {

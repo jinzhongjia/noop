@@ -8,9 +8,9 @@ export function sortChannels(cs: readonly Channel[]): Channel[] {
 }
 
 /** A channel's digest (mirrors cloud/src/tools.ts channelDigest): main-chat messages about its tasks and cards, newest
- *  last; task-thread chatter and the hub's acks stay on the task page. */
-export function channelDigest<E extends { ref?: string; from: string; thread?: boolean; kind?: string; channel?: string }>(events: readonly E[], refs: readonly string[], slug?: string, limit = 80): E[] {
+ *  last; task-thread chatter and the hub's acks stay on the task page, except the one that withdraws a card: without it the card still offers its options. */
+export function channelDigest<E extends { ref?: string; from: string; thread?: boolean; kind?: string; channel?: string; withdrawn?: string }>(events: readonly E[], refs: readonly string[], slug?: string, limit = 80): E[] {
   const want = new Set(refs);
   // what was said in the channel itself (the owner, the team's replies) plus the main chat's results and cards about its work
-  return events.filter((e) => !e.thread && (e.channel ? e.channel === slug : !!e.ref && want.has(e.ref) && !/^hub/.test(e.from) && e.kind !== "system")).slice(-limit);
+  return events.filter((e) => !e.thread && (e.channel ? e.channel === slug : !!e.ref && want.has(e.ref) && (!!e.withdrawn || (!/^hub/.test(e.from) && e.kind !== "system")))).slice(-limit);
 }

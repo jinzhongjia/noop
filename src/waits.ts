@@ -52,6 +52,27 @@ export function isMergeCard(meta: { question?: string; options?: string; kind?: 
   return /合并|\bmerge\b/i.test(meta.question ?? "");
 }
 
+/** A merge card that asks for more than the merge itself: a release, a revert, what to do once it is merged. */
+const BEYOND_MERGE = /发布|发版|并发|再发|上线|部署|回滚|撤销|重开|已合并|合并(了|之?后)|release|publish|deploy|revert|reopen|merged|after .*merg/i;
+
+/** "owner/repo#N" of every PR a merge card asks about: those its question names plus every PR linked in its options. Empty
+ *  when that is not certain (a "#12" whose repository is not on the card) or when the question or an option goes beyond
+ *  the merge (BEYOND_MERGE), so such a card is never taken back for its PR's state alone. */
+export function mergeCardPrs(meta: { question?: string; options?: string; kind?: string }, body = ""): string[] {
+  const q = meta.question ?? "", options = meta.options ?? "";
+  if (!isMergeCard(meta) || BEYOND_MERGE.test(`${q}\n${options}`)) return [];
+  const links = (s: string) => [...s.matchAll(/github\.com\/([\w.-]+\/[\w.-]+)\/(pull|issues)\/(\d+)/g)].map((m) => ({ ref: `${m[1]}#${m[3]}`, n: m[3], pr: m[2] === "pull" }));
+  const all = links(`${q}\n${options}\n${body}`);
+  const out = new Set(links(`${q}\n${options}`).filter((l) => l.pr).map((l) => l.ref));
+  for (const m of q.replace(/https?:\S+/g, "").matchAll(/(?:([\w.-]+\/[\w.-]+))?#(\d+)/g)) {
+    if (m[1]) { out.add(`${m[1]}#${m[2]}`); continue; }
+    const hits = [...new Set(all.filter((l) => l.n === m[2]).map((l) => l.ref))];
+    if (hits.length !== 1) return [];
+    if (all.some((l) => l.ref === hits[0] && l.pr)) out.add(hits[0]);
+  }
+  return [...out];
+}
+
 /** First line of a merge card: the PR link and what the owner has to do. */
 export function mergeHeadline(text: string): string {
   const url = text.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/)?.[0];
