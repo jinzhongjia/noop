@@ -82,6 +82,11 @@ legible. When a change here and the code disagree, fix one of them in the same c
   12 pt `detail` under it, `right` for a shortcut or a value, and a choice's check on the trailing side (`checked`).
 - A group inside a menu takes a `MenuLabel` title and is parted from the next by a `MenuSep`.
 - A custom menu that cannot use `MenuRow` (the account menu's segments) takes its measures from `menuRow`.
+- A menu never lays out the choices of a submenu in itself: the row shows the current value and a chevron, and the choices
+  open from it (the account menu's language). Appearance is the exception, as it is one short control: segments.
+- On iOS the account menu is the system's glass sheet. What lies on it is a wash of the text color (`Section` and
+  `Segmented` with `glass`), never an opaque card, so the sheet reads as one piece of glass. A row with nothing to do
+  (Mark all as read) and a masked value are left out rather than shown dimmed.
 
 ## Sidebar header
 

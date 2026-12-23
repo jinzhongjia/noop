@@ -29,6 +29,7 @@ The window's materials, transparency, fades and other cross-cutting look rules a
 | `IconButton` | Icon-only action. Square `ghost` (toolbars, sidebar) in `size` sm / md, or round `primary` (send). `label` is its name and tooltip. |
 | `Input` | One-line text field, as tall as a `md` button. |
 | `Switch` | On / off. |
+| `Segmented` | One of a few short options, all in view (the appearance). `fill` spans the row; `glass` on a glass sheet. |
 | `Badge` | Short tag. `variant`: neutral / accent / info / warn / danger. |
 | `Count` | A number that asks to be seen (unread). `variant`: accent / neutral. |
 | `Indicator` | Status dot. `status`: running / waiting / done / online / queued / idle / error. |

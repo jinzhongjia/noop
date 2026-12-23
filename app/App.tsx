@@ -44,10 +44,9 @@ import fs from "fs/promises";
 import type { InputRef, InputStyle, JSX, ScrollRef, ViewStyle } from "nsh";
 import type { SpeechSession } from "nsh-extra";
 import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewCustomNode, type TextViewInline } from "nsh/base";
-// MenuButton and SegmentedControl through the namespaces: runtimes before NSH's native iOS controls (longbridge/nsh#1736)
-// lack these exports, and a missing named import would fail to link. Without them iOS keeps the drawn menu and choices.
+// MenuButton through the namespace: runtimes before NSH's native iOS controls (longbridge/nsh#1736) lack the export, and
+// a missing named import would fail to link. Without it iOS keeps the drawn menu.
 import * as nshBase from "nsh/base";
-import * as nshMobile from "nsh/mobile";
 import { isAvailable as hasWindow, titleBar, currentWindow } from "nsh/desktop";
 // pickSavePath through the namespace: runtimes older than it lack the export, and a missing named import would fail to link
 import * as nshDesktop from "nsh/desktop";
@@ -61,9 +60,7 @@ import { useNsMetry, useScreenTracking } from "nsmetry";
 /** One row of the system menu `MenuButton` shows: an action, a submenu (`items`) or an inline group (`inline`). */
 type MenuButtonItem = { id: string; label: string; icon?: string; disabled?: boolean; checked?: boolean; inline?: boolean; items?: MenuButtonItem[] };
 type MenuButtonProps = { testID?: string; accessibilityLabel?: string; title?: string; items: MenuButtonItem[]; onSelect: (event: { id: string }) => void; style?: ViewStyle; children?: JSX.Element };
-type SegmentedControlProps = { testID?: string; items: { title: string }[]; selectedIndex: number; onChange: (event: { index: number }) => void };
 const MenuButton = (nshBase as { MenuButton?: (props: MenuButtonProps) => JSX.Element }).MenuButton;
-const SegmentedControl = (nshMobile as { SegmentedControl?: (props: SegmentedControlProps) => JSX.Element }).SegmentedControl;
 import { createSettingsToast, SettingsToast } from "./settings-toast";
 import { agentDisplayName, avatarOf } from "./avatars";
 import { badgeCount } from "./badge";
@@ -542,9 +539,22 @@ function setTheme(pref: ThemePref) {
 function toggleTheme() {
   setTheme(colorScheme() === "dark" ? "light" : "dark");
 }
-/** The three appearances, for the iOS segmented controls (Auto first, as the system's own). */
+/** The three appearances, for the segmented controls (Auto first, as the system's own). */
 const THEME_PREFS: ThemePref[] = ["system", "light", "dark"];
 const themeTitle = (pref: ThemePref) => pref === "system" ? L("Auto", "自动") : pref === "light" ? L("Light", "浅色") : L("Dark", "深色");
+/** The appearance as segments: Auto, Light, Dark. `glass`: on the account sheet. */
+function AppearanceSegments(props: { glass?: boolean; testID: string }) {
+  return (
+    <Segmented
+      fill
+      glass={props.glass}
+      accessibilityLabel={L("Appearance", "外观")}
+      options={THEME_PREFS.map((t) => ({ value: t, label: themeTitle(t), testID: `${props.testID}-${t}` }))}
+      value={themePref()}
+      onChange={setTheme}
+    />
+  );
+}
 
 // ---------------------------------------------------------------- small pieces (the gallery's idioms)
 
@@ -3538,16 +3548,22 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
     <Icon name="chevron-up" size={12} tint={colors.faint} />
   </>;
   if (ios) {
-    /** iOS: the system sheet, its rows in the grouped-list style of Settings. */
+    /** iOS: the system sheet: the appearance as segments, then one card of rows. The languages are a page behind their row. */
     const open = signal(false);
-    /** The sheet's rows' height, which it rests at (an estimate until they are laid out). */
-    const height = signal(360);
+    const page = signal<"menu" | "language">("menu");
+    /** The page's height, which the sheet rests at and moves to as the page changes (an estimate until it is laid out). */
+    const height = signal(320);
+    /** There was something to mark as read when the sheet opened: read then, so the row does not go as the sheet closes. */
+    const unread = signal(false);
+    const show = () => { Keyboard.dismiss(); page.set("menu"); unread.set(props.reads.main().length > 0); open.set(true); };
     /** Closes the sheet, then does what the row is for. */
     const then = (work: () => void) => () => { open.set(false); work(); };
     const icon = (name: IconName) => <Icon name={name} size={20} tint={colors.muted} />;
+    // A component, so its color follows the appearance as it is switched on the sheet itself.
+    const Heading = (p: { text: string }) => <Text style={{ fontSize: 20, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{p.text}</Text>;
     return (
       <>
-        <View role="button" testID="user-menu" accessibilityLabel={menuLabel()} onPress={() => { Keyboard.dismiss(); open.set(true); }} activeStyle={hovered()} style={triggerStyle()}>
+        <View role="button" testID="user-menu" accessibilityLabel={menuLabel()} onPress={show} activeStyle={hovered()} style={triggerStyle()}>
           {triggerContent()}
         </View>
         {/* The system's own sheet (UIKit): as tall as its rows, with the grabber, and on iOS 26 its floating glass. */}
@@ -3559,47 +3575,44 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
           grabber
           accessibilityLabel={menuLabel()}
         >
-          <View onLayout={({ bounds }) => height.set(Math.ceil(bounds.size.height))} style={{ gap: 22, paddingTop: 28, paddingBottom: 4 }}>
-            <View testID="user-sheet" style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 20, paddingTop: 4 }}>
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text style={{ fontSize: 20, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>{account() || L("Account", "账户")}</Text>
-                <If when={email()}>
-                  <Text style={{ fontSize: 14, color: colors.muted, numberOfLines: 1 }}>{priv(email())}</Text>
-                </If>
+          <View testID="user-sheet" onLayout={({ bounds }) => height.set(Math.ceil(bounds.size.height))} style={{ paddingTop: 28, paddingBottom: 4 }}>
+            <If when={page() === "language"} else={
+              <View style={{ gap: 16 }}>
+                <View style={{ gap: 2, paddingHorizontal: 20, paddingTop: 4 }}>
+                  <Heading text={account() || L("Account", "账户")} />
+                  <If when={revealed() && email()}>
+                    <Text style={{ fontSize: 14, color: colors.muted, numberOfLines: 1 }}>{email()}</Text>
+                  </If>
+                </View>
+                <View style={{ paddingHorizontal: 16 }}><AppearanceSegments glass testID="theme" /></View>
+                <Section glass>
+                  <SetRow first label={L("Settings", "设置")} leading={icon("settings")} inset={48} chevron onPress={then(props.onSettings)} testID="settings" />
+                  <SetRow label={L("Memory", "记忆")} leading={icon("scroll")} inset={48} chevron onPress={then(props.onRules)} testID="menu-memory" />
+                  <SetRow glass label={L("Language", "语言")} leading={icon("globe")} inset={48} value={LANGS.find((l) => l.id === lang())?.label} chevron onPress={() => page.set("language")} testID="menu-language" />
+                  <If when={unread()}>
+                    <SetRow label={L("Mark all as read", "全部已读")} leading={icon("check")} inset={48} onPress={then(props.reads.all)} testID="mark-all-read" />
+                  </If>
+                </Section>
               </View>
-            </View>
-            <Section title={L("Appearance", "外观")} glass>
-              {SegmentedControl
-                ? <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-                    <SegmentedControl testID="menu-appearance"
-                      items={THEME_PREFS.map((t) => ({ title: themeTitle(t) }))}
-                      selectedIndex={THEME_PREFS.indexOf(themePref())}
-                      onChange={({ index }) => setTheme(THEME_PREFS[index] ?? "system")} />
+            }>
+              <PopIn side="right">
+                <View style={{ gap: 12 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", paddingLeft: 8, paddingRight: 20 }}>
+                    <View role="button" testID="menu-language-back" accessibilityLabel={L("Back", "返回")} onPress={() => page.set("menu")} activeStyle={hovered()}
+                      style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 22 }}>
+                      <Icon name="back" size={20} tint={colors.text} />
+                    </View>
+                    <Heading text={L("Language", "语言")} />
                   </View>
-                // A runtime without the native control: the same choice as rows.
-                : <Choices label={L("Appearance", "外观")}
-                    choices={THEME_PREFS.map((t) => ({ id: t, label: themeTitle(t), testID: `theme-${t}` }))}
-                    selected={themePref()}
-                    onPick={(id) => setTheme(id as ThemePref)} />}
-            </Section>
-            <Section title={L("Language", "语言")} glass>
-              {SegmentedControl
-                ? <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-                    <SegmentedControl testID="menu-language"
-                      items={LANGS.map((l) => ({ title: l.label }))}
-                      selectedIndex={Math.max(0, LANGS.findIndex((l) => l.id === lang()))}
-                      onChange={({ index }) => { const l = LANGS[index]; if (l && l.id !== lang()) pickLang(l.id); }} />
-                  </View>
-                : <Choices label={L("Language", "语言")}
-                    choices={LANGS.map((l) => ({ id: l.id, label: l.label, testID: `menu-lang-${l.id}` }))}
-                    selected={lang()}
-                    onPick={(id) => pickLang(id)} />}
-            </Section>
-            <Section glass>
-              <SetRow first label={L("Memory", "记忆")} leading={icon("scroll")} inset={48} chevron onPress={then(props.onRules)} testID="menu-memory" />
-              <SetRow label={L("Settings", "设置")} leading={icon("settings")} inset={48} chevron onPress={then(props.onSettings)} testID="settings" />
-              <SetRow label={L("Mark all as read", "全部已读")} leading={icon("check")} inset={48} disabled={!props.reads.main().length} onPress={then(props.reads.all)} testID="mark-all-read" />
-            </Section>
+                  <Section glass>
+                    <Choices label={L("Language", "语言")}
+                      choices={LANGS.map((l) => ({ id: l.id, label: l.label, testID: `menu-lang-${l.id}` }))}
+                      selected={lang()}
+                      onPick={(id) => { pickLang(id); page.set("menu"); }} />
+                  </Section>
+                </View>
+              </PopIn>
+            </If>
           </View>
         </Dialog>
       </>
@@ -4681,8 +4694,10 @@ function notifyModel(push: Push, view: () => SettingsView | null, save: (patch: 
   return { prefs, setPrefs, state, short };
 }
 
-/** A grouped, inset section: a muted title above, rows on one rounded surface, a hint below. */
-/** `glass`: on a glass sheet, a card that keeps the material's tint and its rows readable over what is behind. */
+/**
+ * A grouped, inset section: a muted title above, rows on one rounded surface, a hint below. `glass`: on a glass sheet, the
+ * card is a thin wash of the material rather than a slab over it.
+ */
 function Section(props: { title?: string; hint?: string; testID?: string; glass?: boolean; children: JSX.Element }) {
   return (
     <View testID={props.testID} style={{ gap: 7 }}>
@@ -4691,7 +4706,7 @@ function Section(props: { title?: string; hint?: string; testID?: string; glass?
       </If>
       {/* iOS draws a grouped card with no edge, as the system's Settings; elsewhere a hairline, as the composer's. */}
       <View style={{ marginHorizontal: 16, borderRadius: radius.card, borderCurve: "continuous", overflow: "hidden",
-        ...(props.glass ? { backgroundColor: alpha(colors.surface, 0.75) }
+        ...(props.glass ? { backgroundColor: alpha(colors.text, fill.rest) }
           : platform.os === "ios" ? { backgroundColor: colors.surface }
           : { borderWidth: 0.5, borderColor: alpha(colors.text, 0.12), backgroundColor: colors.surface }) }}>{props.children}</View>
       <If when={props.hint}>
@@ -5910,6 +5925,8 @@ function SetRow(props: {
   /** Under the label and detail (a progress line). */
   below?: JSX.Element;
   inset?: number;
+  /** On a glass sheet, whose dark material is too light for the faint tone: the value is a wash of the text. */
+  glass?: boolean;
   disabled?: boolean;
   onPress?: () => void;
   testID?: string;
@@ -5922,7 +5939,7 @@ function SetRow(props: {
       accessibilityLabel={props.onPress ? [props.label, props.value].filter(Boolean).join("，") : undefined}
       accessibilityState={props.onPress ? { disabled: !!props.disabled } : undefined}
       onPress={press()}
-      class={props.onPress && !props.disabled ? "active:bg-raised" : undefined}
+      activeStyle={props.onPress && !props.disabled ? hovered() : undefined}
       style={{ minHeight: 46, flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 16, paddingRight: 14, paddingVertical: 9 }}
     >
       <If when={!props.first}>
@@ -5951,7 +5968,7 @@ function SetRow(props: {
         {props.below}
       </View>
       <If when={props.value}>
-        <Text style={{ flexShrink: 1, fontSize: 15, color: colors.faint, numberOfLines: 1 }}>{props.value}</Text>
+        <Text style={{ flexShrink: 1, fontSize: 15, color: props.glass ? alpha(colors.text, 0.85) : colors.faint, numberOfLines: 1 }}>{props.value}</Text>
       </If>
       {props.trailing}
       <If when={props.chevron}>
@@ -6594,20 +6611,8 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
     <Grouped testID={`phone-settings-${props.section}`} settings={props.settings}>
       <If when={is("general")}>
         <If when={platform.os === "ios"}>
-          {/* iOS: the system's segmented control (Liquid Glass on iOS 26); the account menu has the same choice as checks. */}
           <Section title={L("Appearance", "外观")}>
-            {SegmentedControl
-              ? <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}>
-                  <SegmentedControl testID="settings-appearance"
-                    items={THEME_PREFS.map((t) => ({ title: themeTitle(t) }))}
-                    selectedIndex={THEME_PREFS.indexOf(themePref())}
-                    onChange={({ index }) => setTheme(THEME_PREFS[index] ?? "system")} />
-                </View>
-              // A runtime without the native control: the same choice as rows, like the language below.
-              : <Choices label={L("Appearance", "外观")}
-                  choices={THEME_PREFS.map((t) => ({ id: t, label: themeTitle(t), testID: `settings-appearance-${t}` }))}
-                  selected={themePref()}
-                  onPick={(id) => setTheme(id as ThemePref)} />}
+            <View style={{ paddingHorizontal: 16, paddingVertical: 12 }}><AppearanceSegments testID="settings-appearance" /></View>
           </Section>
         </If>
         <Section title={L("Language", "语言")}>

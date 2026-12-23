@@ -283,11 +283,48 @@ describe("login", () => {
     await app.press("id:user-menu");
     await app.waitFor("id:user-sheet");
     expect(app.shows("id:user-menu-avatar")).toBe(false);
-    // The segmented controls are UIKit's, which this headless host does not draw; the simulator shows them.
-    expect(app.shows("Appearance")).toBe(true);
-    expect(app.shows("Language")).toBe(true);
+    // The email stays out while private info is hidden, and there is nothing unread to mark.
+    expect(app.shows("****")).toBe(false);
+    expect(app.shows("id:mark-all-read")).toBe(false);
     await app.press("id:settings");
     await app.waitUntil(() => !app.shows("id:user-sheet"));
+  });
+  test("the iOS account sheet switches appearance in place and keeps the languages behind their row", async () => {
+    const app = await open("./App.tsx", { storage: STORAGE, network: hub([]), width: 390, height: 844, platform: "ios" });
+    await app.press("label:Menu");
+    await app.press("id:user-menu");
+    await app.waitFor("id:theme-dark");
+    await app.press("id:theme-dark");
+    expect(app.storage()["hub.theme"]).toBe("dark");
+    expect(app.accessibility("id:theme-dark")?.selected).toBe(true);
+    // The title follows the appearance as it is switched, or it is white on the light sheet.
+    const dark = app.spanStyle("id:user-sheet >> text:Account").color;
+    await app.press("id:theme-light");
+    await app.waitUntil(() => app.spanStyle("id:user-sheet >> text:Account").color !== dark);
+    // Auto follows the system again: no appearance of its own is kept.
+    await app.press("id:theme-system");
+    expect(app.storage()["hub.theme"]).toBeUndefined();
+    expect(app.shows("id:menu-lang-zh")).toBe(false);
+    await app.press("id:menu-language");
+    await app.waitFor("id:menu-lang-zh");
+    expect(app.shows("id:settings")).toBe(false);
+    await app.press("id:menu-language-back");
+    await app.waitFor("id:settings");
+    await app.press("id:menu-language");
+    await app.press("id:menu-lang-zh");
+    expect(app.storage()["hub.lang"]).toBe("zh");
+    // Picking goes back to the menu, which shows the choice on its row.
+    await app.waitFor("id:settings");
+    expect(app.shows("id:menu-lang-zh")).toBe(false);
+    expect(app.shows("简体中文")).toBe(true);
+    // The sheet opens on the menu again, wherever it was closed.
+    await app.press("id:menu-language");
+    await app.waitFor("id:menu-lang-zh");
+    await app.back();
+    await app.waitUntil(() => !app.shows("id:user-sheet"));
+    await app.press("id:user-menu");
+    await app.waitFor("id:settings");
+    expect(app.shows("id:menu-lang-zh")).toBe(false);
   });
   test("the iOS account sheet opens memory and closes", async () => {
     const app = await open("./App.tsx", { storage: STORAGE, network: hub([]), width: 390, height: 844, platform: "ios" });
@@ -2588,7 +2625,7 @@ describe("phones", () => {
       // The index lists sections only; their rows live on the pages they push.
       expect(app.shows("id:phone-settings >> text:Sign out")).toBe(false);
       expect(app.shows("id:member-reporter")).toBe(false);
-      // iOS has the system's segmented control for the appearance (NSH's SegmentedControl); Android has no such section.
+      // iOS has the appearance as segments; Android has no such section.
       expect(app.shows(`id:phone-settings >> text:${platform === "ios" ? "Appearance & language" : "Language"}`)).toBe(true);
       // Members: a page of members, each pushing its own page with models and autonomy as radio rows.
       await app.press("id:settings-section-members");

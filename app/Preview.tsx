@@ -17,6 +17,7 @@ import {
   leading,
   Separator,
   space,
+  Segmented,
   Switch,
   Tooltip,
   TooltipContent,
@@ -28,6 +29,7 @@ import {
 const VARIANTS: ButtonVariant[] = ["primary", "secondary", "outline", "ghost", "danger"];
 const BADGES: BadgeVariant[] = ["neutral", "accent", "info", "warn", "danger"];
 const STATUSES: IndicatorStatus[] = ["running", "waiting", "done", "online", "queued", "idle", "error"];
+const SEGMENTS = [{ value: "auto", label: "Auto" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" }];
 const title = (s: string) => s[0].toUpperCase() + s.slice(1);
 
 function Group(props: { title: string; children: JSX.Element }) {
@@ -43,6 +45,7 @@ function Preview() {
   const on = signal(true);
   const off = signal(false);
   const text = signal("");
+  const segment = signal("auto");
   return (
     <Scroll style={{ flex: 1, backgroundColor: colors.background }}>
       <View style={{ padding: 32, gap: space.xxl, maxWidth: 880 }}>
@@ -106,6 +109,10 @@ function Preview() {
             <Button size="sm" variant="outline" label="Hover me" onPress={() => {}} />
           </View>
           <TooltipContent label="Show sidebar" shortcut="⌘B" />
+        </Group>
+        <Group title="Segmented · default, glass">
+          <Segmented options={SEGMENTS} value={segment()} onChange={segment.set} accessibilityLabel="Appearance" />
+          <View style={{ width: 300 }}><Segmented glass fill options={SEGMENTS} value={segment()} onChange={segment.set} accessibilityLabel="Appearance" /></View>
         </Group>
       </View>
     </Scroll>
