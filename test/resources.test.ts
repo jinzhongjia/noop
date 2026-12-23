@@ -335,7 +335,7 @@ test("gitWork reaps checkouts that only ever moved HEAD, such as reviews of a pu
     await g(main, "checkout", "-q", "FETCH_HEAD");
     expect(await gitWork(main, none)).toBe("commits"); // another worktree may have made commits in these objects
   } finally { rmSync(root, { recursive: true, force: true }); }
-});
+}, 180_000); // dozens of git spawns: ~5 s idle, but over 60 s on this suite's self-update runs at load 20-40/8 cores with swap full
 
 test("gitWork only trusts heads FETCH_HEAD lists as fetched from a configured remote", async () => {
   const { gitWork, fetchUrl } = require("../src/resources");
@@ -404,4 +404,4 @@ test("gitWork treats broken worktrees as files and merged or closed PR branches 
     expect(brokenWorktree(clone)).toBe(false);
     expect(await gitWork(orphan, async () => [])).toBe("files");
   } finally { rmSync(root, { recursive: true, force: true }); }
-});
+}, 180_000); // dozens of git spawns: ~5 s idle, but over 60 s on this suite's self-update runs at load 20-40/8 cores with swap full
