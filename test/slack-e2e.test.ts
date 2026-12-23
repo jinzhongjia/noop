@@ -124,6 +124,24 @@ test("the owner answering after the watch saw the thread is caught right before 
   expect(posted).toHaveLength(1);
 });
 
+test("a card that showed the exact reply sends it where the owner already answered, once (D-J0382)", async () => {
+  const cfg = { slack: { channels: ["C1"], daily_limit: 5 } };
+  const at = push({ channel: "D7", channel_type: "im", user: PEER, text: "Where was that site?" });
+  await until(() => !!readState().threads[`D7:${at}`]);
+  push({ channel: "D7", channel_type: "im", thread_ts: at, user: OWNER, text: "https://a.dev" });
+  await until(() => readState().threads[`D7:${at}`]?.owner === true);
+  mkdirSync(P("decisions", "closed"), { recursive: true });
+  writeFileSync(P("decisions", "closed", "D-9901.md"), `---\nid: D-9901\ntask: T-9901\ncreated: ${new Date().toISOString()}\noptions: A: 由 Noop 发送 | B: 我自己发\nanswer: A\nanswered_by: owner(chat)\n---\n## Context\nhttps://w.slack.com/archives/D7/p${at.replace(".", "")}\n\nhttps://b.dev/?p=1\n\n## Answer (owner(chat))\nA\n`);
+  const r = { channel: "D7", thread: at, text: "https://b.dev/?p=1" }, before = posted.length;
+  await expect(replyCmd(cfg, { ...r, kind: "fact", evidence: "https://b.dev" }, "test-host")).rejects.toThrow("owner already replied");
+  await expect(replyCmd(cfg, { ...r, text: "https://c.dev", decision: "D-9901" }, "test-host")).rejects.toThrow("owner already replied");
+  await replyCmd(cfg, { ...r, decision: "D-9901" }, "test-host");
+  expect(posted).toHaveLength(before + 1);
+  expect(posted.at(-1)).toMatchObject({ channel: "D7", thread: at });
+  await expect(replyCmd(cfg, { ...r, decision: "D-9901" }, "test-host")).rejects.toThrow("one reply per thread");
+  expect(posted).toHaveLength(before + 1);
+});
+
 test("later messages go to the same Slack task instead of a new one each time", async () => {
   const id = readState().task!;
   // still queued: the new message is added to it

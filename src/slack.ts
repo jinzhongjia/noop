@@ -226,6 +226,8 @@ For each thread decide:
 - Only the owner can act and you have no reply worth sending for them (your recommendation would be "do not reply") → no card: a card whose best option is to do nothing is only noise. Say it in one line of the summary that starts with "需要老板处理：" (that wording makes sure it is delivered): who asks, what they need, by when.
 - Anything else (approval, opinion, date, money, access, people, anything you are unsure about) → return needs_decision for the most important one: who asked, link, what they need, the facts you checked, your analysis. Options "A: <drafted reply>" (recommended), "B: <alternative>" if real, "C: 不回复，我自己处理". When resumed with the answer, send it with \`noop slack reply --channel <c> --thread <t> --decision <D-id> --text "<chosen reply or the owner's wording>"\`; for C send nothing.
 
+When the owner tells you in the chat to reply to someone (an "Owner follow-up" on this task), send it like any other reply; a person in the owner's Slack contacts can also get it with \`noop slack send --to <name> --text "…"\`. Refused because the owner already replied there → one card, and after the answer \`noop slack reply … --decision <D-id>\` sends it: ${CARD_FORM}.
+
 If \`noop slack reply\` refuses, do not work around it: put the thread on a card instead. Return done with one line, e.g. "Slack: 4 messages, 1 answered, 3 skipped".`;
 }
 
@@ -251,14 +253,14 @@ export function ownerAnswered(k: string, s: SlackState): boolean {
   return !said || !t.asked || Number(said) > Number(t.asked);
 }
 
-export type Answered = { answer?: string; task?: string; by?: string };
+export type Answered = { answer?: string; task?: string; by?: string; created?: string; options?: string; body?: string };
 /** The owner's answer on a card, read from decisions/closed (undefined without an id, {} when still open or unknown). */
 export function answeredCard(id?: string): Answered | undefined {
   if (!id) return undefined;
   const f = /^D-[A-Z]?\d+$/.test(id) ? P("decisions", "closed", `${id}.md`) : "";
   if (!f || !existsSync(f)) return {};
-  const { meta } = readDoc(f);
-  return { answer: meta.answer, task: meta.task, by: meta.answered_by };
+  const { meta, body } = readDoc(f);
+  return { answer: meta.answer, task: meta.task, by: meta.answered_by, created: meta.created, options: meta.options, body };
 }
 /** Why a card does not allow sending the reply it asked about, or null when the owner chose to send one. */
 export function cardRefusal(id: string, d: Answered | undefined, task: string | undefined, used: string[] = []): string | null {
@@ -272,14 +274,42 @@ export function cardRefusal(id: string, d: Answered | undefined, task: string | 
   return null;
 }
 
+const CARD_FORM = `the summary holds the thread's link (…/archives/<channel>/p<thread without the dot>) and the exact reply as a paragraph of its own, and option A, the only one that sends, starts with "由 Noop 发送" or "Noop sends it"`;
+/** An option that has Noop send: "A: 由 Noop 发送…", "B: Noop sends it…"; never "不用由 Noop 发送" or "before Noop replies". */
+const SENDS_RE = /(?:^[A-Z]:|[，。；,;])\s*[^不别无免勿没，。；,;]{0,6}由\s*Noop\s*(?:代?发|回复)|^[A-Z]:\s*Noop (?:sends|posts|replies)\b(?! no)/i;
+
+/** Whether an answered card shows the owner exactly what goes out: the link of this thread, the whole reply as its own
+ *  paragraph (a line ending in a colon may introduce it), and one option that has Noop send it, which the owner picked
+ *  with its bare letter (extra words may change it). */
+export function cardShows(r: ReplyReq, d: Answered | undefined): boolean {
+  const pick = d?.answer?.trim().match(/^([A-Z])$/i)?.[1]?.toUpperCase();
+  const sending = (d?.options ?? "").split(" | ").map((o) => o.trim()).filter((o) => SENDS_RE.test(o));
+  if (!pick || sending.length !== 1 || !sending[0]!.toUpperCase().startsWith(`${pick}:`)) return false;
+  // the owner's correction or a judge's note is appended after the answer: what the owner was shown is above it
+  const shown = d!.body?.split(/^## Answer \(/m)[0] ?? "";
+  if (!new RegExp(`/archives/${r.channel}/p${r.thread.replace(".", "")}(?!\\d)`).test(shown)) return false;
+  const lines = shown.split("\n").map((l) => l.trim()), reply = r.text.trim().split("\n").map((l) => l.trim());
+  return lines.some((_, i) => reply.every((l, j) => lines[i + j] === l) && !lines[i + reply.length] && (!lines[i - 1] || /[:：]$/.test(lines[i - 1]!)));
+}
+
+/** Whether the owner's last line in the thread (and, in a DM, in the conversation) is older than the card: they knew they
+ *  had answered and still chose to have the reply sent. A line written after it may be the owner sending it themselves. */
+function askedAfterOwner(r: ReplyReq, s: SlackState, d: Answered | undefined): boolean {
+  const said = s.said?.[`${r.channel}:${r.thread}`], dm = r.channel.startsWith("D") ? s.said?.[r.channel] : undefined;
+  return !!said && Date.parse(d?.created ?? "") > Math.max(Number(said), Number(dm ?? 0)) * 1000;
+}
+
 /** Returns why the reply may not be sent, or null when it may. Pure, so the rules are tested directly. */
 export function checkReply(r: ReplyReq, s: SlackState, cfg: Cfg, today: string, decision?: Answered): string | null {
   const t = s.threads[`${r.channel}:${r.thread}`];
   if (!t) return "this thread did not come in through the Slack listener; Noop only replies where it was asked";
   if (t.replied) return `Noop already replied in this thread (${t.replied}); one reply per thread`;
-  if (ownerAnswered(`${r.channel}:${r.thread}`, s)) return "the owner already replied in this thread after the latest message";
+  // the owner may still want something added where they answered: only a card that showed them this very reply says so (D-J0382)
+  const shown = !!r.decision && cardShows(r, decision) && askedAfterOwner(r, s, decision);
+  if (ownerAnswered(`${r.channel}:${r.thread}`, s) && !shown)
+    return `the owner already replied in this thread after the latest message; if they ask for this reply anyway, put it on a card: ${CARD_FORM}`;
   if (!r.text.trim()) return "empty reply";
-  if (r.decision) return cardRefusal(r.decision, decision, t.task, s.cards); // the owner chose this reply on a card: only the card's own task may send it
+  if (r.decision) return cardRefusal(r.decision, decision, shown ? undefined : t.task, s.cards); // the owner chose this reply on a card: only the card's own task may send it, or any task whose card showed it
   if (r.kind !== "fact" && r.kind !== "precedent") return "only facts and decided precedents are answered automatically; put this on a card";
   if (!/https?:\/\/|\b[DT]-[A-Z]?\d+\b|#\d+/.test(r.evidence ?? "")) return "--evidence must name what you checked (a link, a D-/T- id or #number)";
   const allowed: string[] = cfg.slack?.channels ?? [];

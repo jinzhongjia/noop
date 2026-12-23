@@ -39,7 +39,11 @@ Settings → Slack → **Automatic replies** sets how many replies Noop may send
 - the text makes no commitment: no agreeing or promising, no dates or deadlines, no amounts of money;
 - today's automatic replies are under the daily limit.
 
-Everything else becomes a decision card with drafted replies. After you answer, `noop slack reply --decision <D-id>` sends the chosen reply, only from that card's own task, and not when you chose "do not reply". Noop remembers the messages it posted, so they are never mistaken for your own replies.
+Everything else becomes a decision card with drafted replies. After you answer, `noop slack reply --decision <D-id>` sends the chosen reply, only from that card's own task, and not when you chose "do not reply".
+
+If you already replied in a thread and then ask Noop to add something there, Noop asks once on a card. It sends the reply, from any task, only when that card was made after your last line there, showed you the thread's link and the exact text, and you picked its one option that says Noop sends it.
+
+Noop remembers the messages it posted, so they are never mistaken for your own replies.
 
 ## Without the app
 

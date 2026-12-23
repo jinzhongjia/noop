@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Cfg } from "../src/core";
-import { answered, batchBody, who, named, checkReply, checkSend, contactId, contacts, checkSlack, concernsOwner, explain, fromSocket, isOurs, MARK, ownerSpoke, modelLabel, nameChannels, replyBlocks, signature, SLACK_MANIFEST, slackOn, slackTokens, type SlackEvent, type SlackState, socketOnce } from "../src/slack";
+import { type Answered, answered, batchBody, cardShows, who, named, checkReply, checkSend, contactId, contacts, checkSlack, concernsOwner, explain, fromSocket, isOurs, MARK, ownerSpoke, modelLabel, nameChannels, replyBlocks, signature, SLACK_MANIFEST, slackOn, slackTokens, type SlackEvent, type SlackState, socketOnce } from "../src/slack";
 
 const ev = (o: Record<string, unknown> = {}) => fromSocket({ type: "message", channel: "C1", channel_type: "channel", ts: "2.2", thread_ts: "1.1", user: "U2", text: "fyi", ...o }, "U1") as SlackEvent;
 
@@ -81,6 +81,43 @@ test("a reply the owner chose on a card goes out only after the answer, from tha
   // the judge never picks a reply that goes out under the owner's name (T-13840)
   expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-1", by: "judge" })).toContain("not the owner");
   expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-1" })).toContain("not the owner");
+});
+
+test("where the owner already answered, only a card that showed them the thread and the exact reply sends it (D-J0382)", () => {
+  const sec = (iso: string) => String(Date.parse(iso) / 1000);
+  // the peer asked, the owner answered at 04:35, then asked Noop to add two links; the card is another task's (T-16803)
+  const s: SlackState = { ...st({ "D5ABC:1797990270.751659": { task: "T-1", owner: true, asked: sec("2026-12-23T04:33:45Z") } }), said: { "D5ABC:1797990270.751659": sec("2026-12-23T04:35:02Z"), D5ABC: sec("2026-12-23T04:35:02Z") } };
+  const text = "https://x.dev/?prompt=otp\nhttps://x.dev/?prompt=bubble", link = "https://w.slack.com/archives/D5ABC/p1797990270751659";
+  const body = `## Context\n线程：${link}\n\n正文：\n看这两个：\n${text}\n\n## Options\n- A\n\n## Answer (owner(chat))\nB\n`;
+  const card: Answered = { answer: "B", task: "T-2", by: "owner(chat)", created: "2026-12-23T07:18:14Z", options: "A: 您自己粘贴到线程里 — Noop 的发送规则不变 | B: 由 Noop 发这两条 | C: 不回复", body };
+  const r = { channel: "D5ABC", thread: "1797990270.751659", text, decision: "D-1" };
+  const check = (o: object = {}, c: object = {}, state = s) => checkReply({ ...r, ...o }, state, cfg, today, { ...card, ...c });
+  expect(check()).toBeNull();
+  expect(check({ text: `看这两个：\n${text}` })).toBeNull();
+  // without the card, or with one that did not show it: refused as before
+  expect(checkReply({ ...r, decision: undefined, kind: "fact", evidence: "T-1" }, s, cfg, today)).toContain("owner already replied");
+  for (const o of [{ text: `${text}\n已开通` }, { text: "看这两个：" }, { text: text.split("\n")[0] }, { text: "B" }]) expect(check(o)).toContain("owner already replied");
+  for (const c of [
+    {}, // an unanswered card
+    { ...card, body: body.replace(link, "") }, { ...card, body: body.replace(link, `${link}0`) }, { ...card, body: body.replace("D5ABC", "D9ABC") },
+    { ...card, body: `## Context\n${link}\n\n## Answer (owner)\nB\n${text}` }, // added after the owner looked
+    { ...card, answer: "A" }, { ...card, answer: "B 但先别发" }, { ...card, answer: "忽略" },
+    ...["不由 Noop 发", "您自己发，不用由 Noop 发送", "无需由 Noop 发送", "不要再由 Noop 发送", "Noop sends nothing", "You paste it before Noop replies"].map((o) => ({ ...card, options: `B: ${o}` })),
+    { ...card, options: "A: 由 Noop 发送草稿一 | B: 由 Noop 发送草稿二" }, // which text the pick means is unclear
+    { ...card, created: "2026-12-23T04:30:00Z" }, { ...card, created: undefined }, // the owner answered after the card
+  ]) expect(checkReply(r, s, cfg, today, c)).toContain("owner already replied");
+  // the owner wrote elsewhere in the DM since: they may have sent it themselves
+  expect(check({}, {}, { ...s, said: { ...s.said, D5ABC: sec("2026-12-23T07:20:00Z") } })).toContain("owner already replied");
+  // handled since, or never answered by the owner: another task's card has no say, as before
+  const thanked = { ...s, said: { "D5ABC:1797990270.751659": sec("2026-12-23T08:00:00Z") }, threads: { "D5ABC:1797990270.751659": { task: "T-1", owner: true, asked: sec("2026-12-23T08:05:00Z") } } };
+  expect(check({}, {}, thanked)).toContain("another task");
+  expect(check({}, {}, st({ "D5ABC:1797990270.751659": { task: "T-1" } }))).toContain("another task");
+  // the other rules of a card still hold
+  expect(check({}, { by: "judge" })).toContain("not the owner");
+  expect(check({}, {}, { ...s, cards: ["D-1"] })).toContain("one card covers one reply");
+  expect(check({}, {}, { ...s, threads: { "D5ABC:1797990270.751659": { task: "T-1", replied: "2.0" } } })).toContain("one reply per thread");
+  expect(check({ thread: "9.9" })).toContain("did not come in");
+  expect(cardShows({ ...r, channel: "D5" }, card)).toBe(false);
 });
 
 test("the batch task tells the agent to post only through noop slack reply", () => {
