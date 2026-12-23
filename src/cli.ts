@@ -210,8 +210,17 @@ function runRoutines(cfg: Cfg, host: string, primary: boolean) {
 const pendingRoute: string[] = [];
 const cancelled = new Set<string>(); // tasks the owner cancelled while their agent ran // decisions opened by workers, routed by the next tick
 async function processTask(path: string, cfg: Cfg, host: string) {
-  const { meta, body } = readDoc(path);
+  let { meta, body } = readDoc(path);
   runStarted.set(meta.id, meta.started);
+  /** What the owner added to the task since `body` was read (addFollowUp, amendDecision). Everything that puts the task back
+   *  takes this in, inside its `locked` section and after its pull: writing `body` alone drops their words without a trace. */
+  const ownerAdded = (): string => {
+    const file = [path, P("tasks", "inbox", `${meta.id}.md`)].find(existsSync);
+    const latest = file ? readDoc(file).body : body;
+    const added = latest.startsWith(body) ? latest.slice(body.length) : "";
+    if (CORRECTION.test(added)) delete meta.gate_override; // they changed an answer: its approval is gone, as for a queued task
+    return added;
+  };
   const wanted = allowedClis(meta, cfg);
   const installed = (c: string) => !!Bun.which(c);
   const crossOk = failoverAllowed(meta, cfg);
@@ -220,6 +229,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const agent = meta.agent || "lead";
   if (!first) { // an account parked between the pick and now → put it back, don't fail it
     await locked(async () => {
+      body += ownerAdded();
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined }, body);
       if (existsSync(path)) unlinkSync(path);
       await _commitPush(`[${host}] requeue ${meta.id} (no AI account available)`);
@@ -235,17 +245,18 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const recoveryNote = meta.requeue_note ? `\n\n> ${meta.requeue_note}\n` : "";
   const metrics = agent === "architect" ? await locked(async () => evolutionMetrics(meta.source)) : undefined;
   const metricsNote = metrics ? `\n\nFleet metrics for this run, computed at task start. Use this snapshot for the current analysis:\n\`\`\`json\n${JSON.stringify(metrics, null, 2)}\n\`\`\`` : "";
-  const promptBody = `${body}${recoveryNote}${metricsNote}`;
   let hopNote = "";
   for (let hop = 0; ; hop++) { // quota / login trouble: switch account or CLI on this host instead of waiting it out
     cli = acct.cli;
     const model = executionModel(cfg, cli) || "default";
     meta.cli_used = cli; meta.model = model; meta.account = acct.name;
     await locked(async () => {
+      body += ownerAdded(); // this run starts with it
       if (existsSync(path)) writeDoc(path, meta, body); // the app shows which model runs it
       journal(host, `▶ ${meta.id} ${agentName(agent)}/${cli}: ${meta.title}`);
       await _commitPush(`[${host}] start ${meta.id}`);
     });
+    const promptBody = `${body}${recoveryNote}${metricsNote}`;
 
     const log = P("logs", "runs", `${meta.id}-${Date.now()}-${cli}.log`);
     const gh = await githubStarved(cfg);
@@ -275,6 +286,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
       }
       if (limits.checkpointMinutes) {
         await locked(async () => {
+          ownerAdded(); // only for a revoked approval: their words bring the task back once the checkpoint is saved
           journal(host, L(`💾 ${meta.id} work window ended; saving a checkpoint`, `💾 ${meta.id} 工作窗口结束，开始保存检查点`));
           await _commitPush(`[${host}] checkpoint ${meta.id}`);
         });
@@ -313,6 +325,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
         await locked(async () => {
           await _pull();
           if (!holdsClaim(meta, host)) return;
+          body += ownerAdded();
           writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, stalls: String(stalls),
             requeue_note: `Your previous run was stopped: ${why}. Continue from where it got to: first check what is already done (branch agent/${meta.id}-*, commits, PRs, comments you posted) and don't redo it. If you are waiting on something slow, return "waiting" instead of sitting idle.` },
             body);
@@ -344,6 +357,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     await locked(async () => { // nothing usable on this host → requeue
       await _pull();
       if (!holdsClaim(meta, host)) return;
+      body += ownerAdded();
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, retried_after: failure }, body);
       if (existsSync(path)) unlinkSync(path);
       journal(host, `↻ ${meta.id} requeued (${cli}/${acct!.name}: ${failure})`);
@@ -363,8 +377,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const answers = answersFollowUp(body);
   const tellOwner = (ownerWork && !meta.parent) || answers;
   // the owner added to the request while it ran: run again with the additions instead of reporting a stale result
-  const latest = existsSync(path) ? readDoc(path).body : body;
-  const added = latest.length > body.length && latest.startsWith(body) ? latest.slice(body.length) : "";
+  const added = ownerAdded();
   const delegated = res.status === "delegated" && (res.followups?.length ?? 0) > 0;
   const children: string[] = [];
   // followups are real work topics, so they still get the result's picks even when the task itself takes none
@@ -397,7 +410,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     `⚠ ${meta.id} 的 ${left.length} 条 followups 未建（${capped ? "已到跟进深度上限" : "超过每次 8 条"}）：${titles("；")}`));
   const runNote = `\n\n## Run ${now()} · ${host} · ${cli}\n**${res.status}** — ${res.summary}\n${checkpointed ? `${CHECKPOINT_NOTE}\n` : ""}${reported ? "" : dropped}`;
   if (existsSync(path)) unlinkSync(path);
-  if (added.includes(FOLLOW_UP) && !(delegated && children.length)) {
+  if ((added.includes(FOLLOW_UP) || CORRECTION.test(added)) && !(delegated && children.length)) {
     writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined }, body + runNote + added +
       "\nThe owner added the follow-up above while you were working: handle the whole request including it.\n");
     journal(host, `↻ ${meta.id} rerun with the owner's follow-up`);
@@ -547,6 +560,7 @@ export const droppedFollowups = (dropped: NonNullable<Result["followups"]>, capp
 export const withoutDropped = (section: string): string => section.replace(/\n### Followups not created[^\n]*(?:\n(?:- \*\*|  )[^\n]*)*\n?/, "");
 
 const FOLLOW_UP = "## Owner follow-up";
+const CORRECTION = /^## Owner correction to /m; // decisions.ts amendDecision
 
 /** Chat answers are dropped from the on-disk queue only after the loop: a restart mid-loop hands them to the next daemon
  * (a card already answered is not answered twice), and one that throws is not replayed every tick. */
@@ -813,9 +827,15 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
     await locked(async () => {
       await _pull();
       const f = P("tasks", "failed", `${meta.id}.md`);
-      if (existsSync(f)) unlinkSync(f);
-      writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, claimed_by: undefined, status: undefined, attempt: String(attempt + 1) },
-        `${body}\n\n> Attempt ${attempt} failed: ${summary.slice(0, 300)}. Try a different approach.\n`);
+      if (!existsSync(f)) return; // the owner reopened or closed it meanwhile: writing the retry would drop what they said
+      // a message pushed from another host just before the result: sync kept that copy of the claim beside the failed one
+      const claim = P("tasks", "active", `${meta.id}.md`);
+      const kept = existsSync(claim) ? readDoc(claim) : null;
+      if (kept && kept.meta.started !== meta.started) return; // another run has it
+      if (kept) unlinkSync(claim);
+      unlinkSync(f);
+      writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, gate_override: (kept?.meta ?? meta).gate_override, claimed_by: undefined, status: undefined, attempt: String(attempt + 1) },
+        `${kept?.body ?? body}\n\n> Attempt ${attempt} failed: ${summary.slice(0, 300)}. Try a different approach.\n`);
       journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : kind === "gateway" ? "model API outage" : tooling ? "tooling issue" : "task failure"})`);
       await _commitPush(`[${host}] retry ${meta.id}`);
     });

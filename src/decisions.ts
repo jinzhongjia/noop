@@ -344,7 +344,7 @@ export function amendDecision(id: string, text: string, by: string): string | nu
     if (!existsSync(t)) continue;
     const { meta, body } = readDoc(t);
     const note = `\n\n## Owner correction to ${id} (${by}) — overrides the answer above\n${text}\n${chosenOptions(dm.options, text)}Do not act on the earlier answer where this contradicts it.\n`;
-    if (dir === "active") writeDoc(t, meta, body + note);
+    if (dir === "active") writeDoc(t, { ...meta, gate_override: undefined }, body + note);
     else {
       writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined }, body + note);
       if (dir !== "inbox") unlinkSync(t);
