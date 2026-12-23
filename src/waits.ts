@@ -52,6 +52,11 @@ export function isMergeCard(meta: { question?: string; options?: string; kind?: 
   return /合并|\bmerge\b/i.test(meta.question ?? "");
 }
 
+/** An option that merges a PR ("现在合并 https://…/pull/75 — …"). Cards ask neutral questions ("#75 怎么处理？"), so the
+ *  question alone does not show that the answer needs the merge gate (D-1764, D-1774). */
+export const mergesPr = (option: string): boolean =>
+  /(?:(?<![不别未已]|不要|没有)合并(?!进|到)|(?<!not |n't |without )\bmerge\b(?! main| into))[^，。；;—\n]{0,120}(?:\/pull\/|#)\d+/i.test(option);
+
 /** A merge card that asks for more than the merge itself: a release, a revert, what to do once it is merged. */
 const BEYOND_MERGE = /发布|发版|并发|再发|上线|部署|回滚|撤销|重开|已合并|合并(了|之?后)|release|publish|deploy|revert|reopen|merged|after .*merg/i;
 

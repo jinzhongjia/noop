@@ -7,7 +7,7 @@ import { notify } from "./notify";
 import { pendingInbound } from "./server";
 import { ask, codexSkillNames, unmentionSkills, type Result } from "./runner";
 import { judgeMayDecide, retireParkedCopy } from "./autonomy";
-import { isMergeCard, mergeHeadline } from "./waits";
+import { isMergeCard, mergeHeadline, mergesPr } from "./waits";
 
 /** A refreshed next-steps menu replaces the older unanswered one: the old card no longer says what the fleet
  *  would ask today (D-0014 and D-0015, same items three hours apart, both waited overnight). Close it by the system
@@ -390,7 +390,8 @@ export async function routeDecision(id: string, cfg: Cfg, host: string) {
     journal(host, `👤 shadow-judge on ${id}: would ${v.verdict} "${v.answer ?? v.reason}"`);
     v = { verdict: "hold", reason: L(`Onboarding period, the judge thinks: ${v.verdict === "decided" ? v.answer : "send back: " + v.reason}`, `学习期，judge 认为：${v.verdict === "decided" ? v.answer : "应退回: " + v.reason}`) };
   }
-  if (v && v.verdict !== "hold" && isMergeCard(meta)) { // the judge's answer cannot click merge: hold for the owner
+  const merges = v?.verdict === "decided" && mergesPr(`${v.answer}\n${chosenOptions(meta.options, v.answer ?? "")}`);
+  if (v && v.verdict !== "hold" && (merges || isMergeCard(meta))) { // the judge's answer cannot click merge: hold for the owner
     journal(host, L(`👤 ${id} is a merge card, the judge does not answer it (the judge thinks: ${v.answer ?? v.reason})`, `👤 ${id} 是合并卡，judge 不代答（judge 认为：${v.answer ?? v.reason}）`));
     v = { verdict: "hold", reason: "merge card" };
   }
