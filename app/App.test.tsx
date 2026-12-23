@@ -1906,7 +1906,7 @@ describe("images", () => {
     } };
     const app = await open("./App.tsx", { ...desk, network });
     await app.waitFor("text:上面的一句");
-    await app.paste("id:composer", { files: [here("assets/icon/icon.png")] });
+    await app.paste("id:composer", { files: [here("icon.png")] });
     await app.waitFor("id:attachment");
     await app.submit("id:composer");
     await app.waitFor("id:recall-send");
