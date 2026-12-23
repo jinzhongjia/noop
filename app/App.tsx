@@ -4948,12 +4948,12 @@ function AccountRows(props: { settings: Settings }) {
   const apiKindText = (r: AccountRow) => ["Claude", "API Key", ...(r.host ? ["Host"] : [])].join(" · ");
 
   /** What the machines report about an account: in use where, cooling down until when, or needing a sign-in. */
-  const statusOf = (r: AccountRow): { label: string; variant: "neutral" | "info" | "warn" | "danger"; testID: string }[] => {
+  const statusOf = (r: AccountRow): { label: string; variant: "neutral" | "info" | "up" | "warn" | "danger"; testID: string }[] => {
     if (!on(r)) return [{ label: L("Paused", "已暂停"), variant: "neutral", testID: "paused" }];
     const xs = st.hostAccounts().filter((a) => a.cli === r.cli && (a.cli === "claude" ? a.name : `${a.cli}.${a.name}`) === r.pref);
     const where = (hs: string[]) => (hs.length === 1 ? hs[0] : L(`${hs.length} machines`, `${hs.length} 台`));
     const hostsOf = (f: (a: (typeof xs)[number]) => boolean) => [...new Set(xs.filter(f).map((a) => a.host))];
-    const out: { label: string; variant: "neutral" | "info" | "warn" | "danger"; testID: string }[] = [];
+    const out: { label: string; variant: "neutral" | "info" | "up" | "warn" | "danger"; testID: string }[] = [];
     const login = hostsOf((a) => a.state === "login");
     if (login.length) out.push({ label: L(`Sign-in needed · ${where(login)}`, `需要登录 · ${where(login)}`), variant: "danger", testID: "login" });
     // Each machine keeps its own cooldown and reports it in a heartbeat that can lag: drop ones already over, and
@@ -4969,9 +4969,9 @@ function AccountRows(props: { settings: Settings }) {
     const multi = list().filter((x) => x.cli === r.cli).length > 1;
     if (using.length) {
       if (multi) out.unshift({ label: L(`Active · ${where(using)}`, `当前选用 · ${where(using)}`), variant: "info", testID: "active" });
-      else if (!out.length) out.push({ label: L("Ready", "已就绪"), variant: "neutral", testID: "ok" });
+      else if (!out.length) out.push({ label: L("Ready", "已就绪"), variant: "up", testID: "ok" });
     }
-    if (!out.length && xs.length) out.push({ label: L("Ready", "已就绪"), variant: "neutral", testID: "ok" });
+    if (!out.length && xs.length) out.push({ label: L("Ready", "已就绪"), variant: "up", testID: "ok" });
     return out;
   };
   const quotaOf = (r: AccountRow): AccountQuota | undefined => {
@@ -5106,7 +5106,8 @@ function AccountRows(props: { settings: Settings }) {
       <Each of={list()} key={(r) => r.pref}>
         {(r) => (
           <SettingsItem testID={`account-${r().pref}`} onPress={() => edit(r())} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+            {/* a paused account steps back as a whole: its name, kind and quota, so it reads apart from a ready one at a glance */}
+            <View style={{ flex: 1, minWidth: 0, gap: 3, opacity: on(r()) ? 1 : 0.5 }}>
               <Text style={{ fontSize: 14.5, color: on(r()) ? colors.text : colors.muted, numberOfLines: 1 }}>{shown(r())}</Text>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
                 <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1, flexShrink: 1 }}>
