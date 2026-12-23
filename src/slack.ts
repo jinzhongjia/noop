@@ -119,16 +119,26 @@ export function writeState(s: SlackState) {
   writeFileSync(STATE(), JSON.stringify(s, null, 2));
 }
 
-const LOCK_STALE_MS = 5_000;
+const LOCK_STALE_MS = 5_000, LOCK_DENIED_MS = 2_000;
 /** One read-change-write of the state at a time. The listener (daemon) and `noop slack reply|send` (an agent's process)
  *  both write it, and Slack echoes a reply to the listener at the very moment the reply is recorded: without the lock one
  *  overwrote the other, and Noop forgot it had replied. `fn` gets the state as it is now and must not wait on anything. */
 export function updateState<T>(fn: (s: SlackState) => T): T {
   mkdirSync(slackDir(), { recursive: true });
   const lock = join(slackDir(), "state.lock");
+  let denied = 0;
   for (;;) {
     try { closeSync(openSync(lock, "wx")); break; } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      const code = (e as NodeJS.ErrnoException).code;
+      // Windows answers EPERM, not EEXIST, while the last holder's delete is finishing; one that lasts is a real refusal
+      if (code === "EPERM" && process.platform === "win32") {
+        denied ||= Date.now();
+        if (Date.now() - denied > LOCK_DENIED_MS) throw e;
+        Bun.sleepSync(5);
+        continue;
+      }
+      if (code !== "EEXIST") throw e;
+      denied = 0;
       // held for milliseconds; an old one was left by a process that died
       try { if (Math.abs(Date.now() - statSync(lock).mtimeMs) > LOCK_STALE_MS) rmSync(lock, { force: true }); } catch {}
       Bun.sleepSync(5);
