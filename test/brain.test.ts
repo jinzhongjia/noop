@@ -312,3 +312,19 @@ test("a running task's heartbeat activity reaches get_task and the chat context"
   expect(q.ok && q.data.activity).toBeUndefined();
   expect(context(st, { text: "T-0184 进度？" } as any)).toContain("T-0184 [active, lead on h1] noop: MCP server — last activity 3 min ago (26 steps): Bash · cargo test");
 });
+
+test("set_task_channels moves a task to the channels the owner names, replacing the old ones", async () => {
+  const { st } = store();
+  put("channels/noop-security.md", "---\nname: Noop security\ngoal: Noop security fixes\nstatus: active\n---\n");
+  put("channels/zig-analyzer.md", "---\nname: zig-analyzer\ngoal: zig-analyzer issues\nstatus: active\n---\n");
+  put("tasks/done/T-0315.md", "---\nid: T-0315\ntitle: Noop 安全修复\nagent: lead\nchannels: zig-analyzer,noop-security\n---\nDone.\n");
+  const bad = async (a: any) => { const x = await runTool(st, "set_task_channels", a); expect(x.ok).toBe(false); return (x as any).error as string; };
+  expect(await bad({ id: "T-0999", channels: [] })).toContain("not found");
+  expect(await bad({ id: "T-0315" })).toContain("channels");
+  expect(await bad({ id: "T-0315", channels: ["nope"] })).toContain("noop-security");
+  expect((await runTool(st, "set_task_channels", { id: "T-0315", channels: ["Noop security"] })).ok).toBe(true);
+  expect(readDoc(join(DATA, "tasks/done/T-0315.md")).meta.channels).toBe("noop-security");
+  expect((await runTool(st, "set_task_channels", { id: "T-0315", channels: [] })).ok).toBe(true);
+  expect(readDoc(join(DATA, "tasks/done/T-0315.md")).meta.channels).toBeUndefined();
+  for (const f of ["channels/noop-security.md", "channels/zig-analyzer.md", "tasks/done/T-0315.md"]) rmSync(join(DATA, f), { force: true });
+});

@@ -378,7 +378,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
       continue;
     }
     const id = newTask(f.title, f.body ?? "", { agent: f.agent ?? agent, priority: f.priority ?? meta.priority, repo: f.repo, requires: f.requires, host: f.host,
-      source: `followup:${meta.id}`, extra: { depth: String(depth), ...((f as any).difficulty === "hard" ? { difficulty: "hard" } : {}), ...(ownerWork ? { origin: "owner" } : {}), ...(delegated ? { parent: meta.id } : {}), ...(meta.origin_channel ? { origin_channel: meta.origin_channel } : {}), ...(followChans ? { channels: resolveChannels(followChans.split(",")).join(",") } : {}) } });
+      source: `followup:${meta.id}`, extra: { depth: String(depth), ...((f as any).difficulty === "hard" ? { difficulty: "hard" } : {}), ...(ownerWork ? { origin: "owner" } : {}), ...(delegated ? { parent: meta.id } : {}), ...(meta.origin_channel ? { origin_channel: meta.origin_channel } : {}), ...followupChannels(f, followChans) } });
     children.push(id);
     journal(host, `  ↳ ${id} → ${f.agent ?? agent}: ${f.title}`);
   }
@@ -510,6 +510,14 @@ export const sameFollowup = <T extends FollowupScope>(open: T[], requested: Foll
     return child.title === title && child.repo === repo && originalBody === body;
   });
 };
+
+/** A followup's channels: its own pick when it names one (a run covering several projects spawns work for one of them;
+ *  T-0015, a Noop fix spawned by an idle proposal tagged zig-analyzer and noop-security, showed up in both), else the parent's. */
+export function followupChannels(f: { channels?: unknown }, inherited?: string): { channels?: string } {
+  const own = Array.isArray(f.channels) ? resolveChannels(f.channels.filter((c) => typeof c === "string" || (c && typeof c === "object"))) : [];
+  const chans = own.length ? own : inherited ? resolveChannels(inherited.split(",")) : [];
+  return chans.length ? { channels: chans.join(",") } : {};
+}
 
 /** The followups this run may spawn: the array the result spec asks for, minus entries with no usable title.
  *  The model writes this JSON, so an entry can be a bare string, `null`, or a body with no title at all — spawning it

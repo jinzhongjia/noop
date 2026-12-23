@@ -127,6 +127,17 @@ export function dataActs(host: string, io = { pull: _pull, push: _commitPush }):
       await push(`[${host}] reassign ${op.id} ${op.agent}`);
       return { ok: true, id: op.id, agent: op.agent };
     }),
+    set_task_channels: (op) => locked(async () => {
+      await pull();
+      const f = findTask(op.id, ["inbox", "active", "waiting", "blocked", "done", "failed", "proposed"]);
+      if (!f) return { ok: false, error: `${op.id} not found` };
+      const { meta, body } = readDoc(f);
+      const was = meta.channels || "(none)";
+      writeDoc(f, { ...meta, channels: op.channels.length ? op.channels.join(",") : undefined }, body);
+      journal(host, `#️⃣ ${op.id} channels ${was} → ${op.channels.join(",") || "(none)"} (owner chat)`);
+      await push(`[${host}] channels ${op.id} ${op.channels.join(",")}`);
+      return { ok: true, id: op.id, channels: op.channels };
+    }),
     remember: (op) => locked(async () => {
       await pull();
       const f = P(...op.file.split("/"));
@@ -520,7 +531,7 @@ How to decide:
 - A memory is wrong, outdated or should go (${L(`"delete that one", "that is wrong"`, `"删掉那条", "记错了"`)}): find it with read_memory (query), then edit_memory; only when the
   owner asks. Without text it deletes the entry.
 - Answering or changing the answer to a decision card: answer_decision. Stop/drop a task only when clearly asked: cancel_task.
-  Priority / who does it: set_priority / reassign_task.
+  Priority / who does it: set_priority / reassign_task. A task in the wrong channel (${L(`"this does not belong here"`, `"这个不该在这个频道"`)}): set_task_channels.
 - Merging, releases, deploys, settings, money, messages to people: you cannot; create_task and the agent asks the owner
   with a decision card.
 

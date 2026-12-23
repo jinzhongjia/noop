@@ -17,6 +17,7 @@ export type WriteOp =
   | { tool: "cancel_task"; id: string }
   | { tool: "set_priority"; id: string; priority: Priority }
   | { tool: "reassign_task"; id: string; agent: string }
+  | { tool: "set_task_channels"; id: string; channels: string[] }
   | { tool: "remember"; text: string; file: string }
   | { tool: "edit_memory"; file: string; match: string; text: string }
   | { tool: "answer_decision"; id: string; answer: string };
@@ -320,6 +321,10 @@ export const TOOLS: Tool[] = [
   { name: "reassign_task", title: "Reassign a task", annotations: RW_IDEM, write: true,
     inputSchema: obj({ id: str("A queued, waiting or blocked task"), agent: str("Agent name from list_agents") }, ["id", "agent"]),
     description: "Give a task that has not started yet (or is parked) to a different agent." },
+  { name: "set_task_channels", title: "Move a task between channels", annotations: RW_IDEM, write: true,
+    inputSchema: obj({ id: str("A task, open or finished, e.g. T-0184"),
+      channels: { type: "array", description: "The channels it belongs to, replacing the old ones: existing slugs or names; empty for none", items: { type: "string" }, maxItems: 3 } }, ["id", "channels"]),
+    description: "Put a task (and the cards it asked) in the right channels when it landed in the wrong one, e.g. a Noop task shown in #zig-analyzer. Replaces its channels; it does not open new channels." },
   { name: "remember", title: "Remember", annotations: RW, write: true,
     inputSchema: obj({ text: str("The rule or fact, one or two sentences, phrased so it is useful later (who/what it applies to, and why)"),
       file: str("memory/owner.md (who the owner is), memory/principles.md (how to work), memory/taste.md (UI/code taste), memory/projects.md, or agents/<name>/memory.md for one agent's know-how") }, ["text", "file"]),
@@ -378,6 +383,20 @@ export function writeOp(name: string, a: any, st: ToolStore): WriteOp | string {
       if (!st.read(`agents/${agent}/profile.md`)) return `unknown agent ${agent} (see list_agents)`;
       if (!open(id, ["inbox", "waiting", "blocked"])) return `${id} is not queued, waiting or blocked (a running task keeps its agent; amend it instead)`;
       return { tool: name, id, agent };
+    }
+    case "set_task_channels": {
+      const id = s(a.id);
+      if (!TASK_ID.test(id) || !Array.isArray(a.channels)) return "id (T-…) and channels (an array, empty for none) required";
+      if (!open(id, ["inbox", "active", "waiting", "blocked", "done", "failed", "proposed"])) return `${id} not found`;
+      const rows = listChannelRows(st).filter((c) => c.status === "active");
+      const slugs: string[] = [];
+      for (const raw of a.channels.slice(0, 3)) {
+        const want = s(raw).trim();
+        const hit = rows.find((c) => c.slug === want || c.name.toLowerCase() === want.toLowerCase());
+        if (!hit) return `unknown channel ${want}; active channels: ${rows.map((c) => c.slug).join(", ") || "(none)"}`;
+        if (!slugs.includes(hit.slug)) slugs.push(hit.slug);
+      }
+      return { tool: name, id, channels: slugs };
     }
     case "remember": {
       const text = s(a.text), file = s(a.file);
