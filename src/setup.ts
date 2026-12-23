@@ -21,7 +21,7 @@ function seedTemplates() {
   for (const d of STATE_DIRS) { mkdirSync(P(d), { recursive: true }); if (!readdirSync(P(d)).length) writeFileSync(P(d, ".gitkeep"), ""); }
 }
 
-/** Worker host: owner email login → POST /api/host/join → this machine's token. */
+/** Worker host: owner email login → POST /api/host/join → this machine's own revocable token (never the fleet-wide HUB_TOKEN). */
 async function joinViaLogin(url: string, host: string): Promise<string | null> {
   const post = async (path: string, body: unknown, auth?: string) => {
     const r = await fetch(url + path, { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(30_000),
@@ -37,7 +37,7 @@ async function joinViaLogin(url: string, host: string): Promise<string | null> {
   const v = await post("/api/auth/verify", { email, code, totp });
   if (!v.ok || !v.json?.session) { console.error(`verification failed (${v.status}): ${v.json?.error ?? ""}`); return null; }
   const j = await post("/api/host/join", { host }, v.json.session);
-  await post("/api/auth/logout", {}, v.json.session); // the session was only needed to mint the machine token
+  // No logout here: the machine token lives and dies with this login (logging it out, or `noop revoke-sessions`, kills the token).
   if (!j.ok || !j.json?.token) { console.error(`join failed (${j.status}): ${j.json?.error ?? ""}; or use: noop init ${url} --token <machine-token>`); return null; }
   return String(j.json.token);
 }
