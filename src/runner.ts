@@ -12,7 +12,7 @@ import { acpMessages } from "./acp-run";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, executionModel, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, executionModel, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
 import { claudeDisallowed, opencodeDenies } from "./gates";
@@ -160,10 +160,6 @@ ${body}
 
 ${RESULT_SPEC()}${atFollowupLimit(meta, cfg) ? FOLLOWUP_LIMIT_NOTE : ""}`;
 }
-
-/** Past max_followup_depth a result's followups are not created (it stops runaway chains); the run is told up front. */
-export const atFollowupLimit = (meta: Record<string, string | undefined>, cfg: Cfg): boolean =>
-  Number(meta.depth ?? 0) + 1 > (cfg.fleet?.max_followup_depth ?? 4);
 
 const FOLLOWUP_LIMIT_NOTE = `
 

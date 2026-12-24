@@ -3,7 +3,7 @@
 // tasks that wait on nothing), and only then raises ONE decision card per root cause for what is still stuck.
 // Gates are never touched: a supervisor card never sets gate_override, so merge/release/external messages stay gated.
 import { existsSync, unlinkSync } from "node:fs";
-import { type Cfg, type HostBeat, L, P, journal, list, nextId, now, onlineHosts, readDoc, writeDoc } from "./core";
+import { type Cfg, type HostBeat, L, P, atFollowupLimit, journal, list, nextId, now, onlineHosts, readDoc, writeDoc } from "./core";
 import { withdrawDecision } from "./decisions";
 import { mergeCardPrs } from "./waits";
 
@@ -269,6 +269,37 @@ export function withdrawSettledCards(host: string, readPrState: (ref: string) =>
   return out;
 }
 
+/** A laptop that naps comes back within minutes: leave its tasks alone that long. */
+const RELEASE_PARKED_MS = 30 * 60_000;
+
+/** Let any machine wind up a parked follow-up whose every PR was merged or closed since it was queued. It was mostly made to
+ *  check that PR before the merge, on a machine that is offline (2026-12-25: 5 of 14 tasks parked for one sleeping laptop were
+ *  such checks). An agent decides, not this pass: the PR may only be background to work that is still open. Left alone: what the
+ *  owner asked for, a machine named in `host`, and a task whose remaining work could not become a follow-up. */
+export function releaseSettledParked(cfg: Cfg, host: string, t: number, readPrState: (ref: string) => string): number {
+  let n = 0;
+  for (const path of list(P("tasks", "inbox"), /^T-.*\.md$/)) {
+    const { meta, body } = readDoc(path);
+    if (!(t - Date.parse(meta.parked ?? "") >= RELEASE_PARKED_MS) || !meta.source?.startsWith("followup:") || !meta.requires
+      || (meta.host && meta.host !== "any") || atFollowupLimit(meta, cfg)) continue;
+    const prs = trackedPrs(meta, body);
+    const signature = prs.slice().sort().join(",");
+    if (!prs.length || meta.supervisor_released === signature) continue;
+    const read = prs.map((r) => readPrState(r).split(" "));
+    if (!read.every(([s]) => s === "MERGED" || s === "CLOSED") || settledBeforeTask(meta, read.map(([, at]) => at))) continue;
+    // a parent wakes once its children are done and does not wait for a child's own follow-up, so the rest goes back to it
+    const rest = meta.parent ? "return done and say in the summary what is left, so that the parent task can plan it"
+      : `return done with one follow-up that carries the rest and \`requires: ${meta.requires}\``;
+    writeDoc(path, { ...meta, requires: undefined, soft_pins: undefined, parked: undefined, parked_noted: undefined,
+      unservable_since: undefined, unservable: undefined, resumed: "yes", supervisor_released: signature },
+      `${body}\n\n> Supervisor (${now()}): ${prs.map((r, i) => `${r} is ${read[i][0].toLowerCase()}`).join(", ")}, and no machine online has what this task needs (${meta.requires}). It may now run on any machine, only to wind it up. ` +
+      `If it exists to check or land these PRs, do not run the check: return done and name what was not checked. If other work remains that needs ${meta.requires}, do not attempt it here and do not return waiting: ${rest}.\n`);
+    journal(host, L(`🧭 supervisor: ${meta.id} can finish on any machine, ${prs.join(", ")} already settled`, `🧭 supervisor: ${meta.id} 改由任意机器收尾，${prs.join("、")} 已合并或关闭`));
+    n++;
+  }
+  return n;
+}
+
 export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = prState, needsApproval = ciNeedsApproval,
   withdrawn: Withdrawn[] = []) {
   withdrawn.push(...withdrawSettledCards(host, readPrState)); // first: the tasks it wakes are no longer blocked below
@@ -322,6 +353,7 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
     tasks.splice(tasks.indexOf(task), 1);
     journal(host, L(`🧭 supervisor: ${task.meta.id} resumed, ${prs.join(", ")} already merged`, `🧭 supervisor: ${task.meta.id} 唤醒核对收尾，${prs.join("、")} 已合并`)); merged++;
   }
+  merged += releaseSettledParked(cfg, host, t, readPrState);
   for (const task of tasks) { // A machine wait on CI that GitHub holds for approval never ends by itself: tell the owner once.
     const m = task.meta;
     if (task.folder !== "waiting" || m.children || m.wait_kind === "human") continue;

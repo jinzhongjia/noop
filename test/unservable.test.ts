@@ -74,6 +74,25 @@ test("tags that are still impossible after a correction reach the owner, not ano
   expect(told[0]).toContain("- T-0001 Title of T-0001：没有一台机器同时带「windows-vm」（linux-box）和「ios」（macbook、mini）");
 });
 
+test("a machine that comes and goes parks a card in the journal once", () => {
+  add("T-0001", "bench");
+  const lines = () => journalText().split("🅿️ T-0001").length - 1;
+  for (let i = 0; i < 3; i++) {
+    beat(macbook, 3 * 24 * 60);
+    noteUnservable(cfg, "linux-box");
+    expect(readDoc(inbox("T-0001")).meta.parked).toBeTruthy();
+    beat(macbook);
+    noteUnservable(cfg, "linux-box");
+    expect(readDoc(inbox("T-0001")).meta.parked).toBeFalsy();
+  }
+  expect(lines()).toBe(1);
+  const { meta, body } = readDoc(inbox("T-0001"));
+  writeDoc(inbox("T-0001"), { ...meta, requires: "ios,bench" }, body); // other tags: news again
+  beat(macbook, 3 * 24 * 60);
+  noteUnservable(cfg, "linux-box");
+  expect(lines()).toBe(2);
+});
+
 test("an offline machine that has the tags is a normal wait; one that runs no tasks is not", () => {
   beat(macbook, 3 * 24 * 60);
   add("T-0001", "os:macos,bench", undefined, { parked: ago(600) });

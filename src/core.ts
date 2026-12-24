@@ -767,6 +767,10 @@ export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0, canS
   return (running > 0 ? cands.find(({ m }) => !isExclusive(m)) : top)?.p ?? null;
 }
 
+/** Past max_followup_depth a result's followups are not created (it stops runaway chains); the run is told up front. */
+export const atFollowupLimit = (meta: Record<string, string | undefined>, cfg: Cfg): boolean =>
+  Number(meta.depth ?? 0) + 1 > (cfg.fleet?.max_followup_depth ?? 4);
+
 /** Move inbox → active and push. The Worker's compare-and-swap commit is the distributed lock between machines. */
 export const claim = (path: string, host: string) => locked(() => _claim(path, host));
 async function _claim(path: string, host: string): Promise<string | null> {
@@ -774,7 +778,7 @@ async function _claim(path: string, host: string): Promise<string | null> {
   const raw = readFileSync(path);
   const { meta, body } = readDoc(path);
   const dest = P("tasks", "active", `${meta.id}.md`);
-  writeDoc(dest, { ...meta, parked: undefined, unservable_since: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
+  writeDoc(dest, { ...meta, parked: undefined, parked_noted: undefined, unservable_since: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
   unlinkSync(path);
   if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) {
     // The winner may have claimed the task and already moved it on (waiting, done). The commit then conflicts only on the

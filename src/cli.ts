@@ -7,7 +7,7 @@ import { $ } from "bun";
 import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
-  type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, guardMemory, heartbeat, hostCaps, hostName, journal,
+  type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, atFollowupLimit, guardMemory, heartbeat, hostCaps, hostName, journal,
   list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
 } from "./core";
 import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, tellWithdrawn, withdrawDecision } from "./decisions";
@@ -15,7 +15,7 @@ import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
 import { startScopes } from "./scope";
 import { reapTaskTmp, taskTmpEnv } from "./tasktmp";
-import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, atFollowupLimit, buildPrompt, isCliFailure, parseResult, quickAsk, runAgent, runLimits } from "./runner";
+import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, isCliFailure, parseResult, quickAsk, runAgent, runLimits } from "./runner";
 import { maybeCompactMemory, writeRules } from "./rules";
 import { answersFollowUp, backoffMinutes, CHECKED_FALLBACK_MIN, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta } from "./waits";
 import { benchCmd, leaseHeld, recoverLease, resetAgents } from "./bench";
@@ -730,9 +730,12 @@ export function noteUnservable(cfg: Cfg, host: string, tellOwner: (text: string)
     }
     const req = [meta.host !== "any" ? meta.host : "", meta.requires].filter(Boolean).join("+");
     if (req && !meta.parked) {
+      // a laptop that comes and goes parks the same card again every few minutes: 193 such lines for 24 tasks in two days
+      const told = meta.parked_noted === req;
       meta.parked = now();
+      meta.parked_noted = req;
       writeDoc(p, meta, body);
-      journal(host, `🅿️ ${meta.id} parked until a worker can satisfy ${req}`);
+      if (!told) journal(host, `🅿️ ${meta.id} parked until a worker can satisfy ${req}`);
     }
     const hard = (meta.requires ?? "").split(",").filter((r) => !pins.includes(r)).join(",");
     const why = whyUnservable({ ...meta, requires: hard }, known);
