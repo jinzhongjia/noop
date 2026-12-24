@@ -3,7 +3,7 @@
   "id": "dev.noop.app",
   "version": "1.0.1",
   "build": 1,
-  "minRuntime": "0.10.0",
+  "minRuntime": "0.11.0",
   "entry": "app/App.tsx",
   "features": [
     "websocket"
@@ -107,7 +107,7 @@
   },
   "dependencies": {
     "nsh-extra": {
-      "version": "^0.10",
+      "version": "^0.11",
       "features": [
         "speech"
       ]

@@ -47,9 +47,7 @@ import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, Carousel
 // MenuButton through the namespace: runtimes before NSH's native iOS controls (longbridge/nsh#1736) lack the export, and
 // a missing named import would fail to link. Without it iOS keeps the drawn menu.
 import * as nshBase from "nsh/base";
-import { isAvailable as hasWindow, titleBar, currentWindow } from "nsh/desktop";
-// pickSavePath through the namespace: runtimes older than it lack the export, and a missing named import would fail to link
-import * as nshDesktop from "nsh/desktop";
+import { FileDialog, isAvailable as hasWindow, titleBar, currentWindow } from "nsh/desktop";
 import { checkForPackage, checkForUpdate, downloadPackage, downloadUpdate, installAndRestart, restartToPackage, runningPackage } from "nsh/updater";
 // shellInfo through the namespace: runtimes older than it lack the export, and a missing named import would fail to link
 import * as nshUpdater from "nsh/updater";
@@ -851,20 +849,18 @@ async function copyImage(src: string): Promise<void> {
 }
 
 /**
- * Saves an image (by URL) where the user picks in the system's save dialog. Runtimes without `pickSavePath` open the
- * image's link instead, which the browser or the default app downloads; so does a dialog or a write that failed.
+ * Saves an image (by URL) where the user picks in the system's save dialog. When the dialog or the write fails, it opens
+ * the image's link instead, which the browser or the default app downloads.
  */
 async function saveImage(src: string, name: string): Promise<void> {
-  const pick = (nshDesktop as { pickSavePath?: (o: { fileName?: string }) => Promise<string | null> }).pickSavePath;
   try {
-    if (!pick) throw new Error("no save dialog");
     let fileName = name;
     // a message just sent still shows its `blob:` previews, whose URLs carry no file name
     if (!/\.\w+$/.test(name)) {
       const type = (await fetch(src)).headers.get("content-type")?.match(/^image\/(\w+)/)?.[1] ?? "png";
       fileName = `image.${type === "jpeg" ? "jpg" : type}`;
     }
-    const path = await pick({ fileName });
+    const path = await FileDialog.saveFile({ fileName });
     if (!path) return;
     const r = await fetch(src);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -2515,6 +2511,7 @@ function ChannelHeader(props: { channels: Channels; slug: string }) {
                   />
                   <TextField
                     testID="channel-goal-input"
+                    autoCorrect
                     value={goal()}
                     onChange={goal.set}
                     onSubmit={() => void saveGoal()}
@@ -3955,6 +3952,7 @@ function HostTagRows(props: { hosts: HostRow[]; save: (patch: Record<string, unk
             </View>
             <Input
               autoComplete="off"
+              autoCorrect={false}
               testID={`tags-${h().host}`}
               accessibilityLabel={L(`Tags of ${h().host}`, `${h().host} 的标签`)}
               value={draft()[h().host] ?? tagsText(h().tags)}
@@ -5738,6 +5736,7 @@ function PairsField(props: { label: string; value: string; onChange: (v: string)
       <FieldLabel label={props.label} />
       <Input
         autoComplete="off"
+        autoCorrect={false}
         testID={props.testID}
         multiline
         value={props.value}
@@ -8742,7 +8741,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         {(route, index) => (
           <NavPage
             testID={`page-${route.name}`}
-            // with the sidebar beside it, a page picked there replaces the view at once; only a page opened from a page slides in
+            // with the sidebar beside it, a page picked there replaces the view at once; a page opened from a page follows the
+            // platform: the system's transition on phones and tablets, at once on desktop
             animation={wide() && index() <= 1 ? "none" : "default"}
             title={titleOf(route)}
             header={systemHeader ? undefined : <Bar route={route} />}

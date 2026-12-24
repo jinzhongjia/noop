@@ -7,10 +7,10 @@
 
 [tools]
 bun = "1.4.5"
-nsh = "0.10.0"
-# the web client's runtime is compiled from source: Rust with the wasm target, and the wasm-bindgen that NSH 0.10.0 pins
+nsh = "0.11.0"
+# the web client's runtime is compiled from source: Rust with the wasm target, and the wasm-bindgen that NSH 0.11.0 links
 rust = { version = "1.100.1", targets = ["wasm32-unknown-unknown"] }
-"cargo:wasm-bindgen-cli" = "0.2.129"
+"cargo:wasm-bindgen-cli" = "0.2.130"
 
 [tasks.install]
 description = "Install the JavaScript dependencies from the lockfile"

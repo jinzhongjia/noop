@@ -454,6 +454,8 @@ export function Input(props: {
   masked?: boolean;
   readonly?: boolean;
   onSubmit?: () => void;
+  /** The system corrects misspelled words, for a field of prose. Off by default: fields hold names, addresses and keys. */
+  autoCorrect?: boolean;
   /** Takes the keyboard focus once shown. */
   autoFocus?: boolean;
   testID?: string;
@@ -470,6 +472,7 @@ export function Input(props: {
       readonly={props.readonly}
       autoFocus={props.autoFocus}
       autoComplete="off"
+      autoCorrect={props.autoCorrect ?? false}
       accessibilityLabel={props.accessibilityLabel ?? props.placeholder}
       class="placeholder:text-faint"
       onChange={({ value }) => props.onChange(value)}
