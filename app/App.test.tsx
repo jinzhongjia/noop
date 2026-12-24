@@ -3943,7 +3943,7 @@ describe("commands", () => {
         await app.press(`id:${id}-agent-menu`);
         await app.waitFor(`id:${id}-agent-default >> text:Now Claude only, set in Members`);
         await app.waitFor(`id:${id}-agent-codex >> text:Only Codex`);
-        await app.waitFor(`id:${id}-agent-codex,claude >> text:Codex first, then Claude on failure or when out of quota`);
+        await app.waitFor(`id:${id}-agent-codex,claude >> text:Codex first, then Claude in turn on failure or when out of quota`);
         await app.press(`id:${id}-agent-codex,claude`);
         await app.waitFor(`id:${id}-agent-menu >> text:Codex → Claude`);
         // the closing menu still covers its button
