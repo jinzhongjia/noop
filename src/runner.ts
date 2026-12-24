@@ -17,6 +17,7 @@ import {
 import { claudeDisallowed, opencodeDenies } from "./gates";
 import { devinRunConfig, devinUserConfig, type DevinPolicy } from "./devin-config";
 import { selfCommand } from "./self";
+import { beginRunSnapshot } from "./snapshot";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
 import { acpMcpServers, claudeMcpConfig, codexMcpLaunch, mcpServers, opencodeMcpLaunch, usableMcp, withOAuth } from "../app/mcp-servers";
@@ -512,8 +513,19 @@ export function opencodeEnv(cfg: Cfg, gateOverride = false, env: Record<string, 
   return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...doc, ...opencodePermissionDoc(opencodeDenies(claudeDisallowed(cfg, gateOverride)), agents) }) };
 }
 
-/** `retryEmpty` is internal: an empty completion gets exactly one rerun (see the end of the function). */
+/** Runs the agent; for a task's run the work tree is snapshotted before and after (src/snapshot.ts, `noop rollback`).
+ *  The empty-completion rerun (`retryEmpty` false) is the same run: no second snapshot. */
 export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
+  extraEnv: Record<string, string> = {}, retryEmpty = true, account?: Account): Promise<string> {
+  const id = retryEmpty ? logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1] : undefined;
+  const dir = cwd.replace(/^~/, homedir());
+  const after = id && existsSync(dir) ? await beginRunSnapshot(id, dir) : undefined;
+  try { return await runAgentInner(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, retryEmpty, account); }
+  finally { await after?.(); }
+}
+
+/** `retryEmpty` is internal: an empty completion gets exactly one rerun (see the end of the function). */
+async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
   extraEnv: Record<string, string> = {}, retryEmpty = true, account?: Account): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const acp = cli === "devin" || cli === "agy" ? acpLaunch(cli, cfg, gateOverride) : { args: [] as string[], dir: undefined };
@@ -732,7 +744,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   const unreachable = nothingRan && !hasCliErr && !!code && UNREACHABLE.test(`${out}\n${err}`);
   if (retryEmpty && nothingRan && (unreachable || (!out.trim() && !code && !hasCliErr))) {
     const first = readFileSync(logFile, "utf8");
-    const again = await runAgent(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, false, account);
+    const again = await runAgentInner(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, false, account);
     const why = unreachable ? "an unreachable API" : "an empty response";
     writeFileSync(logFile, `${first}\n\n[retried after ${why}]\n${readFileSync(logFile, "utf8")}`); // keep both attempts
     return again;
