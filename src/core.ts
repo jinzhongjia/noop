@@ -11,7 +11,7 @@ import { recoverMemory, snapshotMemory } from "./integrity";
 import { BUILTIN_ROUTINES } from "./builtin-routines";
 import { COMPILED } from "./self";
 import { type ModelOption, loadModelCatalog } from "./models";
-import { DEFAULT_REPO, REV } from "./version";
+import { DEFAULT_REPO, REV, VERSION } from "./version";
 
 /** Framework code (this repo). */
 export const CODE = resolve(import.meta.dir, "..");
@@ -554,6 +554,7 @@ export type HostBeat = { host: string; caps: string[]; seen: string; busy: numbe
   /** Tags this machine should have but leaves out of `caps` for now, each with the reason. */ paused?: Record<string, string>;
   /** True when this host has disabled task execution; older heartbeats omit it. */ worker_disabled?: boolean;
   /** The noop code this host runs: its commit and that commit's page. */ rev?: string; rev_url?: string;
+  /** Its release label: the tag it was built from ("v1.4.6", or "v1.4.6-3-gabc1234" past a tag); absent from older daemons. */ release?: string;
   /** Its private IPv4 address on the local network; absent when none can be found. */ lan?: string;
   /** Per running task: when its agent last showed a sign of life and what it was doing. */ activity?: Record<string, Activity>;
   /** Its AI accounts: how each signs in, as whom, its state, and which one runs next (src/accounts.ts accountsInfo). */ accounts?: unknown[];
@@ -580,6 +581,11 @@ export function runningRev(): { rev?: string; rev_url?: string } {
   const rev = REV || git("rev-parse", "HEAD") || undefined;
   const repo = git("remote", "get-url", "origin").match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(\.git)?$/)?.[1] ?? (rev ? DEFAULT_REPO : undefined);
   return (codeRev = { rev, rev_url: rev && repo ? `https://github.com/${repo}/commit/${rev}` : undefined });
+}
+
+/** The release label of the running code: a tag-based `git describe`, never a bare hash or the "dev" fallback. */
+export function runningRelease(): string | undefined {
+  return /^v?\d+\.\d+/.test(VERSION) ? VERSION : undefined;
 }
 
 type Iface = { address: string; family: string | number; internal: boolean };
@@ -616,7 +622,7 @@ export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
+  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), release: runningRelease(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
 }
 
 /** Caps of every machine that has ever written a heartbeat, paused ones included. Offline hosts stay listed, so a routine
