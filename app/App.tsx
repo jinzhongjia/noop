@@ -43,7 +43,7 @@ import { Speech } from "nsh-extra";
 import fs from "fs/promises";
 import type { InputRef, InputStyle, JSX, ScrollRef, ViewStyle } from "nsh";
 import type { SpeechSession } from "nsh-extra";
-import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewCustomNode, type TextViewInline } from "nsh/base";
+import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewClasses, type TextViewCustomNode, type TextViewInline } from "nsh/base";
 // MenuButton through the namespace: runtimes before NSH's native iOS controls (longbridge/nsh#1736) lack the export, and
 // a missing named import would fail to link. Without it iOS keeps the drawn menu.
 import * as nshBase from "nsh/base";
@@ -65,7 +65,7 @@ import { badgeCount } from "./badge";
 import { attachmentName, docTitle, isDoc, isImage, recentDocs } from "./files";
 import logoDark from "./logo-dark.png";
 import logoLight from "./logo-light.png";
-import { parseHubMarkdown } from "./markdown";
+import { parseHubMarkdown, wideTables } from "./markdown";
 import { messageTags, taskTagId } from "./message-tags";
 import { type Channel, channelDigest, sortChannels } from "./channels";
 import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./read";
@@ -799,8 +799,8 @@ function Custom(props: { node: TextViewCustomNode; small: boolean }) {
   );
 }
 
-/** Selectable message Markdown. */
-function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean }) {
+/** Selectable message Markdown. `classes`: of its parts (`wideTables`). */
+function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean; classes?: TextViewClasses }) {
   const small = !!(props.muted || props.quiet);
   const k = () => props.scale ?? 1;
   const fontSize = () => (props.quiet ? 13 : props.muted ? size.small : size.text) * k();
@@ -815,6 +815,7 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
       <TextView
         document={doc()}
         selectable
+        classes={props.classes}
         onLinkPress={({ url }) => {
           const task = taskTagId(url);
           if (task) taskLink(task);
@@ -1419,6 +1420,10 @@ function DocAttachment(props: { src: string; name: string; testID?: string }) {
 const releaseKeyboard = () => { if (platform.os === "macos") Keyboard.dismiss(); };
 
 const DOC_SCALES = [0.875, 1, 1.125, 1.25, 1.4];
+/** The reader's text column, its side padding included. */
+const DOC_COLUMN = 760;
+/** The most a wide table reaches past the text on each side, so on a very wide window it still belongs to the text. */
+const DOC_TABLE_ROOM = 200;
 /** The narrowest reader that also lists recent reports: a 220pt list plus room for the text. */
 const DOC_LIST_MIN_PANE = 600;
 /** The reader's report list is folded away to give the text the whole pane; kept for the session. */
@@ -1442,6 +1447,7 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
   // left on macOS, caption buttons on the right on Windows and Linux): keep the buttons clear of them
   const edge = () => hasWindow && props.mode === "dialog" && !!props.expanded;
   const step = signal(1);
+  const padding = () => (props.wide ? 28 : 20);
   // looked up once per report, so a re-render never fetches again by itself
   const cell = computed(() => { const src = props.doc.src; return untracked(() => docBody(src)); });
   const body = () => cell()();
@@ -1453,6 +1459,8 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
     const t = setTimeout(() => shown.set(src), 16);
     cleanup(() => clearTimeout(t));
   });
+  // only a report with a table takes the classes: TextView lays a very long list out in full when it has any
+  const tables = () => (/\||<table/i.test(body().text ?? "") ? wideTables(DOC_COLUMN, padding(), DOC_TABLE_ROOM) : undefined);
   const ready = () => shown() === props.doc.src && body().text !== null;
   const btn = (p: { id: string; icon: IconName; label: string; on?: boolean; disabled?: boolean; pop?: boolean; onPress: () => void }) => (
     <IconButton testID={p.id} icon={p.icon} label={p.label} size="sm" selected={p.on} disabled={p.disabled} pop={p.pop} onPress={p.onPress} />
@@ -1524,8 +1532,8 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
           </View>
         </Scroll>
       </If>
-      <Scroll style={{ flex: 1 }} onTouchStartCapture={releaseKeyboard}>
-        <View selectable style={{ width: "100%", maxWidth: 760, alignSelf: "center", gap: 12, paddingHorizontal: props.wide ? 28 : 20, paddingTop: 28, paddingBottom: 48 }}>
+      <Scroll class="@container" style={{ flex: 1 }} onTouchStartCapture={releaseKeyboard}>
+        <View selectable style={{ width: "100%", maxWidth: DOC_COLUMN, alignSelf: "center", gap: 12, paddingHorizontal: padding(), paddingTop: 28, paddingBottom: 48 }}>
           <If when={ready()} else={
             <View style={{ gap: 10, alignItems: "flex-start" }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1537,7 +1545,7 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
               </If>
             </View>
           }>
-            <Rich text={body().text ?? ""} scale={DOC_SCALES[step()]} report />
+            <Rich text={body().text ?? ""} scale={DOC_SCALES[step()]} report classes={tables()} />
           </If>
         </View>
       </Scroll>
