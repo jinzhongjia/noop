@@ -1339,6 +1339,20 @@ export const closeTask = (host: string, tid: string, done = false) => locked(asy
   return done ? "done" : "cancelled";
 });
 
+/** The daemon's first push. The heartbeat goes up with the "daemon started" journal line: both share one lazy-push slot
+ *  (sync.ts), so a journal-only push would delay the machine's first appearance in the web client by several minutes. */
+export async function announceStart(cfg: Cfg, awakeNote: string, push: (msg: string) => Promise<unknown> = _commitPush) {
+  const host = hostName(cfg);
+  await locked(async () => {
+    await _pull();
+    let stats: ReturnType<typeof sample> | undefined;
+    try { stats = sample(cfg); } catch {} // a failed resource probe must not block the first heartbeat
+    heartbeat(cfg, running, stats);
+    journal(host, `🟢 daemon started (${hostCaps(cfg).join(", ")}; ${awakeNote})`);
+    await push(`[${host}] up`);
+  });
+}
+
 async function daemon(cfg: Cfg) {
   const host = hostName(cfg);
   const every = (cfg.host?.tick_seconds ?? 60) * 1000;
@@ -1475,7 +1489,7 @@ async function daemon(cfg: Cfg) {
   // a worker host must not sleep while the daemon runs; the result is in the start line so every host's state is visible
   let awake = await stayAwake();
   const awakeNote = "how" in awake ? `awake: ${awake.how}` : L(`⚠️ cannot keep this host awake: ${awake.error}`, `⚠️ 无法阻止本机睡眠：${awake.error}`);
-  await locked(async () => { await _pull(); journal(host, `🟢 daemon started (${hostCaps(cfg).join(", ")}; ${awakeNote})`); await _commitPush(`[${host}] up`); });
+  await announceStart(cfg, awakeNote);
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => void drainAndExit("stop", host));
   // a stray rejection (a voided notify) used to kill the process → systemd restart → running work requeued
   process.on("unhandledRejection", (e) => console.error("unhandled rejection", e));
