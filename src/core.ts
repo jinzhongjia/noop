@@ -800,6 +800,23 @@ export function guardMemory(host: string, opts: { full?: boolean } = {}) {
   } catch (e) { console.error("memory guard failed", e); }
 }
 
+/** A lesson may open with "[ttl 7d] " (or "[ttl:7d]"): temporary state ("this week's freeze") that should not sit in the
+ *  prompt tail for good. The tag is written as ", ttl 7d" inside the " _(source, date)_" suffix, so isLesson still matches. */
+const TTL_PREFIX = /^\[ttl[ :]\s*(\d{1,4})\s*d(?:ays?)?\]\s*/i;
+const TTL_TAG = /^(.*) _\(([^()]*?), (\d{4}-\d{2}-\d{2})(?:, ttl (\d+)d)?\)_\s*$/;
+/** Same lesson modulo case, spacing and punctuation (CJK letters and digits count, so two different Chinese lessons never collapse). */
+export const normLesson = (t: string) => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+type LessonLine = { text: string; source: string; date: string; ttl?: number };
+export function parseLessonLine(line: string): LessonLine | undefined {
+  if (!line.startsWith("- ")) return;
+  const m = TTL_TAG.exec(line.slice(2));
+  return m ? { text: m[1], source: m[2], date: m[3], ttl: m[4] ? Number(m[4]) : undefined } : undefined;
+}
+const lessonLine = (l: LessonLine) => `- ${l.text} _(${l.source}, ${l.date}${l.ttl ? `, ttl ${l.ttl}d` : ""})_`;
+const addDays = (date: string, n: number) => { const d = new Date(`${date}T12:00:00`); d.setDate(d.getDate() + n); return d.toLocaleDateString("sv-SE"); };
+/** A temporary lesson is expired once its date + ttl days is before `now`. */
+export const lessonExpired = (l: LessonLine, now = today()) => !!l.ttl && addDays(l.date, l.ttl) < now;
+
 export function remember(agent: string, lessons: string[] | undefined, source: string) {
   // a single lesson the model sent as a bare string (not the array the spec asks for) is still a lesson
   const list = (Array.isArray(lessons) ? lessons : typeof lessons === "string" ? [lessons] : [])
@@ -807,8 +824,80 @@ export function remember(agent: string, lessons: string[] | undefined, source: s
   if (!list.length) return;
   const f = P("agents", agent, "memory.md");
   if (!existsSync(f)) { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, `# ${agent} memory\n\n`); }
-  appendFileSync(f, list.map((l) => `- ${l} _(${source}, ${today()})_\n`).join(""));
+  const lines = readFileSync(f, "utf8").split("\n");
+  const seen = new Map<string, number>(); // normalized text -> line index of the lesson already on file
+  lines.forEach((ln, i) => { const p = parseLessonLine(ln); if (p) seen.set(normLesson(p.text), i); });
+  const fresh: string[] = [];
+  let touched = false;
+  for (const raw of list) {
+    const m = TTL_PREFIX.exec(raw);
+    const ttl = m ? Number(m[1]) : undefined;
+    const text = raw.replace(TTL_PREFIX, "").trim();
+    if (!text) continue;
+    const key = normLesson(text);
+    const at = seen.get(key);
+    if (at !== undefined && at < 0) continue; // repeated within this very call
+    if (at !== undefined) { // a repeat only refreshes the date (and a ttl, if the repeat carries one); the original text stays
+      const p = parseLessonLine(lines[at])!;
+      lines[at] = lessonLine({ ...p, date: today(), ttl: ttl ?? p.ttl });
+      touched = true;
+    } else {
+      seen.set(key, -1 - fresh.length);
+      fresh.push(lessonLine({ text, source, date: today(), ttl }));
+    }
+  }
+  if (touched) writeFileSync(f, lines.join("\n"));
+  if (fresh.length) appendFileSync(f, fresh.join("\n") + "\n");
+  archiveExpiredLessons(f, source);
   archiveAgentMemory(f, source);
+}
+
+/** Moves lessons whose ttl ran out to the archive, verbatim (the ttl tag included): archived, never deleted. */
+export function archiveExpiredLessons(f: string, source: string, now = today()): string[] {
+  const lines = readFileSync(f, "utf8").split("\n");
+  const moved = new Set<number>();
+  lines.forEach((ln, i) => { const p = parseLessonLine(ln); if (p && lessonExpired(p, now)) moved.add(i); });
+  if (!moved.size) return [];
+  const written = writeArchive(f, lines.filter((_, i) => moved.has(i)), `${source}, expired ttl`);
+  writeFileSync(f, lines.filter((_, i) => !moved.has(i)).join("\n"));
+  return written;
+}
+
+export type ConsolidationCluster = { remove: string[]; replacement?: string };
+export type ConsolidationReport = { ok: boolean; errors: string[]; removed: string[]; added: string[]; before: number; after: number };
+/** evolve-style consolidation, previewable. Each cluster names lessons (their text, any case/punctuation) to replace by one
+ *  synthesized lesson. Invariant: a cluster is never deleted without a synthesized replacement; an unknown lesson or an empty
+ *  replacement aborts the whole plan. Removed lessons go to the archive verbatim. With `dryRun` nothing on disk changes. */
+export function consolidateMemory(f: string, clusters: ConsolidationCluster[], source: string, opts: { dryRun?: boolean } = {}): ConsolidationReport {
+  const text = readFileSync(f, "utf8");
+  const lines = text.split("\n");
+  const idx = new Map<string, number>();
+  lines.forEach((ln, i) => { const p = parseLessonLine(ln); if (p) idx.set(normLesson(p.text), i); });
+  const errors: string[] = [];
+  const moved = new Set<number>();
+  const added: string[] = [];
+  clusters.forEach((c, n) => {
+    const rep = (c.replacement ?? "").trim();
+    if (!c.remove?.length) { errors.push(`cluster ${n}: nothing to remove`); return; }
+    if (!rep) { errors.push(`cluster ${n}: would delete ${c.remove.length} lesson(s) without a synthesized replacement`); return; }
+    for (const t of c.remove) {
+      const i = idx.get(normLesson(t));
+      if (i === undefined) errors.push(`cluster ${n}: no such lesson: ${t.slice(0, 60)}`);
+      else moved.add(i);
+    }
+    added.push(rep);
+  });
+  const removed = [...moved].sort((a, b) => a - b).map((i) => lines[i]);
+  const report: ConsolidationReport = { ok: !errors.length, errors, removed, added: added.map((a) => lessonLine({ text: a, source, date: today() })), before: text.length, after: text.length };
+  if (errors.length) { report.removed = []; report.added = []; return report; }
+  const kept = lines.filter((_, i) => !moved.has(i));
+  while (kept.length && kept[kept.length - 1] === "") kept.pop();
+  const out = kept.join("\n") + "\n" + report.added.join("\n") + (report.added.length ? "\n" : "");
+  report.after = out.length;
+  if (opts.dryRun) return report;
+  writeArchive(f, removed, `${source}, consolidated`);
+  writeFileSync(f, out);
+  return report;
 }
 
 /** An agent's memory.md reaches its prompt through readTail(…, 8000) in runner.ts, so a longer file loses its oldest
@@ -825,19 +914,8 @@ export const AGENT_MEMORY_KEEP = 6000;
 const ARCHIVE_LINES = 140;
 const isLesson = (line: string) => line.startsWith("- ") && /_\([^()]*\)_\s*$/.test(line);
 
-export function archiveAgentMemory(f: string, source: string): string[] {
-  const text = readFileSync(f, "utf8");
-  if (text.length <= AGENT_MEMORY_BUDGET) return [];
-  const lines = text.split("\n");
-  const moved = new Set<number>();
-  let size = text.length;
-  for (let i = 0; i < lines.length && size > AGENT_MEMORY_KEEP; i++) {
-    if (!isLesson(lines[i])) continue;
-    moved.add(i);
-    size -= lines[i].length + 1;
-  }
-  if (!moved.size) return [];
-  const old = lines.filter((_, i) => moved.has(i));
+/** Appends lines verbatim to memory-archive-<date>[-n].md next to `f` (< ~150 lines per file); returns the files written. */
+function writeArchive(f: string, old: string[], source: string): string[] {
   const written: string[] = [];
   const day = today();
   let n = 0;
@@ -850,6 +928,22 @@ export function archiveAgentMemory(f: string, source: string): string[] {
     else writeFileSync(out, `# archived memory (oldest entries, moved verbatim; ${source}, ${day})\n\n${chunk}`);
     written.push(out);
   }
+  return written;
+}
+
+export function archiveAgentMemory(f: string, source: string): string[] {
+  const text = readFileSync(f, "utf8");
+  if (text.length <= AGENT_MEMORY_BUDGET) return [];
+  const lines = text.split("\n");
+  const moved = new Set<number>();
+  let size = text.length;
+  for (let i = 0; i < lines.length && size > AGENT_MEMORY_KEEP; i++) {
+    if (!isLesson(lines[i])) continue;
+    moved.add(i);
+    size -= lines[i].length + 1;
+  }
+  if (!moved.size) return [];
+  const written = writeArchive(f, lines.filter((_, i) => moved.has(i)), source);
   writeFileSync(f, lines.filter((_, i) => !moved.has(i)).join("\n"));
   return written;
 }
