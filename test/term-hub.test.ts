@@ -58,7 +58,7 @@ const freshCode = async (hub: any) => { hub.set("totp", { secret: SECRET, bound:
 async function openTerminal(hub: any, session: string, host = "box-1", totp?: string | null) {
   if (totp === undefined) totp = await freshCode(hub);
   const t = await hub.handle(req("/api/term/ticket", { token: session, body: { host, ...(totp ? { totp } : {}) } }));
-  if (t.status !== 200) return { status: t.status, body: await t.json() as any };
+  if (t.status !== 200) return { status: t.status, body: await t.json() as any, ticket: "", owner: undefined as any };
   const { ticket } = await t.json() as { ticket: string };
   const r = await hub.handle(req(`/api/term?ticket=${ticket}&cols=100&rows=30&token=${session}`, { ws: true }));
   return { status: r.status, ticket, owner: pairs.at(-1)! };
