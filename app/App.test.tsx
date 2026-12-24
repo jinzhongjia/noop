@@ -780,6 +780,10 @@ describe("channel", () => {
     await app.waitFor("id:task-composer");
     await app.paste("id:task-composer", { files: [here("icon.png")] });
     await app.waitFor("id:task-attachment");
+    await app.rightClick("id:task-attachment >> label:icon.png");
+    await app.waitFor("id:copy-image");
+    await app.keyboard.press("Escape");
+    await app.waitUntil(() => !app.shows("id:copy-image"));
     await app.paste("id:task-composer", { files: [here("hub.ts")] });
     await app.waitFor("id:task-attach-note");
     await app.type("id:task-composer", "看这张图");
@@ -1549,6 +1553,66 @@ describe("images", () => {
     await app.waitFor("id:image-viewer");
   });
 
+  test("the full-size viewer has the image's menu; closing the menu keeps the image open", async () => {
+    const shots = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png", "/media/2-b.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shots]) } });
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size >> nth=0");
+    await app.waitFor("text:1 / 2");
+    await app.rightClick("label:Close image >> nth=0");
+    await app.waitFor("id:copy-image");
+    expect(app.shows("id:save-image")).toBe(true);
+    expect(app.shows("id:zoom-image")).toBe(false); // it is open already
+    await app.keyboard.press("Escape");
+    await app.waitUntil(() => !app.shows("id:copy-image"));
+    expect(app.shows("id:image-viewer")).toBe(true);
+  });
+
+  test("where there is no save dialog an image opens in the browser; Android, whose clipboard has no images, offers no copy", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const secure = URL.replace("http:", "https:");
+    const network = Object.fromEntries(Object.entries(hub([], [shot])).map(([route, reply]) => [route.replace(URL, secure), reply]));
+    for (const platform of ["ios", "android"] as const) {
+      const app = await open("./App.tsx", { storage: { ...STORAGE, "hub.url": secure }, width: 390, height: 844, platform, network });
+      await app.waitFor("label:View full size");
+      await app.longPress("label:View full size");
+      await app.waitFor("id:open-image");
+      expect(app.shows("id:save-image")).toBe(false);
+      expect(app.shows("id:copy-image")).toBe(platform === "ios");
+      expect(app.shows("id:zoom-image")).toBe(true);
+      await app.press("id:open-image");
+      await app.waitUntil(() => app.openedUrls().length === 1);
+      expect(app.openedUrls()[0]).toBe(`${secure}/media/1-a.png?token=tok`);
+    }
+  });
+
+  test("an image nothing can be done with has no menu: over http on Android its full-size view stays bare", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, platform: "android", network: hub([], [shot]) });
+    await app.waitFor("label:View full size");
+    // the thumbnail still opens it full size, and offers no browser for an address the app may not open
+    await app.longPress("label:View full size");
+    await app.waitFor("id:zoom-image");
+    expect(app.shows("id:open-image")).toBe(false);
+    await app.press("id:zoom-image");
+    await app.waitFor("label:Close image");
+    await app.longPress("label:Close image");
+    expect(app.count("role:menu")).toBe(0);
+    expect(app.shows("id:image-viewer")).toBe(true);
+  });
+
+  test("an image that cannot be copied or saved says so", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shot]), [`GET ${URL}/media/1-a.png?*`]: { status: 404 } } });
+    for (const [row, title] of [["id:copy-image", "Couldn’t copy the image"], ["id:save-image", "Couldn’t save the image"]]) {
+      await app.waitFor("label:View full size");
+      await app.rightClick("label:View full size");
+      await app.waitFor(row);
+      await app.press(row);
+      await app.waitUntil(() => app.dialogs().some((d) => d.title === title));
+    }
+  });
+
   test("on a phone the zoomed images page by swipe, without side arrows", async () => {
     const shots = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png", "/media/2-b.png"] };
     const app = await open("./App.tsx", { storage: STORAGE, width: 390, height: 844, platform: "ios", network: { ...hub([], [shots]) } });
@@ -1597,6 +1661,47 @@ describe("images", () => {
     console.log("viewer", JSON.stringify(v), "root", JSON.stringify(root));
     // equal margins left and right: the viewer is not pushed to one side
     expect(Math.abs(v.x - root.x - (root.x + root.width - v.x - v.width))).toBeLessThan(1);
+  });
+
+  test("Escape closes the full-size viewer, not the task page under it; an open image menu closes first", async () => {
+    const shot = { id: "r9", ts: ts(9), from: "dev@linux-box", kind: "notice", ref: "T-0005", thread: true, text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", {
+      ...desk,
+      network: {
+        ...hub([], [{ id: "e1", ts: ts(1), from: "dev@linux-box", kind: "notice", text: "见 T-0005" }, shot]),
+        [`GET ${URL}/api/tasks/get?*`]: { body: { id: "T-0005", title: "调研", agent: "dev", state: "done", created: ts(1), request: "调研", runs: [] } },
+      },
+    });
+    await app.press("id:task-chip-T-0005 >> nth=0");
+    await app.waitFor("label:View full size");
+    await app.press("label:View full size");
+    await app.waitFor("id:image-viewer");
+    await app.rightClick("label:Close image");
+    await app.waitFor("id:copy-image");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:copy-image", { state: "gone" });
+    expect(app.shows("id:image-viewer")).toBe(true);
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:image-viewer", { state: "gone" });
+    expect(app.shows("id:task-composer")).toBe(true);
+    // the next one leaves the page as before
+    await app.keyboard.press("Escape");
+    await app.waitUntil(() => !app.shows("id:task-composer"));
+  });
+
+  test("Escape closes the full-size viewer before it cancels a pending reply", async () => {
+    const shot = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: "截图", attachments: ["/media/1-a.png"] };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [shot]) } });
+    await app.waitFor("id:opt-D-0001-B");
+    await app.keyboard.press("r");
+    await app.waitFor("id:reply-chip");
+    await app.press("label:View full size");
+    await app.waitFor("id:image-viewer");
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:image-viewer", { state: "gone" });
+    expect(app.shows("id:reply-chip")).toBe(true);
+    await app.keyboard.press("Escape");
+    await app.waitFor("id:reply-chip", { state: "gone" });
   });
 
   test("a video is a still with a play badge that plays full size in the viewer, paged with its message's images", async () => {
@@ -1829,6 +1934,15 @@ describe("images", () => {
     await app.waitFor("text:2 / 2");
     await app.press("label:Close image >> nth=0");
     await app.waitUntil(() => !app.shows("text:2 / 2"));
+    // its menu: not sent yet, so there is a copy and a save but no address to open
+    await app.rightClick("label:View icon.png >> nth=0");
+    await app.waitFor("id:copy-image");
+    expect(app.shows("id:save-image")).toBe(true);
+    expect(app.shows("id:open-image")).toBe(false);
+    await app.press("id:zoom-image");
+    await app.waitFor("text:1 / 2");
+    await app.press("label:Close image >> nth=0");
+    await app.waitUntil(() => !app.shows("text:1 / 2"));
     // the close button still removes the attachment
     await app.press("label:Remove icon.png >> nth=1");
     expect(app.count("id:attachment")).toBe(1);
@@ -2717,7 +2831,7 @@ describe("phones", () => {
       await app.waitFor("id:composer");
       await app.press("id:settings-top");
       await app.waitFor("id:phone-settings");
-      for (const t of ["Notifications", "Members", "Routines", "Parallelism", "Commands", "MCP", "AI accounts", "Models & fallback", "Storage", "Version", "Rules & memory"]) expect(app.shows(`id:phone-settings >> text:${t}`)).toBe(true);
+      for (const t of ["Notifications", "Members", "Routines", "Parallelism", "Commands", "MCP", "AI accounts", "Models & fallback", "Slack", "Discord", "Storage", "Version", "Rules & memory"]) expect(app.shows(`id:phone-settings >> text:${t}`)).toBe(true);
       // The connection opens the index as a card: the server and its status.
       expect(app.shows("id:phone-settings >> id:settings-section-account >> text:****")).toBe(true);
       // The index lists sections only; their rows live on the pages they push.
@@ -3313,7 +3427,9 @@ describe("commands", () => {
       },
       options: { clis: [], autonomy: [] },
     };
-    const st = { ...status, hosts: [{ ...status.hosts[0], caps: [...status.hosts[0].caps, "cli:claude", "cli:codex", "cli:agy", "cli:opencode", "cli:devin"], accounts: [
+    const st = { ...status, hosts: [{ ...status.hosts[0], caps: [...status.hosts[0].caps, "cli:claude", "cli:codex", "cli:agy", "cli:opencode", "cli:devin"], models: {
+      claude: [{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" }, { id: "claude-special-9" }],
+    }, accounts: [
       { cli: "claude", name: "default", auth: "oauth", mode: "auto", state: "cooldown", until: ts(120) },
       { cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok" },
       { cli: "agy", name: "default", auth: "oauth", mode: "auto", state: "ok" },
@@ -3355,6 +3471,13 @@ describe("commands", () => {
     // edit planner step 0 via dialog
     await app.press("id:fallback-planner-0-edit");
     await app.waitFor("id:fallback-editor");
+    // the model picker combines models reported by machines with static presets
+    await app.press("id:fallback-model-pick");
+    await app.waitFor("id:fallback-model-option-claude-sonnet-5-5");
+    expect(app.shows("id:fallback-model-option-claude-opus-5-5")).toBe(true);
+    await app.press("id:fallback-model-option-claude-sonnet-5-5");
+    expect(app.value("id:fallback-model")).toBe("claude-sonnet-5-5");
+    expect(app.shows("id:fallback-model-pick >> text:Claude Sonnet 5.5")).toBe(true);
     await app.clear("id:fallback-model");
     await app.type("id:fallback-model", "claude-sonnet-5-5");
     await app.press("id:fallback-save");
@@ -3556,6 +3679,24 @@ describe("commands", () => {
     expect(app.shows("text:/^Cooling down · linux-box until /")).toBe(true);
     // the heartbeat still says "cooldown" but its time is over: no badge claiming a past time
     expect(app.count("id:account-status-old-cooldown")).toBe(0);
+  });
+
+  test("Escape in a settings dialog's field closes the dialog, not the page", async () => {
+    for (const platform of ["macos", "windows", "linux"] as const) {
+      const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform, network: {
+        ...server([], [], { n: 0 }),
+        [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [{ name: "CLAUDE_ACCOUNT_HUACNLEE_APPLY_TOKEN", updated: "2026-12-05T00:00:00Z" }] } }),
+      } });
+      await app.press("id:user-menu");
+      await app.press("id:settings");
+      await app.press("id:settings-tab-claude");
+      await app.press("id:account-huacnlee_apply");
+      await app.waitFor("id:account-label");
+      await app.type("id:account-label", "x");
+      await app.keyboard.press("Escape");
+      await app.waitUntil(() => app.count("id:account-label") === 0);
+      expect(app.count("id:account-huacnlee_apply")).toBe(1);
+    }
   });
 
   test("settings renames a Claude account and sets its priority", async () => {
@@ -3766,6 +3907,94 @@ describe("commands", () => {
     await app.waitUntil(() => puts.length === 5);
     expect(puts[4].discord.guilds[0].channels).toEqual([FORUM]);
   });
+
+  for (const [layout, size] of [["wide", { width: 1200, height: 800, platform: "macos" }], ["phone", { width: 390, height: 844, platform: "ios" }]] as const) {
+    test(`${layout}: settings pick the agent order of Slack and Discord separately, apart from the lead's own`, async () => {
+      const puts: any[] = [];
+      const current: any = { slack: {}, discord: {} };
+      const base = { received: 4, replied: 1, waiting: 0 };
+      // an older primary reports no `cli`: the row stays hidden there
+      let known: object = { cli: [] };
+      const view = () => ({ current, options: { clis: [["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"]], autonomy: [] }, effective: {
+        agents: [{ id: "lead", clis: ["claude"], autonomy: "assisted" }], autonomy: "assisted", routines: [], max_parallel: 2,
+        slack: { ...base, state: "connected", team: "Acme", user: "you", rules: { enabled: true, channels: [], daily_limit: 10, signature: "", ...known }, manifest: {} },
+        discord: { ...base, state: "connected", bot: "acme-bot", app: "123", permissions: "1", guilds: [], rules: { enabled: true, guilds: [], daily_limit: 20, signature: "", keywords: [], ...known } },
+      } });
+      const network = {
+        ...hub([]),
+        [`GET ${URL}/api/settings`]: () => ({ body: view() }),
+        [`PUT ${URL}/api/settings`]: (r: { body?: string | null }) => {
+          const p = JSON.parse(r.body!); puts.push(p);
+          for (const k of ["slack", "discord"]) current[k] = { ...current[k], ...p[k] };
+          return { body: view() };
+        },
+        [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [] } }),
+      };
+      const start = async (id: string) => {
+        const app = await open("./App.tsx", { storage: STORAGE, ...size, network });
+        if (layout === "wide") { await app.press("id:user-menu"); await app.press("id:settings"); await app.press(`id:settings-tab-${id}`); }
+        else { await app.press("id:settings-top"); await app.press(`id:settings-section-${id}`); }
+        await app.waitFor(`id:${id}-status`);
+        return app;
+      };
+      for (const id of ["slack", "discord"]) {
+        const app = await start(id);
+        await app.waitFor(`id:${id}-agent-menu >> text:Same as Tripitaka`);
+        await app.press(`id:${id}-agent-menu`);
+        await app.waitFor(`id:${id}-agent-default >> text:Now Claude only, set in Members`);
+        await app.waitFor(`id:${id}-agent-codex >> text:Only Codex`);
+        await app.waitFor(`id:${id}-agent-codex,claude >> text:Codex first, then Claude in turn on failure or when out of quota`);
+        await app.press(`id:${id}-agent-codex,claude`);
+        await app.waitFor(`id:${id}-agent-menu >> text:Codex → Claude`);
+        // the closing menu still covers its button
+        await app.waitUntil(() => !app.shows(`id:${id}-agent-default`));
+        expect(puts.pop()).toEqual({ [id]: { cli: ["codex", "claude"] } });
+        // the other one keeps its own
+        expect(current[id === "slack" ? "discord" : "slack"].cli).toEqual(id === "slack" ? undefined : []);
+        await app.press(`id:${id}-agent-menu`);
+        await app.press(`id:${id}-agent-default`);
+        await app.waitFor(`id:${id}-agent-menu >> text:Same as Tripitaka`);
+        expect(puts.pop()).toEqual({ [id]: { cli: [] } });
+      }
+      // before the setting existed, a primary with `cli` in settings.json reported (and had saved) one name
+      for (const old of [{}, { cli: "codex" }, { cli: "auto" }]) {
+        known = old;
+        for (const id of ["slack", "discord"]) {
+          current[id] = { ...old };
+          const app = await start(id);
+          expect(app.count(`id:${id}-agent`)).toBe(0);
+          expect(app.count("text:not a function")).toBe(0);
+        }
+      }
+    });
+  }
+
+  for (const platform of ["ios", "android"] as const) {
+    test(`${platform}: the phone settings open Discord, with its state on the index`, async () => {
+      const puts: any[] = [];
+      const G = "1100000000000000001", HELP = "2200000000000000001";
+      const discord = { state: "connected", bot: "noop-bot", app: "123", received: 4, replied: 1, waiting: 0, permissions: "274877991936",
+        guilds: [{ id: G, name: "NSH Community", channels: [{ id: HELP, name: "help" }, { id: "2200000000000000002", name: "general" }] }],
+        rules: { enabled: true, guilds: [{ id: G, name: "NSH Community", channels: [HELP] }], daily_limit: 20, signature: "" } };
+      const view = { current: {}, effective: { agents: [], autonomy: "onboarding", routines: [], max_parallel: 2, discord }, options: { clis: [], autonomy: [] } };
+      const app = await open("./App.tsx", { storage: { ...STORAGE, "hub.notifyAsked": "1" }, width: 390, height: 844, platform, network: {
+        ...hub([]),
+        [`GET ${URL}/api/settings`]: () => ({ body: view }),
+        [`PUT ${URL}/api/settings`]: (r: { body?: string | null }) => { puts.push(JSON.parse(r.body!)); return { body: view }; },
+        [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [{ name: "DISCORD_BOT_TOKEN", updated: "2026-12-16T00:00:00Z" }] } }),
+      } });
+      await app.waitFor("id:composer");
+      await app.press("id:settings-top");
+      await app.waitFor("id:settings-section-discord >> text:Connected");
+      await app.press("id:settings-section-discord");
+      await app.waitFor("id:phone-settings-discord >> id:discord-status");
+      await app.waitFor("text:@noop-bot · 1 server");
+      await app.waitFor(`id:discord-channel-${HELP}`);
+      await app.press("id:discord-enabled");
+      await app.waitUntil(() => puts.length === 1);
+      expect(puts[0]).toEqual({ discord: { enabled: false } });
+    });
+  }
 
   test("settings keeps a saved switch on when the cloud answers with the old effective settings", async () => {
     // through the cloud a save updates only `current`; `effective` stays as the primary last reported it

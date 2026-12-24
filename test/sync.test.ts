@@ -162,7 +162,7 @@ test("worker API: past the storage target reports/ keeps no second copy in histo
   const { TARGET } = await import("../cloud/src/budget");
   const { Database } = await import("bun:sqlite");
   const db = new Database(":memory:");
-  const sql = { databaseSize: 0, exec: (q: string, ...b: any[]) => { if (!b.length && q.includes(";")) { db.exec(q); return { toArray: () => [] }; } const rows = db.query(q).all(...b); return { toArray: () => rows as any[] }; } };
+  const sql = { databaseSize: 0, exec: (q: string, ...b: any[]) => { if (!b.length && q.includes(";")) { db.exec(q); return { toArray: () => [] }; } const rows = db.query(q).all(...b.map((v) => (v instanceof ArrayBuffer ? new Uint8Array(v) : v))); return { toArray: () => rows as any[] }; } };
   initFilesSchema(sql);
   const call = async (path: string, body?: unknown) => (await handleFiles(sql, new Request(`http://x${path}`, body ? { method: "POST", body: JSON.stringify(body) } : {}), new URL(`http://x${path}`), "a"))!.json() as any;
   const put = (path: string, base_version: number, text: string) => call("/api/files/commit", { msg: "m", changes: [{ path, base_version, content: Buffer.from(text).toString("base64") }] });

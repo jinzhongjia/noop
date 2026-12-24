@@ -198,10 +198,14 @@ export function refreshCardFace(card: Meta, tasks: { id: string; title?: string 
   return { question, body: `${body.slice(0, start + head.length)}${summary}${tail}${body.slice(end)}` };
 }
 
+/** The chat history createOwnerTask (cli.ts) quotes into a task, up to its closing lines or the next section. */
+const QUOTED_CHANNEL = /\n## The channel just before this message\n[\s\S]*?(?=\n\nThis continues T-|\n\nHandle it like |\n## |$)/g;
+
 /** PRs a waiting task exists to land: full PR URLs in its spec (body before the first run log) or waiting_on, plus
-    "<Repo> #N" in its title when the task has a repo. Pure: unit-tested. */
+    "<Repo> #N" in its title when the task has a repo. PRs only mentioned in the quoted channel history belong to other
+    tasks (T-16804 was woken by five of them). Pure: unit-tested. */
 export function trackedPrs(m: Meta, body = ""): string[] {
-  const spec = `${m.title ?? ""}\n${body.split("\n## Run ")[0]}\n${m.waiting_on ?? ""}`;
+  const spec = `${m.title ?? ""}\n${body.split("\n## Run ")[0].replace(QUOTED_CHANNEL, "\n")}\n${m.waiting_on ?? ""}`;
   const out = new Set<string>();
   for (const x of spec.matchAll(/https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/g)) out.add(`${x[1]}#${x[2]}`);
   const repo = m.repo?.match(/^[\w.-]+\/[\w.-]+$/)?.[0];

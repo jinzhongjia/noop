@@ -16,7 +16,7 @@ test("a task whose claim fails is skipped for the rest of the tick, and a tick s
     const queue = (...ids) => {
       rmSync(core.P("tasks", "inbox"), { recursive: true, force: true });
       mkdirSync(core.P("tasks", "inbox"), { recursive: true });
-      for (const id of ids) writeFileSync(core.P("tasks", "inbox", id + ".md"), "---\\nid: " + id + "\\nagent: lead\\ncli: sh\\nplanned: yes\\n---\\nwork");
+      for (const id of ids) writeFileSync(core.P("tasks", "inbox", id + ".md"), "---\\nid: " + id + "\\nagent: lead\\ncli: bun\\nplanned: yes\\n---\\nwork");
     };
     let claims = [], claimable = new Set();
     mock.module("./src/core", () => ({
@@ -67,7 +67,7 @@ test("a task whose claim fails is skipped for the rest of the tick, and a tick s
 
     // A file named apart from its id escapes the skip and is picked again: the tick still stops at two tries.
     queue();
-    writeFileSync(core.P("tasks", "inbox", "T-example-f.md"), "---\\nid: T-example-g\\nagent: lead\\ncli: sh\\nplanned: yes\\n---\\nwork");
+    writeFileSync(core.P("tasks", "inbox", "T-example-f.md"), "---\\nid: T-example-g\\nagent: lead\\ncli: bun\\nplanned: yes\\n---\\nwork");
     claims = [];
     await tick(cfg, false);
     assert.deepEqual(claims, ["T-example-f", "T-example-f"]);

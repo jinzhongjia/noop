@@ -14,7 +14,7 @@ prefer_wait_minutes = 10              # soft 'prefer' waits at most this long fo
 
 [host]
 tick_seconds = 60
-# max_parallel = 8                    # concurrent agents; default = cores/3 (min 2), then throttled by the resource governor
+# max_parallel = 8                    # concurrent agents; default = cores/3 within memory (min 2), then throttled by the resource governor
 caps = []                             # extra capability tags, e.g. ["gpu", "docker", "home-lan"]
 
 [resources]
@@ -23,7 +23,9 @@ work_dirs = ["~/work"]                # where repo target/ and node_modules/ liv
 disk_min_gb = 30                      # below this → tiered cleanup
 disk_min_pct = 10
 disk_hard_min_gb = 5                  # below this → stop starting new agents
-mem_min_pct = 10
+mem_min_pct = 10                      # available memory below this → stop starting new agents
+mem_low_pct = 20                      # below this → add no agent to the ones already running
+mem_per_agent_gb = 6                  # the default for host.max_parallel also stays within total memory / this
 load_mid = 0.7                        # load/cores ratio → halve parallelism
 load_high = 0.9                       # → stop adding agents
 heavy_max_load = 0.5                  # heavy tasks (bench/full build) start only below this

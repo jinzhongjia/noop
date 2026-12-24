@@ -14,7 +14,7 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
     const { P, readDoc, writeDoc } = core;
     for (const d of ["agents", "journal", "tasks/inbox", "tasks/active", "tasks/rejected", "fleet/hosts"]) mkdirSync(P(d), { recursive: true });
     mock.module("./src/core", () => ({ ...core, hostName: () => "worker" }));
-    const account = { cli: "sh", name: "default", dir: P("account") };
+    const account = { cli: "bun", name: "default", dir: P("account") };
     mock.module("./src/accounts", () => ({ ...accounts, pickAccount: () => account, taskAccount: () => account, pendingLoginIds: () => new Set(), retryLogins: async () => {} }));
     mock.module("./src/resources", () => ({ ...resources, sample: () => ({ loadRatio: 0 }), allowedParallel: () => 3, canRunHeavy: () => true, ensureDisk: async () => {} }));
     mock.module("./src/github", () => ({ ...github, githubStarved: async () => ({ starved: false }) }));
@@ -26,13 +26,13 @@ test("a task requeued by a host that wrongly thinks this one is offline keeps it
     const agent = 'const fs = require("node:fs"); fs.appendFileSync(process.argv[1], "x");'
       + 'const t = setInterval(() => { if (!fs.existsSync(process.argv[2])) return; clearInterval(t);'
       + 'console.log("\`\`\`json\\\\n" + JSON.stringify({ status: "done", summary: "finished once" }) + "\\\\n\`\`\`"); }, 20);';
-    const cfg = { fleet: { primary: "primary", reap_after_minutes: 0 }, clis: { sh: { command: [process.execPath, "-e", agent, starts, go] } } };
+    const cfg = { fleet: { primary: "primary", reap_after_minutes: 0 }, clis: { bun: { command: [process.execPath, "-e", agent, starts, go] } } };
     const file = (dir, id) => P("tasks", dir, id + ".md");
     const until = async (ok) => { for (let i = 0; i < 500 && !ok(); i++) await Bun.sleep(20); assert.ok(ok(), String(ok) + "\\n" + readFileSync(P("journal", core.today() + ".md"), "utf8")); };
     const started = () => existsSync(starts) ? readFileSync(starts, "utf8").length : 0;
     const begin = async (id) => {
       rmSync(starts, { force: true }); rmSync(go, { force: true });
-      writeDoc(file("inbox", id), { id, title: "work", agent: "lead", cli: "sh", planned: "yes", created: core.now() }, "work");
+      writeDoc(file("inbox", id), { id, title: "work", agent: "lead", cli: "bun", planned: "yes", created: core.now() }, "work");
       await tick(cfg, true);
       await until(() => started() === 1);
       return readDoc(file("active", id)).meta;

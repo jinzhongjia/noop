@@ -1,19 +1,21 @@
 name: release
-# Push a tag such as v1.3.0 to publish a GitHub release with the daemon binaries (every platform), the macOS client
-# (DMG, Apple silicon) and the Android client (APK). The binaries and the DMG are ad-hoc signed and not notarized; the
-# APK is signed with the fork's release keystore (secrets ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD). The
-# Worker is not deployed from here: deploy it with `mise run deploy:worker` (docs/deploy.md). Release notes: write
-# them into a draft release with the tag's name beforehand, or GitHub generates them from the commits.
-# Run it by hand (workflow_dispatch) to build without publishing anything.
+# Push a tag such as v1.3.0 to publish a GitHub release with the daemon binaries (every platform), the Linux and Windows
+# clients (x86_64) and the Android client (APK). The macOS client is built on a Mac and added afterwards with
+# `mise run release:macos <tag>`: hosted macOS runners were too often unavailable. Nothing is notarized or
+# code-signed for Windows; the APK is signed with the fork's release keystore (secrets ANDROID_KEYSTORE_BASE64 and
+# ANDROID_KEYSTORE_PASSWORD). The Worker is not deployed from here: deploy it with `mise run deploy:worker`
+# (docs/deploy.md). Release notes: write them into a draft release with the tag's name beforehand, or GitHub
+# generates them from the commits. Run it by hand (workflow_dispatch) to build without publishing anything.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      android_only:
-        description: "Build only the Android APK"
-        type: boolean
-        default: false
+      only:
+        description: "Build only this part"
+        type: choice
+        options: [all, daemon, linux, windows, android]
+        default: all
 permissions:
   contents: read
 env:
@@ -23,9 +25,8 @@ env:
   VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.0' }}
 jobs:
   daemon:
-    if: ${{ !inputs.android_only }}
-    # Bun cross-compiles every platform and ad-hoc signs the macOS arm64 binary itself, so Linux will do (hosted
-    # macOS arm64 runners are often short; only the DMG needs one)
+    if: ${{ !inputs.only || inputs.only == 'all' || inputs.only == 'daemon' }}
+    # Bun cross-compiles every platform and ad-hoc signs the macOS arm64 binary itself, so Linux will do
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,20 +44,46 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: daemon, path: dist/archives/*, if-no-files-found: error }
 
-  macos:
-    if: ${{ !inputs.android_only }}
-    runs-on: macos-latest
+  linux:
+    # desktop clients are noop-desktop-<tag>-…, apart from the daemon's noop-<tag>-… (GitHub asset names ignore case)
+    if: ${{ !inputs.only || inputs.only == 'all' || inputs.only == 'linux' }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
         with: { install_args: bun nsh rust }
       - run: mise run install
-      - run: mise run build:macos --version "${VERSION#v}" --build "$GITHUB_RUN_NUMBER"
-      - run: mv dist/Noop.dmg "dist/Noop-${VERSION}-macos-arm64.dmg"
+      - name: GTK 4 and GStreamer for the GTK host, clang for QuickJS
+        run: |
+          sudo apt-get update -o Acquire::Retries=2
+          sudo apt-get install -y --no-install-recommends clang llvm libclang-dev pkg-config \
+            libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - run: mise run build:linux --version "${VERSION#v}" --build "$GITHUB_RUN_NUMBER"
+      - run: mv dist/Noop-linux-x64.tar.gz "dist/noop-desktop-${VERSION}-linux-x64.tar.gz"
       - uses: actions/upload-artifact@v4
-        with: { name: macos, path: dist/Noop-*.dmg, if-no-files-found: error }
+        with: { name: linux, path: "dist/noop-desktop-*-linux-x64.tar.gz", if-no-files-found: error }
+
+  windows:
+    if: ${{ !inputs.only || inputs.only == 'all' || inputs.only == 'windows' }}
+    runs-on: windows-latest
+    defaults:
+      run: { shell: bash }
+    env:
+      # QuickJS is C: bindgen needs libclang, which the image's LLVM has; rustc can overflow its stack on `windows`
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      RUST_MIN_STACK: "268435456"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+        with: { install_args: bun nsh rust }
+      - run: mise run install
+      - run: mise run build:windows --version "${VERSION#v}" --build "$GITHUB_RUN_NUMBER"
+      - run: mv dist/Noop-windows-x64.zip "dist/noop-desktop-${VERSION}-windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: "dist/noop-desktop-*-windows-x64.zip", if-no-files-found: error }
 
   android:
+    if: ${{ !inputs.only || inputs.only == 'all' || inputs.only == 'android' }}
     # the runner image has the Android SDK, the NDK and a JDK
     runs-on: ubuntu-latest
     steps:
@@ -67,7 +94,7 @@ jobs:
       - run: mise run setup:android
       - name: Android SDK platform and build tools, and the NDK
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" > /dev/null
           echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}" >> "$GITHUB_ENV"
       - name: release keystore
         env:
@@ -89,8 +116,10 @@ jobs:
         with: { name: android, path: dist/Noop-*.apk, if-no-files-found: error }
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [daemon, macos, android]
+    # the macOS DMG is not built here (hosted macOS runners were too often unavailable): after this publishes, build
+    # it on a Mac and add it with `mise run release:macos <tag>` (docs/deploy.md)
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [daemon, linux, windows, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

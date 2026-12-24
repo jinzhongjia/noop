@@ -7,7 +7,7 @@ import { notify } from "./notify";
 import { pendingInbound } from "./server";
 import { ask, codexSkillNames, unmentionSkills, type Result } from "./runner";
 import { judgeMayDecide, retireParkedCopy } from "./autonomy";
-import { isMergeCard, mergeHeadline } from "./waits";
+import { isMergeCard, mergeHeadline, mergesPr } from "./waits";
 
 /** A refreshed next-steps menu replaces the older unanswered one: the old card no longer says what the fleet
  *  would ask today (D-0014 and D-0015, same items three hours apart, both waited overnight). Close it by the system
@@ -77,9 +77,7 @@ export function openDecision(task: Record<string, string>, res: Result, host: st
 
 type Verdict = { verdict: "decided" | "sent_back" | "hold"; answer?: string; reason: string; cite?: string };
 
-/** Cards from the Slack watch: their answer is posted in Slack under the owner's name, so the judge never picks it. */
-export const isSlackCard = (meta: { source?: string }) => meta.source === "routine:slack-watch";
-/** Cards from the Slack or Discord watch: a reply sent for the owner, so only the owner closes one. */
+/** Cards from the Slack and Discord watches: their answer is posted outside on the owner's behalf, so the judge never picks it. */
 export const isReplyCard = (meta: { source?: string }) => /^routine:(slack|discord)-watch$/.test(meta.source ?? "");
 
 export async function judge(id: string, cfg: Cfg): Promise<Verdict | null> {
@@ -346,7 +344,7 @@ export function amendDecision(id: string, text: string, by: string): string | nu
     if (!existsSync(t)) continue;
     const { meta, body } = readDoc(t);
     const note = `\n\n## Owner correction to ${id} (${by}) — overrides the answer above\n${text}\n${chosenOptions(dm.options, text)}Do not act on the earlier answer where this contradicts it.\n`;
-    if (dir === "active") writeDoc(t, meta, body + note);
+    if (dir === "active") writeDoc(t, { ...meta, gate_override: undefined }, body + note);
     else {
       writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined }, body + note);
       if (dir !== "inbox") unlinkSync(t);
@@ -392,13 +390,14 @@ export async function routeDecision(id: string, cfg: Cfg, host: string) {
     journal(host, `👤 shadow-judge on ${id}: would ${v.verdict} "${v.answer ?? v.reason}"`);
     v = { verdict: "hold", reason: L(`Onboarding period, the judge thinks: ${v.verdict === "decided" ? v.answer : "send back: " + v.reason}`, `学习期，judge 认为：${v.verdict === "decided" ? v.answer : "应退回: " + v.reason}`) };
   }
-  if (v && v.verdict !== "hold" && isMergeCard(meta)) { // the judge's answer cannot click merge: hold for the owner
+  const merges = v?.verdict === "decided" && mergesPr(`${v.answer}\n${chosenOptions(meta.options, v.answer ?? "")}`);
+  if (v && v.verdict !== "hold" && (merges || isMergeCard(meta))) { // the judge's answer cannot click merge: hold for the owner
     journal(host, L(`👤 ${id} is a merge card, the judge does not answer it (the judge thinks: ${v.answer ?? v.reason})`, `👤 ${id} 是合并卡，judge 不代答（judge 认为：${v.answer ?? v.reason}）`));
     v = { verdict: "hold", reason: "merge card" };
   }
-  if (v && v.verdict !== "hold" && isSlackCard(meta)) { // a Slack reply goes out as the owner: only the owner picks it (T-13840)
-    journal(host, L(`👤 ${id} is a Slack reply card, the judge does not answer it (the judge thinks: ${v.answer ?? v.reason})`, `👤 ${id} 是 Slack 代答卡，judge 不代答（judge 认为：${v.answer ?? v.reason}）`));
-    v = { verdict: "hold", reason: "slack reply card" };
+  if (v && v.verdict !== "hold" && isReplyCard(meta)) { // the reply goes out for the owner: only the owner picks it (T-13840, T-16683)
+    journal(host, L(`👤 ${id} is a Slack/Discord reply card, the judge does not answer it (the judge thinks: ${v.answer ?? v.reason})`, `👤 ${id} 是 Slack/Discord 代答卡，judge 不代答（judge 认为：${v.answer ?? v.reason}）`));
+    v = { verdict: "hold", reason: "reply card" };
   }
   if (v?.verdict === "decided" && v.answer) {
     closeDecision(id, v.answer, "judge", `Reason: ${v.reason} (cite: ${v.cite ?? "-"})`);

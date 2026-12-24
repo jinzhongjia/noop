@@ -10,25 +10,32 @@
 // Set up from the app (Settings → Discord): the owner creates a bot, invites it with the minimum permissions
 // (DISCORD_PERMISSIONS) and pastes its token, stored as the team's sealed shared key DISCORD_BOT_TOKEN (src/secrets.ts),
 // never in synced data. The rules live in settings.json (`discord`): enabled, guilds[{id,name,channels}], daily_limit,
-// signature. The connection state goes to the settings view as `effective.discord`.
+// signature, keywords (only messages whose text contains one of these are kept, case-insensitive, with mentions
+// rendered as @name; default "@NSH" and "@huacnlee"; empty keeps every message). The connection state goes to the settings view as `effective.discord`.
 //
 // Owner notifications through a Discord bot (src/notify.ts, [notify] discord_*) are separate and unchanged.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Cfg, HOME_DIR, journal, loadConfig, newTask, now, P, readDoc, writeDoc } from "./core";
+import { type Cfg, HOME_DIR, journal, loadConfig, newTask, now, P, readDoc, writeDoc, watchClis } from "./core";
 import { cachedSecrets, sharedSecrets } from "./secrets";
-import { COMMIT_RE, modelLabel } from "./slack";
+import { answeredCard, type Answered, cardRefusal, COMMIT_RE, modelLabel } from "./slack";
 
 export type DiscordEvent = {
   guild: string; channel: string; /** the watched channel the message counts under (the thread's parent, or itself) */ parent: string;
   id: string; author: string; name: string; bot: boolean; text: string; at: string; /** message it replies to */ ref?: string;
 };
 export type DiscordGuild = { id: string; name?: string; channels: string[] };
-export type DiscordRules = { enabled: boolean; guilds: DiscordGuild[]; daily_limit: number; signature: string };
+export type DiscordRules = { enabled: boolean; guilds: DiscordGuild[]; daily_limit: number; signature: string; cli?: string[];
+  /** only messages whose text contains one of these (case-insensitive; mentions read as @name) reach the spool; empty = all */
+  keywords: string[] };
+/** Owner rule (T-16643): only messages with a configured keyword get a follow-up; everything else is dropped in code. */
+export const DEFAULT_KEYWORDS = ["@NSH", "@huacnlee"];
 
 export const TOKEN_KEY = "DISCORD_BOT_TOKEN";
 const API = "https://discord.com/api/v10";
+/** Discord message flag: no link previews under the message. */
+export const SUPPRESS_EMBEDS = 1 << 2;
 /** GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | MESSAGE_CONTENT (1<<15) */
 export const INTENTS = (1 << 0) | (1 << 9) | (1 << 15);
 /** View Channels (1<<10) | Send Messages (1<<11) | Read Message History (1<<16) | Send Messages in Threads (1<<38) */
@@ -47,6 +54,9 @@ export function discordRules(v: any, full = false): Partial<DiscordRules> {
   if (v?.daily_limit !== undefined && Number.isFinite(Number(v.daily_limit))) o.daily_limit = Math.max(0, Math.min(100, Math.round(Number(v.daily_limit))));
   else if (full) o.daily_limit = 20;
   if (typeof v?.signature === "string") o.signature = v.signature.slice(0, 120); else if (full) o.signature = "";
+  if (v?.cli !== undefined || full) o.cli = watchClis(v?.cli);
+  if (Array.isArray(v?.keywords)) o.keywords = [...new Set(v.keywords.map((x: any) => String(x).trim().slice(0, 60)).filter(Boolean))].slice(0, 30) as string[];
+  else if (full) o.keywords = DEFAULT_KEYWORDS;
   return o;
 }
 export const discordOn = (cfg: Cfg) => cfg.discord?.enabled === true;
@@ -77,11 +87,15 @@ export type DiscordState = {
   seen: Record<string, { channel: string; parent: string; author: string; bot?: boolean; replied?: string }>;
   /** automatic replies per day */
   sent: Record<string, number>;
+  /** cards whose approved reply went out: one card sends one reply */
+  cards?: string[];
   received?: Record<string, number>;
   /** thread → parent channel, learned from the Gateway */
   threads?: Record<string, string>;
   /** the bot's own user id */
   self?: string;
+  /** role id → role name, learned from the Gateway (so a role mention reads as @NSH) */
+  roles?: Record<string, string>;
 };
 
 export function readState(): DiscordState {
@@ -107,10 +121,34 @@ export function classify(m: any, cfg: Cfg, s: DiscordState): DiscordEvent | null
   const parent = w.has(m.channel_id) ? m.channel_id : s.threads?.[m.channel_id];
   if (!parent || w.get(parent) !== m.guild_id) return null;
   if (m.author.id === s.self) return null;
+  if (!hasKeyword(m, cfg, s)) return null; // never spooled: no task, no digest, no AI reads it
   return {
     guild: m.guild_id, channel: m.channel_id, parent, id: m.id, author: m.author.id, name: m.author.global_name || m.author.username || m.author.id,
     bot: !!m.author.bot, text: String(m.content ?? ""), at: m.timestamp ?? new Date().toISOString(), ...(m.message_reference?.message_id ? { ref: m.message_reference.message_id } : {}),
   };
+}
+
+/** The message text with `<@id>` / `<@&role>` mentions rendered as `@name`, as people see it in Discord. */
+export function readableText(m: any, s: DiscordState): string {
+  const users = new Map<string, string>();
+  for (const u of Array.isArray(m.mentions) ? m.mentions : []) if (u?.id) users.set(u.id, u.member?.nick || u.global_name || u.username || u.id);
+  return String(m.content ?? "")
+    .replace(/<@&(\d+)>/g, (x, id) => (s.roles?.[id] ? `@${s.roles[id]}` : x))
+    .replace(/<@!?(\d+)>/g, (x, id) => {
+      const u = (Array.isArray(m.mentions) ? m.mentions : []).find((v: any) => v?.id === id);
+      // every name the user goes by, so "@huacnlee" matches whether Discord shows the nickname or the user name
+      return u ? [u.member?.nick, u.global_name, u.username].filter(Boolean).map((n: string) => `@${n}`).join(" ") : users.get(id) ? `@${users.get(id)}` : x;
+    });
+}
+
+/** Whether the message contains one of `discord.keywords` (case-insensitive). A mention of the bot always counts;
+ *  an empty list keeps every message. */
+export function hasKeyword(m: any, cfg: Cfg, s: DiscordState): boolean {
+  const keys = discordRules(cfg.discord ?? {}, true).keywords!.map((k) => k.toLowerCase());
+  if (!keys.length) return true;
+  if (s.self && (Array.isArray(m.mentions) ? m.mentions : []).some((u: any) => u?.id === s.self)) return true;
+  const text = readableText(m, s).toLowerCase();
+  return keys.some((k) => text.includes(k));
 }
 
 /** Writes the event to disk before anything else, so a restart never loses a message. Bots' messages are kept for the
@@ -144,7 +182,9 @@ ${rows(events).join("\n")}
 
 Read the context with \`noop discord thread <channel>\` (read-only). Never post to Discord any other way: every reply goes through \`noop discord reply <channel> <message-id> --evidence <source> --text "<reply>"\`, which checks it in code, signs it, and refuses what is not allowed.
 
-For each message decide:
+The owner's own rules come first: before deciding, read every line about Discord in memory/work-style.md and memory/principles.md (\`grep -i discord\`). Where they differ from the defaults below (which messages to handle, asking before answering, tone), follow them. If they say to ask first, return needs_decision, one topic per card: the message and its id, options "A: <drafted reply>", "C: 不回复". When resumed, send the chosen reply with \`noop discord reply <channel> <message-id> --decision <D-id> --text "<chosen reply or the owner's wording>"\` (for C or an ignored card send nothing), then ask about the next open topic if there is one.
+
+Defaults, for each message:
 - A technical question you can answer from a source you checked (nsh.dev / docs in the repo, an issue or PR, the code at a path) → reply in the asker's language, short and concrete, with the source link in the text and in --evidence.
 - A bug report or feature request → look for a matching GitHub issue; if there is one, you may reply with its link. Do not open issues or promise anything.
 - Anything about the roadmap, plans, release dates, promises, business, pricing, people, or moderation, or anything you are unsure about → do not reply; it goes to the owner in the daily digest.
@@ -170,9 +210,9 @@ export function flush(host: string): string | null {
     const { meta, body } = readDoc(f);
     if (dir === "inbox" || dir === "proposed" || dir === "blocked") {
       const n = Number(meta.title?.match(/(\d+) 条/)?.[1] ?? 0) + events.length;
-      writeDoc(f, { ...meta, title: title(n) }, `${body}\n\n## More Discord messages ${now()}\n${rows(events).join("\n")}\n`);
+      writeDoc(f, { ...meta, title: title(n), cli: "auto" }, `${body}\n\n## More Discord messages ${now()}\n${rows(events).join("\n")}\n`);
     } else {
-      writeDoc(P("tasks", "inbox", `${id}.md`), { ...meta, title: title(events.length), claimed_by: undefined, status: undefined, finished: undefined, wake_at: undefined, decision: undefined, attempt: undefined, resumed: "yes" },
+      writeDoc(P("tasks", "inbox", `${id}.md`), { ...meta, title: title(events.length), cli: "auto", claimed_by: undefined, status: undefined, finished: undefined, wake_at: undefined, decision: undefined, attempt: undefined, killed_runs: undefined, resumed: "yes" },
         `${batchBody(events)}\n\nThis is the standing Discord task: its earlier runs handled earlier messages. Handle only the messages above.\n`);
       unlinkSync(f);
     }
@@ -200,10 +240,10 @@ export function digest(mark: boolean): string {
 
 // ------------------------------------------------------------------ the code gate for replies
 const ROADMAP_RE = /roadmap|\beta\b|release date|when will|路线图|路线图规划|发布计划|什么时候发布|发布时间|价格|收费|pricing/i;
-export type ReplyReq = { channel: string; message: string; text: string; evidence?: string };
+export type ReplyReq = { channel: string; message: string; text: string; evidence?: string; decision?: string };
 
 /** Why a reply may not be sent, or null when it may. Pure, so the rules are tested directly. */
-export function checkReply(r: ReplyReq, s: DiscordState, cfg: Cfg, today: string): string | null {
+export function checkReply(r: ReplyReq, s: DiscordState, cfg: Cfg, today: string, decision?: Answered): string | null {
   if (!discordOn(cfg)) return "Discord is turned off in Settings → Discord";
   const m = s.seen[r.message];
   if (!m) return "this message did not come in through the Discord watch; Noop only replies to messages in watched channels";
@@ -212,6 +252,7 @@ export function checkReply(r: ReplyReq, s: DiscordState, cfg: Cfg, today: string
   if (m.author === s.self || m.bot) return "never reply to Noop's own or another bot's message";
   if (m.replied) return `Noop already answered this message (${m.replied})`;
   if (!r.text.trim()) return "empty reply";
+  if (r.decision) return cardRefusal(r.decision, decision, s.task, s.cards); // the owner approved this reply on a card: no automatic-reply limits
   if (!/https?:\/\/|#\d+/.test(r.evidence ?? "")) return "--evidence must cite the source you checked (a docs/issue/code link or #number)";
   const c = r.text.match(COMMIT_RE);
   if (c) return `the reply promises or commits ("${c[0]}"); leave it for the owner's digest`;
@@ -222,9 +263,9 @@ export function checkReply(r: ReplyReq, s: DiscordState, cfg: Cfg, today: string
   return null;
 }
 
-/** The text that goes out: the reply, then the signature; Discord caps a message at 2000 characters. */
+/** The text that goes out: the reply, then the signature on the next line (no blank line, owner 2026-12-23); Discord caps a message at 2000 characters. */
 export function replyContent(text: string, sig: string): string {
-  const tail = `\n\n-# ${sig}`; // -# = Discord's small muted text
+  const tail = `\n-# ${sig}`; // -# = Discord's small muted text
   const body = text.trim();
   return (body.length + tail.length > 2000 ? body.slice(0, 1997 - tail.length) + "…" : body) + tail;
 }
@@ -257,22 +298,25 @@ export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string, fetcher: typ
   await sharedSecrets(cfg);
   const s = readState();
   const today = new Date().toISOString().slice(0, 10);
-  const why = checkReply(r, s, cfg, today);
+  const decision = answeredCard(r.decision);
+  const why = checkReply(r, s, cfg, today, decision);
   if (why) { journal(host, `🚫 Discord reply refused in ${r.channel}/${r.message}: ${why}`); throw new Error(`refused: ${why}`); }
   const t = botToken(cfg);
   if (!t) throw new Error("Discord is not connected: add the bot token in Settings → Discord");
   // reserve the message and the day's slot before posting, so two runs (or a retry) never both pass the gate
   const res = readState();
-  const again = checkReply(r, res, cfg, today);
+  const again = checkReply(r, res, cfg, today, decision);
   if (again) throw new Error(`refused: ${again}`);
   res.seen[r.message] = { ...res.seen[r.message]!, replied: "sending" };
-  res.sent[today] = (res.sent[today] ?? 0) + 1;
+  if (r.decision) res.cards = [...(res.cards ?? []), r.decision].slice(-500);
+  else res.sent[today] = (res.sent[today] ?? 0) + 1;
   writeState(res);
-  const undo = () => { const u = readState(); if (u.seen[r.message]?.replied === "sending") delete u.seen[r.message]!.replied; u.sent[today] = Math.max(0, (u.sent[today] ?? 1) - 1); writeState(u); };
+  const undo = () => { const u = readState(); if (u.seen[r.message]?.replied === "sending") delete u.seen[r.message]!.replied; if (r.decision) u.cards = (u.cards ?? []).filter((d) => d !== r.decision); else u.sent[today] = Math.max(0, (u.sent[today] ?? 1) - 1); writeState(u); };
   const sent = await discordApi(t, "POST", `/channels/${r.channel}/messages`, {
     content: replyContent(r.text, signature(cfg, process.env.NOOP_MODEL)),
     message_reference: { message_id: r.message, fail_if_not_exists: false },
     allowed_mentions: { parse: [], replied_user: true }, // never ping @everyone or roles
+    flags: SUPPRESS_EMBEDS, // links stay plain: link previews make a short reply noisy (owner, T-16637)
   }, fetcher).catch((e) => { undo(); throw e; });
   const s2 = readState();
   s2.seen[r.message] = { ...s2.seen[r.message]!, replied: String(sent.id) };
@@ -304,8 +348,10 @@ export function onDispatch(t: string, d: any, cfg: Cfg, s: DiscordState): Discor
   if (t === "GUILD_CREATE") {
     guilds.set(d.id, { id: d.id, name: d.name, channels: (d.channels ?? []).filter((c: any) => c.type === 0 || c.type === 5 || c.type === 15).map((c: any) => ({ id: c.id, name: c.name, ...(c.type === 15 ? { forum: true } : {}) })) });
     for (const th of d.threads ?? []) if (th.parent_id) (s.threads ??= {})[th.id] = th.parent_id;
+    for (const r of d.roles ?? []) if (r?.id && r.name) (s.roles ??= {})[r.id] = r.name;
     return null;
   }
+  if (t === "GUILD_ROLE_CREATE" || t === "GUILD_ROLE_UPDATE") { if (d.role?.id) (s.roles ??= {})[d.role.id] = d.role.name; return null; }
   if (t === "THREAD_CREATE" || t === "THREAD_UPDATE") { if (d.parent_id) (s.threads ??= {})[d.id] = d.parent_id; return null; }
   if (t === "THREAD_LIST_SYNC") { for (const th of d.threads ?? []) if (th.parent_id) (s.threads ??= {})[th.id] = th.parent_id; return null; }
   if (t === "MESSAGE_CREATE") return classify(d, cfg, s);

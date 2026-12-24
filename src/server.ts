@@ -17,8 +17,9 @@ import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
 import { refreshAllQuotas } from "./quota";
+import { loadModelCatalog, refreshModelCatalogs } from "./models";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, cleanFallbackSteps, defaultFallbacks, effectiveFallbacks, executionClis, fleetClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc } from "./core";
+import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, HOME_DIR, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, cleanFallbackSteps, defaultFallbacks, effectiveFallbacks, executionClis, fleetClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, watchClis } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -221,6 +222,8 @@ function hostViews(active: TaskView[], finished: TaskView[]) {
   const me = cfg ? hostName(cfg) : "";
   const primary = primaryHost(cfg);
   const ran = (t: TaskView, h: string) => t.host === h || t.runs.some((r) => r.host === h);
+  // every machine reports the models its CLIs expose in its heartbeat; this machine's catalog is read live
+  const localModels = (() => { try { const m = loadModelCatalog(join(HOME_DIR, "run", "models.json")); return Object.keys(m).length ? m : undefined; } catch { return undefined; } })();
   return onlineHosts(cfg ?? {}).map((h) => ({
     ...h,
     primary: h.host === primary,
@@ -232,6 +235,7 @@ function hostViews(active: TaskView[], finished: TaskView[]) {
       const list = (cfg && h.host === me ? accountsInfo(cfg) : (h.accounts ?? [])) as AccountInfo[];
       return cfg ? list.map((a) => ({ ...a, model: startModel(a.cli, cliCommand(a.cli, cfg!)) })) : list;
     } catch { return undefined; } })(),
+    ...(h.host === me ? (localModels ? { models: localModels } : {}) : h.models ? { models: h.models } : {}),
     running: active.filter((t) => t.host === h.host).map((t) => ({ id: t.id, title: t.title, agent: t.agent, started: t.started, activity: h.activity?.[t.id] })),
     recent: finished.filter((t) => ran(t, h.host)).slice(0, 8).map((t) => ({ id: t.id, title: t.title, state: t.state, finished: t.finished ?? t.updated })),
   }));
@@ -329,6 +333,7 @@ function slackRules(v: any, full = false) {
   // empty = Noop's own signature (src/slack.ts `signature`); the old default mark reads as empty
   if (typeof v?.signature === "string") o.signature = v.signature === OLD_MARK ? "" : v.signature.slice(0, 120);
   else if (full) o.signature = "";
+  if (v?.cli !== undefined || full) o.cli = watchClis(v?.cli);
   return o;
 }
 
@@ -690,7 +695,13 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return r === "ok" ? json({ ok: true }) : json({ error: r }, 400);
       }
       if (url.pathname === "/api/fleet/quota" && req.method === "POST") {
-        const results = await refreshAllQuotas(loadConfig());
+        const [quota, models] = await Promise.allSettled([
+          refreshAllQuotas(loadConfig()),
+          refreshModelCatalogs(join(HOME_DIR, "run", "models.json"), { force: true }),
+        ]);
+        if (models.status === "rejected") console.error(`model refresh: ${models.reason}`);
+        if (quota.status === "rejected") throw quota.reason;
+        const results = quota.value;
         pushStatus(true);
         return json({ ok: true, results });
       }

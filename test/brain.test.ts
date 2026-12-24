@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type Model, addFollowUp, context, dataActs, localStamp, localStore, reopenTask, parseTurn, think } from "../src/brain";
-import { type Cfg, DATA, readDoc } from "../src/core";
+import { type Cfg, DATA, readDoc, writeDoc } from "../src/core";
 import { claudeDisallowed } from "../src/gates";
 import { runTool, taskInfo, toolsFor, TOOLS, type WriteOp, listRoutines } from "../cloud/src/tools";
 
@@ -83,6 +83,25 @@ test("writes are validated once, then performed by the store's acts", async () =
   expect(readFileSync(join(DATA, "tasks/inbox/T-0190.md"), "utf8")).toContain("priority: urgent");
   expect((await runTool(st, "reassign_task", { id: "T-0190", agent: "lead" })).ok).toBe(true);
   expect(readFileSync(join(DATA, "tasks/inbox/T-0190.md"), "utf8")).toMatch(/agent: lead[\s\S]*Reassigned/);
+  // a machine the owner names: it replaces the bench tag's machine, but cannot give a machine what it lacks
+  put("fleet/hosts/h1.json", JSON.stringify({ host: "h1", caps: ["os:linux", "host:h1"], seen: "2026-11-03T10:00:00Z" }));
+  const task = () => readDoc(join(DATA, "tasks/inbox/T-0190.md")).meta;
+  const set = (requires: string) => writeDoc(join(DATA, "tasks/inbox/T-0190.md"), { ...task(), requires, parked: "2026-11-03T10:00:00Z" }, "x");
+  expect(await bad("reassign_task", { id: "T-0190" })).toContain("agent or host");
+  expect(await bad("reassign_task", { id: "T-0190", host: "h9" })).toContain("unknown machine h9 (h1)");
+  set("os:macos,bench");
+  expect((await runTool(st, "reassign_task", { id: "T-0190", host: "h1" }) as any).data).toMatchObject({ ok: false, error: expect.stringContaining("needs os:macos,bench") });
+  expect(task().host).toBeUndefined();
+  set("os:linux,bench");
+  expect((await runTool(st, "reassign_task", { id: "T-0190", host: "h1" })).ok).toBe(true);
+  expect(task()).toMatchObject({ host: "h1", agent: "lead", requires: "os:linux,bench" }); // still a bench task: isolated, one at a time
+  expect(task().parked).toBeFalsy();
+  expect((await runTool(st, "reassign_task", { id: "T-0190", host: "any" })).ok).toBe(true);
+  expect(task().host).toBe("any");
+  set("os:linux,host:other"); // pinned by an agent
+  expect((await runTool(st, "reassign_task", { id: "T-0190", host: "h1" }) as any).data).toMatchObject({ ok: true, host: "h1" });
+  expect(task().requires).toBe("os:linux");
+  rmSync(join(DATA, "fleet/hosts/h1.json")); // the data dir is shared with other test files
   expect((await runTool(st, "remember", { text: "Scrollbars keep the system size.", file: "memory/taste.md" })).ok).toBe(true);
   expect(((await runTool(st, "remember", { text: "Scrollbars keep the system size.", file: "memory/taste.md" })) as any).data.note).toBe("already there");
   expect(readFileSync(join(DATA, "memory/taste.md"), "utf8")).toMatch(/- Scrollbars keep the system size\. _\(owner, \d{4}-\d\d-\d\d, via chat\)_\n$/);
@@ -311,4 +330,20 @@ test("a running task's heartbeat activity reaches get_task and the chat context"
   const q = await runTool(st, "get_task", { id: "T-0190" }); // queued: no activity
   expect(q.ok && q.data.activity).toBeUndefined();
   expect(context(st, { text: "T-0184 进度？" } as any)).toContain("T-0184 [active, lead on h1] noop: MCP server — last activity 3 min ago (26 steps): Bash · cargo test");
+});
+
+test("set_task_channels moves a task to the channels the owner names, replacing the old ones", async () => {
+  const { st } = store();
+  put("channels/noop-security.md", "---\nname: Noop security\ngoal: Noop security fixes\nstatus: active\n---\n");
+  put("channels/zig-analyzer.md", "---\nname: zig-analyzer\ngoal: zig-analyzer issues\nstatus: active\n---\n");
+  put("tasks/done/T-0315.md", "---\nid: T-0315\ntitle: Noop 安全修复\nagent: lead\nchannels: zig-analyzer,noop-security\n---\nDone.\n");
+  const bad = async (a: any) => { const x = await runTool(st, "set_task_channels", a); expect(x.ok).toBe(false); return (x as any).error as string; };
+  expect(await bad({ id: "T-0999", channels: [] })).toContain("not found");
+  expect(await bad({ id: "T-0315" })).toContain("channels");
+  expect(await bad({ id: "T-0315", channels: ["nope"] })).toContain("noop-security");
+  expect((await runTool(st, "set_task_channels", { id: "T-0315", channels: ["Noop security"] })).ok).toBe(true);
+  expect(readDoc(join(DATA, "tasks/done/T-0315.md")).meta.channels).toBe("noop-security");
+  expect((await runTool(st, "set_task_channels", { id: "T-0315", channels: [] })).ok).toBe(true);
+  expect(readDoc(join(DATA, "tasks/done/T-0315.md")).meta.channels).toBeUndefined();
+  for (const f of ["channels/noop-security.md", "channels/zig-analyzer.md", "tasks/done/T-0315.md"]) rmSync(join(DATA, f), { force: true });
 });

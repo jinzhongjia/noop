@@ -104,3 +104,14 @@ test("the standing Slack task never gets a channel from the planner or its resul
   expect(taskChannels({ source: "routine:slack-watch", channels: "own-prs-ci" }, ["own-prs-ci", "nsh-releases"])).toBe("");
   expect(taskChannels({ source: "owner@chat", channels: "own-prs-ci" }, ["nsh-releases"])).toBe("own-prs-ci,nsh-releases");
 });
+
+test("a followup takes its own channel pick, else the parent's (T-0015 landed in both of its parent's channels)", async () => {
+  reset();
+  createChannel("Noop security", "noop security fixes");
+  createChannel("zig-analyzer", "zig-analyzer issues");
+  const { followupChannels } = await import("../src/cli");
+  expect(followupChannels({ channels: ["noop-security"] }, "zig-analyzer,noop-security")).toEqual({ channels: "noop-security" });
+  expect(followupChannels({}, "zig-analyzer,noop-security")).toEqual({ channels: "zig-analyzer,noop-security" });
+  expect(followupChannels({ channels: ["the slug(s) of this followup's own topic"] }, "zig-analyzer")).toEqual({ channels: "zig-analyzer" });
+  expect(followupChannels({ channels: [] }, undefined)).toEqual({});
+});
