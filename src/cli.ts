@@ -736,7 +736,7 @@ export function noteUnservable(cfg: Cfg, host: string, tellOwner: (text: string)
     }
     const hard = (meta.requires ?? "").split(",").filter((r) => !pins.includes(r)).join(",");
     const why = whyUnservable({ ...meta, requires: hard }, known);
-    if (!why || !meta.unservable_since) { // no reason: a machine that is offline now can take it, a normal wait
+    if (!why || !meta.unservable_since) { // no reason: a machine that is offline or has just paused a tag can take it, a normal wait
       if (why || meta.unservable_since) writeDoc(p, { ...meta, unservable_since: why ? now() : undefined }, body);
       continue;
     }

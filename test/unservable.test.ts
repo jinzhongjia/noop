@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { noteUnservable, unrunnableReason } from "../src/cli";
-import { hostCaps, hostName, HOME_DIR, knownHostCaps, matches, P, pausedTags, readDoc, whyUnservable, writeDoc } from "../src/core";
+import { heartbeat, hostCaps, hostName, HOME_DIR, knownHostCaps, matches, P, pausedTags, readDoc, whyUnservable, writeDoc } from "../src/core";
 import { probeSimulator, simulatorFault } from "../src/simulator";
 
 // The fleet as it was on 2026-12-23, when T-H0232..T-H0234 and T-16469 sat in the queue with nothing but a "parked" line.
@@ -99,6 +99,42 @@ test("a paused tag still counts as known, so a routine that needs it waits inste
   expect(fixes()[0]!.body).toContain("mini 的「ios」已暂停：simctl did not answer in 60 s");
 });
 
+test("a tag paused a short while ago is a normal wait; a long pause is reported once, with the machine and the reason", () => {
+  const fault = { ios: "simctl did not answer in 60 s" }, without = (h: typeof mini) => ({ ...h, caps: h.caps.filter((c) => c !== "ios") });
+  beat(without(mini), 0, { paused: fault, paused_since: { ios: ago(8 * 60) } });
+  beat(without(macbook), 5, { paused: fault, paused_since: { ios: ago(20) } }); // 2026-12-24: load 93, back after 17 minutes
+  add("T-0001", "ios", 11);
+  noteUnservable(cfg, "linux-box");
+  noteUnservable(cfg, "linux-box");
+  expect(fixes()).toHaveLength(0);
+  expect(journalText()).not.toContain("🚫");
+  expect(readDoc(inbox("T-0001")).meta.unservable_since).toBeUndefined();
+  expect(readDoc(inbox("T-0001")).meta.parked).toBeTruthy();
+
+  beat(macbook); // simctl answers again
+  noteUnservable(cfg, "linux-box");
+  expect(readDoc(inbox("T-0001")).meta.parked).toBeUndefined();
+  expect(matches(readDoc(inbox("T-0001")).meta, macbook.caps)).toBe(true);
+
+  beat(without(macbook), 0, { paused: fault, paused_since: { ios: ago(4 * 60) } });
+  noteUnservable(cfg, "linux-box"); // the grace starts when the pause stops being a short one
+  expect(fixes()).toHaveLength(0);
+  const { meta, body } = readDoc(inbox("T-0001"));
+  writeDoc(inbox("T-0001"), { ...meta, unservable_since: ago(11) }, body);
+  noteUnservable(cfg, "linux-box");
+  noteUnservable(cfg, "linux-box");
+  expect(fixes()).toHaveLength(1);
+  expect(fixes()[0]!.body).toContain("macbook 的「ios」已暂停：simctl did not answer in 60 s");
+});
+
+test("a short pause does not excuse another tag that no machine has", () => {
+  beat({ host: "mini", caps: ["os:macos", "host:mini"] }, 0, { paused: { ios: "simctl did not answer in 60 s" }, paused_since: { ios: ago(5) } });
+  add("T-0001", "host:mini,ios,iphone 真机", 11);
+  noteUnservable(cfg, "linux-box");
+  expect(fixes()).toHaveLength(1);
+  expect(fixes()[0]!.body).toContain("没有机器带「iphone 真机」标签；mini 的「ios」已暂停"); // ios itself needs no correction
+});
+
 test("a planner's host pin that will be relaxed is not reported", () => {
   beat(mini, 60);
   add("T-0001", "host:gone,ios", 11, { soft_pins: "host:gone" });
@@ -120,10 +156,16 @@ test("a hanging simctl takes ios off this machine, the owner's tag included, unt
   expect(pausedTags()).toEqual({ ios: "simctl did not answer in 1 s" });
   expect(whyUnservable({ requires: "host:mini,ios" }, [macbook, { ...mini, caps: ["host:mini"], paused: pausedTags() }]))
     .toContain("simctl did not answer in 1 s");
+  const beaten = () => { heartbeat(c, 0); return JSON.parse(readFileSync(P("fleet", "hosts", `${hostName(c)}.json`), "utf8")); };
+  const since = beaten().paused_since.ios;
+  expect(Math.abs(Date.now() - Date.parse(since))).toBeLessThan(20_000);
+  await Bun.sleep(5);
   expect(await probeSimulator([process.execPath, "-e", "process.exit(3)"])).toBe(false); // still down, another reason
   expect(simulatorFault()).toBe("simctl failed with exit code 3");
+  expect(beaten().paused_since.ios).toBe(since); // the same pause
   expect(await probeSimulator([process.execPath, "-e", ""])).toBe(true);
   expect(hostCaps(c)).toContain("ios");
+  expect(beaten().paused_since).toBeUndefined();
   await probeSimulator(["/nonexistent/xcrun"]);
   expect(simulatorFault()).toContain("simctl did not start");
 });
