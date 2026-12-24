@@ -75,11 +75,11 @@ test("a machine token dies when its login idles out, and a machine in use keeps 
   const s = await t.login();
   const tok = await join(t, s);
   const old = Date.now() - 31 * 86_400_000;
-  t.db.run("UPDATE sessions SET last_seen = ?", old);
+  t.db.run("UPDATE sessions SET last_seen = ?", [old]);
   expect((await t.call(tok, "/api/status")).status).toBe(401);
   const s2 = await t.login(), tok2 = await join(t, s2);
-  t.db.run("UPDATE sessions SET last_seen = ? WHERE id != ''", Date.now() - 20 * 86_400_000);
-  t.db.run("UPDATE machine_tokens SET last_seen = ?", Date.now() - 2 * 3600_000);
+  t.db.run("UPDATE sessions SET last_seen = ? WHERE id != ''", [Date.now() - 20 * 86_400_000]);
+  t.db.run("UPDATE machine_tokens SET last_seen = ?", [Date.now() - 2 * 3600_000]);
   expect((await t.call(tok2, "/api/status")).status).toBe(200);
   const seen = (t.db.query("SELECT last_seen FROM sessions WHERE last_seen > ?").all(Date.now() - 60_000) as unknown[]).length;
   expect(seen).toBe(1); // use refreshed the origin session
