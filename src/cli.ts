@@ -1344,7 +1344,9 @@ export async function announceStart(cfg: Cfg, awakeNote: string, push: (msg: str
   const host = hostName(cfg);
   await locked(async () => {
     await _pull();
-    heartbeat(cfg, running, sample(cfg));
+    let stats: ReturnType<typeof sample> | undefined;
+    try { stats = sample(cfg); } catch {} // a failed resource probe must not block the first heartbeat
+    heartbeat(cfg, running, stats);
     journal(host, `🟢 daemon started (${hostCaps(cfg).join(", ")}; ${awakeNote})`);
     await push(`[${host}] up`);
   });
