@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { runWaitCheck } from "../src/cli";
 import { workspaceNote } from "../src/runner";
 import { reapTaskTmp, taskTmpEnv, taskTmpRoot } from "../src/tasktmp";
@@ -12,7 +12,7 @@ test("a Linux task gets a private temp folder of its own; elsewhere the system's
   const root = newRoot();
   const env = taskTmpEnv("T-1", "linux", root);
   expect(env).toEqual({ TMPDIR: join(root, "T-1"), CLAUDE_CODE_TMPDIR: join(root, "T-1") });
-  expect(statSync(env.TMPDIR).mode & 0o777).toBe(0o700);
+  if (process.platform !== "win32") expect(statSync(env.TMPDIR).mode & 0o777).toBe(0o700); // Windows has no mode bits
   writeFileSync(join(env.TMPDIR, "kept"), "x");
   expect(taskTmpEnv("T-1", "linux", root)).toEqual(env); // the next run of a waiting task
   expect(existsSync(join(env.TMPDIR, "kept"))).toBe(true);
@@ -23,8 +23,11 @@ test("a Linux task gets a private temp folder of its own; elsewhere the system's
 });
 
 test("a Noop on another data folder has another root", () => {
-  expect(taskTmpRoot("/h/.noop", "/h/.noop/data")).toBe("/h/.noop/tmp");
-  expect(taskTmpRoot("/h/.noop", "/x/data")).toMatch(/^\/h\/\.noop\/tmp-[0-9a-f]{6}$/);
+  const home = join("/h", ".noop"); // join: Windows paths have backslashes
+  expect(taskTmpRoot(home, join(home, "data"))).toBe(join(home, "tmp"));
+  const other = taskTmpRoot(home, join("/x", "data"));
+  expect(dirname(other)).toBe(home);
+  expect(basename(other)).toMatch(/^tmp-[0-9a-f]{6}$/);
 });
 
 test("folders of closed tasks go once they stayed closed for the grace period, read-only parts and old leftovers too", async () => {
