@@ -2,13 +2,18 @@
 
 Open a shell in a machine's Home folder (the primary or any worker) from the web client or the app: **Settings → Machines → the machine → Open terminal**. No workspace is involved; you land in `$HOME` and work from there.
 
-Off by default. A machine offers its terminal only after you write this in its `config.local.toml` and restart it (`brew services restart noop`, or your own service manager; see docs/deploy.md):
+Off by default. Two ways to turn it on for a machine:
+
+- **In the app or web client:** Settings → Machines → the machine → **Remote terminal** switch. Turning it on asks for a fresh 2FA code (the Worker checks it; no 2FA bound, no switch). The Worker hands the change to the primary, which saves `terminal.hosts.<machine> = true` in `settings.json`; every machine reads that file, and the one named starts offering its terminal within about a minute, **no restart**. Turning it off needs no code: the Worker drops the machine's offer and open shells at once, and the machine stops at its next read of the file.
+- **On the machine** (as before), in its `config.local.toml`, then restart it (`brew services restart noop`, or your own service manager; see docs/deploy.md):
 
 ```toml
 [terminal]
 enabled = true
 # shell = "/bin/zsh"   # default: $SHELL
 ```
+
+A machine that must never offer a shell, whatever the app says, sets `enabled = false` in its own `config.local.toml` (the shared `config.toml` default does not count as a veto). The app shows such a machine as off; one switched on in its own config shows as "On in this machine's config.local.toml" and can only be changed there.
 
 macOS and Linux machines only for now (the pty comes from `Bun.spawn`'s `terminal` option). Windows machines log that and stay off.
 
@@ -36,7 +41,7 @@ Code: Worker `cloud/src/term.ts` and `Hub.term()` in `cloud/src/index.ts`; machi
 - **Every open is announced in the chat** with the device, so a hijacked session shows up.
 - Tickets live in the Worker's memory only, are single-use and bound to the session that asked.
 - A session can be answered only by the machine the owner picked, and only once. Any holder of the machine key can still *claim a machine's name* on `/api/term/host` and receive that machine's terminals (names are not proof, the key is shared); a re-registration over a live socket is announced in the chat. A stolen machine key is the fleet's root-of-trust problem, as everywhere else.
-- Each machine opts in on its own. The shell's environment drops `NOOP_*` and `HUB_*` variables.
+- Switching a machine on from the app asks for the authenticator, is announced in the chat, and is journalled by the primary (`settings: terminal <machine> on`). It does weaken "each machine opts in on its own": a session that has passed the 2FA code can now turn a shell on for any machine, not only the one in front of you; a machine can still veto it locally. Anyone who can write the hub's `settings.json` (the data repo, i.e. a holder of the machine key) can also flag a machine on, but still cannot open a terminal without an owner session and a code. The shell's environment drops `NOOP_*` and `HUB_*` variables.
 - At most 4 terminals at once; a session ends after 30 minutes without input or 12 hours; closing either end kills the shell (SIGHUP, then SIGKILL after 2 s). Frames over 64 KiB close the session; the owner may only send resizes as text.
 
 ## Free-plan budget

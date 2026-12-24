@@ -50,6 +50,8 @@ export function loadConfig(): Cfg {
   const ui = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
   const local = read("config.local.toml") as Cfg;
   const cfg: Cfg = merge(merge(merge(sync.readHubToml(), read("config.toml")), ui), local);
+  // a machine that must never offer a shell says so in its own config.local.toml; the shared config.toml's `enabled = false` is only the default
+  if ((local as Cfg).terminal?.enabled === false) cfg.terminal = { ...cfg.terminal, veto: true };
   // built-in routines (src/builtin-routines.ts) unless config.toml defines one of the same name
   cfg.routine = Array.isArray(cfg.routine) ? cfg.routine : [];
   for (const b of BUILTIN_ROUTINES) if (!cfg.routine.some((r: any) => r.name === b.name)) {

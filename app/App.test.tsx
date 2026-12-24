@@ -1382,6 +1382,7 @@ describe("channel", () => {
       storage: STORAGE, width: 1200, height: 800, platform: "macos",
       network: {
         ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 },
+        [`GET ${URL}/api/term/hosts`]: { body: { hosts: ["linux-box"], enabled: ["linux-box"], level: "ok" } },
         [`POST ${URL}/api/term/ticket`]: (r: { body?: string | null }) => { asked.push(JSON.parse(r.body!)); return { status: 404, body: { error: "That machine has no terminal on", code: "host_offline" } }; },
       },
     });
@@ -1394,6 +1395,41 @@ describe("channel", () => {
     expect(asked).toEqual([{ host: "linux-box", totp: "123456" }]);
     expect(app.shows("id:term-line")).toBe(false); // no shell, so no input line
     expect(app.shows("Reconnect")).toBe(true);
+  });
+
+  test("a machine's terminal is switched on with a 2FA code and off without one", async () => {
+    const posts: unknown[] = [];
+    let enabled: string[] = [];
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: {
+        ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 },
+        [`GET ${URL}/api/term/hosts`]: () => ({ body: { hosts: [], enabled, level: "ok" } }),
+        [`POST ${URL}/api/term/enable`]: (r: { body?: string | null }) => {
+          const b = JSON.parse(r.body!); posts.push(b);
+          if (b.enabled && b.totp !== "123456") return { status: 403, body: { error: "The 2FA code is wrong (or already used)", code: "totp" } };
+          enabled = b.enabled ? [b.host] : [];
+          return { body: { ok: true, enabled } };
+        },
+      },
+    });
+    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await app.waitFor("id:term-enabled-linux-box");
+    expect(app.shows("id:terminal-linux-box")).toBe(false); // no shell on offer yet
+    await app.press("id:term-enabled-linux-box");
+    await app.waitFor("id:term-enable-totp");
+    expect(posts).toEqual([]); // asking for the code comes first
+    await app.type("id:term-enable-totp", "000000");
+    await app.press("id:term-enable-confirm");
+    await app.waitFor("The 2FA code is wrong (or already used)");
+    await app.type("id:term-enable-totp", "123456");
+    await app.press("id:term-enable-confirm");
+    await app.waitFor("id:term-waiting-linux-box"); // saved; the machine has not taken it yet
+    expect(posts).toEqual([{ host: "linux-box", enabled: true, totp: "000000" }, { host: "linux-box", enabled: true, totp: "123456" }]);
+    await app.press("id:term-enabled-linux-box");
+    await app.waitUntil(() => posts.length === 3);
+    expect(posts[2]).toEqual({ host: "linux-box", enabled: false }); // off asks for no code
+    expect(app.shows("id:term-waiting-linux-box")).toBe(false);
   });
 
   test("pinning an account shows the pin at once and holds the other Use until the machine takes it", async () => {

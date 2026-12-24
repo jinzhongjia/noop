@@ -125,7 +125,7 @@ host = "127.0.0.1"                    # this machine only; "0.0.0.0" opens it to
 # public_url = "https://<primary>.tailnet.ts.net/" # link used in phone push
 
 [terminal]                            # a shell in this machine's Home folder, opened by the owner from the web client or the app
-enabled = false                       # opt in per machine; every open needs a fresh 2FA code (bind one first) and is announced in the chat
+# enabled = true                     # opt in on this machine (or switch it on in the app: Settings → Machines); every open needs a fresh 2FA code and is announced in the chat. `enabled = false` in config.local.toml = never
 # shell = "/bin/zsh"                  # default: $SHELL
 
 [notify]

@@ -1,6 +1,8 @@
 // Remote terminal, machine side (the Worker half is cloud/src/term.ts): lets the owner open a shell in this machine's
-// Home folder from the web client or the app. Off by default: `[terminal] enabled = true` in config.local.toml turns it on
-// for this machine (a shell is as much access as the machine key gives, so each machine opts in on its own).
+// Home folder from the web client or the app. Off by default. It is switched on for this machine by `[terminal] enabled = true`
+// in config.local.toml, or by the owner in the app (Settings → Machines, behind a fresh 2FA code), which saves
+// `terminal.hosts.<this machine> = true` in settings.json. `[terminal] enabled = false` in config.local.toml (not the shared config.toml) vetoes both: a
+// machine that must never offer a shell says so itself. The daemon re-reads this every few seconds (superviseTerm).
 //
 //   1. one hibernating socket to /api/term/host (the Worker answers our "ping" without waking up, so idle costs nothing);
 //   2. the owner opens a terminal → the Worker sends {"type":"open",id,cols,rows} on it;
@@ -19,7 +21,9 @@ export const BATCH_MS = 12;
 export const FRAME = 48 * 1024;
 const MAX_BUFFERED = 8 * 1024 * 1024;
 
-export const termEnabled = (cfg: Cfg) => cfg.terminal?.enabled === true;
+/** Is this machine to offer a terminal? `veto` (loadConfig: `enabled = false` in this machine's own config.local.toml) beats the app's switch. */
+export const termEnabled = (cfg: Cfg, host?: string) =>
+  cfg.terminal?.veto === true ? false : cfg.terminal?.enabled === true || (!!host && cfg.terminal?.hosts?.[host] === true);
 export const termBase = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
 
 /** The shell's environment: ours without Noop's own credentials (a pasted `env` should not show the machine key). */
@@ -123,7 +127,7 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
 
 /** Keep the control socket to the Worker open and answer its "open" requests. Returns a stop function (tests; the daemon never stops it). */
 export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; idleMs?: number; maxMs?: number } = {}): (() => void) | null {
-  if (!termEnabled(cfg)) return null;
+  if (!termEnabled(cfg, host)) return null;
   if (process.platform === "win32") { console.log("terminal: not supported on Windows yet"); return null; }
   if (!termBase(cfg) || !cfg.server?.token) return null;
   const base = termBase(cfg).replace(/^http/i, "ws");
@@ -155,4 +159,22 @@ export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; 
   connect();
   console.log(`terminal: offered to the owner via ${termBase(cfg)} (shell ${env.shell}, cwd ${env.cwd})`);
   return () => { stopped = true; current?.close(); for (const s of [...live]) s(); };
+}
+
+/** Follow the setting while the daemon runs: switching the terminal on or off in the app starts or stops the offer (and any
+ *  open shells) within `everyMs`, no restart. Returns a stop function. */
+export function superviseTerm(host: string, o: { load: () => Cfg; start?: typeof startTermHost; everyMs?: number; log?: (s: string) => void }): () => void {
+  const start = o.start ?? startTermHost, log = o.log ?? console.log;
+  let stop: (() => void) | null = null, want = false;
+  const tick = () => {
+    let cfg: Cfg; try { cfg = o.load(); } catch { return; } // a half-written config: keep what we have
+    const now = termEnabled(cfg, host);
+    if (now === want) return;
+    want = now;
+    if (now) { stop = start(cfg, host); want = !!stop; } // a start that was refused (no Worker address yet) is tried again next time
+    else { stop?.(); stop = null; log("terminal: switched off, open shells closed"); }
+  };
+  tick();
+  const t = setInterval(tick, o.everyMs ?? 10_000);
+  return () => { clearInterval(t); stop?.(); stop = null; };
 }

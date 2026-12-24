@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pickShell, shellEnv, startTermHost } from "../src/term";
+import { pickShell, shellEnv, startTermHost, superviseTerm, termEnabled } from "../src/term";
 
 type Ctl = { host?: any; pipe?: any; pipeAuth?: string | null; frames: (string | Uint8Array)[]; pipeClosed: boolean; hostAuth?: string | null };
 let server: ReturnType<typeof Bun.serve> | null = null, stop: (() => void) | null = null;
@@ -93,4 +93,36 @@ test.skipIf(process.platform === "win32")("a session with no input for the idle 
   c.host.send(JSON.stringify({ type: "open", id: "ef".repeat(16) }));
   await until(() => !!c.pipe);
   await until(() => c.pipeClosed);
+});
+
+test("the owner's switch in settings.json turns a machine's terminal on, and config.local.toml can veto it", () => {
+  const on = { terminal: { hosts: { "box-1": true } } };
+  expect(termEnabled(on, "box-1")).toBe(true);
+  expect(termEnabled(on, "box-2")).toBe(false); // only the named machine
+  expect(termEnabled(on)).toBe(false);
+  expect(termEnabled({ terminal: { enabled: true } }, "box-2")).toBe(true); // the machine's own opt-in still works
+  expect(termEnabled({ terminal: { veto: true, hosts: { "box-1": true } } }, "box-1")).toBe(false); // the machine's own `enabled = false` wins
+  expect(termEnabled({ terminal: { enabled: false, hosts: { "box-1": true } } }, "box-1")).toBe(true); // the shared default does not
+  expect(termEnabled({ terminal: { hosts: { "box-1": "yes" } } }, "box-1")).toBe(false);
+});
+
+test("superviseTerm starts and stops the offer as the setting changes, with no restart", () => {
+  let cfg: any = { terminal: {} };
+  const events: string[] = [];
+  const start = ((_c: unknown, h: string) => { events.push(`start ${h}`); return () => events.push("stop"); }) as typeof startTermHost;
+  const done = superviseTerm("box-1", { load: () => { if (!cfg) throw new Error("half-written"); return cfg; }, start, everyMs: 20, log: (s) => events.push(s) });
+  expect(events).toEqual([]);
+  cfg = { terminal: { hosts: { "box-1": true } } };
+  return until(() => events.length === 1).then(async () => {
+    expect(events).toEqual(["start box-1"]);
+    await Bun.sleep(80); // unchanged: nothing restarts
+    expect(events).toEqual(["start box-1"]);
+    cfg = { terminal: {} };
+    await until(() => events.length === 3);
+    expect(events[1]).toBe("stop");
+    cfg = null; // a config that can't be read keeps the current state
+    await Bun.sleep(60);
+    expect(events.length).toBe(3);
+    done();
+  });
 });

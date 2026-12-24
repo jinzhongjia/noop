@@ -3080,6 +3080,73 @@ const accountTitle = (a: { cli: string; name: string; label?: string }) => a.lab
 
 const ago = (iso?: string) => { const s = since(iso); return s === L("just now", "刚刚") || !s ? s : L(`${s} ago`, `${s}前`); };
 
+/**
+ * Settings → Machines → one machine: switch its remote terminal on or off. Turning it on asks for a fresh 2FA code (the Worker
+ * checks it, cloud/src/index.ts) and the machine picks the change up from its settings within about a minute; turning it off
+ * needs nothing. A machine that was set to offer a terminal in its own config.local.toml shows as on and can only be changed there.
+ */
+function TerminalSwitch(props: { hub: Hub; host: string; onOpen: () => void }) {
+  const on = signal(false), online = signal(false), asking = signal(false), busy = signal(false), loaded = signal(false);
+  const totp = signal(""), error = signal("");
+  const load = async () => {
+    const r = await props.hub.api("GET", "/api/term/hosts").catch(() => null);
+    if (!r?.ok) return;
+    const d = r.data as { hosts?: string[]; enabled?: string[] };
+    on.set((d.enabled ?? []).includes(props.host)); online.set((d.hosts ?? []).includes(props.host)); loaded.set(true);
+  };
+  void load();
+  // while the machine has not taken the change yet, look again every few seconds
+  const poll = setInterval(() => { if (untracked(on) !== untracked(online)) void load(); }, 5000);
+  cleanup(() => clearInterval(poll));
+  const set = async (enabled: boolean, code = "") => {
+    busy.set(true); error.set("");
+    try {
+      const r = await props.hub.api("POST", "/api/term/enable", { host: props.host, enabled, ...(code ? { totp: code } : {}) });
+      if (!r.ok) { error.set(String(r.data.error ?? `HTTP ${r.status}`)); totp.set(""); return; } // each code works once: type a new one
+      on.set(enabled); asking.set(false); totp.set("");
+      if (!enabled) online.set(false);
+    } finally { busy.set(false); }
+  };
+  const toggle = (next: boolean) => { if (next) { asking.set(true); error.set(""); } else { asking.set(false); void set(false); } };
+  const config = () => online() && !on(); // on from the machine's own config: nothing to switch here
+  return (
+    <If when={loaded()}>
+      <View style={{ gap: 8, marginTop: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <Text style={{ fontSize: 14, color: colors.muted }}>{L("Remote terminal", "远程终端")}</Text>
+          <If when={!config()}>
+            <Switch testID={`term-enabled-${props.host}`} label={L("Remote terminal", "远程终端")} checked={on() || asking()} disabled={busy()} onChange={toggle} />
+          </If>
+          <If when={config()}>
+            <Text testID={`term-config-${props.host}`} style={{ fontSize: 13, color: colors.faint }}>{L("On in this machine's config.local.toml", "已在这台机器的 config.local.toml 开启")}</Text>
+          </If>
+          <If when={online()}>
+            <Button testID={`terminal-${props.host}`} label={L("Open terminal", "打开终端")} variant="secondary" onPress={props.onOpen} />
+          </If>
+          <If when={on() && !online()}>
+            <Text testID={`term-waiting-${props.host}`} style={{ fontSize: 13, color: colors.faint }}>{L("Waiting for the machine to pick it up (about a minute)", "等这台机器读到设置（约一分钟）")}</Text>
+          </If>
+        </View>
+        <If when={asking()}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <Input
+              autoComplete="off" autoCorrect={false} testID="term-enable-totp" keyboardType="number-pad" maxLength={6}
+              accessibilityLabel={L("2FA code", "两步验证码")} placeholder={L("2FA code", "两步验证码")}
+              value={totp()} onChange={({ value }) => totp.set(value)} onSubmit={() => { void set(true, untracked(totp).trim()); }}
+              style={{ width: 140, fontFamily: MONO, fontSize: 15, color: colors.text }}
+            />
+            <Button testID="term-enable-confirm" label={L("Turn on", "开启")} variant="primary" disabled={busy()} onPress={() => { void set(true, untracked(totp).trim()); }} />
+            <Button testID="term-enable-cancel" label={L("Cancel", "取消")} variant="secondary" onPress={() => { asking.set(false); error.set(""); totp.set(""); }} />
+          </View>
+        </If>
+        <If when={error()}>
+          <Text testID="term-enable-error" style={{ fontSize: 13, color: colors.muted }}>{error()}</Text>
+        </If>
+      </View>
+    </If>
+  );
+}
+
 function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (id: string) => void; onTerminal: () => void }) {
   const h = () => props.hub.status()?.hosts.find((x) => x.host === props.host);
   const clisWithAccounts = () => [...new Set((h()?.accounts ?? []).map((a) => a.cli))];
@@ -3134,9 +3201,7 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
             <If when={h()!.rev}>
               <RevLink host={h()!} />
             </If>
-            <View style={{ flexDirection: "row", marginTop: 8 }}>
-              <Button testID={`terminal-${h()!.host}`} label={L("Open terminal", "打开终端")} variant="secondary" onPress={props.onTerminal} />
-            </View>
+            <TerminalSwitch hub={props.hub} host={props.host} onOpen={props.onTerminal} />
             <If when={h()!.lan}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <Text style={{ fontSize: 14, color: colors.muted }}>{L("LAN IP", "局域网 IP")}</Text>
@@ -6643,7 +6708,7 @@ function Grouped(props: { testID?: string; settings?: Settings; children: JSX.El
     <View style={{ flex: 1, backgroundColor: platform.os === "ios" ? (isDark() ? "#1c1c1e" : "#f2f2f2") : colors.background }}>
       <If when={props.settings}><SaveNote settings={props.settings!} /></If>
       <Scroll testID={props.testID} style={{ flex: 1 }}>
-        <View style={{ width: "100%", maxWidth: 640, alignSelf: "center", gap: 24, paddingTop: 16, paddingBottom: Math.max(32, safeArea().bottom + 16) }}>{props.children}</View>
+        <View style={{ width: "100%", maxWidth: 880, alignSelf: "center", gap: 24, paddingTop: 16, paddingBottom: Math.max(32, safeArea().bottom + 16) }}>{props.children}</View>
       </Scroll>
     </View>
   );
