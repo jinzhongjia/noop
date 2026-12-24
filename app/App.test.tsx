@@ -1376,6 +1376,26 @@ describe("channel", () => {
     expect(app.shows("Update all machines")).toBe(false);
   });
 
+  test("a machine opens the terminal page, which asks for a 2FA code and shows why a ticket was refused", async () => {
+    const asked: unknown[] = [];
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: {
+        ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 },
+        [`POST ${URL}/api/term/ticket`]: (r: { body?: string | null }) => { asked.push(JSON.parse(r.body!)); return { status: 404, body: { error: "That machine has no terminal on", code: "host_offline" } }; },
+      },
+    });
+    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await app.press("id:terminal-linux-box");
+    await app.waitFor("id:term-totp");
+    await app.type("id:term-totp", "123456");
+    await app.press("id:term-open");
+    await app.waitFor("That machine has no terminal on");
+    expect(asked).toEqual([{ host: "linux-box", totp: "123456" }]);
+    expect(app.shows("id:term-line")).toBe(false); // no shell, so no input line
+    expect(app.shows("Reconnect")).toBe(true);
+  });
+
   test("pinning an account shows the pin at once and holds the other Use until the machine takes it", async () => {
     const pins: unknown[] = [];
     const withAccounts = (mode: string) => ({ ...status, hosts: [{ ...status.hosts[0], accounts: [
