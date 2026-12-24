@@ -239,6 +239,8 @@ import {
 } from "./hub";
 import { notificationFor, type NotifyRules } from "./notify";
 import { type McpServer, mcpServers, mcpProblem, mcpVars, formatPairs, parsePairs, splitCommand, joinCommand } from "./mcp-servers";
+import { TermSession, termColor, TERM_BG, TERM_FG, type TermSocket } from "./term-client";
+import { keyToBytes } from "./term-keys";
 import { DEMO_CODE, DEMO_EMAIL, DEMO_TOKEN, DEMO_TOTP, DEMO_URL, hubFetch, isDemo, openSocket, type Socket } from "./demo";
 // Email sign-in code length (cloud/src/index.ts CODE_LEN): letters and digits, case-insensitive.
 const CODE_LEN = 8;
@@ -3078,7 +3080,7 @@ const accountTitle = (a: { cli: string; name: string; label?: string }) => a.lab
 
 const ago = (iso?: string) => { const s = since(iso); return s === L("just now", "刚刚") || !s ? s : L(`${s} ago`, `${s}前`); };
 
-function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (id: string) => void }) {
+function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (id: string) => void; onTerminal: () => void }) {
   const h = () => props.hub.status()?.hosts.find((x) => x.host === props.host);
   const clisWithAccounts = () => [...new Set((h()?.accounts ?? []).map((a) => a.cli))];
   // The owner pins how this machine signs in; "auto" fails over between subscription and API key by itself.
@@ -3132,6 +3134,9 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
             <If when={h()!.rev}>
               <RevLink host={h()!} />
             </If>
+            <View style={{ flexDirection: "row", marginTop: 8 }}>
+              <Button testID={`terminal-${h()!.host}`} label={L("Open terminal", "打开终端")} variant="secondary" onPress={props.onTerminal} />
+            </View>
             <If when={h()!.lan}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <Text style={{ fontSize: 14, color: colors.muted }}>{L("LAN IP", "局域网 IP")}</Text>
@@ -7221,8 +7226,79 @@ function HelpSheet(props: { open: boolean; onClose: () => void }) {
 // ---------------------------------------------------------------- chat
 
 /** The pages of the stack: the channel, what the sidebar opens, and settings with the pages it pushes on phones. */
+/**
+ * A shell in the machine's Home folder (cloud/src/term.ts, src/term.ts). The Worker asks for a fresh 2FA code each time; the
+ * keys go to the shell as typed (`captureKeys="all"`), and a phone, which has no key events for its soft keyboard, types
+ * into the line below and sends it with Return.
+ */
+function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
+  const tick = signal(0);
+  const st = () => (tick(), session.state);
+  const session = new TermSession({
+    api: (m, p, b) => props.hub.api(m, p, b),
+    wsBase: props.hub.cfg.url, token: props.hub.cfg.token,
+    open: (u) => openSocket(u) as unknown as TermSocket,
+    changed: () => tick.update((n) => n + 1),
+  });
+  cleanup(() => session.close());
+  const totp = signal("");
+  const line = signal("");
+  const start = () => { const c = untracked(totp).trim(); totp.set(""); void session.start(props.host, c); };
+  const CELL_W = 7.8, CELL_H = 17;
+  const key = (e: { key: string; modifiers: { control: boolean; alt: boolean; shift: boolean; platform: boolean } }) => {
+    const b = keyToBytes({ key: e.key, ctrl: e.modifiers.control, alt: e.modifiers.alt, shift: e.modifiers.shift, meta: e.modifiers.platform });
+    if (b != null) session.input(b);
+  };
+  const quick: [string, string][] = [["Esc", "\x1b"], ["Tab", "\t"], ["^C", "\x03"], ["^D", "\x04"], ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["←", "\x1b[D"], ["→", "\x1b[C"]];
+  return (
+    <View style={{ flex: 1, gap: 8, padding: props.wide ? 16 : 8 }}>
+      <If when={st() === "closed" || st() === "idle"}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <Input
+            autoComplete="off" autoCorrect={false} testID="term-totp" keyboardType="number-pad" maxLength={6}
+            accessibilityLabel={L("2FA code", "两步验证码")} placeholder={L("2FA code", "两步验证码")}
+            value={totp()} onChange={({ value }) => totp.set(value)} onSubmit={start}
+            style={{ width: 140, fontFamily: MONO, fontSize: 15, color: colors.text }}
+          />
+          <Button testID="term-open" label={st() === "closed" && session.error ? L("Reconnect", "重新连接") : L("Open terminal", "打开终端")} variant="primary" onPress={start} />
+          <If when={(tick(), session.error)}>
+            <Text style={{ fontSize: 13, color: colors.muted, flexShrink: 1 }}>{session.error}</Text>
+          </If>
+        </View>
+      </If>
+      <View
+        focusable captureKeys="all" testID="term-screen"
+        onKeyDown={key}
+        onLayout={({ bounds }) => session.resize(bounds.size.width / CELL_W - 2, bounds.size.height / CELL_H)}
+        style={{ flex: 1, backgroundColor: TERM_BG, borderRadius: 8, padding: 8, overflow: "hidden" }}
+      >
+        <Each of={(tick(), session.screen.rows())}>
+          {(row) => (
+            <Text style={{ fontFamily: MONO, fontSize: 13, lineHeight: CELL_H, color: TERM_FG, numberOfLines: 1 }}>
+              {row().length ? row().map((r) => (
+                <Text style={{ color: termColor(r.inverse ? (r.bg ?? 0) : r.fg) ?? (r.inverse ? TERM_BG : TERM_FG), backgroundColor: termColor(r.inverse ? (r.fg ?? 7) : r.bg) ?? (r.inverse ? TERM_FG : undefined), fontWeight: r.bold ? "700" : "400", opacity: r.dim ? 0.6 : 1, textDecorationLine: r.underline ? "underline" : "none" }}>{r.text}</Text>
+              )) : " "}
+            </Text>
+          )}
+        </Each>
+      </View>
+      <If when={st() === "live"}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <Each of={quick}>{(q) => <Button label={q()[0]} variant="secondary" size="sm" onPress={() => session.input(q()[1])} />}</Each>
+          <Input
+            autoComplete="off" autoCorrect={false} autoCapitalize="none" testID="term-line"
+            accessibilityLabel={L("Type here and press Return", "在此输入，回车发送")} placeholder={L("Type here, Return sends", "在此输入，回车发送")}
+            value={line()} onChange={({ value }) => line.set(value)} onSubmit={() => { session.input(untracked(line) + "\r"); line.set(""); }}
+            style={{ flex: 1, minWidth: 160, fontFamily: MONO, fontSize: 14, color: colors.text }}
+          />
+        </View>
+      </If>
+    </View>
+  );
+}
 type Route =
   | { name: "channel" }
+  | { name: "terminal"; host: string }
   | { name: "team" }
   | { name: "task"; id: string }
   | { name: "host"; host: string }
@@ -8588,6 +8664,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "tasks": return L("All tasks", "全部任务");
       case "reports": return L("Reports", "报告");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
+      case "terminal": return L(`Terminal ${r.host}`, `终端 ${r.host}`);
       case "notify": return L("Notifications", "通知");
       case "settings": return phoneSectionTitle(r.section);
       case "member": return displayName(r.id);
@@ -8690,7 +8767,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "task": return <TaskDetail hub={hub} id={r.id} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} />;
       case "tasks": return <TaskHistory hub={hub} wide={wide()} onTask={openTask} />;
       case "reports": return <ReportsPage docs={allReports()} wide={wide()} width={chatRoom()} onOpen={(d) => reading.set({ src: d.src, name: d.name, at: readerAt() })} />;
-      case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} onTask={openTask} />;
+      case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} onTask={openTask} onTerminal={() => nav.push({ name: "terminal", host: r.host })} />;
+      case "terminal": return <TerminalPage hub={hub} host={r.host} wide={wide()} />;
       case "team":
         return (
           <If

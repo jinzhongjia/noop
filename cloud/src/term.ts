@@ -1,0 +1,84 @@
+// Remote terminal relay (Worker side). The owner opens a shell on a machine's Home folder from the web client or the app;
+// the Worker only pairs two sockets and copies frames between them, it never reads or stores them.
+//
+//   machine ──(always on, hibernating)── /api/term/host      tag th:<host>   Worker → machine: {"type":"open",id,cols,rows}
+//   owner   ── POST /api/term/ticket {host, totp}  → one-time ticket (bound to the owner's session and the machine)
+//   owner   ── WS /api/term?ticket=…               tags to, ts:<id>   binary = keystrokes, text = {"type":"resize",cols,rows}
+//   machine ── WS /api/term/pipe?id=<id>           tags tp, ts:<id>   binary = shell output, text = {"type":"ready"|"exit",…}
+//
+// Only an owner session may open a terminal: the machine key (HUB_TOKEN, held by every machine) cannot, so a stolen
+// worker can not open a shell on the others. It could still register a machine's name to *receive* that machine's
+// terminals (the key is shared, so names are not proof): a re-registration over a live socket is announced in the chat.
+// The authenticator (2FA, required) is asked again for every terminal. Every open is announced too, so a hijacked
+// session shows up.
+//
+// Budget (cloud/src/budget.ts): nothing is stored. An idle machine socket is answered by the auto "ping" without waking
+// the object; an open terminal bills each incoming frame as 1/20 request, and the machine batches output (src/term.ts).
+
+export const HOST_NAME = /^[A-Za-z0-9._-]{1,64}$/;
+export const SESSION_ID = /^[0-9a-f]{32}$/;
+export const TICKET_TTL_MS = 60_000;
+export const MAX_SESSIONS = 4;
+/** One frame, either way. A paste or a burst of output beyond this is split by the sender; a larger one is dropped. */
+export const MAX_FRAME = 64 * 1024;
+export const MIN_COLS = 10, MAX_COLS = 500, MIN_ROWS = 3, MAX_ROWS = 200;
+
+export const randomHex = (n: number) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join("");
+export const clampSize = (cols: unknown, rows: unknown) => ({
+  cols: Math.min(MAX_COLS, Math.max(MIN_COLS, Math.floor(Number(cols)) || 80)),
+  rows: Math.min(MAX_ROWS, Math.max(MIN_ROWS, Math.floor(Number(rows)) || 24)),
+});
+
+/** What the relay needs from a Durable Object socket (the real WebSocket, or a fake in tests). */
+export interface Sock { send(data: string | ArrayBuffer | ArrayBufferView): void; close(code?: number, reason?: string): void; readyState?: number }
+export interface Sockets { byTag(tag: string): Sock[]; tagsOf(ws: Sock): string[] }
+
+/** Pending tickets live in memory only: a ticket is used within seconds, and one lost to an eviction is simply asked for again. */
+export class Tickets {
+  private m = new Map<string, { session: string; host: string; exp: number; ua: string }>();
+  issue(session: string, host: string, ua: string, now = Date.now()): string {
+    for (const [k, v] of this.m) if (v.exp <= now) this.m.delete(k);
+    const t = randomHex(32);
+    this.m.set(t, { session, host, exp: now + TICKET_TTL_MS, ua });
+    return t;
+  }
+  /** Single use: a ticket that was redeemed, expired or belongs to another session gets nothing. */
+  redeem(ticket: string, session: string, now = Date.now()): { host: string; ua: string } | null {
+    const t = this.m.get(ticket);
+    this.m.delete(ticket);
+    return t && t.exp > now && t.session === session ? { host: t.host, ua: t.ua } : null;
+  }
+}
+
+export const hostSockets = (s: Sockets, host: string) => s.byTag(`th:${host}`).filter((w) => w.readyState === undefined || w.readyState === 1);
+export const connectedHosts = (s: Sockets, known: string[]) => known.filter((h) => HOST_NAME.test(h) && hostSockets(s, h).length > 0);
+export const sessionTag = (id: string) => `ts:${id}`;
+export const openSessions = (s: Sockets) => s.byTag("to").length;
+
+/** Copy a frame to the other end of the session the socket belongs to. Returns false when the frame was refused. */
+export function forward(s: Sockets, ws: Sock, data: string | ArrayBuffer): boolean {
+  const tags = s.tagsOf(ws);
+  const tag = tags.find((t) => t.startsWith("ts:"));
+  if (!tag) return false;
+  const fromOwner = tags.includes("to");
+  const size = typeof data === "string" ? data.length : data.byteLength;
+  if (size > MAX_FRAME) return false;
+  if (fromOwner && typeof data === "string") { // the only text the owner may send is a resize
+    try {
+      const d = JSON.parse(data) as { type?: unknown };
+      if (d?.type !== "resize") return false;
+      const { cols, rows } = clampSize((d as { cols?: unknown }).cols, (d as { rows?: unknown }).rows);
+      data = JSON.stringify({ type: "resize", cols, rows });
+    } catch { return false; }
+  }
+  const want = fromOwner ? "tp" : "to";
+  for (const peer of s.byTag(tag)) if (peer !== ws && s.tagsOf(peer).includes(want)) { try { peer.send(data); } catch {} }
+  return true;
+}
+
+/** A socket of a session closed: the other end goes with it (the shell dies when its pipe closes). */
+export function closePeers(s: Sockets, ws: Sock, reason = "terminal closed") {
+  const tag = s.tagsOf(ws).find((t) => t.startsWith("ts:"));
+  if (!tag) return;
+  for (const peer of s.byTag(tag)) if (peer !== ws) { try { peer.close(1000, reason); } catch {} }
+}

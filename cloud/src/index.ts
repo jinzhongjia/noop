@@ -44,6 +44,7 @@ import { sendPush, newVapidKeys, type Jwk, type PushSub, type Vapid } from "./pu
 import { CORS, Mcp } from "./mcp";
 import { L, setLang } from "./i18n";
 import { DailyReport, NSMETRY_URL, telemetryOn } from "./telemetry";
+import { HOST_NAME, MAX_SESSIONS, SESSION_ID, Tickets, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
 import { ipAllowed, normalizeAllowList, parseAllowList } from "./ipallow";
 import { notificationFor, type NotifyRules } from "../../app/notify";
 
@@ -334,6 +335,9 @@ export class Hub extends DurableObject<Env> {
   // meters itself (requests, and the rows each query really read and wrote) and gets frugal well before the cap:
   // "lean" persists hot state rarely, "shed" refuses fleet chatter (heartbeats, journals, routine notices).
   mem = new Map<string, string>();
+  /** One-time tickets for remote terminals (cloud/src/term.ts): memory only. */
+  tickets = new Tickets();
+  get termSockets(): Sockets { return { byTag: (t) => this.ctx.getWebSockets(t), tagsOf: (w) => this.ctx.getTags(w as WebSocket) }; }
   /** Public IPs machines called from lately (memory only, never billed): an allow-list edit that would shut one out asks twice. */
   machineIps = new Map<string, number>();
   flushed = new Map<string, number>();
@@ -875,6 +879,7 @@ export class Hub extends DurableObject<Env> {
       });
       return json({ ok: true, n: rows.length });
     }
+    if (p.startsWith("/api/term")) return this.term(p, m, req, url, who);
     if (p === "/api/stream") {
       if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
       const [client, server] = Object.values(new WebSocketPair());
@@ -1124,13 +1129,101 @@ export class Hub extends DurableObject<Env> {
     return json({ error: "not found" }, 404);
   }
 
-  webSocketMessage() { this.settle(1 / 20, "ws"); } // incoming frames bill as 1/20 of a request (pings are auto-answered)
+  /** Remote terminals (cloud/src/term.ts). A machine key may only offer its own shell; opening one needs an owner session. */
+  async term(p: string, m: string, req: Request, url: URL, who: "machine" | { session: string; scope: "owner" | "mcp" }): Promise<Response> {
+    const ws = req.headers.get("upgrade") === "websocket";
+    const hostName = (req.headers.get("x-noop-host") ?? "").trim();
+    if (p === "/api/term/host") { // a machine that allows terminals keeps one hibernating socket open, like /api/host/stream
+      if (who !== "machine") return json({ error: "forbidden" }, 403);
+      if (!ws) return json({ error: "websocket expected" }, 426);
+      if (!HOST_NAME.test(hostName)) return json({ error: "bad host name" }, 400);
+      // A live socket under this name is replaced (a machine reconnecting after a dead link), but the owner is told: the
+      // machine key is shared, so a rogue holder could register a real machine's name to receive its terminals.
+      const old = hostSockets(this.termSockets, hostName);
+      for (const o of old) try { o.close(1000, "replaced"); } catch {}
+      if (old.length) this.append({ from: "hub", kind: "notice", text: L(`${hostName} registered its terminal again while one was connected. If no machine restarted, another holder of the machine key may be posing as it.`, `${hostName} 的终端在已有连接时又注册了一次。如果没有机器重启过，可能是持有机器密钥的另一方在冒充它。`) });
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["termhost", `th:${hostName}`]);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (p === "/api/term/pipe") { // the machine's side of one session, dialled after it was told to open
+      if (who !== "machine") return json({ error: "forbidden" }, 403);
+      if (!ws) return json({ error: "websocket expected" }, 426);
+      const id = url.searchParams.get("id") ?? "";
+      if (!SESSION_ID.test(id)) return json({ error: "bad session" }, 400);
+      const peers = this.ctx.getWebSockets(sessionTag(id));
+      const owner = peers.find((w) => this.ctx.getTags(w).includes("to"));
+      // only the machine the owner picked may answer, and only once
+      if (!owner || owner.deserializeAttachment()?.host !== hostName || peers.some((w) => this.ctx.getTags(w).includes("tp"))) return json({ error: "no such session" }, 404);
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["tp", sessionTag(id)]);
+      try { owner.send(JSON.stringify({ type: "ready" })); } catch {}
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (who === "machine") return json({ error: "owner session required" }, 403);
+    if (p === "/api/term/hosts" && m === "GET") {
+      const names = new Set<string>();
+      for (const w of this.ctx.getWebSockets("termhost")) for (const t of this.ctx.getTags(w)) if (t.startsWith("th:")) names.add(t.slice(3));
+      return json({ hosts: [...names].sort(), level: this.level() });
+    }
+    if (p === "/api/term/ticket" && m === "POST") {
+      const body = (await req.json().catch(() => null)) as { host?: unknown; totp?: unknown } | null;
+      const host = String(body?.host ?? "");
+      if (!HOST_NAME.test(host) || !hostSockets(this.termSockets, host).length) return json({ error: L("That machine has no terminal on (set [terminal] enabled = true there and restart it)", "这台机器没有开启终端（在它的配置里写 [terminal] enabled = true 后重启）"), code: "host_offline" }, 404);
+      if (this.level() === "shed") return json({ error: L("Over today's free-plan budget; terminals are off until 00:00 UTC", "今日免费额度已用尽，终端暂停到 UTC 零点"), code: "shed" }, 503);
+      if (openSessions(this.termSockets) >= MAX_SESSIONS) return json({ error: L("Too many open terminals", "打开的终端太多了"), code: "busy" }, 429);
+      // a stolen session must not be enough for a shell: the authenticator is asked again, every time. Without one bound
+      // there is no second factor to ask, so there is no terminal either.
+      const tf = this.totp();
+      if (!tf) return json({ error: L("Bind two-factor authentication first (`noop 2fa setup` on a machine)", "请先绑定两步验证（在机器上运行 `noop 2fa setup`）"), code: "totp_required" }, 403);
+      const day = new Date().toISOString().slice(0, 10), fails = this.get("auth_fails"); // the sign-in's counter: both share one daily allowance
+      const failed = fails?.day === day ? Number(fails.n) || 0 : 0;
+      if (failed >= FAILS_PER_DAY) return json({ error: L("Too many failed verifications today, locked until 00:00 UTC", "今天验证失败次数太多，已锁定到 UTC 0 点"), code: "locked" }, 429);
+      const code = typeof body?.totp === "string" ? body.totp.replace(/\s/g, "") : "";
+      if (!/^\d{6}$/.test(code)) return json({ error: L("Enter a fresh 2FA code (each code works once)", "请输入新的两步验证码（每个验证码只能用一次）"), code: "totp" }, 401);
+      const step = await totpMatch(tf.secret, code, tf.last ?? -1);
+      if (step == null || (this.totp()?.last ?? -1) >= step) {
+        this.set("auth_fails", { day, n: failed + 1 });
+        this.alert({ level: "warn", title: L("Wrong 2FA code for a terminal", "打开终端时两步验证码错误"), lead: L(`Someone signed in as the owner asked for a terminal on ${host} with a wrong 2FA code.`, `已登录的账号想在 ${host} 上打开终端，但两步验证码不对。`),
+          ...this.origin(req), advice: [L("If this was not you, a session token may be stolen: run `noop revoke-sessions` on your host.", "如果不是你本人：会话令牌可能被盗，请在主机上运行 `noop revoke-sessions`。")] });
+        return json({ error: L("The 2FA code is wrong (or already used)", "两步验证码不对（或已用过）"), code: "totp" }, 401);
+      }
+      this.set("totp", { ...tf, last: step });
+      return json({ ticket: this.tickets.issue(who.session, host, req.headers.get("user-agent") ?? "") });
+    }
+    if (p === "/api/term" && m === "GET") {
+      if (!ws) return json({ error: "websocket expected" }, 426);
+      const t = this.tickets.redeem(url.searchParams.get("ticket") ?? "", who.session);
+      if (!t) return json({ error: "bad ticket" }, 403);
+      const target = hostSockets(this.termSockets, t.host)[0];
+      if (!target) return json({ error: "host offline" }, 404);
+      if (openSessions(this.termSockets) >= MAX_SESSIONS) return json({ error: "busy" }, 429);
+      const id = randomHex(16), size = clampSize(url.searchParams.get("cols"), url.searchParams.get("rows"));
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["to", sessionTag(id)]);
+      server.serializeAttachment({ host: t.host });
+      try { target.send(JSON.stringify({ type: "open", id, ...size })); } catch { try { server.close(1011, "host offline"); } catch {} }
+      setTimeout(() => { // the machine never answered: free the slot instead of leaving a dead terminal
+        if (!this.ctx.getWebSockets(sessionTag(id)).some((w) => this.ctx.getTags(w).includes("tp"))) try { server.close(1011, "host did not answer"); } catch {}
+      }, 15_000);
+      this.append({ from: "hub", kind: "notice", text: L(`Terminal opened on ${t.host} from ${deviceOf(t.ua)}.`, `终端已在 ${t.host} 上打开（来自 ${deviceOf(t.ua)}）。`) });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    return json({ error: "not found" }, 404);
+  }
+
+  webSocketMessage(ws: WebSocket, data: string | ArrayBuffer) { // incoming frames bill as 1/20 of a request (pings are auto-answered)
+    this.settle(1 / 20, "ws");
+    if (data != null && this.ctx.getTags(ws).some((t) => t.startsWith("ts:")) && !forward(this.termSockets, ws, data)) try { ws.close(1009, "bad frame"); } catch {}
+  }
   webSocketClose(ws: WebSocket) {
     try { ws.close(); } catch {}
     const tags = this.ctx.getTags(ws);
+    if (tags.some((t) => t.startsWith("ts:"))) closePeers(this.termSockets, ws);
     if (tags.includes("host")) { this.touchHost(); this.pushStatus(); }
     if (tags.includes("owner")) this.tellWatchers();
     this.settle(0, "ws");
   }
+  webSocketError(ws: WebSocket) { this.webSocketClose(ws); }
 }
 

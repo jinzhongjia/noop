@@ -1,0 +1,48 @@
+# Remote terminal
+
+Open a shell in a machine's Home folder (the primary or any worker) from the web client or the app: **Settings → Machines → the machine → Open terminal**. No workspace is involved; you land in `$HOME` and work from there.
+
+Off by default. A machine offers its terminal only after you write this in its `config.local.toml` and restart it (`noop restart`):
+
+```toml
+[terminal]
+enabled = true
+# shell = "/bin/zsh"   # default: $SHELL
+```
+
+macOS and Linux machines only for now (the pty comes from `Bun.spawn`'s `terminal` option). Windows machines log that and stay off.
+
+## How it works (and how it differs from Paseo)
+
+[getpaseo/paseo](https://github.com/getpaseo/paseo) puts a dumb relay between a client and a daemon behind a firewall: the daemon dials out to the relay, the client dials in, and the two run a Noise `NK` end-to-end handshake over it, because the relay is untrusted. The daemon then spawns the shell on a `node-pty` terminal and streams its bytes as binary frames (`packages/server/src/terminal/`, `packages/relay/`).
+
+Noop already has a trusted relay: the owner's own Worker, where the owner signs in. So the Worker here is the authenticated pairing point instead of an end-to-end tunnel, and it does not store or read frames:
+
+```
+machine ──ws──► /api/term/host        always on, hibernating; idle costs nothing
+owner   ──POST► /api/term/ticket      owner session + a fresh 2FA code → one-time ticket (60 s, one session, one machine)
+owner   ──ws──► /api/term?ticket=     Worker tells the machine {"type":"open", id, cols, rows} and announces it in the chat
+machine ──ws──► /api/term/pipe?id=    the machine starts the shell on a pty in $HOME; the Worker pairs the two sockets
+```
+
+Binary frames are keystrokes (owner → machine) and shell output (machine → owner). Text frames are `{"type":"resize"}` one way and `{"type":"ready"|"exit"}` the other.
+
+Code: Worker `cloud/src/term.ts` and `Hub.term()` in `cloud/src/index.ts`; machine `src/term.ts`; client `app/term-client.ts` (socket + ticket), `app/term-screen.ts` (a small VT screen emulator), `app/term-keys.ts` (key → bytes), `TerminalPage` in `app/App.tsx`.
+
+## Security
+
+- **Only an owner session can open a terminal.** The machine key (`HUB_TOKEN`, held by every machine), guest tokens and MCP-scope sessions get 403, so one stolen worker cannot walk into the others.
+- **The authenticator is asked every time**, each code works once, and wrong codes count toward the sign-in's daily lockout and raise an alert, so a stolen session token alone is not a shell. With no 2FA bound there is no terminal (`noop 2fa setup` first).
+- **Every open is announced in the chat** with the device, so a hijacked session shows up.
+- Tickets live in the Worker's memory only, are single-use and bound to the session that asked.
+- A session can be answered only by the machine the owner picked, and only once. Any holder of the machine key can still *claim a machine's name* on `/api/term/host` and receive that machine's terminals (names are not proof, the key is shared); a re-registration over a live socket is announced in the chat. A stolen machine key is the fleet's root-of-trust problem, as everywhere else.
+- Each machine opts in on its own. The shell's environment drops `NOOP_*` and `HUB_*` variables.
+- At most 4 terminals at once; a session ends after 30 minutes without input or 12 hours; closing either end kills the shell (SIGHUP, then SIGKILL after 2 s). Frames over 64 KiB close the session; the owner may only send resizes as text.
+
+## Free-plan budget
+
+Nothing is stored. An idle machine socket is answered by the Worker's automatic `ping`/`pong` without waking the object. While a terminal is open, each incoming frame bills as 1/20 request; the machine batches output for 12 ms (up to 48 KiB a frame), so a busy shell is a few dozen frames a second at most, and a quiet one sends nothing. Over the daily budget (`shed`) new terminals are refused. Steady state adds one hibernating socket per opted-in machine and no timers.
+
+## What is not verified yet
+
+The tests (`test/term-*.test.ts`) cover the relay with fake sockets, the machine side against a real pty and a fake Worker, the screen emulator, key mapping and the client. Not run: a real Cloudflare deployment, and the app page on a device or in `nsh test` (this machine builds with nsh 0.10, the repo pins 0.11). In particular, whether NSH's `WebSocket` delivers binary frames as `ArrayBuffer` is unconfirmed; if it does not, the page opens and stays blank.
