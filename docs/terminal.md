@@ -43,6 +43,9 @@ Code: Worker `cloud/src/term.ts` and `Hub.term()` in `cloud/src/index.ts`; machi
 
 Nothing is stored. An idle machine socket is answered by the Worker's automatic `ping`/`pong` without waking the object. While a terminal is open, each incoming frame bills as 1/20 request; the machine batches output for 12 ms (up to 48 KiB a frame), so a busy shell is a few dozen frames a second at most, and a quiet one sends nothing. Over the daily budget (`shed`) new terminals are refused. Steady state adds one hibernating socket per opted-in machine and no timers.
 
-## What is not verified yet
+## What was checked for real
 
-The tests (`test/term-*.test.ts`) cover the relay with fake sockets, the machine side against a real pty and a fake Worker, the screen emulator, key mapping and the client. Not run: a real Cloudflare deployment, and the app page on a device or in `nsh test` (this machine builds with nsh 0.10, the repo pins 0.11). In particular, whether NSH's `WebSocket` delivers binary frames as `ArrayBuffer` is unconfirmed; if it does not, the page opens and stays blank.
+- Worker on a real `workerd` (`wrangler dev`), the machine side with a real pty, an owner client over real WebSockets (`test/real/term-e2e.ts`): 2FA bound, owner sign-in, ticket, binary keystrokes and output round trip, Home as cwd, `NOOP_*`/`HUB_*` stripped from the shell, resize reaching the pty, owner text other than a resize closing the session, tickets and 2FA codes single-use, the machine key refused for tickets, shell exit closing the socket.
+- The app's terminal page under `nsh test` 0.11 with `network: "live"` against that Worker (`test/real/README.md`): NSH's own `WebSocket` receives the shell's binary frames as `ArrayBuffer` and the page shows the output typed through its input line. A stubbed page test (`App.test.tsx`) covers the 2FA prompt and a refused ticket in CI.
+
+Not checked: a deployment on Cloudflare itself, the web build in a browser, and a native window on a device.
