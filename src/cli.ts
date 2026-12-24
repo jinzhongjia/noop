@@ -38,7 +38,7 @@ import { startCloudBridge } from "./cloud";
 import { superviseTerm } from "./term";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
-import { AGENT_CLIS, L, cliName, allowedClis, cliPolicy, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, knownWorkers, pausedTags, unrunnableReason, whyUnservable, runningRev, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
+import { AGENT_CLIS, L, cliName, allowedClis, cliPolicy, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, knownWorkers, pausedTags, unrunnableReason, whyUnservable, runningRev, runningRelease, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { acpRun } from "./acp-run";
 import { devinGate } from "./devin-gate";
 import { versionLine } from "./version";
@@ -1563,7 +1563,7 @@ async function status(cfg: Cfg, brief = false) {
   const stale = !beat || Date.now() - Date.parse(beat.seen) > 5 * 60_000;
   row("heartbeat", beat ? `${(stale ? C.yellow : C.green)(ago(beat.seen))}${beat.busy ? `  ${C.dim("·")} ${C.cyan(`${beat.busy} task${beat.busy === 1 ? "" : "s"} running`)}` : C.dim("  · idle")}` : C.yellow("none yet"));
   const rev = runningRev().rev;
-  row("version", rev ? `${rev.slice(0, 7)}${beat?.rev && beat.rev !== rev ? C.yellow(`  (the running service reports ${beat.rev.slice(0, 7)})`) : ""}` : C.dim("unknown"));
+  row("version", rev ? `${runningRelease() ? runningRelease() + " " : ""}${rev.slice(0, 7)}${beat?.rev && beat.rev !== rev ? C.yellow(`  (the running service reports ${beat.rev.slice(0, 7)})`) : ""}` : C.dim("unknown"));
 
   // the server this machine actually syncs with is noop.toml's; the shared config only proposes one (adopted next tick)
   const hub = String(readHubToml().cloud?.url ?? "").replace(/\/$/, ""), shared = String(cfg.cloud?.url ?? "").replace(/\/$/, "");

@@ -4869,7 +4869,7 @@ function Section(props: { title?: string; hint?: string; testID?: string; glass?
 /** A row of a section, at least 48 pt tall: a label (and a line under it), then a value, a control or a chevron. */
 /** The code a machine runs: the short commit, a link to it on GitHub. */
 function RevLink(props: { host: HostInfo }) {
-  const short = () => (props.host.rev ?? "").slice(0, 7);
+  const short = () => [props.host.release, (props.host.rev ?? "").slice(0, 7)].filter(Boolean).join(" · ");
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       <Text style={{ fontSize: 14, color: colors.muted }}>{L("Version", "版本")}</Text>
@@ -6048,7 +6048,7 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
             <SetRow
               label={h().host}
               badge={h().primary ? <PrimaryBadge host={h().host} /> : undefined}
-              value={h().rev?.slice(0, 7) ?? L("Unknown", "未知")}
+              value={h().release ?? h().rev?.slice(0, 7) ?? L("Unknown", "未知")}
               chevron={!!props.onMachine}
               onPress={props.onMachine ? () => props.onMachine!(h().host) : undefined}
               testID={`version-${h().host}`}

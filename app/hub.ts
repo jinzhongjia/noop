@@ -91,6 +91,8 @@ export type HostInfo = {
   /** The code the machine runs: its git commit, and that commit on GitHub. */
   rev?: string;
   rev_url?: string;
+  /** The release it runs ("v1.4.6"); older daemons only send `rev`. */
+  release?: string;
   /** Its progress on the owner's latest "update every machine". */
   update?: { at: string; ts: string; state: string; detail?: string; from?: string };
 };
