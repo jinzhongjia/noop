@@ -1,6 +1,7 @@
 // Builds the prompt for an agent, runs Claude Code / Codex / OpenCode / Devin / Antigravity headless, parses the structured result.
 import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
 import { scoped } from "./scope";
+import { usesTaskTmp } from "./tasktmp";
 import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -418,13 +419,14 @@ export function acpLaunch(cli: string, cfg: Cfg, gateOverride = false, policy?: 
 
 /** Where the task runs and where scratch goes. Every Noop working copy lives under ~/.noop/work so the owner can
  *  delete them all at once; the owner's own checkouts (and the folders around them) are never written to. */
-export function workspaceNote(meta: Record<string, string | undefined>, root = ROOT): string {
+export function workspaceNote(meta: Record<string, string | undefined>, root = ROOT, platform: string = process.platform): string {
   const ws = meta.workspace || root;
   const repoLine = !meta.repo || !meta.workspace ? ws
     : !statSync(join(ws, ".git"), { throwIfNoEntry: false })?.isFile() // a linked worktree has a .git file, a clone a folder
     ? `${ws} — a folder for this task; Noop made no git worktree of ${meta.repo} in it. If you need the code and it is not there yet, clone it into this folder.`
     : `${ws} — your own git worktree of ${meta.repo}, made by Noop for this task (detached at the remote's default branch: fetch and create your branch here). The owner has their own checkout of it: never switch its branch, write files in it, or create worktrees or folders inside it or next to it (no \`../<repo>-x\`).`;
-  return `${repoLine}   Scratch space (more checkouts, worktrees, logs, build targets): ~/.noop/work only — never the owner's source folders, never inside the hub folder ${root}, which syncs to the cloud. Name anything you add there after the task (e.g. ~/.noop/work/<repo>-${meta.id}, ~/.noop/work/${meta.id}-logs); if you need a second worktree, \`git worktree add ~/.noop/work/<repo>-${meta.id}-2\`. Remove extra worktrees (\`git worktree remove\`) once their branch is pushed and you return done; Noop removes the task's own workspace after the task closes.`;
+  return `${repoLine}   Scratch space (more checkouts, worktrees, logs, build targets): ~/.noop/work only — never the owner's source folders, never inside the hub folder ${root}, which syncs to the cloud. Name anything you add there after the task (e.g. ~/.noop/work/<repo>-${meta.id}, ~/.noop/work/${meta.id}-logs); if you need a second worktree, \`git worktree add ~/.noop/work/<repo>-${meta.id}-2\`. Remove extra worktrees (\`git worktree remove\`) once their branch is pushed and you return done; Noop removes the task's own workspace after the task closes.`
+    + (usesTaskTmp(platform) ? ` Temporary files go in $TMPDIR (this task's own folder, removed after the task closes; \`mktemp\` uses it), never in /tmp: it is a small memory disk shared by every agent here, and once it is full their commands lose all output. Tell subagents the same.` : "");
 }
 
 /** Running agent processes by task id (so the owner can cancel one). */

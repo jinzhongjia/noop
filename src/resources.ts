@@ -283,7 +283,7 @@ export function taskIdsInName(name: string): string[] {
 }
 
 /** Ids of tasks that may still use their scratch dir (active, waiting, blocked, inbox). */
-function openTaskIds(): Set<string> {
+export function openTaskIds(): Set<string> {
   const ids = new Set<string>();
   for (const st of ["active", "waiting", "blocked", "inbox"]) {
     const d = P("tasks", st);
