@@ -18,7 +18,7 @@ Worker 负责 API、Durable Object（SQLite）存储、邮件登录和 Web Push�
 
 ### 准备
 
-构建工具全部由 mise 安装，版本锁定在 `mise.toml` 里：Bun、NSH v0.10.0、带 `wasm32-unknown-unknown` 目标的 Rust，以及和 NSH v0.10.0 匹配的 `wasm-bindgen-cli` 0.2.129。这个 App 用了 NSH 的额外模块，网页版的运行时要从源码编译，所以需要 Rust 和 wasm-bindgen。在仓库根目录运行：
+构建工具全部由 mise 安装，版本锁定在 `mise.toml` 里：Bun、NSH v0.11.0、带 `wasm32-unknown-unknown` 目标的 Rust，以及和 NSH v0.11.0 匹配的 `wasm-bindgen-cli` 0.2.130。这个 App 用了 NSH 的额外模块，网页版的运行时要从源码编译，所以需要 Rust 和 wasm-bindgen。在仓库根目录运行：
 
 ```bash
 mise trust          # 第一次使用这个仓库时信任 mise.toml
@@ -272,7 +272,7 @@ mise run build:macos      # nsh package 打包，本机临时（ad-hoc）签名�
 ```
 
 - 本机临时签名的 App 没有经过公证，第一次打开时要右键 →「打开」，或者在「系统设置 → 隐私与安全性」里允许。
-- Android：`mise run setup:android` 先装好 NSH 的 Android 运行时和 Rust 的 Android 目标，再 `mise run build:android` 输出 `dist/Noop.apk`。需要 Android SDK（`platforms;android-35` 和 build tools，`ANDROID_HOME`）、Android NDK（`ANDROID_NDK_HOME`）和 JDK。设置 `NOOP_ANDROID_KEYSTORE`、`NSH_KEYSTORE_PASSWORD`（和可选的 `NOOP_ANDROID_KEY_ALIAS`，默认 `noop`）时用发布密钥签名，否则用调试密钥，调试密钥签的包不能覆盖安装发布版。
+- Android：`mise run setup:android` 先装好 NSH 的 Android 运行时和 Rust 的 Android 目标，再 `mise run build:android` 输出 `dist/Noop.apk`。需要 Android SDK（`platforms;android-36` 和 build tools，`ANDROID_HOME`）、Android NDK（`ANDROID_NDK_HOME`）和 JDK。设置 `NOOP_ANDROID_KEYSTORE`、`NSH_KEYSTORE_PASSWORD`（和可选的 `NOOP_ANDROID_KEY_ALIAS`，默认 `noop`）时用发布密钥签名，否则用调试密钥，调试密钥签的包不能覆盖安装发布版。
 - Windows、Linux：NSH 不能在 Mac 上交叉打包这两个平台，要在对应系统上运行 `mise run build:windows` / `mise run build:linux`（输出 `dist/Noop-windows-x64.zip` / `dist/Noop-linux-x64.tar.gz`）。Linux 需要 GTK 4、GStreamer 的开发包和 clang（Debian/Ubuntu：`libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev clang libclang-dev pkg-config`）；Windows 需要 LLVM（设置 `LIBCLANG_PATH`）。
 - iOS：用 `nsh package app --target ios` 打包，iOS 包装到设备前，用 `mise run check:ios-sdk <App 里的可执行文件>` 确认它链接的是 iOS SDK 27 或更新版本。
 - 构建出来的 App **不会自动更新**（`nsh.json` 里没有 `updater`），客户端也没有自动更新器，要更新就重新构建并覆盖安装。
