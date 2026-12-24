@@ -8,6 +8,8 @@ test("planning and soft-pin recovery use eligible workers even while the coordin
   const claude = resolve(bin, process.platform === "win32" ? "claude.cmd" : "claude");
   writeFileSync(claude, process.platform === "win32" ? "@exit /b 1\r\n" : "#!/bin/sh\nexit 1\n", { mode: 0o755 });
 
+  // A Windows service has `Path`, not `PATH`. Adding the other spelling leaves the child two, and the real claude may win.
+  const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
   const proc = Bun.spawnSync([process.execPath, "--preload", "./test/preload.ts", "--eval", `
     import { mock } from "bun:test";
     import assert from "node:assert/strict";
@@ -88,7 +90,7 @@ test("planning and soft-pin recovery use eligible workers even while the coordin
   `], {
     cwd: resolve(import.meta.dir, ".."),
     // Bun.which uses the PATH inherited at process startup.
-    env: { ...process.env, HUB_HOST: "", PATH: `${bin}${delimiter}${process.env.PATH}` },
+    env: { ...process.env, HUB_HOST: "", [pathKey]: `${bin}${delimiter}${process.env.PATH}` },
     stdout: "pipe",
     stderr: "pipe",
     timeout: 90_000,

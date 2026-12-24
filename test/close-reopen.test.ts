@@ -14,7 +14,7 @@ test("closing a task discards only the run that was alive: the run after a reope
     const { P, readDoc, writeDoc } = core;
     for (const d of ["agents", "journal", "tasks/inbox", "tasks/waiting", "tasks/active", "tasks/rejected", "fleet/hosts"]) mkdirSync(P(d), { recursive: true });
     mock.module("./src/core", () => ({ ...core, hostName: () => "worker" }));
-    const account = { cli: "sh", name: "default", dir: P("account") };
+    const account = { cli: "bun", name: "default", dir: P("account") };
     mock.module("./src/accounts", () => ({ ...accounts, pickAccount: () => account, taskAccount: () => account, pendingLoginIds: () => new Set(), retryLogins: async () => {} }));
     mock.module("./src/resources", () => ({ ...resources, sample: () => ({ loadRatio: 0 }), allowedParallel: () => 3, canRunHeavy: () => true, ensureDisk: async () => {} }));
     mock.module("./src/github", () => ({ ...github, githubStarved: async () => ({ starved: false }) }));
@@ -27,9 +27,9 @@ test("closing a task discards only the run that was alive: the run after a reope
     const agent = 'const fs = require("node:fs"); fs.appendFileSync(process.argv[1], "x");'
       + 'const t = setInterval(() => { if (!fs.existsSync(process.argv[2])) return; clearInterval(t);'
       + 'console.log("\`\`\`json\\\\n" + JSON.stringify({ status: "done", summary: "agent result" }) + "\\\\n\`\`\`"); }, 20);';
-    const cfg = { fleet: { primary: "primary" }, clis: { sh: { command: [process.execPath, "-e", agent, starts, go] } } };
+    const cfg = { fleet: { primary: "primary" }, clis: { bun: { command: [process.execPath, "-e", agent, starts, go] } } };
     const file = (dir, id) => P("tasks", dir, id + ".md");
-    const add = (dir, id) => writeDoc(file(dir, id), { id, title: "work", agent: "lead", cli: "sh", planned: "yes", created: core.now() }, "work");
+    const add = (dir, id) => writeDoc(file(dir, id), { id, title: "work", agent: "lead", cli: "bun", planned: "yes", created: core.now() }, "work");
     const started = () => existsSync(starts) ? readFileSync(starts, "utf8").length : 0;
     const reset = () => { rmSync(starts, { force: true }); rmSync(go, { force: true }); };
     const until = async (ok) => { for (let i = 0; i < 500 && !ok(); i++) await Bun.sleep(20); assert.ok(ok(), String(ok) + "\\n" + readFileSync(P("journal", core.today() + ".md"), "utf8")); };

@@ -47,9 +47,7 @@ import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, Carousel
 // MenuButton through the namespace: runtimes before NSH's native iOS controls (longbridge/nsh#1736) lack the export, and
 // a missing named import would fail to link. Without it iOS keeps the drawn menu.
 import * as nshBase from "nsh/base";
-import { isAvailable as hasWindow, titleBar, currentWindow } from "nsh/desktop";
-// pickSavePath through the namespace: runtimes older than it lack the export, and a missing named import would fail to link
-import * as nshDesktop from "nsh/desktop";
+import { FileDialog, isAvailable as hasWindow, titleBar, currentWindow } from "nsh/desktop";
 import { checkForPackage, checkForUpdate, downloadPackage, downloadUpdate, installAndRestart, restartToPackage, runningPackage } from "nsh/updater";
 // shellInfo through the namespace: runtimes older than it lack the export, and a missing named import would fail to link
 import * as nshUpdater from "nsh/updater";
@@ -832,38 +830,75 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
   );
 }
 
+/** Says that copying or saving an image failed: the menu it was asked from has closed, so nothing else would show it. */
+const imageFailed = (title: string) => void showAlert({ title, actions: [{ id: "ok", label: L("OK", "好"), role: "cancel" }] });
+
 /** Puts an image (by URL) on the system clipboard as an image, not as its link. */
 async function copyImage(src: string): Promise<void> {
   try {
     const r = await fetch(src);
-    if (!r.ok) return;
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const bytes = new Uint8Array(await r.arrayBuffer());
     let bin = "";
     for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     const type = r.headers.get("content-type")?.split(";")[0] || "image/png";
     await Clipboard.writeImage(`data:${type};base64,${btoa(bin)}`);
   } catch {
-    // nothing to show: the menu has closed and the clipboard keeps what it had
+    imageFailed(L("Couldn’t copy the image", "图片复制失败"));
   }
 }
 
 /**
- * Saves an image (by URL) where the user picks in the system's save dialog. Runtimes without `pickSavePath` (and the
- * web) open the image's link instead, which the browser or the default app downloads.
+ * Saves an image (by URL) where the user picks in the system's save dialog. When the dialog or the write fails, it opens
+ * the image's link instead, which the browser or the default app downloads.
  */
 async function saveImage(src: string, name: string): Promise<void> {
-  const pick = (nshDesktop as { pickSavePath?: (o: { fileName?: string }) => Promise<string | null> }).pickSavePath;
   try {
-    if (!pick) return void (await openUrl(src));
-    const path = await pick({ fileName: name });
+    let fileName = name;
+    // a message just sent still shows its `blob:` previews, whose URLs carry no file name
+    if (!/\.\w+$/.test(name)) {
+      const type = (await fetch(src)).headers.get("content-type")?.match(/^image\/(\w+)/)?.[1] ?? "png";
+      fileName = `image.${type === "jpeg" ? "jpg" : type}`;
+    }
+    const path = await FileDialog.saveFile({ fileName });
     if (!path) return;
     const r = await fetch(src);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     await fs.writeFile(path, new Uint8Array(await r.arrayBuffer()));
   } catch {
-    // the dialog failed or the file could not be written: hand the link to the system, which downloads it
-    await openUrl(src).catch(() => {});
+    const opened = await openUrl(src).then((o) => o.opened, () => false);
+    if (!opened) imageFailed(L("Couldn’t save the image", "图片保存失败"));
   }
+}
+
+/**
+ * The menu of an image (`children`) about its pixels, wherever the app shows one: a message's thumbnail, the full-size
+ * viewer, a thumbnail in the composer. A right click, or a long press on touch: copy the image itself (Android's
+ * clipboard holds text only), save it (desktops, which have a save dialog), else open it in the browser, which can
+ * save it (`https:` only, the one web scheme nsh.json lets the app open; an image not sent yet is a `blob:`). `onZoom`
+ * adds the row that opens the viewer. With no row to show there is no menu.
+ */
+function ImageMenu(props: { src: string; name: string; onZoom?: () => void; children: JSX.Element }) {
+  const copies = platform.os !== "android";
+  const opens = () => !desktopChrome && /^https:/i.test(props.src);
+  return (
+    <ContextMenu disabled={!copies && !opens() && !props.onZoom} margin={8} popupStyle={menuBox()} popupStartingStyle={menuEnter()} trigger={props.children}>
+      <MenuPanel>
+        <If when={copies}>
+          <MenuRow testID="copy-image" icon="copy" label={L("Copy", "复制")} onSelect={() => void copyImage(props.src)} />
+        </If>
+        <If when={desktopChrome}>
+          <MenuRow testID="save-image" icon="download" label={L("Save as…", "另存为…")} onSelect={() => void saveImage(props.src, props.name)} />
+        </If>
+        <If when={opens()}>
+          <MenuRow testID="open-image" icon="globe" label={L("Open in browser", "在浏览器中打开")} onSelect={() => void openUrl(props.src).catch(() => {})} />
+        </If>
+        <If when={props.onZoom}>
+          <MenuRow testID="zoom-image" icon="zoom-in" label={L("Zoom", "查看大图")} onSelect={() => props.onZoom?.()} />
+        </If>
+      </MenuPanel>
+    </ContextMenu>
+  );
 }
 
 function Media(props: { hub: Hub; path: string; /** Every attachment of its message, to page through when zoomed. */ siblings?: string[] }) {
@@ -927,29 +962,16 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
         </View>
       }
     >
-      {/* right-click (long press on touch): copy the image itself, save it (desktops), or open the full-size viewer */}
-      <ContextMenu
-        margin={8}
-        popupStyle={menuBox()} popupStartingStyle={menuEnter()}
-        trigger={
-          <View accessibilityLabel={L("View full size", "查看大图")} onPress={() => zoomed.set(true)} style={{ cursor: "pointer" }}>
-            <Image
-              src={src}
-              onLoad={({ size }) => size.width && size.height && ratio.set(size.width / size.height)}
-              onError={() => gone.set(true)}
-              style={{ ...frame, ...size(), objectFit: "cover" }}
-            />
-          </View>
-        }
-      >
-        <MenuPanel>
-          <MenuRow testID="copy-image" icon="copy" label={L("Copy", "复制")} onSelect={() => void copyImage(src)} />
-          <If when={desktopChrome}>
-            <MenuRow testID="save-image" icon="download" label={L("Save as…", "另存为…")} onSelect={() => void saveImage(src, attachmentName(props.path))} />
-          </If>
-          <MenuRow testID="zoom-image" icon="zoom-in" label={L("Zoom", "查看大图")} onSelect={() => zoomed.set(true)} />
-        </MenuPanel>
-      </ContextMenu>
+      <ImageMenu src={src} name={attachmentName(props.path)} onZoom={() => zoomed.set(true)}>
+        <View accessibilityLabel={L("View full size", "查看大图")} onPress={() => zoomed.set(true)} style={{ cursor: "pointer" }}>
+          <Image
+            src={src}
+            onLoad={({ size }) => size.width && size.height && ratio.set(size.width / size.height)}
+            onError={() => gone.set(true)}
+            style={{ ...frame, ...size(), objectFit: "cover" }}
+          />
+        </View>
+      </ImageMenu>
       {viewer}
     </If>
   );
@@ -1097,6 +1119,38 @@ function MediaStrip(props: { hub: Hub; paths: string[]; gap: number }) {
   );
 }
 
+/** The dialogs and system alerts on screen, newest last. Escape is the top one's: the page's own binding (a pending reply, the sidebar) stands back. */
+type Layer = {
+  /** Closes it where NSH does not (`appCloses`); a system alert has none. */
+  close?: () => void;
+  appCloses: boolean;
+};
+const layers = signal<Layer[]>([]);
+/** Puts a layer on top; the result takes it away. */
+function addLayer(layer: Layer) {
+  layers.set([...untracked(layers), layer]);
+  return () => layers.set(untracked(layers).filter((l) => l !== layer));
+}
+/**
+ * Tells Escape about a `Dialog` or `Sheet`. NSH closes the newest one itself, but not on a hardware keyboard on Android, nor
+ * (before NSH 0.11, longbridge/nsh#6374) on Windows while one of its fields has the focus (`fields`): there the app does.
+ */
+function dialogLayer(open: () => boolean, close: () => void, fields = false) {
+  effect(() => {
+    if (!open()) return;
+    cleanup(addLayer({ close: () => untracked(close), appCloses: touch || (fields && platform.os === "windows") }));
+  });
+}
+/** `AlertDialog.show`, on top of the layers while it shows. */
+const showAlert: typeof AlertDialog.show = async (options) => {
+  const done = addLayer({ appCloses: false });
+  try {
+    return await AlertDialog.show(options);
+  } finally {
+    done();
+  }
+};
+
 /**
  * The full-size viewer's Dialog. Phones show it like the system photo viewer: full screen on black, no inset, border or
  * shadow. Desktops keep it inset over the scrim.
@@ -1124,7 +1178,8 @@ const zoomButton = (off: boolean): ViewStyle => ({
  * controls, mounted only while it is the page on screen and the viewer is open. A message's attachments and the composer's own
  * thumbnails both open it, so it takes ready URLs rather than hub paths.
  */
-function ImagePager(props: { urls: string[]; start: () => number; /** The viewer is open: a video's player exists only then. */ shown?: () => boolean; onClose: () => void }) {
+function ImagePager(props: { urls: string[]; /** The file names to save the images under, by page (by default the ones in the URLs). */ names?: string[]; start: () => number; /** The viewer is open: a video's player exists only then. */ shown?: () => boolean; onClose: () => void }) {
+  dialogLayer(() => true, () => props.onClose()); // mounted only while its Dialog is open
   const index = signal(props.start());
   // the viewer stays mounted between openings: follow the image the caller last pressed
   effect(() => index.set(props.start()));
@@ -1192,14 +1247,16 @@ function ImagePager(props: { urls: string[]; start: () => number; /** The viewer
                   scrollbar={false}
                   style={{ flex: 1 }}
                 >
-                  <View
-                    accessibilityLabel={L("Close image", "关闭大图")}
-                    // zoomed in, a press zooms back out; at full view it closes
-                    onPress={() => ((scales[i()]?.() ?? 1) > 1.01 ? zooms[i()]?.zoomTo({ scale: 1 }) : props.onClose())}
-                    style={{ width: page().width || "100%", height: page().height || "100%", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
-                  >
-                    <Image src={p()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
-                  </View>
+                  <ImageMenu src={p()} name={props.names?.[i()] ?? attachmentName(p())}>
+                    <View
+                      accessibilityLabel={L("Close image", "关闭大图")}
+                      // zoomed in, a press zooms back out; at full view it closes
+                      onPress={() => ((scales[i()]?.() ?? 1) > 1.01 ? zooms[i()]?.zoomTo({ scale: 1 }) : props.onClose())}
+                      style={{ width: page().width || "100%", height: page().height || "100%", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
+                    >
+                      <Image src={p()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
+                    </View>
+                  </ImageMenu>
                 </Scroll>
               </If>
             </CarouselItem>
@@ -2454,6 +2511,7 @@ function ChannelHeader(props: { channels: Channels; slug: string }) {
                   />
                   <TextField
                     testID="channel-goal-input"
+                    autoCorrect
                     value={goal()}
                     onChange={goal.set}
                     onSubmit={() => void saveGoal()}
@@ -2947,7 +3005,11 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
             <Each of={files.list()} key={(a) => a.id}>
               {(a) => (
                 <View testID="task-attachment" style={{ width: 56, height: 56 }}>
-                  <If when={a().type === "text/markdown"} else={<Image src={a().preview} style={{ width: 56, height: 56, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }} />}>
+                  <If when={a().type === "text/markdown"} else={
+                    <ImageMenu src={a().preview} name={a().name}>
+                      <Image src={a().preview} accessibilityLabel={a().name} style={{ width: 56, height: 56, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }} />
+                    </ImageMenu>
+                  }>
                     <PastedDoc name={a().name} size={56} />
                   </If>
                   <View
@@ -3198,7 +3260,7 @@ function SideEmpty(props: { text: string }) {
 /** Ask before ending a task: cancel it, or mark it done when the owner finished it himself. */
 async function confirmEndTask(id: string, done: boolean, running: boolean): Promise<boolean> {
   const r = done
-    ? await AlertDialog.show({
+    ? await showAlert({
       title: L(`Mark ${id} as done?`, `把 ${id} 标记为完成？`),
       description: running ? L("The running agent will be stopped and the task marked done.", "正在运行的 agent 会被停下，任务记为完成。") : L("The task will be marked done and won’t run again.", "任务记为完成，不再执行。"),
       actions: [
@@ -3206,7 +3268,7 @@ async function confirmEndTask(id: string, done: boolean, running: boolean): Prom
         { id: "end", label: L("Mark as done", "标记完成") },
       ],
     })
-    : await AlertDialog.show({
+    : await showAlert({
       title: L(`Cancel ${id}?`, `取消 ${id}？`),
       description: running ? L("The running agent will be stopped. Changes it already made stay in the repository.", "正在运行的 agent 会被停下，已经做了的改动保留在仓库里。") : L("This task won’t run again.", "这个任务不会再执行。"),
       actions: [
@@ -3570,6 +3632,7 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
     /** There was something to mark as read when the sheet opened: read then, so the row does not go as the sheet closes. */
     const unread = signal(false);
     const show = () => { Keyboard.dismiss(); page.set("menu"); unread.set(props.reads.main().length > 0); open.set(true); };
+    dialogLayer(open, () => open.set(false));
     /** Closes the sheet, then does what the row is for. */
     const then = (work: () => void) => () => { open.set(false); work(); };
     const icon = (name: IconName) => <Icon name={name} size={20} tint={colors.muted} />;
@@ -3889,6 +3952,7 @@ function HostTagRows(props: { hosts: HostRow[]; save: (patch: Record<string, unk
             </View>
             <Input
               autoComplete="off"
+              autoCorrect={false}
               testID={`tags-${h().host}`}
               accessibilityLabel={L(`Tags of ${h().host}`, `${h().host} 的标签`)}
               value={draft()[h().host] ?? tagsText(h().tags)}
@@ -3941,7 +4005,7 @@ const AUTONOMY_DETAIL = (): Record<string, string> => ({
   autonomous: L("Decides on its own, asks only about high-risk things", "自己拿主意，只有高风险的事才问你"),
 });
 const cliDetail = (c: string[]) => {
-  const name = (x: string) => cliLabel([x]).replace(/^(仅|only)\s*/i, "");
+  const name = (x: string) => cliLabel([x]).replace(/^仅\s*|\s*only$/i, "");
   return c.length === 1
     ? L(`Only ${name(c[0]!)}`, `只用 ${name(c[0]!)}`)
     : L(`${name(c[0]!)} first, then ${c.slice(1).map(name).join(", ")} in turn on failure or when out of quota`, `先用 ${name(c[0]!)}，失败或额度用尽时依次换 ${c.slice(1).map(name).join("、")}`);
@@ -5080,7 +5144,7 @@ function AccountRows(props: { settings: Settings }) {
   const removeHost = async () => {
     const r = cur();
     if (!r) return;
-    const res = await AlertDialog.show({
+    const res = await showAlert({
       title: L("Delete Host?", "删除 Host？"),
       description: L("Machines call the official Anthropic API with this key within a minute.", "各机器一分钟内改用这个 Key 直连 Anthropic 官方 API。"),
       actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
@@ -5091,7 +5155,7 @@ function AccountRows(props: { settings: Settings }) {
     for (const h of hosts) if (!(await st.putSecret(h.name, null))) return;
   };
   const remove = async (r: AccountRow) => {
-    const res = await AlertDialog.show({
+    const res = await showAlert({
       title: L(`Delete account ${shown(r)}?`, `删除账号 ${shown(r)}？`),
       description: L("Machines stop using it at their next key refresh (within a minute).", "各机器在下次刷新密钥时（一分钟内）停止使用它。"),
       actions: [{ id: "cancel", label: L("Cancel", "取消"), role: "cancel" }, { id: "delete", label: L("Delete", "删除"), role: "destructive" }],
@@ -5672,6 +5736,7 @@ function PairsField(props: { label: string; value: string; onChange: (v: string)
       <FieldLabel label={props.label} />
       <Input
         autoComplete="off"
+        autoCorrect={false}
         testID={props.testID}
         multiline
         value={props.value}
@@ -6002,6 +6067,35 @@ function SetRow(props: {
   );
 }
 
+/** Settings → Slack / Discord: which AI handles its messages, first choice first, apart from the lead's own order in
+ *  Members. Hidden while the primary is too old to report it. */
+function WatchAgentRow(props: { id: "slack" | "discord"; settings: Settings; order?: string[]; hint: string; save: (cli: string[]) => void }) {
+  const lead = () => props.settings.view()?.effective.agents.find((a) => a.id === "lead")?.clis;
+  const follow = () => L(`Same as ${displayName("lead")}`, `跟随${displayName("lead")}`);
+  const options = (): DropdownOption[] => [
+    { id: "", label: follow(), detail: lead() ? L(`Now ${cliLabel(lead()!)}, set in Members`, `当前：${cliLabel(lead()!)}，在「成员」里设置`) : undefined, testID: `${props.id}-agent-default` },
+    ...(props.settings.view()?.options.clis ?? []).map((c) => ({ id: cliKey(c), label: cliLabel(c), detail: cliDetail(c), testID: `${props.id}-agent-${cliKey(c)}` })),
+  ];
+  return (
+    <If when={props.order}>
+      <SettingsItem testID={`${props.id}-agent`} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("Agent priority", "Agent 优先级")}</Text>
+          <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 2 }}>{props.hint}</Text>
+        </View>
+        <Dropdown
+          testID={`${props.id}-agent-menu`}
+          label={L("Use", "使用")}
+          value={props.order!.length ? cliLabel(props.order!) : follow()}
+          options={options()}
+          selected={cliKey(props.order!)}
+          onPick={(id) => props.save(id ? id.split(",") : [])}
+        />
+      </SettingsItem>
+    </If>
+  );
+}
+
 /** The two tokens Slack gives, stored as the team's shared keys (src/slack.ts reads them on the primary). */
 const SLACK_KEYS = [
   { name: "SLACK_APP_TOKEN", prefix: "xapp-", label: () => L("App token", "App 令牌"), hint: () => L("Basic Information → App-Level Tokens, scope connections:write", "Basic Information → App-Level Tokens，权限选 connections:write") },
@@ -6196,6 +6290,8 @@ const DISCORD_STATE = (v: DiscordView | undefined, saved = false): { status: Ind
     default: return { status: "idle", label: L("Off", "未开启") };
   }
 };
+/** Discord's state for the phone's settings index. */
+const discordShort = (v: DiscordView | undefined) => v ? DISCORD_STATE(v).label : undefined;
 const discordError = (code?: string) =>
   code === "token_rejected" ? L("Discord rejected the token. Reset it on the Bot page and paste it again.", "Discord 拒绝了令牌，请在 Bot 页重置后重新粘贴。")
   : code === "intents" ? L("Turn on Message Content Intent on the Bot page (step 2).", "请在 Bot 页开启 Message Content Intent（第 2 步）。")
@@ -6217,6 +6313,8 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
   const openKey = (name: string) => { d.name.set(name); d.value.set(""); d.note.set(""); d.editing.set(name); };
   const signature = signal<string | undefined>(undefined);
   const saveSignature = () => { if (signature() === undefined) return; void save(patches.discord({ signature: signature()! })); signature.set(undefined); };
+  const keywords = signal<string | undefined>(undefined);
+  const saveKeywords = () => { if (keywords() === undefined) return; void save(patches.discord({ keywords: keywords()!.split(/[,，\n]/).map((k) => k.trim()).filter(Boolean) })); keywords.set(undefined); };
   const open = (url: string) => void openUrl(url).catch(() => st.error.set(L("Could not open the browser", "无法打开浏览器")));
   const invite = () => { const v = dv(); if (v?.app) open(discordInviteUrl(v.app, v.permissions)); };
   const watchedIn = (g: string) => dv()?.rules.guilds.find((x) => x.id === g)?.channels ?? [];
@@ -6259,6 +6357,8 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
               </View>
               <Switch testID="discord-enabled" label={L("Watch Discord", "关注 Discord")} checked={v().rules.enabled} onChange={(on) => void save(patches.discord({ enabled: on }))} />
             </SettingsItem>
+            <WatchAgentRow id="discord" settings={st} order={v().rules.cli} save={(cli) => void save(patches.discord({ cli }))}
+              hint={L("For answers and the daily digest", "用于解答和每日汇总")} />
           </W>
           <W title={L("Connect your bot", "连接 Bot")} hint={L(
             "A bot of your own, in the servers you invite it to. It only asks for View Channels, Read Message History, Send Messages and Send Messages in Threads. The token is sealed and stays with your machines; Noop never shows it again.",
@@ -6360,6 +6460,22 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
                 </View>
               </If>
             </View>
+            <View style={{ gap: 12, paddingHorizontal: 14, paddingVertical: 12 }}>
+              <Field
+                label={L("Follow only messages containing", "只跟进包含这些关键词的消息")}
+                value={keywords() ?? (v().rules.keywords ?? ["@NSH", "@huacnlee"]).join(", ")}
+                onChange={keywords.set}
+                onSubmit={saveKeywords}
+                placeholder={L("Empty: every message", "留空：所有消息")}
+                hint={L("Comma-separated, case-insensitive; mentions count as @name. Other messages are dropped before any AI reads them.", "用逗号分隔，不分大小写；@ 提及按 @名字 匹配。其余消息直接丢弃，不交给 AI 读取。")}
+                testID="discord-keywords"
+              />
+              <If when={keywords() !== undefined}>
+                <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                  <Button label={L("Save", "保存")} size="sm" variant="primary" onPress={saveKeywords} testID="discord-keywords-save" />
+                </View>
+              </If>
+            </View>
           </W>
         </>
       )}
@@ -6411,6 +6527,8 @@ function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title:
               </View>
               <Switch testID="slack-enabled" label={L("Watch Slack", "关注 Slack")} checked={v().rules.enabled} onChange={(on) => void save(patches.slack({ enabled: on }))} />
             </SettingsItem>
+            <WatchAgentRow id="slack" settings={st} order={v().rules.cli} save={(cli) => void save(patches.slack({ cli }))}
+              hint={L("Handles your Slack messages", "处理 Slack 消息和代答")} />
             <If when={v().rules.enabled}>
               <SlackCheckRows hub={props.hub} view={v} reload={st.load} />
             </If>
@@ -6603,6 +6721,7 @@ function PhoneSettings(props: { hub: Hub; push: Push; settings: Settings; onOpen
         {row("claude", false)}
         {row("models", false)}
         {row("slack", false, () => slackShort(eff()?.slack))}
+        {row("discord", false, () => discordShort(eff()?.discord))}
       </Section>
       <Section title={L("System", "系统")}>
         {row("storage", true, () => view() ? L(`${mediaDaysOf(view())} days`, `${mediaDaysOf(view())} 天`) : undefined)}
@@ -6620,7 +6739,7 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
   const eff = () => view()?.effective;
   const is = (s: PhoneSection) => props.section === s;
   async function logout() {
-    const r = await AlertDialog.show({
+    const r = await showAlert({
       title: L("Sign out?", "退出登录？"),
       description: L("Notifications will be turned off on this device, and you’ll need to sign in again next time.", "这台设备会关闭通知，下次打开需要重新登录。"),
       actions: [
@@ -6726,6 +6845,9 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
       </If>
       <If when={is("slack")}>
         <SlackSettings hub={props.hub} settings={props.settings} Wrap={Section} />
+      </If>
+      <If when={is("discord")}>
+        <DiscordSettings settings={props.settings} Wrap={Section} />
       </If>
       <If when={is("storage")}>
         <Section title={L("Image retention", "图片保留")} hint={MEDIA_HINT()}>
@@ -7051,6 +7173,7 @@ const SHORTCUTS = (): [string, string][] => [
 
 /** The keyboard shortcuts, in a `Dialog`: Escape, the backdrop and the close button close it. */
 function HelpSheet(props: { open: boolean; onClose: () => void }) {
+  dialogLayer(() => props.open, () => props.onClose());
   return (
     <Dialog
       testID="help"
@@ -7288,6 +7411,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     });
   }
   const shownDoc = () => { const d = reading(); return d && d.at === readerAt() ? d : null; };
+  dialogLayer(() => !!shownDoc(), () => reading.set(null));
   /** Every report the team attached to a message (main chat, channels and tasks), newest first, for the Reports page. */
   const allReports = computed(() => recentDocs(hub.events(), Date.now(), Infinity).map((d) => ({ src: mediaUrl(hub.cfg.url, hub.cfg.token, d.path), name: d.name, ts: d.ts })));
   const toggleReaderWide = () => { if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.create(180, "easeInEaseOut")); readerWide.set(!untracked(readerWide)); };
@@ -7963,15 +8087,22 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     },
     { when: "always" },
   );
-  keymap.bind("escape", () => {
-    if (help()) help.set(false);
-    else if (shownDoc()) reading.set(null);
-    else if (drawer()) drawer.set(false);
-    else if (replyTo()) replyTo.set(null);
-    else if (focused()) composer?.blur();
-    else if (dialogStack.length) dialogStack[dialogStack.length - 1](); // close the top dialog, never the page under it
-    else if (nav.routes().length > 1) nav.pop();
-  }, { when: "always" });
+  // Escape is NSH's: it closes the newest menu, alert or dialog, else leaves the focused field, else goes back a page. A
+  // binding takes the key from all of them, so it exists only while there is something NSH does not do by itself. The command
+  // list has its own. Touch devices with a hardware keyboard do not leave a field or a page by themselves.
+  const cancel = (): (() => void) | undefined => {
+    const top = layers().at(-1);
+    if (top) return top.appCloses ? top.close : undefined;
+    if (slash() != null) return undefined;
+    if (drawer()) return () => drawer.set(false);
+    if (replyTo()) return () => replyTo.set(null);
+    if (touch && focused()) return () => composer?.blur();
+    if (touch && nav.routes().length > 1) return () => nav.pop();
+  };
+  effect(() => {
+    const run = cancel();
+    if (run) cleanup(keymap.bind("escape", run, { when: "always" }));
+  });
 
   const sidebar = (inDrawer: boolean) => (
     <Sidebar
@@ -8298,17 +8429,19 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                         {(a) => (
                           <View testID="attachment" style={{ width: 64, height: 64 }}>
                             <If when={a().type === "text/markdown"} else={
-                              <View
-                                role="button"
-                                accessibilityLabel={L(`View ${a().name}`, `查看 ${a().name}`)}
-                                onPress={() => viewing.set(a().id)}
-                                style={{ width: 64, height: 64, cursor: "pointer" }}
-                              >
-                                <Image
-                                  src={a().preview}
-                                  style={{ width: 64, height: 64, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }}
-                                />
-                              </View>
+                              <ImageMenu src={a().preview} name={a().name} onZoom={() => viewing.set(a().id)}>
+                                <View
+                                  role="button"
+                                  accessibilityLabel={L(`View ${a().name}`, `查看 ${a().name}`)}
+                                  onPress={() => viewing.set(a().id)}
+                                  style={{ width: 64, height: 64, cursor: "pointer" }}
+                                >
+                                  <Image
+                                    src={a().preview}
+                                    style={{ width: 64, height: 64, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }}
+                                  />
+                                </View>
+                              </ImageMenu>
                             }>
                               <PastedDoc name={a().name} size={64} />
                             </If>
@@ -8338,7 +8471,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                       {...viewerDialog()}
                     >
                       <If when={viewing() != null}>
-                        <ImagePager urls={imageAttachments().map((a) => a.preview)} start={viewingIndex} onClose={() => viewing.set(null)} />
+                        <ImagePager urls={imageAttachments().map((a) => a.preview)} names={imageAttachments().map((a) => a.name)} start={viewingIndex} onClose={() => viewing.set(null)} />
                       </If>
                     </Dialog>
                   </>
@@ -8608,7 +8741,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         {(route, index) => (
           <NavPage
             testID={`page-${route.name}`}
-            // with the sidebar beside it, a page picked there replaces the view at once; only a page opened from a page slides in
+            // with the sidebar beside it, a page picked there replaces the view at once; a page opened from a page follows the
+            // platform: the system's transition on phones and tablets, at once on desktop
             animation={wide() && index() <= 1 ? "none" : "default"}
             title={titleOf(route)}
             header={systemHeader ? undefined : <Bar route={route} />}
@@ -8769,8 +8903,6 @@ function DropTarget(props: { files: string[] }) {
  * the footer's actions: a destructive one (`danger`) on the leading side, as quiet text, Cancel and the main action
  * on the trailing side.
  */
-/** Close callbacks of the open FormDialogs, newest last: the page-level Escape closes the top one first. */
-const dialogStack: (() => void)[] = [];
 function FormDialog(props: {
   testID: string;
   open: boolean;
@@ -8785,12 +8917,7 @@ function FormDialog(props: {
   scroll?: boolean;
   children: JSX.Element;
 }) {
-  effect(() => {
-    if (!props.open) return;
-    const close = () => untracked(() => props.onClose());
-    dialogStack.push(close);
-    cleanup(() => { const i = dialogStack.indexOf(close); if (i >= 0) dialogStack.splice(i, 1); });
-  });
+  dialogLayer(() => props.open, () => props.onClose(), true);
   const body = <View style={{ gap: 18, paddingHorizontal: 24, paddingTop: 18, paddingBottom: 4 }}>{props.children}</View>;
   return (
     <Dialog

@@ -15,9 +15,9 @@
 //
 // noop.toml / config.toml [slack] and NOOP_SLACK_APP_TOKEN / NOOP_SLACK_USER_TOKEN still work for headless setups.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { type Cfg, HOME_DIR, journal, loadConfig, newTask, now, P, readDoc, writeDoc } from "./core";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { extname, join } from "node:path";
+import { type Cfg, HOME_DIR, isPrimary, journal, loadConfig, newTask, now, P, readDoc, writeDoc } from "./core";
 import { cachedSecrets, sharedSecrets } from "./secrets";
 
 export type SlackEvent = { channel: string; ts: string; thread: string; user: string; dm: boolean; mention: boolean; self: boolean; text: string };
@@ -88,6 +88,8 @@ export type SlackState = {
   /** display names learned from Slack, by user ID and by channel ID, so tasks and reports name people, not IDs */
   people?: Record<string, string>;
   rooms?: Record<string, string>;
+  /** cards whose approved reply went out: one card sends one reply */
+  cards?: string[];
 };
 
 /** Whether the owner spoke in this thread (or, in a DM, in this conversation) after the message: then the owner
@@ -115,6 +117,34 @@ export function writeState(s: SlackState) {
   const keys = Object.keys(s.threads);
   for (const k of keys.slice(0, Math.max(0, keys.length - 2000))) delete s.threads[k];
   writeFileSync(STATE(), JSON.stringify(s, null, 2));
+}
+
+const LOCK_STALE_MS = 5_000, LOCK_DENIED_MS = 2_000;
+/** One read-change-write of the state at a time. The listener (daemon) and `noop slack reply|send` (an agent's process)
+ *  both write it, and Slack echoes a reply to the listener at the very moment the reply is recorded: without the lock one
+ *  overwrote the other, and Noop forgot it had replied. `fn` gets the state as it is now and must not wait on anything. */
+export function updateState<T>(fn: (s: SlackState) => T): T {
+  mkdirSync(slackDir(), { recursive: true });
+  const lock = join(slackDir(), "state.lock");
+  let denied = 0;
+  for (;;) {
+    try { closeSync(openSync(lock, "wx")); break; } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      // Windows answers EPERM, not EEXIST, while the last holder's delete is finishing; one that lasts is a real refusal
+      if (code === "EPERM" && process.platform === "win32") {
+        denied ||= Date.now();
+        if (Date.now() - denied > LOCK_DENIED_MS) throw e;
+        Bun.sleepSync(5);
+        continue;
+      }
+      if (code !== "EEXIST") throw e;
+      denied = 0;
+      // held for milliseconds; an old one was left by a process that died
+      try { if (Math.abs(Date.now() - statSync(lock).mtimeMs) > LOCK_STALE_MS) rmSync(lock, { force: true }); } catch {}
+      Bun.sleepSync(5);
+    }
+  }
+  try { const s = readState(), out = fn(s); writeState(s); return out; } finally { rmSync(lock, { force: true }); }
 }
 
 /** Writes the event to disk before anything else happens to it, so a crash or restart never loses a message. */
@@ -150,7 +180,7 @@ export function flush(cfg: Cfg, host: string): string | null {
   // the owner answered these after they arrived: drop them instead of asking the agent to look again
   const events = all.filter((e) => !answered(e, s));
   if (!events.length) {
-    if (all.length) { s.acked = total; writeState(s); journal(host, `💬 Slack: ${all.length} message(s) skipped, the owner already answered`); }
+    if (all.length) { updateState((now) => { now.acked = total; }); journal(host, `💬 Slack: ${all.length} message(s) skipped, the owner already answered`); }
     return null;
   }
   let id: string;
@@ -163,17 +193,18 @@ export function flush(cfg: Cfg, host: string): string | null {
     if (dir === "inbox" || dir === "proposed" || dir === "blocked") {
       // a blocked one keeps its card: the owner's answer resumes it with these messages too
       const n = Number(meta.title?.match(/(\d+) 条/)?.[1] ?? 0) + events.length;
-      writeDoc(f, { ...meta, title: title(n) }, `${body}\n\n## More Slack messages ${now()}\n${rows(events).join("\n")}\n`);
+      writeDoc(f, { ...meta, title: title(n), cli: "auto" }, `${body}\n\n## More Slack messages ${now()}\n${rows(events).join("\n")}\n`);
     } else {
       // done, failed or waiting: back to the queue under the same id, with only the new messages as its request
-      writeDoc(P("tasks", "inbox", `${id}.md`), { ...meta, title: title(events.length), claimed_by: undefined, status: undefined, finished: undefined, wake_at: undefined, decision: undefined, attempt: undefined, resumed: "yes" },
+      writeDoc(P("tasks", "inbox", `${id}.md`), { ...meta, title: title(events.length), cli: "auto", claimed_by: undefined, status: undefined, finished: undefined, wake_at: undefined, decision: undefined, attempt: undefined, killed_runs: undefined, resumed: "yes" },
         `${batchBody(events, cfg)}\n\nThis is the standing Slack task: its earlier runs handled earlier messages. Handle only the messages above.\n`);
       unlinkSync(f);
     }
   }
-  for (const e of events) s.threads[key(e)] = { ...s.threads[key(e)], task: id };
-  s.acked = total; s.task = id;
-  writeState(s);
+  updateState((now) => {
+    for (const e of events) now.threads[key(e)] = { ...now.threads[key(e)], task: id };
+    now.acked = total; now.task = id;
+  });
   journal(host, `💬 Slack: ${events.length} new message(s) → ${id}`);
   return id;
 }
@@ -204,9 +235,7 @@ export async function learnNames(user: string, e: Pick<SlackEvent, "channel" | "
     try { const n = (await slackApi(user, "conversations.info", { channel: e.channel })).channel?.name; if (n) rooms[e.channel] = n; } catch {}
   }
   if (!Object.keys(people).length && !Object.keys(rooms).length) return;
-  const s = readState(); // re-read: the listener may have written meanwhile
-  s.people = { ...s.people, ...people }; s.rooms = { ...s.rooms, ...rooms };
-  writeState(s);
+  updateState((s) => { s.people = { ...s.people, ...people }; s.rooms = { ...s.rooms, ...rooms }; });
 }
 
 export function batchBody(events: SlackEvent[], cfg: Cfg): string {
@@ -221,7 +250,10 @@ Read each thread with \`noop slack thread --channel <channel> --thread <thread>\
 For each thread decide:
 - Nothing to do (FYI, chatter, already answered by the owner) → skip it.
 - Answerable from facts you checked (state of a PR, issue, release, task, CI run; where a document is) or covered by an owner precedent in decisions/closed or memory, with no commitment on the owner's behalf → \`noop slack reply --channel <c> --thread <t> --kind fact|precedent --evidence "<link or D-/T- id you checked>" --text "<reply in the thread's language>"\`.
+- Only the owner can act and you have no reply worth sending for them (your recommendation would be "do not reply") → no card: a card whose best option is to do nothing is only noise. Say it in one line of the summary that starts with "需要老板处理：" (that wording makes sure it is delivered): who asks, what they need, by when.
 - Anything else (approval, opinion, date, money, access, people, anything you are unsure about) → return needs_decision for the most important one: who asked, link, what they need, the facts you checked, your analysis. Options "A: <drafted reply>" (recommended), "B: <alternative>" if real, "C: 不回复，我自己处理". When resumed with the answer, send it with \`noop slack reply --channel <c> --thread <t> --decision <D-id> --text "<chosen reply or the owner's wording>"\`; for C send nothing.
+
+When the owner tells you in the chat to reply to someone (an "Owner follow-up" on this task), send it like any other reply; a person in the owner's Slack contacts can also get it with \`noop slack send --to <name> --text "…"\`. Refused because the owner already replied there → one card, and after the answer \`noop slack reply … --decision <D-id>\` sends it: ${CARD_FORM}.
 
 If \`noop slack reply\` refuses, do not work around it: put the thread on a card instead. Return done with one line, e.g. "Slack: 4 messages, 1 answered, 3 skipped".`;
 }
@@ -248,22 +280,73 @@ export function ownerAnswered(k: string, s: SlackState): boolean {
   return !said || !t.asked || Number(said) > Number(t.asked);
 }
 
+export type Answered = { answer?: string; task?: string; by?: string; created?: string; options?: string; body?: string; attachments?: string };
+/** The owner's answer on a card, read from decisions/closed (undefined without an id, {} when still open or unknown). */
+export function answeredCard(id?: string): Answered | undefined {
+  if (!id) return undefined;
+  const f = /^D-[A-Z]?\d+$/.test(id) ? P("decisions", "closed", `${id}.md`) : "";
+  if (!f || !existsSync(f)) return {};
+  const { meta, body } = readDoc(f);
+  return { answer: meta.answer, task: meta.task, by: meta.answered_by, created: meta.created, options: meta.options, body, attachments: meta.attachments };
+}
+/** Why a card does not allow sending the reply it asked about, or null when the owner chose to send one. */
+export function cardRefusal(id: string, d: Answered | undefined, task: string | undefined, used: string[] = []): string | null {
+  if (!d?.answer) return `${id} has no owner answer yet`;
+  // replies go out for the owner: a judge or system answer never sends one (T-13840)
+  if (!/^owner/.test(d.by ?? "")) return `${id} was answered by ${d.by || "nobody"}, not the owner; only the owner picks a reply`;
+  if (d.task && task && d.task !== task) return `${id} belongs to another task`;
+  // "忽略" dismisses the card, it does not approve the draft
+  if (/^(C\b|忽略|ignore\b)/i.test(d.answer.trim())) return "the owner chose not to reply";
+  if (used.includes(id)) return `${id} already sent its reply; one card covers one reply`;
+  return null;
+}
+
+const OPTION_FORM = `option A, the only one that sends, starts with "由 Noop 发送" or "Noop sends it"`;
+const CARD_FORM = `the summary holds the thread's link (…/archives/<channel>/p<thread without the dot>) and the exact reply as a paragraph of its own, and ${OPTION_FORM}`;
+const POST_FORM = `the summary has the line "收件频道：#<name>" or "Channel: #<name>" and the exact text as a paragraph of its own, the image is the card's only attachment, and ${OPTION_FORM}`;
+/** An option that has Noop send: "A: 由 Noop 发送…", "B: Noop sends it…"; never "不用由 Noop 发送" or "before Noop replies". */
+const SENDS_RE = /(?:^[A-Z]:|[，。；,;])\s*[^不别无免勿没，。；,;]{0,6}由\s*Noop\s*(?:代?发|回复)|^[A-Z]:\s*Noop (?:sends|posts|replies)\b(?! no)/i;
+
+/** Whether the owner picked, with its bare letter (extra words may change it), the card's one option that has Noop send. */
+function pickedSend(d: Answered | undefined): boolean {
+  const pick = d?.answer?.trim().match(/^([A-Z])$/i)?.[1]?.toUpperCase();
+  const sending = (d?.options ?? "").split(" | ").map((o) => o.trim()).filter((o) => SENDS_RE.test(o));
+  return !!pick && sending.length === 1 && sending[0]!.toUpperCase().startsWith(`${pick}:`);
+}
+/** The lines of a card the owner was shown: a correction or a judge's note is appended after the answer. */
+const shownLines = (d: Answered | undefined) => (d?.body?.split(/^## Answer \(/m)[0] ?? "").split("\n").map((l) => l.trim());
+/** Whether the whole text is a paragraph of its own there (a line ending in a colon may introduce it). */
+function showsText(lines: string[], text: string): boolean {
+  const want = text.trim().split("\n").map((l) => l.trim());
+  return lines.some((_, i) => want.every((l, j) => lines[i + j] === l) && !lines[i + want.length] && (!lines[i - 1] || /[:：]$/.test(lines[i - 1]!)));
+}
+
+/** Whether an answered card shows the owner exactly what goes out: the link of this thread, the whole reply, and one
+ *  option that has Noop send it, which the owner picked. */
+export function cardShows(r: ReplyReq, d: Answered | undefined): boolean {
+  const lines = shownLines(d);
+  return pickedSend(d) && new RegExp(`/archives/${r.channel}/p${r.thread.replace(".", "")}(?!\\d)`).test(lines.join("\n")) && showsText(lines, r.text);
+}
+
+/** Whether the owner's last line in the thread (and, in a DM, in the conversation) is older than the card: they knew they
+ *  had answered and still chose to have the reply sent. A line written after it may be the owner sending it themselves. */
+function askedAfterOwner(r: ReplyReq, s: SlackState, d: Answered | undefined): boolean {
+  const said = s.said?.[`${r.channel}:${r.thread}`], dm = r.channel.startsWith("D") ? s.said?.[r.channel] : undefined;
+  return !!said && Date.parse(d?.created ?? "") > Math.max(Number(said), Number(dm ?? 0)) * 1000;
+}
+
 /** Returns why the reply may not be sent, or null when it may. Pure, so the rules are tested directly. */
-export function checkReply(r: ReplyReq, s: SlackState, cfg: Cfg, today: string, decision?: { answer?: string; task?: string; by?: string }): string | null {
+export function checkReply(r: ReplyReq, s: SlackState, cfg: Cfg, today: string, decision?: Answered): string | null {
   const t = s.threads[`${r.channel}:${r.thread}`];
   if (!t) return "this thread did not come in through the Slack listener; Noop only replies where it was asked";
+  if (t.replied?.startsWith(SENDING)) return "another run is sending a reply in this thread; try again in two minutes if it is not there";
   if (t.replied) return `Noop already replied in this thread (${t.replied}); one reply per thread`;
-  if (ownerAnswered(`${r.channel}:${r.thread}`, s)) return "the owner already replied in this thread after the latest message";
+  // the owner may still want something added where they answered: only a card that showed them this very reply says so (D-J0382)
+  const shown = !!r.decision && cardShows(r, decision) && askedAfterOwner(r, s, decision);
+  if (ownerAnswered(`${r.channel}:${r.thread}`, s) && !shown)
+    return `the owner already replied in this thread after the latest message; if they ask for this reply anyway, put it on a card: ${CARD_FORM}`;
   if (!r.text.trim()) return "empty reply";
-  if (r.decision) {
-    // the owner chose this reply on a card: only the card's own task may send it
-    if (!decision?.answer) return `${r.decision} has no owner answer yet`;
-    // replies post under the owner's name: a judge or system answer never sends one (T-13840)
-    if (!/^owner/.test(decision.by ?? "")) return `${r.decision} was answered by ${decision.by || "nobody"}, not the owner; only the owner picks a Slack reply`;
-    if (decision.task && t.task && decision.task !== t.task) return `${r.decision} belongs to another task`;
-    if (/^C\b/i.test(decision.answer.trim())) return "the owner chose not to reply";
-    return null;
-  }
+  if (r.decision) return cardRefusal(r.decision, decision, shown ? undefined : t.task, s.cards); // the owner chose this reply on a card: only the card's own task may send it, or any task whose card showed it
   if (r.kind !== "fact" && r.kind !== "precedent") return "only facts and decided precedents are answered automatically; put this on a card";
   if (!/https?:\/\/|\b[DT]-[A-Z]?\d+\b|#\d+/.test(r.evidence ?? "")) return "--evidence must name what you checked (a link, a D-/T- id or #number)";
   const allowed: string[] = cfg.slack?.channels ?? [];
@@ -306,6 +389,29 @@ export function checkSend(r: SendReq, s: SlackState, cfg: Cfg, today: string): s
   if ((s.sent[today] ?? 0) >= limit) return `daily limit of ${limit} automatic messages reached`;
   return null;
 }
+
+/** A new message in a channel, with an image or not. `name` is what Slack calls the channel; `changed` is when the image
+ *  file was last changed (ms), undefined when it is not there. */
+export type PostReq = { channel: string; text: string; image?: string; decision?: string };
+
+/** Returns why a new channel message may not be posted, or null when it may. Everyone in the channel reads it, so there is
+ *  no automatic kind: the owner saw this channel, text and image on a card and picked its option that sends (D-1743). */
+export function checkPost(r: PostReq, name: string, changed: number | undefined, s: SlackState, cfg: Cfg, d?: Answered): string | null {
+  if (!slackOn(cfg.slack)) return "Slack is turned off in Settings → Slack";
+  if (!r.text.trim()) return "empty message";
+  if (r.image && !IMAGE_RE.test(r.image)) return `${r.image} is not a PNG, JPEG, GIF or WebP image`;
+  if (r.image && changed === undefined) return `${r.image} does not exist`;
+  if (!r.decision) return `a channel message needs the owner's choice on a card: ${POST_FORM}`;
+  const no = cardRefusal(r.decision, d, undefined, s.cards);
+  if (no) return no;
+  const lines = shownLines(d);
+  const to = lines.flatMap((l) => l.match(/^(?:收件频道|Channel)\s*[:：]\s*#(\S+)$/i)?.[1] ?? []);
+  if (!pickedSend(d) || to.length !== 1 || to[0] !== name || !showsText(lines, r.text)) return `${r.decision} did not show the owner this text for #${name}, or they did not pick the option that sends it; the card needs: ${POST_FORM}`;
+  if ((d!.attachments ?? "") !== (r.image ?? "")) return `${r.decision} showed the owner ${d!.attachments || "no image"}, not ${r.image || "a message without an image"}`;
+  if (r.image && !(changed! < Date.parse(d!.created ?? "") + 1000)) return `${r.image} changed after ${r.decision} showed it to the owner`; // `created` has no milliseconds
+  return null;
+}
+const IMAGE_RE = /\.(?:png|jpe?g|gif|webp)$/i;
 
 type Msg = { ts: string; user: string; text: string };
 
@@ -352,42 +458,73 @@ export async function threadCmd(cfg: Cfg, channel: string, thread: string): Prom
   return msgs.map((m) => `${m.ts} ${who(m.user, s)}: ${named(m.text, s)}`).join("\n");
 }
 
+/** `replied` while the post is on its way: "sending:<ms>". One older than this was cut off (killed, network). */
+const SENDING = "sending:", SENDING_STALE_MS = 120_000;
+/** Records Noop's own post. Slack may have echoed it to the listener before its ts was known here, and it posts as the
+ *  owner: what the listener then noted as the owner speaking goes back to what it was `before`. */
+export function posted(s: SlackState, ts: string, before: SlackState) {
+  s.ours = [...(s.ours ?? []), ts].slice(-500);
+  for (const [k, at] of Object.entries(s.said ?? {})) {
+    if (at !== ts) continue;
+    if (before.said?.[k]) s.said![k] = before.said[k]!; else delete s.said![k];
+    if (s.threads[k] && !before.threads[k]?.owner) delete s.threads[k]!.owner;
+    if (s.threads[k] && !before.threads[k] && !Object.keys(s.threads[k]!).length) delete s.threads[k];
+  }
+}
+
+/** Whether Slack turned the post down, so nothing was posted. Any other failure may have posted it: no answer, or one of
+ *  the errors Slack says can come after part of the work was done. */
+const notPosted = (e: unknown) => /^slack (?:chat\.postMessage|files\.completeUploadExternal): (?!internal_error|fatal_error|service_unavailable|request_timeout|\d)/.test(String((e as Error)?.message));
+
 /** `noop slack reply`: the only way an agent posts to Slack. */
 export async function replyCmd(cfg: Cfg, r: ReplyReq, host: string): Promise<string> {
   await sharedSecrets(cfg);
-  const s = readState();
+  const k = `${r.channel}:${r.thread}`;
   const today = new Date().toISOString().slice(0, 10);
-  let decision: { answer?: string; task?: string; by?: string } | undefined;
-  if (r.decision) {
-    const f = P("decisions", "closed", `${r.decision}.md`);
-    decision = existsSync(f) ? (({ meta }) => ({ answer: meta.answer, task: meta.task, by: meta.answered_by }))(readDoc(f)) : {};
-  }
-  const t = s.threads[`${r.channel}:${r.thread}`];
+  const decision = answeredCard(r.decision);
   // re-read the thread right before sending: if the owner answered meanwhile, Noop stays quiet
   const c = client(cfg);
   const self = await c.self();
-  if (t) {
-    const msgs = await c.thread(r.channel, r.thread);
-    const last = msgs.filter((m) => m.user === self && !isOurs(s, m)).at(-1);
-    const asked = msgs.filter((m) => m.user !== self && !isOurs(s, m)).at(-1);
-    if (asked && (!t.asked || Number(t.asked) < Number(asked.ts))) t.asked = asked.ts;
-    if (last) { ownerSpoke({ channel: r.channel, thread: r.thread, ts: last.ts, user: self, dm: false, mention: false, self: true, text: "" }, s); writeState(s); }
-  }
-  const why = checkReply(r, s, cfg, today, decision);
-  if (why) { journal(host, `🚫 Slack reply refused in ${r.channel}:${r.thread}: ${why}`); throw new Error(`refused: ${why}`); }
+  const msgs = readState().threads[k] ? await c.thread(r.channel, r.thread) : [];
+  // checked and marked as sending in one step, before the post: two runs cannot both send, and an unwritable state fails
+  // here instead of leaving an unrecorded post that a retry would send again
+  let before!: SlackState;
+  const sending = `${SENDING}${Date.now()}`;
+  const why = updateState((s) => {
+    const t = s.threads[k];
+    if (t) {
+      // cut off before it was recorded: if it did reach Slack, it is in the thread read above and counts as answered below
+      if (t.replied?.startsWith(SENDING) && Date.now() - Number(t.replied.slice(SENDING.length)) > SENDING_STALE_MS) delete t.replied;
+      const last = msgs.filter((m) => m.user === self && !isOurs(s, m)).at(-1);
+      const asked = msgs.filter((m) => m.user !== self && !isOurs(s, m)).at(-1);
+      if (asked && (!t.asked || Number(t.asked) < Number(asked.ts))) t.asked = asked.ts;
+      if (last) ownerSpoke({ channel: r.channel, thread: r.thread, ts: last.ts, user: self, dm: false, mention: false, self: true, text: "" }, s);
+    }
+    const no = checkReply(r, s, cfg, today, decision);
+    before = structuredClone(s);
+    if (!no) s.threads[k] = { ...s.threads[k], replied: sending };
+    return no;
+  });
+  if (why) { journal(host, `🚫 Slack reply refused in ${k}: ${why}`); throw new Error(`refused: ${why}`); }
   // the run that calls this is told its agent and model (runAgent), so the signature names them as on GitHub
-  const ts = await c.send(r.channel, replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL)), r.thread);
-  s.ours = [...(s.ours ?? []), ts].slice(-500);
-  s.threads[`${r.channel}:${r.thread}`] = { ...s.threads[`${r.channel}:${r.thread}`], replied: ts };
-  if (!r.decision) s.sent[today] = (s.sent[today] ?? 0) + 1;
-  s.replies = { [today]: (s.replies?.[today] ?? 0) + 1 };
-  writeState(s);
+  const ts = await c.send(r.channel, replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL)), r.thread).catch((e) => {
+    // a reply that may be there keeps the thread closed to Noop
+    if (notPosted(e)) updateState((s) => { if (s.threads[k]?.replied === sending) delete s.threads[k]!.replied; });
+    throw e;
+  });
+  updateState((s) => {
+    posted(s, ts, before);
+    s.threads[k] = { ...s.threads[k], replied: ts };
+    if (r.decision) s.cards = [...(s.cards ?? []), r.decision].slice(-500);
+    else s.sent[today] = (s.sent[today] ?? 0) + 1;
+    s.replies = { [today]: (s.replies?.[today] ?? 0) + 1 };
+  });
   journal(host, `💬 Slack reply sent in ${r.channel}:${r.thread}${r.decision ? ` (${r.decision})` : ` (${r.kind})`}`);
   return ts;
 }
 
-/** `noop slack send`: a new DM to one of the owner's contacts (release news to the person who posts it, …), the only
- *  way an agent starts a Slack conversation. Signed like a reply. */
+/** `noop slack send --to`: a new DM to one of the owner's contacts (release news to the person who posts it, …). Signed
+ *  like a reply. */
 export async function sendCmd(cfg: Cfg, r: SendReq, host: string): Promise<string> {
   await sharedSecrets(cfg);
   const s = readState();
@@ -397,14 +534,78 @@ export async function sendCmd(cfg: Cfg, r: SendReq, host: string): Promise<strin
   const id = contactId(cfg, r.to)!;
   const c = client(cfg);
   const self = await c.self();
+  const before = updateState((now) => structuredClone(now)); // unwritable state fails here, before the post: an unrecorded post would be sent again on retry
   // a user ID as the channel posts in the owner's DM with that person, opening it if needed (chat:write is enough;
   // conversations.open would need im:write, which tokens made from older manifests lack)
   const ts = await c.send(id, replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL)));
-  s.ours = [...(s.ours ?? []), ts].slice(-500);
-  s.sent[today] = (s.sent[today] ?? 0) + 1;
-  s.replies = { [today]: (s.replies?.[today] ?? 0) + 1 };
-  writeState(s);
+  updateState((now) => {
+    posted(now, ts, before);
+    now.sent[today] = (now.sent[today] ?? 0) + 1;
+    now.replies = { [today]: (now.replies?.[today] ?? 0) + 1 };
+  });
   journal(host, `💬 Slack message sent to ${contacts(cfg)[id] || id}`);
+  return ts;
+}
+
+/** When the file was last written or moved there (ms; a move or `cp -p` keeps the old mtime), undefined when it is not there. */
+const changedAt = (f: string) => { const st = statSync(f, { throwIfNoEntry: false }); return st && Math.max(st.mtimeMs, st.ctimeMs); };
+
+/** Uploads an image for `files.completeUploadExternal` to share; nobody sees it until then. Returns its file ID. */
+async function upload(user: string, bytes: Uint8Array<ArrayBuffer>, filename: string): Promise<string> {
+  const u = await slackApi(user, "files.getUploadURLExternal", { filename, length: bytes.length }).catch((e) => {
+    throw /missing_scope/.test(String(e)) ? new Error("the Slack app may not upload images yet: the owner adds files:write under OAuth & Permissions → User Token Scopes on api.slack.com/apps, then Reinstall to Workspace") : e;
+  });
+  const r = await fetch(u.upload_url, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: bytes });
+  if (!r.ok) throw new Error(`slack image upload: HTTP ${r.status}`);
+  return u.file_id;
+}
+
+/** `noop slack send --channel`: a new message in a channel, with an image or not, only as an owner's card showed it.
+ *  Returns its ts, or "" when Slack took it but does not list it yet. */
+export async function postCmd(cfg: Cfg, r: PostReq, host: string, every = 1000): Promise<string> {
+  // spent cards and the threads the listener follows are kept on the primary only
+  if (!isPrimary(cfg, host)) throw new Error("refused: only the primary machine posts to channels; run this there");
+  await sharedSecrets(cfg);
+  const c = client(cfg), user = slackTokens(cfg).user!;
+  const self = await c.self();
+  const room = (await slackApi(user, "conversations.info", { channel: r.channel })).channel ?? {};
+  const decision = answeredCard(r.decision);
+  // the card is spent in the same step that checks it, before the post: two runs cannot both send
+  const why = updateState((s) => {
+    const no = checkPost(r, room.name ?? "", r.image ? changedAt(r.image) : undefined, s, cfg, decision);
+    if (!no) s.cards = [...(s.cards ?? []), r.decision!].slice(-500);
+    return no;
+  });
+  if (why) { journal(host, `🚫 Slack message to #${room.name ?? r.channel} refused: ${why}`); throw new Error(`refused: ${why}`); }
+  const m = replyBlocks(r.text, signature(cfg, self, process.env.NOOP_AGENT || "lead", process.env.NOOP_MODEL));
+  let ts = "", publishing = false;
+  try {
+    const file = r.image ? await upload(user, new Uint8Array(readFileSync(r.image)), `image${extname(r.image).toLowerCase()}`) : "";
+    publishing = true;
+    if (!file) ts = await c.send(r.channel, m);
+    else {
+      await slackApi(user, "files.completeUploadExternal", { files: JSON.stringify([{ id: file, title: "image" }]), channel_id: r.channel, blocks: JSON.stringify(m.blocks) });
+      // Slack shares the file a moment later and does not say as which message
+      for (let i = 0; i < 15 && !ts; i++) {
+        if (i) await Bun.sleep(every);
+        const h = await slackApi(user, "conversations.history", { channel: r.channel, limit: 20 }).catch(() => ({}));
+        ts = (h.messages ?? []).find((x: any) => x.files?.some((f: any) => f.id === file))?.ts ?? "";
+      }
+    }
+  } catch (e) {
+    // nothing was posted: the card may be used again. For a post that may be there it stays spent
+    if (!publishing || notPosted(e)) updateState((s) => { s.cards = s.cards?.filter((x) => x !== r.decision); });
+    throw e;
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  updateState((s) => {
+    s.replies = { [day]: (s.replies?.[day] ?? 0) + 1 };
+    if (!ts) return;
+    s.ours = [...(s.ours ?? []), ts].slice(-500);
+    // the owner had it posted: answers under it concern them, like answers under their own message
+    ownerSpoke({ channel: r.channel, thread: ts, ts, user: self, dm: false, mention: false, self: true, text: "" }, s);
+  });
+  journal(host, `💬 Slack message sent to #${room.name}${ts ? ` (${r.channel}:${ts})` : ""} (${r.decision})`);
   return ts;
 }
 
@@ -533,13 +734,15 @@ function connectLoop(cfg: Cfg, host: string, tok: { app: string; user: string },
     const id = `${e.channel}:${e.ts}`;
     if (seen.has(id)) return;
     seen.add(id); if (seen.size > 5000) seen.delete(seen.values().next().value!);
-    const s = readState();
-    if (e.self && !isOurs(s, e)) { // the owner spoke: remember the thread, and that it is handled
-      ownerSpoke(e, s); writeState(s); return;
-    }
-    const mine = new Set(Object.entries(s.threads).filter(([, v]) => v.owner || v.replied).map(([k]) => k));
-    if (!concernsOwner(e, mine)) return;
-    spool(e, s); writeState(s); onSpool();
+    const concerns = updateState((s) => {
+      if (e.self && !isOurs(s, e)) { ownerSpoke(e, s); return false; } // the owner spoke: remember the thread, and that it is handled
+      const mine = new Set(Object.entries(s.threads).filter(([, v]) => v.owner || v.replied).map(([k]) => k));
+      if (!concernsOwner(e, mine)) return false;
+      spool(e, s);
+      return true;
+    });
+    if (!concerns) return;
+    onSpool();
     void learnNames(tok.user, e).catch(() => {}); // before the next minute's batch names the sender
   };
   (async () => {
@@ -609,7 +812,7 @@ export function superviseSlack(host: string, hub: (fn: () => void) => Promise<un
  *  message events, and no bot user. */
 export const SLACK_MANIFEST = {
   display_information: { name: "Noop", description: "Brings Slack messages that need you to your Noop team" },
-  oauth_config: { scopes: { user: ["channels:history", "groups:history", "im:history", "mpim:history", "chat:write", "channels:read", "groups:read", "users:read"] } },
+  oauth_config: { scopes: { user: ["channels:history", "groups:history", "im:history", "mpim:history", "chat:write", "files:write", "channels:read", "groups:read", "users:read"] } },
   settings: {
     event_subscriptions: { user_events: ["message.channels", "message.groups", "message.im", "message.mpim"] },
     socket_mode_enabled: true, org_deploy_enabled: false, token_rotation_enabled: false,

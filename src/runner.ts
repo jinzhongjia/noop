@@ -1,5 +1,6 @@
 // Builds the prompt for an agent, runs Claude Code / Codex / OpenCode / Devin / Antigravity headless, parses the structured result.
 import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
+import { scoped } from "./scope";
 import { stallCheck } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -22,6 +23,8 @@ import { acpMcpServers, claudeMcpConfig, codexMcpLaunch, mcpServers, opencodeMcp
 import { type Account, accountEnv, accounts, claudeAuthArgs, classify, networkBlocked, onAccounts, recordObservedQuota, usable } from "./accounts";
 import { parseClaudeRateLimitEvent } from "./quota";
 import { sharedSecrets } from "./secrets";
+import { slackDir } from "./slack";
+import { discordDir } from "./discord";
 
 export type Result = {
   status: "done" | "needs_decision" | "failed" | "delegated" | "waiting";
@@ -179,7 +182,11 @@ function rosterLine(): string {
  *  `workDirs` is the owner's `[resources].work_dirs`: wherever they keep their repos, not only the default `~/work`. */
 export function codexWritableDirs(home = homedir(), workDirs: string[] = [], root = ROOT): string[] {
   const configured = workDirs.map((d) => d.replace(/^~/, home));
-  const dirs = [join(home, "work"), join(home, ".noop", "work"), join(home, ".agent-hub", "work"), root, join(root, "..", "feed"), join(home, ".cargo"), ...configured];
+  // created here: a machine that never listened has neither, and a sandboxed run cannot create them itself
+  for (const d of [slackDir(), discordDir()]) try { mkdirSync(d, { recursive: true }); } catch {}
+  const dirs = [join(home, "work"), join(home, ".noop", "work"), join(home, ".agent-hub", "work"), root, join(root, "..", "feed"), join(home, ".cargo"),
+    slackDir(), discordDir(), // `noop slack|discord reply` records what it sent there
+    ...configured];
   const real = dirs.filter((d) => existsSync(d)).map((d) => realpathSync(d));
   return [...new Set(real)];
 }
@@ -468,6 +475,8 @@ const UNREACHABLE = /Can't reach the API server|workspace routing discovery (?:f
 export const STALLED = "\n[stalled]";
 /** Marker for a process stopped at its work deadline so the caller can run checkpoint recovery. */
 export const RUN_LIMIT = "\n[run-limit]";
+/** Marks a run ended by SIGKILL, which never comes from us: the machine ran out of memory (backend/src/scope.ts). */
+export const KILLED = "\n[killed]";
 
 /** The MCP flags and environment of one run. Keys (shared ones from the team, or this machine's own variables) never
  *  go on the command line: Claude reads a private 0600 file that is removed when the run ends, Codex gets them in its
@@ -519,7 +528,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
   // a measurement holds this host (src/bench.ts): a new agent would run unpaused through it, so start after it
   while (leaseHeld()) await Bun.sleep(2000);
   const input = promptStdin(cli === "agy" && cmd.includes("--input-format") ? agyInput(prompt) : prompt);
-  const proc = Bun.spawn(unshim(cmd), {
+  const proc = Bun.spawn(scoped(unshim(cmd), `${logFile.split("/").pop()!.replace(/\.log$/, "")}-${Date.now()}`), {
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
     // NOOP_MODEL: the run's model, for signatures the agent's commands add (`noop slack reply`)
@@ -728,7 +737,7 @@ export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cf
     writeFileSync(logFile, `${first}\n\n[retried after ${why}]\n${readFileSync(logFile, "utf8")}`); // keep both attempts
     return again;
   }
-  if (code) return `${out}\n[exit ${code}] ${err.slice(-2000)}`;
+  if (code) return `${out}${code === 137 ? KILLED : ""}\n[exit ${code}] ${err.slice(-2000)}`;
   if (err.trim() && !hasResultBlock(out) && (!out.trim() || classify(err) || networkBlocked(err)))
     return `${out}\n[stderr] ${err.slice(-2000)}`;
   return out;

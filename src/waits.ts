@@ -52,6 +52,11 @@ export function isMergeCard(meta: { question?: string; options?: string; kind?: 
   return /合并|\bmerge\b/i.test(meta.question ?? "");
 }
 
+/** An option that merges a PR ("现在合并 https://…/pull/75 — …"). Cards ask neutral questions ("#75 怎么处理？"), so the
+ *  question alone does not show that the answer needs the merge gate (D-1764, D-1774). */
+export const mergesPr = (option: string): boolean =>
+  /(?:(?<![不别未已]|不要|没有)合并(?!进|到)|(?<!not |n't |without )\bmerge\b(?! main| into))[^，。；;—\n]{0,120}(?:\/pull\/|#)\d+/i.test(option);
+
 /** A merge card that asks for more than the merge itself: a release, a revert, what to do once it is merged. */
 const BEYOND_MERGE = /发布|发版|并发|再发|上线|部署|回滚|撤销|重开|已合并|合并(了|之?后)|release|publish|deploy|revert|reopen|merged|after .*merg/i;
 
@@ -81,8 +86,24 @@ export function mergeHeadline(text: string): string {
 
 /** A routine run that changed nothing: journal it, do not send it to the owner's channel. */
 export const NO_CHANGE = /(本轮)?(没有|未|无)(做)?(任何)?(修改|改动|变化|推送|新)|无变化|nothing (new|changed|to do)|no changes?\b/i;
+/** A line only the owner can act on (the Slack watch writes it, src/slack.ts) is news even in a "nothing new" run. */
+const NEEDS_OWNER = /(?<!不)需要老板处理\**[：:]/;
 export const isNoChangeRoutine = (source: string | undefined, summary: string) =>
-  /^routine:/.test(source ?? "") && NO_CHANGE.test(summary);
+  /^routine:/.test(source ?? "") && NO_CHANGE.test(summary) && !NEEDS_OWNER.test(summary);
+
+const FOLLOW_UP_AT = /(?:^|\n\n)## Owner follow-up \d{4}-\d{2}-\d{2}T/g;
+const RUN_AT = /\n\n## Run \d{4}-\d{2}-\d{2}T/;
+/** Whether a run that started from this task text answers a message the owner added (brain.ts writes them): no run since
+ *  that message has given its result. A split into sub-tasks, a card (the judge may answer it unseen) and a checkpoint at the
+ *  work limit are not the result yet. */
+export function answersFollowUp(body: string): boolean {
+  const last = [...body.matchAll(FOLLOW_UP_AT)].pop();
+  if (!last) return false;
+  return body.slice(last.index).split(RUN_AT).slice(1)
+    .every((run) => /^[^\n]*\n\*\*(delegated|needs_decision)\*\*/.test(run) || run.includes(`\n${CHECKPOINT_NOTE}\n`));
+}
+/** The line in the run section of a run that ended at the work limit and will resume (cli.ts). */
+export const CHECKPOINT_NOTE = "Checkpoint: the work limit ended this run.";
 
 /** Re-parked on the same thing after a wake: nothing changed, so it is not news for the owner's channel. */
 export const sameWaitAgain = (meta: { resumed?: string; waiting_on?: string; wakes?: string }, waitingOn: string | undefined) =>

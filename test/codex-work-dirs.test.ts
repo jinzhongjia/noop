@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cliCommand, codexWritableDirs } from "../src/runner";
+import { slackDir } from "../src/slack";
+import { discordDir } from "../src/discord";
 
 const tmp = (prefix: string) => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 
@@ -41,4 +43,11 @@ test("the codex command passes the configured work_dirs as --add-dir", () => {
   expect(added).toContain(elsewhere);
   expect(cmd.at(-1)).toBe("-");
   expect(() => cliCommand("codex", {} as any)).not.toThrow(); // no [resources] section at all
+});
+
+test("codex can write the Slack and Discord state, where a sent reply is recorded", () => {
+  for (const d of [slackDir(), discordDir()]) {
+    rmSync(d, { recursive: true, force: true }); // a machine that never listened has no such dir yet
+    expect(codexWritableDirs(tmp("noop-home-"))).toContain(realpathSync(d));
+  }
 });

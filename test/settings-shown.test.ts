@@ -41,3 +41,15 @@ test("saved priority and tags overlay together", () => {
   const box = settingsShown(v).effective.hosts!.find((h) => h.host === "box")!;
   expect(box).toMatchObject({ priority: 7, tags: ["bench", "gpu"] });
 });
+
+test("an older primary's single agent name is left out; a list shows", () => {
+  const v = stale();
+  v.effective.slack = { state: "connected", rules: { enabled: true, cli: "codex" } };
+  v.effective.discord = { state: "connected", rules: { enabled: true, cli: ["codex"] } };
+  v.current = { slack: { cli: "codex" }, discord: { cli: ["claude", "codex"] } };
+  const e = settingsShown(v).effective;
+  expect(e.slack!.rules.cli).toBeUndefined();
+  expect(e.discord!.rules.cli).toEqual(["claude", "codex"]);
+  v.current = { slack: { cli: ["codex"] } }; // saved, then the primary went back to the older version
+  expect(settingsShown(v).effective.slack!.rules.cli).toBeUndefined();
+});

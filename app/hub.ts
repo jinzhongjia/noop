@@ -567,6 +567,12 @@ export function everyLabel(every: string): string {
 }
 export const intervalsWith = (every: string) => (INTERVALS.includes(every) ? INTERVALS : [...INTERVALS, every]);
 
+/** The rules the primary reported, with the saved ones over them. A primary from before the app had the agent order
+ *  reports `cli` as one name ("codex", "auto") and would save a list as "auto". `cli` is left out then, so the page
+ *  hides the row until that primary updates. */
+const withSaved = <T extends { cli?: string[] }>(reported: T, saved: object | undefined): T =>
+  ({ ...reported, ...saved, ...(Array.isArray(reported.cli) ? {} : { cli: undefined }) });
+
 /** The settings as the page shows them: what was saved (`current`) laid over what the primary last reported
  *  (`effective`). Through the cloud a save only updates `current` until the primary reports back, so every control
  *  that reads `effective` must find its saved value here, or it snaps back after "Saved". */
@@ -583,11 +589,13 @@ export function settingsShown(v: SettingsView): SettingsView {
     discord?: Partial<DiscordRules>;
   };
   const e = v.effective;
+  // a rule the primary knows; `cli` saved as one name (before the app had the setting) shows as the primary reads it
+  const savedRule = (rules: object) => ([k, x]: [string, unknown]) => k in rules && x !== undefined && x !== null && (k !== "cli" || Array.isArray(x));
   const dsaved = current.discord ?? {};
-  const drules = e.discord && Object.fromEntries(Object.entries(dsaved).filter(([k, x]) => k in e.discord!.rules && x !== undefined && x !== null));
+  const drules = e.discord && Object.fromEntries(Object.entries(dsaved).filter(savedRule(e.discord.rules)));
   const dstate = e.discord && typeof dsaved.enabled === "boolean" && dsaved.enabled !== e.discord.rules.enabled ? (dsaved.enabled ? "connecting" : "off") : e.discord?.state;
   const saved = current.slack ?? {};
-  const rules = e.slack && Object.fromEntries(Object.entries(saved).filter(([k, x]) => k in e.slack!.rules && x !== undefined && x !== null));
+  const rules = e.slack && Object.fromEntries(Object.entries(saved).filter(savedRule(e.slack.rules)));
   // turned on or off but the primary hasn't answered yet: say so instead of the old state
   const state = e.slack && typeof saved.enabled === "boolean" && saved.enabled !== e.slack.rules.enabled
     ? (saved.enabled ? "connecting" : "off") : e.slack?.state;
@@ -609,8 +617,8 @@ export function settingsShown(v: SettingsView): SettingsView {
     fallbacks: e.fallbacks || current.fallbacks ? shownFallbacks : e.fallbacks,
     // the cloud answers a save with the saved `current` but the previous `effective` until the primary pushes again
     hosts: e.hosts?.map((h) => ({ ...h, priority: current.fleet?.host_priority?.[h.host] ?? h.priority, tags: current.fleet?.host_tags?.[h.host] ?? h.tags })),
-    slack: e.slack && { ...e.slack, state: state!, rules: { ...e.slack.rules, ...rules } },
-    discord: e.discord && { ...e.discord, state: dstate!, rules: { ...e.discord.rules, ...drules } },
+    slack: e.slack && { ...e.slack, state: state!, rules: withSaved(e.slack.rules, rules) },
+    discord: e.discord && { ...e.discord, state: dstate!, rules: withSaved(e.discord.rules, drules) },
   } };
 }
 
@@ -622,7 +630,8 @@ export const mediaDaysOf = (v: SettingsView | null | undefined): number => {
   return MEDIA_DAYS.includes(d) ? d : 7;
 };
 
-export type SlackRules = { enabled: boolean; channels: string[]; daily_limit: number; signature: string };
+/** `cli`: the AI CLIs its tasks run on, first choice first; empty = the lead's own order; absent on an older primary. */
+export type SlackRules = { enabled: boolean; channels: string[]; daily_limit: number; signature: string; cli?: string[] };
 /** One line of a Slack Check (src/slack.ts `checkSlack`): id "app_token", "user_token", "scope:<s>" or "channel:<ID>". */
 export type SlackCheckItem = { id: string; status: "ok" | "warn" | "fail"; detail?: string; code?: string };
 export type SlackCheck = { at: string; items: SlackCheckItem[] };
@@ -645,7 +654,7 @@ export const slackChannels = (text: string): string[] => [...new Set((text.toUpp
 export const slackSignature = (user?: string) => `🤖 Noop (lead) · Opus 5.5 acting for @${user || "you"}`;
 
 export type DiscordGuildRule = { id: string; name?: string; channels: string[] };
-export type DiscordRules = { enabled: boolean; guilds: DiscordGuildRule[]; daily_limit: number; signature: string };
+export type DiscordRules = { enabled: boolean; guilds: DiscordGuildRule[]; daily_limit: number; signature: string; keywords?: string[]; cli?: string[] };
 export type DiscordView = {
   state: "off" | "setup" | "connecting" | "connected" | "error";
   bot?: string; app?: string; error?: string;

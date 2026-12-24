@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { backoffMinutes, isMergeCard, isNoChangeRoutine, mergeHeadline, sameWaitAgain, EVENT_FALLBACK_MIN, tooManyWakes, waitKind, waitMeta } from "../src/waits";
+import { answersFollowUp, backoffMinutes, CHECKPOINT_NOTE, isMergeCard, isNoChangeRoutine, mergeHeadline, mergesPr, sameWaitAgain, EVENT_FALLBACK_MIN, tooManyWakes, waitKind, waitMeta } from "../src/waits";
 
 test("CI wait_check backs off 5 → 10 → 20 → 40 minutes", () => {
   expect([0, 1, 2, 3, 4, 9].map(backoffMinutes)).toEqual([5, 10, 20, 40, 40, 40]);
@@ -29,9 +29,18 @@ test("D: merge cards are recognised and lead with the PR link", () => {
   expect(mergeHeadline("见 https://github.com/huacnlee/omamail/pull/457 head 7c0b2a0")).toBe("https://github.com/huacnlee/omamail/pull/457 需要你点合并");
 });
 
+test("D: an option that merges a PR is told from one that does not", () => {
+  const pr = "https://github.com/o/r/pull/7";
+  for (const o of [`A: 现在合并 ${pr} — x`, `A: 同意由我合并 ${pr} 并发布`, `A: 合并 [r#7](${pr})`, `A: Merge ${pr} now`, "A: 接受，等 CI 通过后合并 #2359", "A: 合并 https://github.com/native-shell/publisher/pull/21 并发布"]) expect(mergesPr(o)).toBe(true);
+  for (const o of [`B: 先不合并 ${pr}`, `B: 不要合并 ${pr}`, `A: 把 main 合并进 ${pr}`, `A: 已合并 ${pr}`, `B: Do not merge ${pr}`, `A: Merge main into ${pr}`, "A: 合并两个设置项", "A: 关闭 #4505 — 修复 #4510 已合并"]) expect(mergesPr(o)).toBe(false);
+});
+
 test("routine runs without changes stay out of the owner channel", () => {
   expect(isNoChangeRoutine("routine:own-prs-ci", "本轮没有修改或推送。")).toBe(true);
   expect(isNoChangeRoutine("owner@chat", "本轮没有修改")).toBe(false);
+  expect(isNoChangeRoutine("routine:slack-watch", "Slack：3 条消息，没有新的代答。\n需要老板处理：Alice 要 OTC 权限，周五前")).toBe(false);
+  expect(isNoChangeRoutine("routine:slack-watch", "没有新的代答。**需要老板处理**: Alice 要权限")).toBe(false);
+  expect(isNoChangeRoutine("routine:slack-watch", "Slack：没有新消息，不需要老板处理：都是通知")).toBe(true);
   expect(isNoChangeRoutine("routine:pr-review", "审了 nsh #981，发了评论")).toBe(false);
 });
 
@@ -51,4 +60,22 @@ describe("event waits (T-10749)", () => {
     expect(sameWaitAgain({ resumed: "yes", waiting_on: "NSH v0.7.0" }, "CI of #12")).toBe(false);
     expect(sameWaitAgain({ waiting_on: "NSH v0.7.0" }, "NSH v0.7.0")).toBe(false);
   });
+});
+
+test("a run answers the owner's message until one run has reported back", () => {
+  const run = (status: string, tail = "") => `\n\n## Run 2026-01-01T03:00:00Z · pc · claude\n**${status}** — text\n${tail}`;
+  const asked = "\n\n## Owner follow-up 2026-01-01T04:00:00Z\n> where are the notes?\n";
+  const spec = "Weekly release." + run("waiting", "\n**Waiting on:** CI (check again later)\n");
+  expect(answersFollowUp(spec)).toBe(false); // a timer wake
+  expect(answersFollowUp(spec + asked)).toBe(true);
+  expect(answersFollowUp(spec + asked + run("waiting"))).toBe(false); // the next wake after the answer
+  expect(answersFollowUp(spec + asked + run("done") + asked)).toBe(true); // asked again
+  expect(answersFollowUp(spec + asked + "\n\n> Attempt 1 failed: x. Try a different approach.\n")).toBe(true); // a retry
+  // runs without the result: a split into sub-tasks, a card, a checkpoint at the work limit
+  expect(answersFollowUp(spec + asked + run("delegated") + "\n\n## Results from delegated subtasks\n### T-2\nok")).toBe(true);
+  expect(answersFollowUp(spec + asked + run("needs_decision") + "\n\n## Decision D-1 (judge)\nA: **A**")).toBe(true);
+  expect(answersFollowUp(spec + asked + run("waiting", `${CHECKPOINT_NOTE}\n\n**Waiting on:** build 12\n`))).toBe(true);
+  expect(answersFollowUp(spec + asked + run("delegated") + run("done"))).toBe(false);
+  // the words quoted in a request are not a message from the owner
+  expect(answersFollowUp('The body ends with "## Owner follow-up <time>".')).toBe(false);
 });

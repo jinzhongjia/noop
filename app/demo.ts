@@ -36,7 +36,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
   const channels: { slug: string; name: string; goal: string; created: string; archived: boolean }[] = [];
   const files = new Map<string, { content: string; updated: string }>();
   const docs = new Map<string, string>();
-  let demoSecrets: { name: string; updated: string }[] = [{ name: "SLACK_APP_TOKEN", updated: iso(60 * 24 * 3) }, { name: "SLACK_USER_TOKEN", updated: iso(60 * 24 * 3) }];
+  let demoSecrets: { name: string; updated: string }[] = [{ name: "DISCORD_BOT_TOKEN", updated: iso(60 * 24 * 3) }, { name: "SLACK_APP_TOKEN", updated: iso(60 * 24 * 3) }, { name: "SLACK_USER_TOKEN", updated: iso(60 * 24 * 3) }];
   const DEMO_IP = "203.0.113.7";
   const demoAllowList: string[] = [];
   const demoAllow = () => ({ entries: demoAllowList.map((value) => ({ value, mine: value === DEMO_IP || value === "203.0.113.0/24" })), on: demoAllowList.length > 0, ip: DEMO_IP, machines: [] });
@@ -112,8 +112,13 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         media_days: 30,
         slack: {
           state: "connected", team: "Acme", user: L("you", "你"), received: 6, replied: 2, waiting: 0,
-          rules: { enabled: true, channels: ["C0123ABCD"], daily_limit: 10, signature: "" },
+          rules: { enabled: true, channels: ["C0123ABCD"], daily_limit: 10, signature: "", cli: [] },
           manifest: { display_information: { name: "Noop" } },
+        },
+        discord: {
+          state: "connected", bot: "acme-bot", app: "1100000000000000000", received: 12, replied: 3, waiting: 0, permissions: "274877991936",
+          guilds: [{ id: "1100000000000000001", name: L("Acme Community", "Acme 社区"), channels: [{ id: "2200000000000000001", name: "help" }, { id: "2200000000000000002", name: "general" }] }],
+          rules: { enabled: true, guilds: [{ id: "1100000000000000001", name: L("Acme Community", "Acme 社区"), channels: ["2200000000000000001"] }], daily_limit: 20, signature: "", keywords: ["@Acme"], cli: ["codex", "claude"] },
         },
       },
       options: { clis: [["claude", "codex", "agy", "opencode", "devin"], ["claude"], ["codex", "claude"], ["claude", "codex"], ["codex"], ["opencode"], ["claude", "opencode"], ["opencode", "claude"], ["claude", "codex", "opencode"], ["devin"], ["claude", "devin"], ["agy"], ["claude", "agy"]], autonomy: ["onboarding", "assisted", "autonomous"] },

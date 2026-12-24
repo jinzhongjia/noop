@@ -394,6 +394,17 @@ test("trackedPrs reads PR urls from spec and repo #N from title, not from run lo
   expect(trackedPrs({ title: "NSH #1846：放大后变糊" }, "no pr yet")).toEqual([]);
 });
 
+test("trackedPrs ignores PRs that only appear in the quoted channel history", () => {
+  const pr = (n: number) => `https://github.com/longbridge/nsh/pull/${n}`;
+  const body = (asked: string, end: string) => `The owner (CEO) said in chat:\n\n> ${asked}\n\n## The channel just before this message\nThe owner writes tersely.\n\n- [14:59] Pigsy (T-1): merged ${pr(1)}\n- [15:05] Pigsy (T-2): opened ${pr(2)}\n${end}`;
+  const handle = "\nHandle it like a capable chief of staff.";
+  expect(trackedPrs({ title: "Send a link" }, body("send this link", handle))).toEqual([]);
+  // the owner's own message, the lines after the history and waiting_on still count
+  expect(trackedPrs({ title: "x" }, body(`merge ${pr(3)}`, `\nThis continues T-9 (done): see ${pr(4)}\n${handle}`))).toEqual(["longbridge/nsh#3", "longbridge/nsh#4"]);
+  expect(trackedPrs({ title: "x", waiting_on: `CI of ${pr(2)}` }, body("fix it", handle))).toEqual(["longbridge/nsh#2"]);
+  expect(trackedPrs({ title: "x" }, body("fix it", `${handle}\n\n## Owner added\n${pr(5)}`))).toEqual(["longbridge/nsh#5"]);
+});
+
 
 test("merged PRs wake a task once for acceptance checks; waiting again afterwards closes it with a verification gap", () => {
   const id = "T-9406-test";
