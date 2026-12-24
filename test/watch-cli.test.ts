@@ -3,9 +3,9 @@ import { taskAccount } from "../src/accounts";
 import { allowedClis, cliHintPatch, cliPolicy, failoverAllowed, watchClis } from "../src/core";
 import { DISCORD_SOURCE, discordRules } from "../src/discord";
 
-// src/state/hub.ts reaches "nsh" only through i18n's language signal; a plain stand-in is enough here
-mock.module("nsh", () => ({ signal: <T>(v: T) => Object.assign(() => v, { set: (n: T) => { v = n; } }) }));
-const { settingsShown } = await import("../../src/state/hub");
+// app/hub.ts reaches "nsh" only through i18n's language signal; a plain stand-in is enough here
+mock.module("nsh", () => ({ localeSettings: { language: () => "en" }, signal: <T>(v: T) => Object.assign(() => v, { set: (n: T) => { v = n; } }) }));
+const { settingsShown } = await import("../app/hub");
 
 const cfg = (slack?: unknown, discord?: unknown): any => ({ clis: { agents: { lead: ["claude"] } }, slack: { cli: slack }, discord: { cli: discord } });
 const slack = { agent: "lead", source: "routine:slack-watch", cli: "auto" };
