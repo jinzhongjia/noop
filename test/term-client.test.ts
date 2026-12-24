@@ -24,6 +24,7 @@ test("ticket → socket → ready → output on the screen → keystrokes out", 
   s.input("ls\r"); expect(sent.length).toBe(0); // nothing goes out before the machine is ready
   ws.onmessage!({ data: JSON.stringify({ type: "ready" }) });
   expect(s.state).toBe("live");
+  expect(JSON.parse(String(sent.shift()))).toEqual({ type: "resize", cols: 100, rows: 30 }); // the size goes out once the shell exists
   ws.onmessage!({ data: new TextEncoder().encode("hello \x1b[31mred\x1b[0m\r\n").buffer });
   expect(text(s)).toContain("hello red");
   s.input("ls\r");
@@ -67,4 +68,28 @@ test("leaving while the ticket is on its way opens nothing", async () => {
   expect(await started).toBe(false);
   expect(opened).toBe(0);
   expect(s.state).toBe("closed");
+});
+
+test("big input goes out in frames under the Worker's 64 KiB limit", async () => {
+  const { ws, sent } = fake();
+  const s = new TermSession({ api: async () => ({ ok: true, status: 200, data: { ticket: "T" } }), wsBase: "https://h", token: "t", open: () => ws, changed: () => {} });
+  await s.start("box-1");
+  ws.onmessage!({ data: JSON.stringify({ type: "ready" }) });
+  sent.length = 0;
+  s.input("a".repeat(70_000) + "\r");
+  expect(sent.length).toBeGreaterThan(1);
+  expect((sent as Uint8Array[]).every((f) => f.byteLength <= 64 * 1024)).toBe(true);
+  expect((sent as Uint8Array[]).reduce((n, f) => n + f.byteLength, 0)).toBe(70_001);
+});
+
+test("a late close of the previous socket does not close the next attempt", async () => {
+  const a = fake(), b = fake();
+  const socks = [a.ws, b.ws];
+  const s = new TermSession({ api: async () => ({ ok: true, status: 200, data: { ticket: "T" } }), wsBase: "https://h", token: "t", open: () => socks.shift()!, changed: () => {} });
+  await s.start("box-1");
+  a.ws.onmessage!({ data: JSON.stringify({ type: "ready" }) });
+  a.ws.onmessage!({ data: JSON.stringify({ type: "exit", code: 0 }) });
+  await s.start("box-1");
+  a.ws.onclose!(); // the old socket reports its close late
+  expect(s.state).toBe("connecting");
 });

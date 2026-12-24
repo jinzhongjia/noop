@@ -47,6 +47,7 @@ const hex2 = (n: number) => clamp(n | 0, 0, 255).toString(16).padStart(2, "0");
 
 type PState = "ground" | "esc" | "escInter" | "csi" | "osc" | "oscEsc" | "str" | "strEsc";
 
+const MAX_CELL_TEXT = 16; // a base char plus a generous run of combining marks
 export class TermScreen {
   cursor = { x: 0, y: 0, visible: true };
   title = "";
@@ -69,6 +70,8 @@ export class TermScreen {
   // parser state lives on the instance so sequences can be split across write() calls
   private ps: PState = "ground";
   private buf = "";
+  /** DECCKM (`CSI ? 1 h`): the shell wants application-mode arrow keys. */
+  appCursor = false;
 
   constructor(cols: number, rows: number, scrollback = 2000) {
     this.limit = Math.max(0, scrollback | 0);
@@ -78,11 +81,12 @@ export class TermScreen {
   }
 
   reset(): void {
+    this.pen = {}; // before the grid: blank cells take the pen's background
     this.grid = Array.from({ length: this.nrows }, () => this.blankLine());
     this.sb = [];
     this.mainGrid = null;
     this.altScreen = false;
-    this.pen = {};
+    this.appCursor = false;
     this.cursor.x = this.cursor.y = 0;
     this.cursor.visible = true;
     this.title = "";
@@ -115,8 +119,9 @@ export class TermScreen {
     // Fix every stored line to the new width (also the stashed main screen while in alt).
     const fit = (l: Line) => {
       if (l.length > cols) {
+        const orphaned = l[cols]!.ch === ""; // the cut falls between a wide char and its second half
         l.length = cols;
-        if (cols > 0 && l[cols - 1]!.ch === "") l[cols - 1] = this.blank(); // don't strand half a wide char
+        if (orphaned) l[cols - 1] = this.blank(); // the first half must not stay without the second
       }
       while (l.length < cols) l.push(this.blank());
     };
@@ -325,7 +330,7 @@ export class TermScreen {
       let x = this.wrap ? cur.x : cur.x - 1;
       const l = this.grid[cur.y]!;
       if (x > 0 && l[x]!.ch === "") x--;
-      if (x >= 0) l[x]!.ch += ch;
+      if (x >= 0 && l[x]!.ch.length < MAX_CELL_TEXT) l[x]!.ch += ch; // endless marks on one cell must not grow without bound
       return;
     }
     if (w > this.cols) return; // 2-wide char in a 1-col terminal can never fit
@@ -411,7 +416,7 @@ export class TermScreen {
         this.cutAt(l, cur.x);
         l.splice(cur.x, k);
         while (l.length < cols) l.push(this.blank());
-        this.cutAt(l, cur.x);
+        if (cur.x < l.length && l[cur.x]!.ch === "") l[cur.x] = this.blank(); // the second half of a deleted wide char
         break;
       }
       case "@": {
@@ -452,6 +457,7 @@ export class TermScreen {
   private mode(m: number, on: boolean) {
     switch (m) {
       case 7: this.autowrap = on; break;
+      case 1: this.appCursor = on; break; // DECCKM: arrow keys send ESC O A instead of ESC [ A
       case 25: this.cursor.visible = on; break;
       case 47: case 1047: case 1049: this.setAlt(on, m === 1049); break;
     }

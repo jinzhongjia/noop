@@ -138,11 +138,11 @@ test("the authenticator is asked for a fresh code each time, and no terminal wit
   const none = await openTerminal(hub, session, "box-1", null); // nothing bound at all: fail closed
   expect([none.status, (none as any).body.code]).toEqual([403, "totp_required"]);
   hub.set("totp", { secret: SECRET, bound: Date.now() });
-  expect((await openTerminal(hub, session, "box-1", null)).status).toBe(401);
-  expect((await openTerminal(hub, session, "box-1", "000000")).status).toBe(401);
+  expect((await openTerminal(hub, session, "box-1", null)).status).toBe(403);
+  expect((await openTerminal(hub, session, "box-1", "000000")).status).toBe(403);
   const code = await hotp(b32decode(SECRET), stepAt());
   expect((await openTerminal(hub, session, "box-1", code)).status).toBe(200);
-  expect((await openTerminal(hub, session, "box-1", code)).status).toBe(401); // a code works once
+  expect((await openTerminal(hub, session, "box-1", code)).status).toBe(403); // a code works once
 });
 
 test("wrong codes count toward the sign-in's daily lockout and raise an alert", async () => {
@@ -150,7 +150,7 @@ test("wrong codes count toward the sign-in's daily lockout and raise an alert", 
   const session = await ownerSession(hub);
   await machineOnline(hub);
   hub.set("totp", { secret: SECRET, bound: Date.now() });
-  for (let i = 0; i < 20; i++) expect((await openTerminal(hub, session, "box-1", "000000")).status).toBe(401);
+  for (let i = 0; i < 20; i++) expect((await openTerminal(hub, session, "box-1", "000000")).status).toBe(403);
   const locked = await openTerminal(hub, session, "box-1", await hotp(b32decode(SECRET), stepAt())); // even a right code
   expect(locked.status).toBe(429);
   expect(hub.get("auth_fails").n).toBe(20);

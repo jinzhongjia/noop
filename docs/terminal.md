@@ -2,7 +2,7 @@
 
 Open a shell in a machine's Home folder (the primary or any worker) from the web client or the app: **Settings → Machines → the machine → Open terminal**. No workspace is involved; you land in `$HOME` and work from there.
 
-Off by default. A machine offers its terminal only after you write this in its `config.local.toml` and restart it (`noop restart`):
+Off by default. A machine offers its terminal only after you write this in its `config.local.toml` and restart it (`brew services restart noop`, or your own service manager; see docs/deploy.md):
 
 ```toml
 [terminal]

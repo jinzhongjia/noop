@@ -7246,7 +7246,7 @@ function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
   const start = () => { const c = untracked(totp).trim(); totp.set(""); void session.start(props.host, c); };
   const CELL_W = 7.8, CELL_H = 17;
   const key = (e: { key: string; modifiers: { control: boolean; alt: boolean; shift: boolean; platform: boolean } }) => {
-    const b = keyToBytes({ key: e.key, ctrl: e.modifiers.control, alt: e.modifiers.alt, shift: e.modifiers.shift, meta: e.modifiers.platform });
+    const b = keyToBytes({ key: e.key, ctrl: e.modifiers.control, alt: e.modifiers.alt, shift: e.modifiers.shift, meta: e.modifiers.platform }, session.screen.appCursor);
     if (b != null) session.input(b);
   };
   const quick: [string, string][] = [["Esc", "\x1b"], ["Tab", "\t"], ["^C", "\x03"], ["^D", "\x04"], ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["←", "\x1b[D"], ["→", "\x1b[C"]];
@@ -7272,7 +7272,7 @@ function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
         onLayout={({ bounds }) => session.resize(bounds.size.width / CELL_W - 2, bounds.size.height / CELL_H)}
         style={{ flex: 1, backgroundColor: TERM_BG, borderRadius: 8, padding: 8, overflow: "hidden" }}
       >
-        <Each of={(tick(), session.screen.rows())}>
+        <Each of={(tick(), session.screen.visible())}>
           {(row) => (
             <Text style={{ fontFamily: MONO, fontSize: 13, lineHeight: CELL_H, color: TERM_FG, numberOfLines: 1 }}>
               {row().length ? row().map((r) => (
@@ -7284,7 +7284,7 @@ function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
       </View>
       <If when={st() === "live"}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <Each of={quick}>{(q) => <Button label={q()[0]} variant="secondary" size="sm" onPress={() => session.input(q()[1])} />}</Each>
+          <Each of={quick}>{(q) => <Button label={q()[0]} variant="secondary" size="sm" onPress={() => session.input(session.screen.appCursor && /^\x1b\[[A-D]$/.test(q()[1]) ? q()[1].replace("[", "O") : q()[1])} />}</Each>
           <Input
             autoComplete="off" autoCorrect={false} autoCapitalize="none" testID="term-line"
             accessibilityLabel={L("Type here and press Return", "在此输入，回车发送")} placeholder={L("Type here, Return sends", "在此输入，回车发送")}

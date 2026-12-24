@@ -127,6 +127,8 @@ export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; 
   if (process.platform === "win32") { console.log("terminal: not supported on Windows yet"); return null; }
   if (!termBase(cfg) || !cfg.server?.token) return null;
   const base = termBase(cfg).replace(/^http/i, "ws");
+  // the machine key goes over this socket and the relay is not authenticated any other way: no plaintext off this machine
+  if (!/^wss:\/\//i.test(base) && !/^ws:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?(\/|$)/i.test(base)) { console.log("terminal: refused, the Worker address must be https:// (plain http only for localhost)"); return null; }
   const env: Env = { wsBase: base, token: cfg.server.token, host, spawn: opts.spawn ?? spawnPty, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS };
   const live = new Set<() => void>();
   let backoff = 5_000, stopped = false, current: WebSocket | null = null;

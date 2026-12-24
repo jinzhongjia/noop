@@ -17,6 +17,10 @@ type Api = (method: string, path: string, body?: unknown) => Promise<{ ok: boole
 export type TermState = "idle" | "connecting" | "live" | "closed";
 /** How long the machine has to answer after the Worker asked it to open a shell (the Worker gives up after 15 s). */
 const READY_MS = 16_000;
+/** The Worker refuses frames over 64 KiB (and closes the terminal), so bigger input goes out in pieces. */
+const CHUNK = 32 * 1024;
+/** The ticket request must not hang the page in "connecting". */
+const TICKET_MS = 15_000;
 const enc = new TextEncoder();
 
 export class TermSession {
@@ -39,9 +43,17 @@ export class TermSession {
   async start(host: string, totp = ""): Promise<boolean> {
     if (this.state === "connecting" || this.state === "live") return false;
     this.closing = false;
+    const previous = this.ws; // detach the last socket first: its late close event must not touch this attempt
+    this.ws = null;
+    try { previous?.close(1000, "replaced"); } catch {}
     this.screen.reset();
     this.set("connecting");
-    const r = await this.o.api("POST", "/api/term/ticket", { host, ...(totp ? { totp } : {}) });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const r = await Promise.race([
+      this.o.api("POST", "/api/term/ticket", { host, ...(totp ? { totp } : {}) }),
+      new Promise<{ ok: boolean; status: number; data: Record<string, unknown> }>((res) => { timer = setTimeout(() => res({ ok: false, status: 0, data: { error: "The terminal request timed out", code: "timeout" } }), TICKET_MS); }),
+    ]);
+    clearTimeout(timer);
     const ticket = r.data.ticket;
     if (this.closing) return false; // the page was left while the ticket was on its way
     if (!r.ok || typeof ticket !== "string") { this.set("closed", String(r.data.error ?? `HTTP ${r.status}`), String(r.data.code ?? "")); return false; }
@@ -53,7 +65,12 @@ export class TermSession {
       if (this.ws !== ws) return;
       if (typeof m.data === "string") {
         let d: any; try { d = JSON.parse(m.data); } catch { return; } // "pong"
-        if (d?.type === "ready") { this.set("live"); this.ping = setInterval(() => { try { ws.send("ping"); } catch {} }, 60_000); }
+        if (d?.type === "ready") {
+          this.set("live");
+          // the page may have been resized while connecting; the machine ignores resizes before its shell exists
+          try { ws.send(JSON.stringify({ type: "resize", cols: this.cols, rows: this.rows })); } catch {}
+          this.ping = setInterval(() => { try { ws.send("ping"); } catch {} }, 60_000);
+        }
         else if (d?.type === "exit") this.finish(d.error ? String(d.error) : `exit ${d.code ?? 0}`);
       } else if (m.data instanceof ArrayBuffer || ArrayBuffer.isView(m.data)) {
         const v = m.data as ArrayBufferView;
@@ -73,7 +90,11 @@ export class TermSession {
   }
 
   /** Keystrokes (`keyToBytes`) or pasted text. */
-  input(text: string) { if (this.state === "live" && text) try { this.ws?.send(enc.encode(text)); } catch {} }
+  input(text: string) {
+    if (this.state !== "live" || !text) return;
+    const b = enc.encode(text);
+    try { for (let i = 0; i < b.length; i += CHUNK) this.ws?.send(b.subarray(i, i + CHUNK)); } catch {}
+  }
 
   resize(cols: number, rows: number) {
     cols = Math.max(10, Math.min(500, Math.floor(cols))); rows = Math.max(3, Math.min(200, Math.floor(rows)));

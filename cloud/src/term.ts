@@ -53,7 +53,7 @@ export class Tickets {
 export const hostSockets = (s: Sockets, host: string) => s.byTag(`th:${host}`).filter((w) => w.readyState === undefined || w.readyState === 1);
 export const connectedHosts = (s: Sockets, known: string[]) => known.filter((h) => HOST_NAME.test(h) && hostSockets(s, h).length > 0);
 export const sessionTag = (id: string) => `ts:${id}`;
-export const openSessions = (s: Sockets) => s.byTag("to").length;
+export const openSessions = (s: Sockets) => s.byTag("to").filter((w) => w.readyState === undefined || w.readyState === 1).length;
 
 /** Copy a frame to the other end of the session the socket belongs to. Returns false when the frame was refused. */
 export function forward(s: Sockets, ws: Sock, data: string | ArrayBuffer): boolean {

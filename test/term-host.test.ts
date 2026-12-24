@@ -35,6 +35,8 @@ const cfgFor = (port: number, extra: Record<string, unknown> = {}) => ({ cloud: 
 test("off unless the machine opts in", () => {
   expect(startTermHost({ cloud: { url: "http://x" }, server: { token: "t" } }, "m")).toBeNull();
   expect(startTermHost({ cloud: { url: "http://x" }, server: { token: "t" }, terminal: { enabled: false } }, "m")).toBeNull();
+  // the machine key must not travel in clear text beyond this machine
+  expect(startTermHost({ cloud: { url: "http://relay.example.com" }, server: { token: "t" }, terminal: { enabled: true } }, "m")).toBeNull();
 });
 
 test("the shell's environment carries no Noop credentials", () => {

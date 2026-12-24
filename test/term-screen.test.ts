@@ -390,3 +390,31 @@ describe("robustness", () => {
     expect(performance.now() - t0).toBeLessThan(5000);
   });
 });
+
+describe("review fixes", () => {
+  test("DECCKM is tracked and reset", () => {
+    const t = mk(10, 3);
+    t.write("\x1b[?1h"); expect(t.appCursor).toBe(true);
+    t.write("\x1b[?1l"); expect(t.appCursor).toBe(false);
+    t.write("\x1b[?1h"); t.reset(); expect(t.appCursor).toBe(false);
+  });
+  test("reset drops the pen's background", () => {
+    const t = mk(5, 2);
+    t.write("\x1b[44m"); t.reset();
+    expect(t.visible()[0]!.every((r) => r.bg === undefined)).toBe(true);
+  });
+  test("shrinking never strands half a wide char", () => {
+    const t = mk(4, 1); t.write("ab中"); t.resize(3, 1);
+    expect(trimmed(t)).toEqual(["ab"]);
+    const u = mk(4, 1); u.write("a中b"); u.resize(3, 1);
+    expect(trimmed(u)).toEqual(["a中"]);
+  });
+  test("CSI P on the left half of a wide char erases only that char", () => {
+    const t = mk(6, 1); t.write("a中b\x1b[1;2H\x1b[P");
+    expect(trimmed(t)).toEqual(["a b"]);
+  });
+  test("combining marks on one cell are bounded", () => {
+    const t = mk(5, 1); t.write("a" + "\u0301".repeat(5000));
+    expect(trimmed(t)[0]!.length).toBeLessThanOrEqual(16);
+  });
+});

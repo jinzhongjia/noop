@@ -843,6 +843,7 @@ export class Hub extends DurableObject<Env> {
       this.sql.exec("DELETE FROM oauth_refresh");
       this.sql.exec("DELETE FROM oauth_codes");
       this.sql.exec("DELETE FROM auth_codes");
+      for (const w of this.ctx.getWebSockets("to")) { closePeers(this.termSockets, w, "session revoked"); try { w.close(1008, "session revoked"); } catch {} } // live shells go with the logins
       this.alert({ level: "warn", title: L("All logins revoked", "所有登录已撤销"), lead: L(`${n} login(s) (phones, browsers, MCP connectors) were signed out and need to log in again with an email code.`, `${n} 个登录（手机、浏览器、MCP 连接器）已被踢下线，需要重新用邮箱验证码登录。`),
         facts: [[L("By", "操作方"), req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机")]], advice: [] });
       return json({ ok: true, revoked: n });
@@ -1179,15 +1180,18 @@ export class Hub extends DurableObject<Env> {
       const day = new Date().toISOString().slice(0, 10), fails = this.get("auth_fails"); // the sign-in's counter: both share one daily allowance
       const failed = fails?.day === day ? Number(fails.n) || 0 : 0;
       if (failed >= FAILS_PER_DAY) return json({ error: L("Too many failed verifications today, locked until 00:00 UTC", "今天验证失败次数太多，已锁定到 UTC 0 点"), code: "locked" }, 429);
+      // 403, not 401: a mistyped code must not look like an expired session (the app signs out on 401)
       const code = typeof body?.totp === "string" ? body.totp.replace(/\s/g, "") : "";
-      if (!/^\d{6}$/.test(code)) return json({ error: L("Enter a fresh 2FA code (each code works once)", "请输入新的两步验证码（每个验证码只能用一次）"), code: "totp" }, 401);
+      if (!/^\d{6}$/.test(code)) return json({ error: L("Enter a fresh 2FA code (each code works once)", "请输入新的两步验证码（每个验证码只能用一次）"), code: "totp" }, 403);
+      this.set("auth_fails", { day, n: failed + 1 }); // reserve the attempt before the await so parallel guesses all count
       const step = await totpMatch(tf.secret, code, tf.last ?? -1);
       if (step == null || (this.totp()?.last ?? -1) >= step) {
-        this.set("auth_fails", { day, n: failed + 1 });
         this.alert({ level: "warn", title: L("Wrong 2FA code for a terminal", "打开终端时两步验证码错误"), lead: L(`Someone signed in as the owner asked for a terminal on ${host} with a wrong 2FA code.`, `已登录的账号想在 ${host} 上打开终端，但两步验证码不对。`),
           ...this.origin(req), advice: [L("If this was not you, a session token may be stolen: run `noop revoke-sessions` on your host.", "如果不是你本人：会话令牌可能被盗，请在主机上运行 `noop revoke-sessions`。")] });
-        return json({ error: L("The 2FA code is wrong (or already used)", "两步验证码不对（或已用过）"), code: "totp" }, 401);
+        return json({ error: L("The 2FA code is wrong (or already used)", "两步验证码不对（或已用过）"), code: "totp" }, 403);
       }
+      const now = this.get("auth_fails"); // right code: give the reserved attempt back
+      if (now?.day === day) this.set("auth_fails", { day, n: Math.max(0, (Number(now.n) || 1) - 1) });
       this.set("totp", { ...tf, last: step });
       return json({ ticket: this.tickets.issue(who.session, host, req.headers.get("user-agent") ?? "") });
     }
@@ -1214,7 +1218,10 @@ export class Hub extends DurableObject<Env> {
 
   webSocketMessage(ws: WebSocket, data: string | ArrayBuffer) { // incoming frames bill as 1/20 of a request (pings are auto-answered)
     this.settle(1 / 20, "ws");
-    if (data != null && this.ctx.getTags(ws).some((t) => t.startsWith("ts:")) && !forward(this.termSockets, ws, data)) try { ws.close(1009, "bad frame"); } catch {}
+    if (data != null && this.ctx.getTags(ws).some((t) => t.startsWith("ts:"))) {
+      if (this.level() === "shed") { closePeers(this.termSockets, ws, "budget"); try { ws.close(1013, "over today's budget"); } catch {} return; } // established terminals stop too
+      if (!forward(this.termSockets, ws, data)) try { ws.close(1009, "bad frame"); } catch {}
+    }
   }
   webSocketClose(ws: WebSocket) {
     try { ws.close(); } catch {}
