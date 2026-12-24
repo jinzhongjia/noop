@@ -185,3 +185,46 @@ test("at most four terminals at once", async () => {
   for (let i = 0; i < 4; i++) expect((await openTerminal(hub, session)).status).toBe(200);
   expect((await openTerminal(hub, session)).status).toBe(429);
 });
+
+test("switching a machine's terminal on from the app needs the owner, a fresh 2FA code, and reaches the machine; off needs only the session", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const session = await ownerSession(hub);
+  const post = (body: unknown, token: string = session) => hub.handle(req("/api/term/enable", { token, body }));
+  const inbox = async () => ((await (await hub.handle(req("/api/host/inbox?after=0", { token: "machine-key" }))).json()) as any).items.filter((i: any) => i.type === "terminal");
+  expect((await post({ host: "box-1", enabled: true }, "machine-key")).status).toBe(403); // the machine key can't switch shells on
+  expect((await post({ host: "box-1", enabled: true }, "")).status).toBe(401);
+  expect((await post({ host: "../x", enabled: true })).status).toBe(400);
+  const none = await post({ host: "box-1", enabled: true, totp: "123456" }); // no authenticator bound: no shell either
+  expect([none.status, ((await none.json()) as any).code]).toEqual([403, "totp_required"]);
+  hub.set("totp", { secret: SECRET, bound: Date.now() });
+  const nocode = await post({ host: "box-1", enabled: true });
+  expect([nocode.status, ((await nocode.json()) as any).code]).toEqual([403, "totp"]);
+  const wrong = await post({ host: "box-1", enabled: true, totp: "000000" });
+  expect(wrong.status).toBe(403);
+  expect(await inbox()).toEqual([]);
+  expect(((await (await hub.handle(req("/api/term/hosts", { token: session }))).json()) as any).enabled).toEqual([]);
+
+  const code = await freshCode(hub);
+  const ok = await post({ host: "box-1", enabled: true, totp: code });
+  expect(ok.status).toBe(200);
+  expect(await inbox()).toMatchObject([{ type: "terminal", host: "box-1", enabled: true }]);
+  expect(((await (await hub.handle(req("/api/term/hosts", { token: session }))).json()) as any).enabled).toEqual(["box-1"]);
+  expect((await post({ host: "box-1", enabled: true, totp: code })).status).toBe(403); // a code works once
+
+  // the general settings route can't smuggle it in without the code
+  await hub.handle(req("/api/settings", { token: session, method: "PUT", body: { terminal: { hosts: { "box-2": true } }, media_days: 7 } }));
+  expect((await inbox()).length).toBe(1);
+
+  // off: no code, live shells and the machine's offer go at once
+  const machine = await machineOnline(hub);
+  const off = await post({ host: "box-1", enabled: false });
+  expect(off.status).toBe(200);
+  expect(machine.closed?.code).toBe(1000);
+  expect(await inbox()).toMatchObject([{ host: "box-1", enabled: true }, { host: "box-1", enabled: false }]);
+  expect(((await (await hub.handle(req("/api/term/hosts", { token: session }))).json()) as any).enabled).toEqual([]);
+  // the machine reconnecting before it has read the setting is turned away, no terminal can be had from it; switching on again lifts that
+  expect((await hub.handle(req("/api/term/host", { token: "machine-key", host: "box-1", ws: true }))).status).toBe(403);
+  expect((await hub.handle(req("/api/term/host", { token: "machine-key", host: "box-2", ws: true }))).headers.get("x-ws")).toBe("1"); // others are not held
+  expect((await post({ host: "box-1", enabled: true, totp: await freshCode(hub) })).status).toBe(200);
+  expect((await hub.handle(req("/api/term/host", { token: "machine-key", host: "box-1", ws: true }))).headers.get("x-ws")).toBe("1");
+});
