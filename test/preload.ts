@@ -12,13 +12,14 @@ import { join } from "node:path";
 // bun 1.4 resets the default timeout for each test file, so setDefaultTimeout here reached only the first file and
 // every other one stayed at 5 s (e3c73ab failed 4 tests "timed out after 5000ms" at load ~30). Prepend the call to
 // each test file as it loads, on its first line so stack-trace line numbers stay right. `bun test --timeout` would
-// also work, but self-update runs plain `bun test` from the previous release's code.
+// also work, but self-update runs plain `bun test` from the previous release's code. The filter must match the suite's
+// file names: the rename to *.spec.ts slipped past it and put every file back at 5 s.
 const DEFAULT_TIMEOUT = 60_000;
 setDefaultTimeout(DEFAULT_TIMEOUT);
 Bun.plugin({
   name: "noop-test-timeout",
   setup(build) {
-    build.onLoad({ filter: /\.test\.[jt]sx?$/ }, async ({ path }) => ({
+    build.onLoad({ filter: /\.(test|spec)\.[jt]sx?$/ }, async ({ path }) => ({
       contents: `import { setDefaultTimeout as __noopTimeout } from "bun:test"; __noopTimeout(${DEFAULT_TIMEOUT}); ${await Bun.file(path).text()}`,
       loader: path.endsWith("x") ? "tsx" : path.endsWith(".ts") ? "ts" : "js",
     }));

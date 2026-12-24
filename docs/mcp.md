@@ -17,7 +17,7 @@ in the Noop app, and receive live events.
 | `send_message` | A chat message to the fleet, as you (the chat brain answers it) |
 | `create_task` | Hands work to an agent (default `lead`), optionally continuing a task (`follows`) |
 | `amend_task` | Adds your follow-up to an open task (a waiting task is woken) |
-| `cancel_task` (destructive) / `set_priority` / `reassign_task` | Stop a task; change its priority; give a not-yet-started task to another agent |
+| `cancel_task` (destructive) / `set_priority` / `reassign_task` | Stop a task; change its priority; give a not-yet-started task to another agent or machine |
 | `remember` | Writes a rule or preference into memory for the whole fleet or one agent |
 | `edit_memory` (destructive) | Corrects or deletes one memory entry |
 | `answer_decision` | Answers a card, like tapping an option |

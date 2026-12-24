@@ -131,6 +131,20 @@ test("D: the judge never answers a merge card, even when allowed to decide", asy
   expect(sent.at(-1)!.split("\n")[0]).toBe("https://github.com/huacnlee/omamail/pull/457 需要你点合并");
 });
 
+test("D: the judge does not answer a neutral question with an option that merges a PR (D-1774)", async () => {
+  const trusted = { judge: { enabled: true }, autonomy: { level: "trusted" } } as any;
+  const ask = async (answer: string) => {
+    judgeReply = { verdict: "decided", answer, reason: "precedent", cite: "D-1772" };
+    const id = dec.openDecision({ id: "T-0003", agent: "rust-maintainer" }, { status: "needs_decision", summary: "ctx", question: "Spotish #75 怎么处理？", recommendation: "A",
+      options: ["A: 现在合并 https://github.com/huacnlee/spotish/pull/75 — 不发布新版本", "B: 先不合并 https://github.com/huacnlee/spotish/pull/75 — 继续用 NSH 0.10"] } as any, "h");
+    await dec.routeDecision(id, trusted, "h");
+    return existsSync(core.P("decisions", "open", `${id}.md`)); // still open: held for the owner
+  };
+  expect(await ask("A")).toBe(true);
+  expect(await ask("现在合并 https://github.com/huacnlee/spotish/pull/75")).toBe(true); // the option's text without its letter
+  expect(await ask("B")).toBe(false);
+});
+
 test("followups of an owner-answered idle menu count as the owner's pick; a skipped or judged menu does not", () => {
   const menuTask = (tid: string) => {
     const id = dec.openDecision({ id: tid, agent: "chief-of-staff", kind: "menu" }, { status: "needs_decision", summary: "idle", question: "Which next actions?", recommendation: "1", options: ["1. a", "2. b"] } as any, "h");

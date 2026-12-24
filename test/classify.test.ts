@@ -100,6 +100,8 @@ test("a network Anthropic refuses is neither a login nor a quota problem", () =>
   expect(failureKind("agent returned no result block", out)).toBe("network");
   expect(failureKind("agent returned no result block", "Error: bun: command not found")).toBe("tooling");
   expect(failureKind("the branch does not build", "tsc: 4 errors")).toBe("task");
+  expect(failureKind("agent returned no result block", "half a sentence\n[killed]\n[exit 137] some\n[exit 1] stderr")).toBe("killed"); // systemd-oomd
+  expect(failureKind("agent returned no result block", "saw [exit 137] in a log\n[exit 1] boom")).toBe("tooling"); // only the run's own exit counts
   // a gateway 5xx is an outage upstream, not this machine's tooling: retry without a medic
   const gw = "API Error: 503 No available accounts: no available accounts (request id: x). This is a server-side issue, usually temporary — try again in a moment.";
   expect(failureKind("agent returned no result block", gw)).toBe("gateway");
