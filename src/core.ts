@@ -761,7 +761,12 @@ async function _claim(path: string, host: string): Promise<string | null> {
   const dest = P("tasks", "active", `${meta.id}.md`);
   writeDoc(dest, { ...meta, parked: undefined, unservable_since: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
   unlinkSync(path);
-  if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) return dest;
+  if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) {
+    // The winner may have claimed the task and already moved it on (waiting, done). The commit then conflicts only on the
+    // queued copy we both deleted, the pull drops our claim, and the retry has nothing left to send: true without a claim.
+    // The task is the winner's: starting it crashed the worker, and putting it back would run it twice.
+    return existsSync(dest) && readDoc(dest).meta.claimed_by === host ? dest : null;
+  }
   // undo only our claim (other pending local results stay queued); after a lost race the pull already applied the winner
   sync.revertLocal([relative(DATA, dest), relative(DATA, path)]);
   // A claim of ours restored from the sync base is a stale copy: its delete never reached the Worker, so the base still
