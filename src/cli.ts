@@ -49,6 +49,7 @@ import { watchSimulator } from "./simulator";
 import { refreshModelCatalogs } from "./models";
 import { checkSlack, postCmd, replyCmd, sendCmd, superviseSlack, threadCmd } from "./slack";
 import * as discord from "./discord";
+import { rollbackTask } from "./snapshot";
 import { strayWorkspaces, taskWorkspace, workspaceRoot } from "./workspaces";
 
 // ------------------------------------------------------------------ routines (scheduled task generators)
@@ -1652,6 +1653,7 @@ const HELP = `Noop — your own AI team
   noop doctor                 check dependencies (agents, gh, headless GUI tools)
   noop visual …               headless display for GUI testing: start/run/shot/record/input/stop
 
+  noop rollback <task> [--run <n>] [--dry-run]   restore the task's work tree to before its run (snapshots kept in ~/.noop/snapshots)
   noop tasks                  the work queue, routines waiting for approval and open decisions
   noop tick                   one cycle: pull → routines → replies → judge → run tasks → push
   noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy|exclusive] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex|agy|opencode|devin]
@@ -1898,6 +1900,18 @@ async function main() {
       return;
     }
     case "notify": return void console.log(await notify(rest.join(" "), cfg));
+    case "rollback": { // noop rollback <task> [--run <n>] [--dry-run]: put the task's work tree back as it was before a run
+      const { values: v, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { run: { type: "string" }, "dry-run": { type: "boolean" } } });
+      if (!positionals[0]) { console.error("usage: noop rollback <task id> [--run <n>] [--dry-run]"); process.exitCode = 2; return; }
+      try {
+        const r = await rollbackTask(positionals[0], { run: v.run ? Number(v.run) : undefined, dryRun: v["dry-run"] });
+        console.log(`${v["dry-run"] ? "Would restore" : "Restored"} ${r.run.cwd} to before the run of ${r.run.at}: ${r.restored.length} files written back, ${r.removed.length} removed.`);
+        for (const f of r.restored) console.log(`  restore ${f}`);
+        for (const f of r.removed) console.log(`  remove  ${f}`);
+        if (r.undoTree) console.log("The tree as it was is saved as the newest run: `noop rollback " + positionals[0] + "` again undoes this.");
+      } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
+      return;
+    }
     case "workspaces": {
       const stray = await strayWorkspaces(cfg);
       console.log(`Noop workspaces: ${workspaceRoot(cfg)}`);
