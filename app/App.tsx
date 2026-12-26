@@ -6002,6 +6002,11 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
   const timer = setInterval(() => clock.set(Date.now()), 5000);
   cleanup(() => clearInterval(timer));
   const request = () => props.hub.status()?.update?.at;
+  // the Worker's release and commit as "v1.4.6 · abc1234"; either alone when only one was injected at deploy
+  const workerLine = () => {
+    const w = props.hub.status()?.worker;
+    return [w?.version, w?.rev?.slice(0, 7)].filter(Boolean).join(" · ") || undefined;
+  };
   const toneColor = (t: UpdateLine["tone"]) => (t === "ok" ? colors.up : t === "bad" ? colors.danger : colors.muted);
   // This app's own code: the release it was built for, or the OTA package it runs (nsh/updater).
   const ota = runningPackage();
@@ -6041,6 +6046,7 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
       <If when={shell}>
         <SetRow label={L("App shell", "外壳")} value={shell?.tone === "ok" ? shellText : undefined} detail={shell?.tone === "bad" ? shellText : undefined} tone={shell?.tone === "bad" ? "danger" : undefined} testID="version-shell" below={<ShellUpdate state={shellUpdate()} onUpdate={() => void (promptForUpdate ? askForUpdate(false) : updates.installShell())} />} />
       </If>
+      <SetRow label={L("Cloud Worker", "云端 Worker")} value={workerLine() ?? L("Unknown", "未知")} testID="version-worker" />
       <Each of={hosts()} key={(h) => h.host}>
         {(h) => {
           const line = () => updateLine(h(), request(), clock());

@@ -83,7 +83,7 @@ bunx wrangler secret put HUB_OWNER_EMAIL     # 允许登录的邮箱，多个用
 - `HUB_LANG`：界面语言，设为 `en` 用英文，否则默认简体中文。
 - `HUB_TELEMETRY`：设为 `off` 关闭每日使用统计上报。
 - `HUB_VAPID_PUBLIC` / `HUB_VAPID_PRIVATE`：Web Push 密钥对，**可选**。不设置时 Worker 会自动生成一对密钥并持久化在 Durable Object 里，之后一直复用；如果显式设置了这两个密钥，则以配置的为准。一般不用手动设置。
-- 其他来自 `cloud/wrangler.toml` 和 `cloud/src/index.ts` 的 `Env` 的可选项：`HUB_MOVED_TO`（把 Worker 迁移到新地址时，旧地址转发所有请求到新 Worker）、`HUB_DAILY_WRITE_BUDGET`（部署级别的 SQLite 行数写入限制/节流）、`NOOP_BUILD`（使用统计里报告的构建日期，未设置时显示 `unknown`，可在 `wrangler.toml` 的 `[vars]` 里配置）。
+- 其他来自 `cloud/wrangler.toml` 和 `cloud/src/index.ts` 的 `Env` 的可选项：`HUB_MOVED_TO`（把 Worker 迁移到新地址时，旧地址转发所有请求到新 Worker）、`HUB_DAILY_WRITE_BUDGET`（部署级别的 SQLite 行数写入限制/节流）、`NOOP_VERSION` / `NOOP_REV`（Worker 部署时的 `git describe` 和提交，由 `mise run deploy:worker` 用 `--var` 自动注入，网页面板的设置页「云端 Worker」一行显示它们）、`NOOP_BUILD`（使用统计里报告的构建日期，未设置时显示 `unknown`，可在 `wrangler.toml` 的 `[vars]` 里配置）。
 
 ### 更新 Worker
 
@@ -276,7 +276,7 @@ mise run build:macos      # nsh package 打包，本机临时（ad-hoc）签名�
 - Windows、Linux：NSH 不能在 Mac 上交叉打包这两个平台，要在对应系统上运行 `mise run build:windows` / `mise run build:linux`（输出 `dist/Noop-windows-x64.zip` / `dist/Noop-linux-x64.tar.gz`）。Linux 需要 GTK 4、GStreamer 的开发包和 clang（Debian/Ubuntu：`libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev clang libclang-dev pkg-config`）；Windows 需要 LLVM（设置 `LIBCLANG_PATH`）。
 - iOS：用 `nsh package app --target ios` 打包，iOS 包装到设备前，用 `mise run check:ios-sdk <App 里的可执行文件>` 确认它链接的是 iOS SDK 27 或更新版本。
 - 构建出来的 App **不会自动更新**（`nsh.json` 里没有 `updater`），客户端也没有自动更新器，要更新就重新构建并覆盖安装。
-- 正式发版前，先把版本号写进 `app/version.ts`，否则设置里会显示 "dev"。
+- 网页版（`mise run build:web`）构建时会自动把 `git describe` 写进客户端版本（只改构建，不改工作区里的 `app/version.ts`）；原生 App 正式发版前，仍要先把版本号写进 `app/version.ts`，否则设置里会显示 "dev"。
 
 **首次登录**：打开 App 后依次填写：
 
