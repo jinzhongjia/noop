@@ -168,6 +168,8 @@ export type Status = {
   recent?: TaskInfo[];
   decisions: { id: string; kind: string; question?: string; held: boolean; task?: string }[];
   hosts: HostInfo[];
+  /** The Cloudflare Worker's own build: release (git describe) and commit; absent fields mean it was deployed without them. */
+  worker?: { version?: string; rev?: string };
   /** The owner's latest "update every machine" request. */
   update?: { at: string };
 };

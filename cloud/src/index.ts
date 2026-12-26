@@ -61,6 +61,8 @@ interface Env {
   HUB_ALLOW_IPS?: string;   // optional source-IP allow-list (IPs / CIDRs, comma or space separated); set → everyone else gets 403
   HUB_TELEMETRY?: string;   // "off": no daily usage report (telemetry.ts); from [telemetry] enabled
   HUB_DAILY_WRITE_BUDGET?: string; // optional deployment-specific SQLite row allowance for throttling
+  NOOP_VERSION?: string;    // optional release this Worker was deployed from (git describe); injected by `mise run deploy:worker`
+  NOOP_REV?: string;        // optional git commit this Worker was deployed from
   NOOP_BUILD?: string;      // optional build date the Worker reports in usage statistics; "unknown" when unset
 }
 
@@ -241,7 +243,14 @@ export class Hub extends DurableObject<Env> {
     });
   }
 
-  statusView() { return { ...(this.get("status") ?? {}), hub: { online: this.hostOnline(), seen: this.get("host_seen") } }; }
+  statusView() {
+    return {
+      ...(this.get("status") ?? {}),
+      hub: { online: this.hostOnline(), seen: this.get("host_seen") },
+      // what this Worker was deployed from: the web panel shows it next to each machine's version
+      worker: { version: this.env.NOOP_VERSION || undefined, rev: this.env.NOOP_REV || undefined },
+    };
+  }
 
   /** Sign-in check shared by /api/auth/verify and the OAuth sign-in page: the emailed code AND the authenticator's
    *  TOTP (mandatory; bound only from a machine with `noop 2fa setup`). A success is a new sign-in: the owners are told
