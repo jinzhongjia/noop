@@ -2,7 +2,7 @@
 import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
 import { scoped } from "./scope";
 import { usesTaskTmp } from "./tasktmp";
-import { stallCheck } from "./stall";
+import { stallCheck, suspendedMs } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
@@ -695,16 +695,28 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
 
   let stalled = false, timedOut = false;
   // A work deadline is a checkpoint signal, not a quiet-process stall: the caller gets the reserved recovery window.
-  // time spent paused by a measurement is not the agent's: the deadline moves out by it
+  // time spent paused by a measurement, or asleep with the host, is not the agent's: the deadline moves out by it
+  const startedAt = Date.now();
   let pausedMs = 0, timer: ReturnType<typeof setTimeout>;
   const expire = () => {
-    if (pausedMs > 0 || leaseHeld()?.paused.includes(proc.pid)) { const extra = Math.max(pausedMs, 30_000); pausedMs = 0; timer = setTimeout(expire, extra); return; }
+    discountSleep(); // on wake this timer can fire before the watch below notices the sleep
+    const left = startedAt + timeoutMs + pausedMs - Date.now(), held = leaseHeld()?.paused.includes(proc.pid);
+    if (held || left > 1000) { timer = setTimeout(expire, held ? Math.max(left, 30_000) : left); return; }
     timedOut = true; proc.kill();
   };
   timer = setTimeout(expire, timeoutMs);
   // a run that has gone quiet: no output at all, and nothing slow in flight (a sub-agent may work quietly for long)
   const sleepState = { lastActivity: act.at, lastTick: Date.now() };
+  const discountSleep = () => {
+    const slept = suspendedMs(sleepState.lastTick, Date.now(), 30_000);
+    if (!slept) return;
+    pausedMs += slept + 30_000; // the tick it went to sleep in counts as slept: a deadline must not fall right on the wake
+    // output since the last tick counts too, or a run that printed just before the sleep looks quiet for longer than it was
+    sleepState.lastActivity = Math.min(Date.now(), Math.max(sleepState.lastActivity, act.at) + slept);
+    sleepState.lastTick = Date.now();
+  };
   const watch = setInterval(() => {
+    discountSleep();
     const slow = [...inFlight.values()].some((n) => /^(Task|Agent)$/.test(n));
     if (act.at > sleepState.lastActivity) sleepState.lastActivity = act.at;
     const lease = leaseHeld();

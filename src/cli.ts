@@ -24,6 +24,7 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { init } from "./setup";
 import { bridgeRestart, stayAwake } from "./awake";
+import { WakeWatch } from "./stall";
 import { computeMetrics, evolutionMetrics } from "./metrics";
 import { writeUsageReport } from "./usage-report";
 import { checkUnrunnable, supervise, type Withdrawn } from "./supervisor";
@@ -295,7 +296,8 @@ async function processTask(path: string, cfg: Cfg, host: string) {
           await _commitPush(`[${host}] checkpoint ${meta.id}`);
         });
         const checkpointLog = P("logs", "runs", `${meta.id}-${Date.now()}-${cli}-checkpoint.log`);
-        const hardAt = Date.parse(limits.hardAt);
+        // the work window moves out by the time the run was paused or the host slept; its checkpoint keeps the full reserve
+        const hardAt = Math.max(Date.parse(limits.hardAt), Date.now() + limits.checkpointMinutes * 60_000);
         const remainingMinutes = Math.max(0.1, (hardAt - Date.now()) / 60_000);
         const resumeAt = hardAt + 5 * 60_000;
         const resumeMinutes = Math.max(5, Math.ceil((resumeAt - Date.now()) / 60_000));
@@ -305,8 +307,8 @@ async function processTask(path: string, cfg: Cfg, host: string) {
           totalMinutes: remainingMinutes,
           workMinutes: remainingMinutes,
           checkpointMinutes: 0,
-          checkpointAt: limits.hardAt,
-          hardAt: limits.hardAt,
+          checkpointAt: new Date(hardAt).toISOString(),
+          hardAt: new Date(hardAt).toISOString(),
         };
         const checkpointOut = await runAgent(cli, buildPrompt(promptMeta, checkpointBody, checkpointCfg, b.note, checkpointLimits),
           cwd, checkpointCfg, checkpointLog, !!meta.gate_override, { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent }, true, acct);
@@ -1183,8 +1185,9 @@ export async function tick(cfg: Cfg, background = false) {
     // a task still running here can be queued again by a host that thinks this one is offline: never start it twice
     // An excluded exclusive task waits until the tasks started after it finish; its claim just failed anyway.
     const untried = (m: Record<string, string>) => !tried.has(m.id);
-    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, (m) => !runningIds.has(m.id) && untried(m) && canStart(m), benchBusy);
+    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, (m) => !runningIds.has(m.id) && untried(m) && (wake?.mayStart(m) ?? true) && canStart(m), benchBusy);
     if (!t && tried.size) break; // keep the "could not claim" stall below
+    if (!t && wake?.justWoke()) { stall = L("this machine has just woken from sleep; it starts queued tasks once it stays awake", "本机刚从睡眠中醒来，保持清醒后才启动排队的任务"); break; }
     if (!t && running === 0 && pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running)) { stall = L("no usable AI account for the queued tasks' CLIs", "排队任务允许的 CLI 在本机都没有可用账户"); break; }
     if (!t) { stall = running > 0 ? L("no queued task this host can run now (an exclusive task may be waiting for this host to drain)", "队列里没有本机现在能跑的任务（可能有独占任务在等本机空闲）") : L("no queued task this host can run now", "队列里没有本机现在能跑的任务"); break; }
     const active = await claim(t, host);
@@ -1216,6 +1219,9 @@ export async function tick(cfg: Cfg, background = false) {
 export function stallKey(stall: string): string {
   return stall.replace(/[-+]?\d+(?:\.\d+)?/g, "#");
 }
+
+/** Sleep of this host, for what a machine that has just woken should not start (backend/src/stall.ts). Only the daemon keeps it. */
+let wake: WakeWatch | undefined;
 
 /** Journal a tick that started nothing while tasks wait, at most once an hour per reason (T-2406). */
 let lastStall = "", lastStallAt = 0;
@@ -1496,6 +1502,8 @@ async function daemon(cfg: Cfg) {
     await _commitPush(`[${host}] recover`);
   });
   // a worker host must not sleep while the daemon runs; the result is in the start line so every host's state is visible
+  wake = new WakeWatch();
+  wake.start();
   let awake = await stayAwake();
   const awakeNote = "how" in awake ? `awake: ${awake.how}` : L(`⚠️ cannot keep this host awake: ${awake.error}`, `⚠️ 无法阻止本机睡眠：${awake.error}`);
   await announceStart(cfg, awakeNote);

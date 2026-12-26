@@ -535,6 +535,26 @@ test("a run stopped by its work limit uses a distinct checkpoint marker", async 
   }
 }, 5_000);
 
+test("time the host slept does not count against the work limit", async () => {
+  const dir = mkdtempSync(`${tmpdir()}/noop-slept-`);
+  const block = '```json\n{"status":"done","summary":"finished after the wake"}\n```';
+  // finishes after its 4 s limit: only a deadline that moved out by the sleep lets it
+  const script = `setTimeout(() => console.log(${JSON.stringify(block)}), 5000)`;
+  const cfg = { clis: { fake: { command: [process.execPath, "-e", script] }, timeout_minutes: 4 / 60 } } as unknown as Cfg;
+  const clock = Date.now;
+  let slept = 0;
+  Date.now = () => clock() + slept;
+  try {
+    const run = runAgent("fake", "prompt", dir, cfg, `${dir}/run.log`);
+    await Bun.sleep(200);
+    slept = 60 * 60_000; // the lid closes for an hour
+    expect(parseResult(await run)).toMatchObject({ status: "done", summary: "finished after the wake" });
+  } finally {
+    Date.now = clock;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test("a work-limit run hands off to a checkpoint-only run end to end", async () => {
   const dir = mkdtempSync(`${tmpdir()}/noop-checkpoint-e2e-`);
   const script = `let input = "";
