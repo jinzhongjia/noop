@@ -5,7 +5,7 @@
 // HEAD and stash are never read for writing. Files over 8 MB, trees past 20k files, and ignored paths
 // (.gitignore, .git/info/exclude, node_modules) are left out, and so are left alone by a rollback.
 
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -35,7 +35,9 @@ async function worktreeRoot(cwd: string): Promise<string | undefined> {
   const r = await git(["rev-parse", "--show-toplevel"], {}, cwd).catch(() => undefined);
   if (!r || r.code) return undefined;
   const top = r.out.toString().trim();
-  return resolve(top) === resolve(cwd) ? top : undefined;
+  // realpath both sides: on macOS tmp dirs live under /var -> /private/var, which git reports resolved
+  const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  return real(top) === real(cwd) ? top : undefined;
 }
 
 async function shadow(id: string, cwd: string): Promise<{ gitDir: string; env: Record<string, string> }> {
