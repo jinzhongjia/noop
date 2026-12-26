@@ -36,7 +36,8 @@ OUT=app/dist/web/noop TMP=app/dist/.web-build
 CLIENT_VERSION="$(git describe --tags --always 2>/dev/null || echo dev)"
 VBAK="$(mktemp)"; cp app/version.ts "$VBAK"
 trap 'mv -f "$VBAK" app/version.ts' EXIT
-sed -i.bak "s/CLIENT_VERSION = \"[^\"]*\"/CLIENT_VERSION = \"$CLIENT_VERSION\"/" app/version.ts && rm -f app/version.ts.bak
+# literal replacement (a tag may contain / or &); the build stops if the constant is not found
+CLIENT_VERSION="$CLIENT_VERSION" bun -e 'const f="app/version.ts",s=await Bun.file(f).text(),r=s.replace(/CLIENT_VERSION = "[^"]*"/,()=>"CLIENT_VERSION = "+JSON.stringify(process.env.CLIENT_VERSION));if(r===s&&!s.includes(JSON.stringify(process.env.CLIENT_VERSION)))process.exit(1);await Bun.write(f,r)'
 rm -rf "$TMP"
 nsh package --target web -o "$TMP"
 rm -rf "$OUT" app/dist/web/.release
@@ -59,7 +60,7 @@ shell = "bash -c"
 # the Worker reports what it was deployed from (shown in the web panel's settings next to each machine's version)
 run = '''
 VERSION="$(git describe --tags --always 2>/dev/null || echo dev)"
-REV="$(git rev-parse HEAD 2>/dev/null || true)"
+REV="$(git rev-parse --verify HEAD 2>/dev/null || true)"
 bunx wrangler deploy --var "NOOP_VERSION:$VERSION" --var "NOOP_REV:$REV" --var "NOOP_BUILD:$(date -u +%Y-%m-%d)"
 '''
 
@@ -71,7 +72,7 @@ run = '''
 set -euo pipefail
 trap 'rm -f .*.bun-build' EXIT
 VERSION="${usage_version:-$(git describe --tags --always 2>/dev/null || echo dev)}"
-REV="$(git rev-parse HEAD 2>/dev/null || true)"
+REV="$(git rev-parse --verify HEAD 2>/dev/null || true)"
 BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 mkdir -p dist/daemon
 for target in bun-darwin-arm64 bun-darwin-x64 bun-linux-x64 bun-linux-arm64 bun-windows-x64; do
