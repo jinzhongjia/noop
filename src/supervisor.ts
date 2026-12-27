@@ -3,7 +3,7 @@
 // tasks that wait on nothing), and only then raises ONE decision card per root cause for what is still stuck.
 // Gates are never touched: a supervisor card never sets gate_override, so merge/release/external messages stay gated.
 import { existsSync, unlinkSync } from "node:fs";
-import { type Cfg, type HostBeat, L, P, atFollowupLimit, journal, list, nextId, now, onlineHosts, readDoc, writeDoc } from "./core";
+import { type Cfg, type HostBeat, L, P, atFollowupLimit, journal, list, matches, nextId, now, onlineHosts, readDoc, writeDoc } from "./core";
 import { withdrawDecision } from "./decisions";
 import { mergeCardPrs } from "./waits";
 
@@ -278,10 +278,16 @@ const RELEASE_PARKED_MS = 30 * 60_000;
  *  owner asked for, a machine named in `host`, and a task whose remaining work could not become a follow-up. */
 export function releaseSettledParked(cfg: Cfg, host: string, t: number, readPrState: (ref: string) => string): number {
   let n = 0;
+  const online = onlineHosts(cfg);
   for (const path of list(P("tasks", "inbox"), /^T-.*\.md$/)) {
     const { meta, body } = readDoc(path);
     if (!(t - Date.parse(meta.parked ?? "") >= RELEASE_PARKED_MS) || !meta.source?.startsWith("followup:") || !meta.requires
       || (meta.host && meta.host !== "any") || atFollowupLimit(meta, cfg)) continue;
+    // a hard `host:` pin in `requires` names a machine like `host` does; only pins marked soft may be dropped
+    const soft = new Set((meta.soft_pins ?? "").split(",").map((x) => x.trim()));
+    if (meta.requires.split(",").some((r) => r.trim().startsWith("host:") && !soft.has(r.trim()))) continue;
+    // the machine may have come back since the task was parked
+    if (online.some((h) => !h.worker_disabled && matches(meta, h.caps))) continue;
     const prs = trackedPrs(meta, body);
     const signature = prs.slice().sort().join(",");
     if (!prs.length || meta.supervisor_released === signature) continue;

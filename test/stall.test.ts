@@ -51,3 +51,11 @@ test("a daemon held up for a few minutes did not sleep", () => {
   const w = new WakeWatch(0);
   expect(w.mayStart({ created: new Date(0).toISOString() }, 5 * MIN)).toBe(true);
 });
+
+test("an owner request made in the second of the wake is not held back", () => {
+  const w = new WakeWatch(0);
+  const woke = 8 * 60 * MIN + 800; // detected 800 ms into the second; `created` keeps whole seconds
+  w.beat(woke);
+  const created = new Date(Math.floor(woke / 1000) * 1000).toISOString();
+  expect(w.mayStart({ created, source: "owner@chat" }, woke + 900)).toBe(true);
+});

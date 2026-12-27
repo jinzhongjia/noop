@@ -37,6 +37,6 @@ export class WakeWatch {
   /** May this queued task start now? What the owner asks after the wake may: they are at the machine, or waiting.
    *  `source`, not `origin`: follow-ups the fleet makes from the owner's tasks inherit the latter. */
   mayStart(meta: Record<string, string>, now = Date.now()): boolean {
-    return !this.justWoke(now) || (/^owner/.test(meta.source ?? "") && Date.parse(meta.created) >= this.wokeAt);
+    return !this.justWoke(now) || (/^owner/.test(meta.source ?? "") && Date.parse(meta.created) >= Math.floor(this.wokeAt / 1000) * 1000); // `created` has whole seconds
   }
 }

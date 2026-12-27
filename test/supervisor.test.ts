@@ -489,11 +489,18 @@ test("a parked follow-up whose PRs are all settled is wound up on any machine", 
     expect(body).toContain("acme/core-api#7 is merged");
     expect(body).toContain("requires: bench,os:macos");
     expect(readDoc(inbox(1)).body).toContain("the parent task can plan it");
-    kept.forEach(([why], i) => expect([why, readDoc(inbox(i + 2)).meta.requires]).toEqual([why, "bench,os:macos"]));
+    kept.forEach(([why, m], i) => expect([why, readDoc(inbox(i + 2)).meta.requires]).toEqual([why, m.requires ?? "bench,os:macos"]));
     writeDoc(inbox(0), { ...meta, requires: "bench", parked }, body); // put back on the machine: the same PRs release it once
     expect(release()).toBe(0);
+    // the machine is back online: an old parking time no longer releases the task
+    mkdirSync(P("fleet", "hosts"), { recursive: true });
+    writeFileSync(P("fleet", "hosts", "t-back.json"), JSON.stringify({ host: "t-back", caps: ["bench", "os:macos"], seen: new Date().toISOString() }));
+    add(20);
+    expect(release()).toBe(0);
+    expect(readDoc(inbox(20)).meta.requires).toBe("bench,os:macos");
   } finally {
     for (let n = 0; n < kept.length + 2; n++) rmSync(inbox(n), { force: true });
+    rmSync(inbox(20), { force: true }); rmSync(P("fleet", "hosts", "t-back.json"), { force: true });
   }
 });
 
