@@ -92,6 +92,11 @@ test("failoverAccount respects custom fallbacks.execution order and omits exclud
   const all = () => true;
   expect(failoverAccount(cfg, { cli: "claude", name: "a", dir: "" }, ["claude"], all)?.cli).toBe("opencode");
   expect(failoverAccount(cfg, { cli: "claude", name: "a", dir: "" }, ["claude"], (c) => c !== "opencode")).toBeNull();
+  // accounts this run already tried are skipped, so a broken CLI cannot be picked again
+  expect(failoverAccount(cfg, { cli: "claude", name: "a", dir: "" }, ["claude"], all, undefined, (a) => a.cli === "opencode")).toBeNull();
+  const base = { accounts: cfg.accounts };
+  expect(failoverAccount(base, { cli: "claude", name: "a", dir: "" }, ["claude"], all, undefined, (a) => a.cli === "codex")?.cli).toBe("agy");
+  expect(failoverAccount(base, { cli: "claude", name: "a", dir: "" }, ["claude"], all, undefined, (a) => a.cli !== "claude")).toBeNull();
 });
 
 test("onAccounts skips cooling accounts immediately when onlyUsable is true", async () => {

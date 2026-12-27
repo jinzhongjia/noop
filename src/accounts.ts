@@ -329,17 +329,19 @@ export function pickAccount(cfg: Cfg, clis: string[], model?: string): Account |
 const OTHER_CLI: Record<string, string[]> = Object.fromEntries(AGENT_CLIS.map((c) => [c, AGENT_CLIS.filter((o) => o !== c)]));
 
 /** After `failed` hit a quota/login wall (or nothing in `wanted` is usable when failed is null):
- *  another usable account of the same CLI first, else the other CLI when `crossOk` allows it. */
-export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => !!Bun.which(c), crossOk: (cli: string) => boolean = () => true): Account | null {
+ *  another usable account of the same CLI first, else the other CLI when `crossOk` allows it. `exclude` skips
+ *  accounts this run already tried, so a CLI that dies before answering cannot bounce the run back to itself. */
+export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => !!Bun.which(c), crossOk: (cli: string) => boolean = () => true, exclude: (a: Account) => boolean = () => false): Account | null {
   const same = failed ? [failed.cli] : wanted;
   const first = same.filter(installed);
-  for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a, executionModel(cfg, cli)) && !(failed && key(a) === key(failed))) return a;
+  for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a, executionModel(cfg, cli)) && !(failed && key(a) === key(failed)) && !exclude(a)) return a;
   const execOrder = executionClis(cfg);
   const others = [...new Set([
     ...wanted.filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)),
     ...execOrder.filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)),
   ])];
-  return pickAccount(cfg, others);
+  for (const cli of others) for (const a of accounts(cfg, cli)) if (usable(a, executionModel(cfg, cli)) && !exclude(a)) return a;
+  return null;
 }
 
 /** The account a task would start on here right now: a usable account of one of its own CLIs, else the failover
@@ -435,6 +437,13 @@ const NETWORK = /blocked before it reached [^.\n]*API|network this request came 
 
 export function networkBlocked(output: string): boolean {
   return NETWORK.test(output.slice(-4000));
+}
+
+/** A CLI that could not start or reach its own backend (bad model config, TLS/DNS/connection failure): its login may
+ *  be fine, so it must not park the account, but another CLI on the same host may still work. */
+const CLI_UNAVAILABLE = /failed to construct executor|plan model not specified|agent executor error|TLS handshake timeout|Can't reach the API server|workspace routing discovery (?:failed|timed out)|\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT)\b/i;
+export function cliUnavailable(output: string): boolean {
+  return CLI_UNAVAILABLE.test(output.slice(-4000));
 }
 
 export function classify(output: string): Failure {

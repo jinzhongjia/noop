@@ -1,0 +1,98 @@
+import { expect, test } from "bun:test";
+import { resolve } from "node:path";
+
+// A CLI that dies before returning a task result (agy: "failed to construct executor: plan model not specified")
+// used to break out of the run loop untreated: the task was retried on the same broken CLI and then failed, while
+// the next CLI in the member's order (opencode/devin) was never tried. A child process isolates module mocks.
+const setup = `
+  import { mock } from "bun:test";
+  import assert from "node:assert/strict";
+  import { existsSync, mkdirSync, readFileSync } from "node:fs";
+  const core = { ...await import("./src/core") };
+  const accounts = { ...await import("./src/accounts") };
+  const resources = { ...await import("./src/resources") };
+  const github = { ...await import("./src/github") };
+  const runner = { ...await import("./src/runner") };
+  const { P, readDoc, writeDoc } = core;
+  for (const d of ["agents", "journal", "tasks/inbox", "tasks/active", "tasks/failed", "tasks/done"]) mkdirSync(P(d), { recursive: true });
+  mock.module("./src/core", () => ({ ...core, hostName: () => "worker" }));
+  const order = ["claude", "agy", "opencode", "devin"];
+  const acct = (cli) => ({ cli, name: "default", dir: P("account-" + cli) });
+  let usable = new Set(order);
+  mock.module("./src/accounts", () => ({
+    ...accounts,
+    pickAccount: (_cfg, clis) => { const cli = clis.find((c) => usable.has(c)); return cli ? acct(cli) : null; },
+    taskAccount: (cfg, meta) => { const cli = core.allowedClis(meta, cfg).find((c) => usable.has(c)); return cli ? acct(cli) : null; },
+    failoverAccount: (_cfg, failed, wanted, _installed, _crossOk, exclude = () => false) => {
+      const clis = [...new Set([...wanted, ...order])].filter((c) => usable.has(c) && c !== failed.cli);
+      for (const cli of clis) { const a = acct(cli); if (!exclude(a)) return a; }
+      return null;
+    },
+    reportFailure: async () => {},
+    pendingLoginIds: () => new Set(), retryLogins: async () => {},
+  }));
+  mock.module("./src/resources", () => ({ ...resources, sample: () => ({ loadRatio: 0 }), allowedParallel: () => 1, canRunHeavy: () => true, ensureDisk: async () => {} }));
+  mock.module("./src/github", () => ({ ...github, githubStarved: async () => ({ starved: false }) }));
+  let runs = [];
+  const calls = [];
+  mock.module("./src/runner", () => ({ ...runner, runAgent: async (cli, prompt) => {
+    calls.push({ cli, prompt });
+    assert.ok(runs.length, "one run too many");
+    return runs.shift();
+  } }));
+  const { tick } = await import("./src/cli");
+  const cfg = { fleet: { primary: "primary", max_attempts: 2 }, clis: { agents: { lead: ["claude", "agy", "opencode", "devin"] } } };
+  const file = (dir, id) => P("tasks", dir, id + ".md");
+  const result = (status, summary) => "\\\`\\\`\\\`json\\n" + JSON.stringify({ status, summary }) + "\\n\\\`\\\`\\\`";
+  const journalText = () => readFileSync(P("journal", core.today() + ".md"), "utf8");
+  const AGY_ERROR = "\\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\\n[exit 1] acp: ⚠ failed to construct executor: plan model not specified; you must specify a valid model";
+  const run = async (id, outputs, extra = {}) => {
+    runs = outputs; calls.length = 0;
+    writeDoc(file("inbox", id), { id, title: "work", agent: "lead", cli: "auto", planned: "yes", created: core.now(), ...extra }, "the request");
+    await tick(cfg, false);
+  };
+`;
+
+const cases: Record<string, string> = {
+  "an unclassified CLI failure switches to the next CLI in the same run": `
+    usable = new Set(["agy", "opencode", "devin"]);
+    await run("T-9701", [AGY_ERROR, result("done", "finished on opencode")]);
+    assert.deepEqual(calls.map((c) => c.cli), ["agy", "opencode"]);
+    assert.ok(existsSync(file("done", "T-9701")));
+    assert.match(readDoc(file("done", "T-9701")).body, /finished on opencode/);
+    assert.match(journalText(), /T-9701 agy\\/default failed before a result, rerunning here with opencode\\/default|T-9701 agy\\/default 未返回结果，立即改用 opencode\\/default/);
+    assert.match(calls[1].prompt, /stopped without a task result \\(CLI error\\)/);
+  `,
+  "each allowed CLI is tried once, then the normal retry path takes over": `
+    usable = new Set(["agy", "opencode"]);
+    await run("T-9702", [AGY_ERROR, AGY_ERROR]);
+    assert.deepEqual(calls.map((c) => c.cli), ["agy", "opencode"]);
+    assert.ok(existsSync(file("inbox", "T-9702")) && !existsSync(file("active", "T-9702")) && !existsSync(file("failed", "T-9702")));
+    const requeued = readDoc(file("inbox", "T-9702"));
+    assert.equal(requeued.meta.attempt, "2");
+    assert.match(requeued.body, /Attempt 1 failed/);
+    assert.match(journalText(), /retry 2 \\(agent CLI unavailable\\)/);
+    assert.match(journalText(), /could not start or reach its API|无法启动或连不上其 API/);
+  `,
+  "a task the agent itself reports failed is not a CLI failure and does not switch CLI": `
+    usable = new Set(["agy", "opencode"]);
+    await run("T-9703", [result("failed", "the branch does not build")]);
+    assert.deepEqual(calls.map((c) => c.cli), ["agy"]);
+    assert.ok(existsSync(file("inbox", "T-9703")));
+    assert.match(journalText(), /retry 2 \\(task failure\\)/);
+  `,
+  "a quota wall still parks the account and switches CLI as before": `
+    usable = new Set(["agy", "opencode"]);
+    await run("T-9704", ["You've hit your usage limit. Try again at 3:05 PM.", result("done", "on opencode")]);
+    assert.deepEqual(calls.map((c) => c.cli), ["agy", "opencode"]);
+    assert.ok(existsSync(file("done", "T-9704")));
+    assert.match(journalText(), /T-9704 agy\\/default out of quota, rerunning here with opencode\\/default|T-9704 agy\\/default 额度用完，立即改用 opencode\\/default/);
+  `,
+};
+
+for (const [name, body] of Object.entries(cases)) test(name, () => {
+  const proc = Bun.spawnSync([process.execPath, "--preload", "./test/preload.ts", "--eval", `${setup}${body}\n    process.exit(0);`],
+    { cwd: resolve(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe", timeout: 90_000 });
+  expect(proc.stderr.toString()).toBe("");
+  expect(proc.exitCode).toBe(0);
+}, 120_000);

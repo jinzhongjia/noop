@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { classify, isTransientOverload, networkBlocked, quotaCooldownUntil, reportFailure, statedReset, usable } from "../src/accounts";
+import { classify, cliUnavailable, isTransientOverload, networkBlocked, quotaCooldownUntil, reportFailure, statedReset, usable } from "../src/accounts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HOME_DIR, P } from "../src/core";
@@ -62,6 +62,17 @@ test("Claude's login that reached its time limit enters the auth failover path",
   expect(classify(`Error: ${message}`)).toBe("auth");
   expect(classify(JSON.stringify({ type: "result", is_error: true, result: message }))).toBe("auth");
   expect(classify("load test reached its time limit; 3 of 40 tests failed")).toBeNull();
+});
+
+test("a CLI that never got a model reply is reported as CLI unavailable, not as a login problem", () => {
+  // Antigravity's ACP server when it cannot reach daily-cloudcode-pa.googleapis.com: login succeeded, model config did not.
+  const agy = "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n[exit 1] acp: ⚠ failed to construct executor: plan model not specified; you must specify a valid model";
+  expect(cliUnavailable(agy)).toBe(true);
+  expect(classify(agy)).toBeNull(); // not a quota/auth wall: the account stays usable, another CLI is tried
+  expect(failureKind(`agent returned no result block. tail: ${agy}`, agy)).toBe("cli");
+  expect(cliUnavailable("ERROR: Reconnecting... 5/5 (workspace routing discovery failed)")).toBe(true);
+  expect(cliUnavailable("Post https://x: net/http: TLS handshake timeout")).toBe(true);
+  expect(cliUnavailable("Error: bun: command not found")).toBe(false);
 });
 
 test("the production gateway 503 is not exhausted API credit", () => {
