@@ -1859,6 +1859,53 @@ describe("images", () => {
     await app.waitFor("id:reports");
   });
 
+  test("a table too wide for a report's text reaches past it as far as it needs, others keep the text's width", async () => {
+    const row = (cells: string[]) => `| ${cells.join(" | ")} |`;
+    // a first column named for the table, then `n` narrow ones
+    const table = (name: string, n: number, last = "ms") => [
+      row([name, ...Array.from({ length: n }, () => "Search ms")]), row(Array.from({ length: n + 1 }, () => "---")), row(["GPUI", ...Array.from({ length: n - 1 }, () => "12.4"), last]),
+    ].join("\n");
+    const prose = "A long note that wraps in its own cell and never asks for more room. ".repeat(6);
+    const body = `# Benchmarks\n\nIntro\n\n${table("small", 1)}\n\n${table("note", 1, prose)}\n\n${table("wide", 7, "end")}\n\n${table("wider", 8)}\n\n${table("widest", 20)}\n\n- Item\n\n${table("nested", 20).replace(/^/gm, "  ")}\n\n<details>\n<summary>More</summary>\n\nOpened\n\n</details>`;
+    const report = { id: "r1", ts: ts(8), from: "lead@mac", kind: "notice", text: "报告", attachments: ["/media/1762650000000-bench.md"] };
+    const app = await open("./App.tsx", { ...desk, width: 1500, network: { ...hub([], [report]), [`GET ${URL}/media/*`]: { body } } });
+    await app.waitFor("id:doc-attachment");
+    await app.press("id:sidebar-reports");
+    await app.waitUntil(() => app.shows("text:Benchmarks"));
+    const text = app.layout("text:Intro")!.x;
+    const cell = 13; // a cell's padding and the table's border
+    const left = (name: string) => Math.round(app.layout(`text:${name}`)!.x - cell - text);
+    await app.waitUntil(() => left("widest") < 0);
+    // starts at the text's edge while the room on the right is enough
+    expect(left("small")).toBe(0);
+    expect(left("note")).toBe(0);
+    expect(left("wide")).toBe(0);
+    // more columns than that take the room on the left too, up to its most
+    expect(left("wider")).toBeLessThan(0);
+    expect(left("wider")).toBeGreaterThan(-200);
+    expect(left("widest")).toBe(-200);
+    // the note wraps inside the text's 704 points; the wide table's last column shows past them
+    const note = app.layout("text:/never asks for more room/")!;
+    expect(Math.round(note.x + note.width + cell - text)).toBe(704);
+    expect(app.layout("text:end")!.x - text).toBeGreaterThan(704);
+    // a table in a list stays in it
+    expect(left("nested")).toBe(Math.round(app.layout("text:Item")!.x - text));
+    // a narrower window takes the room back, and an opened disclosure stays open through it
+    await app.press("text:/More/");
+    await app.waitFor("text:Opened");
+    await app.setViewport(1060, 900);
+    await app.waitUntil(() => Math.round(app.layout("text:widest")!.x - cell - app.layout("text:Intro")!.x) === 0);
+    expect(app.shows("text:Opened")).toBe(true);
+    // the dialog's 880 points leave 60 a side
+    await app.setViewport(1500, 900);
+    await app.press("label:Channel");
+    await app.press("id:doc-attachment");
+    await app.waitFor("id:doc-dialog");
+    await app.waitUntil(() => app.shows("text:Intro"));
+    expect(Math.round(app.layout("text:widest")!.x - cell - app.layout("text:Intro")!.x)).toBe(-60);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/reports-wide-table.png`);
+  });
+
   test("the Reports page says so when there are none", async () => {
     const app = await open("./App.tsx", { ...desk, network: hub([]) });
     await app.waitFor("id:composer");

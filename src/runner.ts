@@ -1,7 +1,8 @@
 // Builds the prompt for an agent, runs Claude Code / Codex / OpenCode / Devin / Antigravity headless, parses the structured result.
 import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
 import { scoped } from "./scope";
-import { stallCheck } from "./stall";
+import { usesTaskTmp } from "./tasktmp";
+import { stallCheck, suspendedMs } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
@@ -11,7 +12,7 @@ import { acpMessages } from "./acp-run";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, executionModel, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, executionModel, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
 import { claudeDisallowed, opencodeDenies } from "./gates";
@@ -159,10 +160,6 @@ ${body}
 
 ${RESULT_SPEC()}${atFollowupLimit(meta, cfg) ? FOLLOWUP_LIMIT_NOTE : ""}`;
 }
-
-/** Past max_followup_depth a result's followups are not created (it stops runaway chains); the run is told up front. */
-export const atFollowupLimit = (meta: Record<string, string | undefined>, cfg: Cfg): boolean =>
-  Number(meta.depth ?? 0) + 1 > (cfg.fleet?.max_followup_depth ?? 4);
 
 const FOLLOWUP_LIMIT_NOTE = `
 
@@ -418,13 +415,14 @@ export function acpLaunch(cli: string, cfg: Cfg, gateOverride = false, policy?: 
 
 /** Where the task runs and where scratch goes. Every Noop working copy lives under ~/.noop/work so the owner can
  *  delete them all at once; the owner's own checkouts (and the folders around them) are never written to. */
-export function workspaceNote(meta: Record<string, string | undefined>, root = ROOT): string {
+export function workspaceNote(meta: Record<string, string | undefined>, root = ROOT, platform: string = process.platform): string {
   const ws = meta.workspace || root;
   const repoLine = !meta.repo || !meta.workspace ? ws
     : !statSync(join(ws, ".git"), { throwIfNoEntry: false })?.isFile() // a linked worktree has a .git file, a clone a folder
     ? `${ws} — a folder for this task; Noop made no git worktree of ${meta.repo} in it. If you need the code and it is not there yet, clone it into this folder.`
     : `${ws} — your own git worktree of ${meta.repo}, made by Noop for this task (detached at the remote's default branch: fetch and create your branch here). The owner has their own checkout of it: never switch its branch, write files in it, or create worktrees or folders inside it or next to it (no \`../<repo>-x\`).`;
-  return `${repoLine}   Scratch space (more checkouts, worktrees, logs, build targets): ~/.noop/work only — never the owner's source folders, never inside the hub folder ${root}, which syncs to the cloud. Name anything you add there after the task (e.g. ~/.noop/work/<repo>-${meta.id}, ~/.noop/work/${meta.id}-logs); if you need a second worktree, \`git worktree add ~/.noop/work/<repo>-${meta.id}-2\`. Remove extra worktrees (\`git worktree remove\`) once their branch is pushed and you return done; Noop removes the task's own workspace after the task closes.`;
+  return `${repoLine}   Scratch space (more checkouts, worktrees, logs, build targets): ~/.noop/work only — never the owner's source folders, never inside the hub folder ${root}, which syncs to the cloud. Name anything you add there after the task (e.g. ~/.noop/work/<repo>-${meta.id}, ~/.noop/work/${meta.id}-logs); if you need a second worktree, \`git worktree add ~/.noop/work/<repo>-${meta.id}-2\`. Remove extra worktrees (\`git worktree remove\`) once their branch is pushed and you return done; Noop removes the task's own workspace after the task closes.`
+    + (usesTaskTmp(platform) ? ` Temporary files go in $TMPDIR (this task's own folder, removed after the task closes; \`mktemp\` uses it), never in /tmp: it is a small memory disk shared by every agent here, and once it is full their commands lose all output. Tell subagents the same.` : "");
 }
 
 /** Running agent processes by task id (so the owner can cancel one). */
@@ -697,16 +695,28 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
 
   let stalled = false, timedOut = false;
   // A work deadline is a checkpoint signal, not a quiet-process stall: the caller gets the reserved recovery window.
-  // time spent paused by a measurement is not the agent's: the deadline moves out by it
+  // time spent paused by a measurement, or asleep with the host, is not the agent's: the deadline moves out by it
+  const startedAt = Date.now();
   let pausedMs = 0, timer: ReturnType<typeof setTimeout>;
   const expire = () => {
-    if (pausedMs > 0 || leaseHeld()?.paused.includes(proc.pid)) { const extra = Math.max(pausedMs, 30_000); pausedMs = 0; timer = setTimeout(expire, extra); return; }
+    discountSleep(); // on wake this timer can fire before the watch below notices the sleep
+    const left = startedAt + timeoutMs + pausedMs - Date.now(), held = leaseHeld()?.paused.includes(proc.pid);
+    if (held || left > 1000) { timer = setTimeout(expire, held ? Math.max(left, 30_000) : left); return; }
     timedOut = true; proc.kill();
   };
   timer = setTimeout(expire, timeoutMs);
   // a run that has gone quiet: no output at all, and nothing slow in flight (a sub-agent may work quietly for long)
   const sleepState = { lastActivity: act.at, lastTick: Date.now() };
+  const discountSleep = () => {
+    const slept = suspendedMs(sleepState.lastTick, Date.now(), 30_000);
+    if (!slept) return;
+    pausedMs += slept + 30_000; // the tick it went to sleep in counts as slept: a deadline must not fall right on the wake
+    // output since the last tick counts too, or a run that printed just before the sleep looks quiet for longer than it was
+    sleepState.lastActivity = Math.min(Date.now(), Math.max(sleepState.lastActivity, act.at) + slept);
+    sleepState.lastTick = Date.now();
+  };
   const watch = setInterval(() => {
+    discountSleep();
     const slow = [...inFlight.values()].some((n) => /^(Task|Agent)$/.test(n));
     if (act.at > sleepState.lastActivity) sleepState.lastActivity = act.at;
     const lease = leaseHeld();

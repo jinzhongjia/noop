@@ -4,7 +4,7 @@ import { OFFLINE_AFTER_MINUTES } from "../cloud/src/budget";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { homedir, networkInterfaces } from "node:os";
 import { machineName } from "./machine";
-import { simulatorFault } from "./simulator";
+import { simulatorFault, simulatorFaultSince } from "./simulator";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import * as sync from "./sync";
 import { recoverMemory, snapshotMemory } from "./integrity";
@@ -272,12 +272,22 @@ export function unrunnableReason(reqs: string[], hostCapsList: string[][]): stri
     ?? (hostCapsList.some((caps) => norm.every((r) => capOk(r, caps))) ? "" : norm.join("+"));
 }
 
+/** How long a tag may stay paused and still count as one its machine has. An overloaded Mac gets its simulators back within
+ *  minutes to an hour; after this long somebody has to look at the machine. */
+const BRIEF_PAUSE_MS = 3 * 3600_000;
+/** The tags a machine has, with those it paused a short while ago: it is expected to offer them again by itself. A pause
+ *  without a start time (older code) counts as a long one. */
+const expectedCaps = (h: Pick<HostBeat, "caps" | "paused" | "paused_since">): string[] =>
+  [...h.caps, ...Object.keys(h.paused ?? {}).filter((t) => Date.now() - Date.parse(h.paused_since?.[t] ?? "") < BRIEF_PAUSE_MS)];
+
 /** Why no machine in `hosts` can take a task, for the people and agents who have to correct it: the tags nobody has, or
- *  which machine has which part of the set, plus any tag a machine has paused. "" when one of them, online or not, can. */
-export function whyUnservable(meta: Record<string, string>, hosts: Pick<HostBeat, "host" | "caps" | "paused">[]): string {
-  if (!hosts.length || hosts.some((h) => matches(meta, h.caps))) return "";
+ *  which machine has which part of the set, plus any tag a machine has paused. "" when one of them can, even if it is
+ *  offline or has only just paused a tag: that is a normal wait. */
+export function whyUnservable(meta: Record<string, string>, hosts: Pick<HostBeat, "host" | "caps" | "paused" | "paused_since">[]): string {
+  const expected = hosts.map((h) => ({ host: h.host, caps: expectedCaps(h) }));
+  if (!hosts.length || expected.some((h) => matches(meta, h.caps))) return "";
   const reqs = taskReqs(meta);
-  const having = (r: string) => hosts.filter((h) => capOk(r, h.caps)).map((h) => h.host);
+  const having = (r: string) => expected.filter((h) => capOk(r, h.caps)).map((h) => h.host);
   const nobody = reqs.filter((r) => !having(r).length);
   const why = nobody.length
     ? L(`no machine has ${nobody.map((r) => `"${r}"`).join(", ")}`, `没有机器带${nobody.map((r) => `「${r}」`).join("、")}标签`)
@@ -552,6 +562,7 @@ export const workerDisabled = (cfg: Cfg): boolean =>
 
 export type HostBeat = { host: string; caps: string[]; seen: string; busy: number; version: string; stats?: any;
   /** Tags this machine should have but leaves out of `caps` for now, each with the reason. */ paused?: Record<string, string>;
+  /** When each paused tag was paused, in the server's time like `seen`; older heartbeats omit it. */ paused_since?: Record<string, string>;
   /** True when this host has disabled task execution; older heartbeats omit it. */ worker_disabled?: boolean;
   /** The noop code this host runs: its commit and that commit's page. */ rev?: string; rev_url?: string;
   /** Its release label: the tag it was built from ("v1.4.6", or "v1.4.6-3-gabc1234" past a tag); absent from older daemons. */ release?: string;
@@ -607,6 +618,10 @@ export const pausedTags = (): Record<string, string> | undefined => {
   const fault = simulatorFault();
   return fault ? { ios: fault } : undefined;
 };
+const pausedSince = (): Record<string, string> | undefined => {
+  const since = Date.parse(simulatorFaultSince() ?? "");
+  return since ? { ios: new Date(since + sync.clockSkewMs()).toISOString() } : undefined;
+};
 
 let beatAccounts: ((cfg: Cfg) => unknown[]) | null = null;
 /** accounts.ts imports core, so it hands its reporter in instead of being imported here. */
@@ -622,7 +637,7 @@ export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), release: runningRelease(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
+  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), paused_since: pausedSince(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), release: runningRelease(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
 }
 
 /** Caps of every machine that has ever written a heartbeat, paused ones included. Offline hosts stay listed, so a routine
@@ -752,6 +767,10 @@ export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0, canS
   return (running > 0 ? cands.find(({ m }) => !isExclusive(m)) : top)?.p ?? null;
 }
 
+/** Past max_followup_depth a result's followups are not created (it stops runaway chains); the run is told up front. */
+export const atFollowupLimit = (meta: Record<string, string | undefined>, cfg: Cfg): boolean =>
+  Number(meta.depth ?? 0) + 1 > (cfg.fleet?.max_followup_depth ?? 4);
+
 /** Move inbox → active and push. The Worker's compare-and-swap commit is the distributed lock between machines. */
 export const claim = (path: string, host: string) => locked(() => _claim(path, host));
 async function _claim(path: string, host: string): Promise<string | null> {
@@ -759,9 +778,14 @@ async function _claim(path: string, host: string): Promise<string | null> {
   const raw = readFileSync(path);
   const { meta, body } = readDoc(path);
   const dest = P("tasks", "active", `${meta.id}.md`);
-  writeDoc(dest, { ...meta, parked: undefined, unservable_since: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
+  writeDoc(dest, { ...meta, parked: undefined, parked_noted: undefined, unservable_since: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
   unlinkSync(path);
-  if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) return dest;
+  if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) {
+    // The winner may have claimed the task and already moved it on (waiting, done). The commit then conflicts only on the
+    // queued copy we both deleted, the pull drops our claim, and the retry has nothing left to send: true without a claim.
+    // The task is the winner's: starting it crashed the worker, and putting it back would run it twice.
+    return existsSync(dest) && readDoc(dest).meta.claimed_by === host ? dest : null;
+  }
   // undo only our claim (other pending local results stay queued); after a lost race the pull already applied the winner
   sync.revertLocal([relative(DATA, dest), relative(DATA, path)]);
   // A claim of ours restored from the sync base is a stale copy: its delete never reached the Worker, so the base still

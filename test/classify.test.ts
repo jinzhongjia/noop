@@ -106,6 +106,10 @@ test("a network Anthropic refuses is neither a login nor a quota problem", () =>
   const gw = "API Error: 503 No available accounts: no available accounts (request id: x). This is a server-side issue, usually temporary — try again in a moment.";
   expect(failureKind("agent returned no result block", gw)).toBe("gateway");
   expect(failureKind("agent returned no result block", "API Error: 529 overloaded")).toBe("tooling"); // quota wall: handled by failover
+  // the connection to the model API dropped mid-run (T-J0893); the hook error after it is only the CLI shutting down
+  const dropped = "API Error: Connection dropped (ECONNRESET). A VPN, firewall, or security software can cause this. Check those or switch networks, then try again.\n[exit 1] SessionEnd hook [node x.mjs SessionEnd] failed: Hook cancelled";
+  expect(failureKind("agent returned no result block", dropped)).toBe("gateway");
+  expect(failureKind("agent returned no result block", "git fetch: ECONNRESET\n[exit 1] boom")).toBe("tooling"); // only the model API's own drop counts
 });
 
 test("a ChatGPT web-page 403 is the network, not the medic", () => {
