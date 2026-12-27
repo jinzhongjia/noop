@@ -7310,7 +7310,6 @@ function termIdFor(host: string): () => Promise<string> {
     return id;
   };
 }
-function forgetTermId(host: string) { termIds.delete(host); void Storage.removeItem(termKey(host)); }
 
 /**
  * A shell in the machine's Home folder (cloud/src/term.ts, src/term.ts). The Worker asks for a fresh 2FA code each time; the
@@ -7380,7 +7379,7 @@ function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
           style={{ width: 200, fontFamily: MONO, fontSize: 13, color: colors.text }}
         />
         <If when={st() === "live"}>
-          <Button testID="term-kill" label={L("End shell", "结束 shell")} variant="secondary" size="sm" onPress={() => { session.kill(); forgetTermId(props.host); }} />
+          <Button testID="term-kill" label={L("End shell", "结束 shell")} variant="secondary" size="sm" onPress={() => session.kill()} />
         </If>
       </View>
       <View

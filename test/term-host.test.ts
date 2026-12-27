@@ -153,3 +153,16 @@ test("superviseTerm starts and stops the offer as the setting changes, with no r
     done();
   });
 });
+
+test.skipIf(process.platform === "win32")("the last output before the shell exits still arrives, before the exit message", async () => {
+  const c = fakeWorker();
+  stop = startTermHost(cfgFor(server!.port as number), "box-1");
+  await until(() => !!c.host);
+  c.host.send(JSON.stringify({ type: "open", id: "34".repeat(16) }));
+  await until(() => !!c.pipe);
+  c.pipe.send(new TextEncoder().encode("echo last-words; exit 0\n"));
+  await until(() => c.frames.some((f) => typeof f === "string" && f.includes('"exit"')));
+  const exitAt = c.frames.findIndex((f) => typeof f === "string" && f.includes('"exit"'));
+  const before = c.frames.slice(0, exitAt).filter((f): f is Uint8Array => typeof f !== "string").map((b) => new TextDecoder().decode(b)).join("");
+  expect(before).toContain("last-words");
+});

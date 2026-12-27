@@ -80,7 +80,7 @@ interface Term {
   cols: number; rows: number;
   dead: boolean;
 }
-interface Attached { send(b: Uint8Array): void; text(o: unknown): void; end(why: string): void }
+interface Attached { send(b: Uint8Array): void; drain(): void; text(o: unknown): void; end(why: string): void }
 
 type Env = { wsBase: string; token: string; host: string; spawn: SpawnPty; cwd: string; shell: string; idleMs: number; maxMs: number; detachMs: number; terms: Map<string, Term> };
 
@@ -115,6 +115,7 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
       const since = Date.now() - lastFlush;
       if (since >= BATCH_MS) flush(); else timer = setTimeout(flush, BATCH_MS - since);
     },
+    drain: () => { if (timer) clearTimeout(timer); flush(); },
     text: (x) => { try { ws.send(JSON.stringify(x)); } catch {} },
     end: (why) => end(why),
   };
@@ -160,7 +161,7 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
       t.pty = o.spawn({
         shell: o.shell, cwd: o.cwd, env: shellEnv(), cols, rows,
         onData: (b) => { const c = b.slice(); pushRing(t, c); t.at?.send(c); },
-        onExit: (code) => { t.dead = true; o.terms.delete(tid); const a = t.at; if (a) { a.text({ type: "exit", code }); a.end("exited"); } },
+        onExit: (code) => { t.dead = true; if (o.terms.get(tid) === t) o.terms.delete(tid); const a = t.at; if (a) { a.drain(); a.text({ type: "exit", code }); a.end("exited"); } }, // (a late exit of a shell already let go must not drop a newer one)
       });
       o.terms.set(tid, t); term = t;
     } catch (err) {
@@ -195,7 +196,7 @@ export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; 
   if (!/^wss:\/\//i.test(base) && !/^ws:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?(\/|$)/i.test(base)) { console.log("terminal: refused, the Worker address must be https:// (plain http only for localhost)"); return null; }
   const env: Env = { wsBase: base, token: cfg.server.token, host, spawn: opts.spawn ?? spawnPty, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS, detachMs: opts.detachMs ?? DETACH_MS, terms: new Map() };
   // shells nobody has come back to for detachMs are let go
-  const sweep = setInterval(() => { for (const t of [...env.terms.values()]) if (t.at == null && t.detachedAt != null && Date.now() - t.detachedAt > env.detachMs) { t.dead = true; env.terms.delete(t.id); t.pty.kill(); } }, Math.min(60_000, Math.max(50, env.detachMs)));
+  const sweep = setInterval(() => { for (const t of [...env.terms.values()]) if (t.at == null && t.detachedAt != null && Date.now() - t.detachedAt > env.detachMs) { t.dead = true; if (env.terms.get(t.id) === t) env.terms.delete(t.id); t.pty.kill(); } }, Math.min(60_000, Math.max(50, env.detachMs)));
   const live = new Set<() => void>();
   let backoff = 5_000, stopped = false, current: WebSocket | null = null;
   const connect = () => {
