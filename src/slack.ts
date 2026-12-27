@@ -23,7 +23,7 @@ import { cachedSecrets, sharedSecrets } from "./secrets";
 export type SlackEvent = { channel: string; ts: string; thread: string; user: string; dm: boolean; mention: boolean; self: boolean; text: string };
 
 /** The link in every default signature, which tells Noop's replies apart from the owner's own messages. */
-export const MARK = "<https://huacnlee.github.io/noop|Noop>";
+export const MARK = "<https://github.com/jinzhongjia/noop|Noop>";
 /** The default signature of earlier versions: still recognised in old threads, and read as "use the default". */
 export const OLD_MARK = "— sent by Noop for the owner";
 const marked = (text: string) => text.includes(MARK) || text.includes(OLD_MARK);

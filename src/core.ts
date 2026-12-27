@@ -1050,7 +1050,7 @@ const TEMPLATE_GITHUB = "your-github";
 export function signature(agent: string, host: string, cfg: Cfg) {
   const gh = (cfg.owner?.github ?? "").trim().replace(/^@/, "");
   const who = gh && gh !== TEMPLATE_GITHUB ? `@${gh}` : "its owner"; // no login → no mention at all
-  return `🤖 [Noop](https://huacnlee.github.io/noop) (${agent}) · AI agent acting for ${who}`;
+  return `🤖 [Noop](https://github.com/jinzhongjia/noop) (${agent}) · AI agent acting for ${who}`;
 }
 
 export function agentName(agent: string): string {
