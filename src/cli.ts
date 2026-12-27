@@ -15,7 +15,7 @@ import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
 import { startScopes } from "./scope";
 import { reapTaskTmp, taskTmpEnv } from "./tasktmp";
-import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, isCliFailure, parseResult, quickAsk, runAgent, runLimits } from "./runner";
+import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, hasResultBlock, isCliFailure, parseResult, quickAsk, runAgent, runLimits } from "./runner";
 import { maybeCompactMemory, writeRules } from "./rules";
 import { answersFollowUp, backoffMinutes, CHECKED_FALLBACK_MIN, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta } from "./waits";
 import { benchCmd, leaseHeld, recoverLease, resetAgents } from "./bench";
@@ -251,9 +251,11 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const metrics = agent === "architect" ? await locked(async () => evolutionMetrics(meta.source)) : undefined;
   const metricsNote = metrics ? `\n\nFleet metrics for this run, computed at task start. Use this snapshot for the current analysis:\n\`\`\`json\n${JSON.stringify(metrics, null, 2)}\n\`\`\`` : "";
   let hopNote = "";
+  let unclassified: { cli: string; out: string; model: string; account: string } | null = null; // an earlier CLI failed before a result; counts if the next CLI hits quota
   const tried = new Set<string>(); // accounts this run already used, so a broken CLI cannot bounce the run back to itself
   const acctKey = (a: { cli: string; name: string }) => `${a.cli}\0${a.name}`;
   for (let hop = 0; ; hop++) { // quota / login trouble or a CLI that dies before a result: switch account or CLI on this host instead of waiting it out
+    if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // cancelled before this hop: do not start it
     cli = acct.cli;
     const model = executionModel(cfg, cli) || "default";
     meta.cli_used = cli; meta.model = model; meta.account = acct.name;
@@ -277,6 +279,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     const workCfg = limits.checkpointMinutes
       ? { ...cfg, clis: { ...cfg.clis, timeout_minutes: limits.workMinutes } }
       : cfg;
+    if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // cancelled while preparing this hop: do not launch
     out = await runAgent(cli, buildPrompt(promptMeta, `${promptBody}${hopNote}`, cfg, b.note, limits), cwd, workCfg, log, !!meta.gate_override,
       { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent }, true, acct);
     if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // the owner cancelled it while it ran
@@ -348,11 +351,12 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     }
     res = parseResult(out);
     const cliFailure = isCliFailure(out, res); // CLI/API failure, not a task the agent intentionally reported failed
-    const failure = cliFailure ? classify(out) : null; // quota/auth walls park the account; other CLI failures only switch CLI
-    if (!cliFailure) break;
+    if (!cliFailure || (hasResultBlock(out) && classify(out) === null)) break; // a valid task result is not a CLI failure
+    const failure = classify(out); // quota/auth walls park the account; other CLI failures only switch CLI
     // A network refused by the provider, or a gateway 5xx, follows the same network/gateway for every CLI on this host:
     // switching CLIs would only repeat the wall (and commit a switch per hop). Leave them to the normal retry path.
     if (!failure && (networkBlocked(out) || failureKind(res.summary, out) === "gateway")) break;
+    if (!failure) unclassified = { cli, out, model, account: acct.name };
     tried.add(acctKey(acct));
     if (failure) await reportFailure(acct, failure, out, cfg, { model: model === "default" ? undefined : model }); // puts this account on cooldown / needs-login
     const next: typeof first | null = hop < 4 ? failoverAccount(cfg, acct, wanted, installed, crossOk, (a) => tried.has(acctKey(a))) : null;
@@ -370,6 +374,11 @@ async function processTask(path: string, cfg: Cfg, host: string) {
       continue;
     }
     if (!failure) break; // every allowed CLI was tried: leave a CLI failure to the normal retry/failure path
+    if (unclassified) { // an earlier CLI failed before a result: count this run through the normal retry path
+      cli = unclassified.cli; out = unclassified.out; res = parseResult(out);
+      meta.cli_used = cli; meta.model = unclassified.model; meta.account = unclassified.account;
+      break;
+    }
     await locked(async () => { // nothing usable on this host → requeue
       await _pull();
       if (!holdsClaim(meta, host)) return;
@@ -847,7 +856,7 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
       const used = meta.cli_used ?? "agent";
       journal(host, L(`⚠️ ${meta.id} ended without a result on ${host} (${used} could not start or reach its API): ${detail}`, `⚠️ ${meta.id} 在 ${host} 上没有返回结果（${used} 无法启动或连不上其 API）：${detail}`));
       await notify(L(`${meta.id} on ${host} ended without a result: ${cliName(used)} could not start or reach its API. Check that CLI's network access and model config, or switch it off.`,
-        `${meta.id} 在 ${host} 上没有返回结果：${cliName(used)} 无法启动或连不上其 API（${detail}）。请检查该 CLI 的网络与模型配置，或先把它关掉。`),
+        `${meta.id} 在 ${host} 上没有返回结果：${cliName(used)} 无法启动或连不上其 API。请检查该 CLI 的网络与模型配置，或先把它关掉。`),
         cfg, { kind: "notice", ref: meta.id, from: `hub@${host}` }).catch(() => {});
     } else {
       journal(host, L(`⚠️ ${meta.id} ended without a result on ${host} (tooling issue): ${detail}`, `⚠️ ${meta.id} 在 ${host} 上没有返回结果（工具问题）：${detail}`));

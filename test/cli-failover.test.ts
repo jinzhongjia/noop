@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { delimiter, resolve } from "node:path";
 
 // A CLI that dies before returning a task result (agy: "failed to construct executor: plan model not specified")
 // used to break out of the run loop untreated: the task was retried on the same broken CLI and then failed, while
@@ -28,13 +29,14 @@ const setup = `
       for (const cli of clis) { const a = acct(cli); if (!exclude(a)) return a; }
       return null;
     },
-    reportFailure: async () => {},
+    reportFailure: async (acct, failure) => { failures.push({ cli: acct.cli, name: acct.name, failure }); },
     pendingLoginIds: () => new Set(), retryLogins: async () => {},
   }));
   mock.module("./src/resources", () => ({ ...resources, sample: () => ({ loadRatio: 0 }), allowedParallel: () => 1, canRunHeavy: () => true, ensureDisk: async () => {} }));
   mock.module("./src/github", () => ({ ...github, githubStarved: async () => ({ starved: false }) }));
   let runs = [];
   const calls = [];
+  const failures = [];
   mock.module("./src/runner", () => ({ ...runner, runAgent: async (cli, prompt) => {
     calls.push({ cli, prompt });
     assert.ok(runs.length, "one run too many");
@@ -47,7 +49,7 @@ const setup = `
   const journalText = () => readFileSync(P("journal", core.today() + ".md"), "utf8");
   const AGY_ERROR = "\\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\\n[exit 1] acp: ⚠ failed to construct executor: plan model not specified; you must specify a valid model";
   const run = async (id, outputs, extra = {}) => {
-    runs = outputs; calls.length = 0;
+    runs = outputs; calls.length = 0; failures.length = 0;
     writeDoc(file("inbox", id), { id, title: "work", agent: "lead", cli: "auto", planned: "yes", created: core.now(), ...extra }, "the request");
     await tick(cfg, false);
   };
@@ -62,6 +64,7 @@ const cases: Record<string, string> = {
     assert.match(readDoc(file("done", "T-9701")).body, /finished on opencode/);
     assert.match(journalText(), /T-9701 agy\\/default failed before a result, rerunning here with opencode\\/default|T-9701 agy\\/default 未返回结果，立即改用 opencode\\/default/);
     assert.match(calls[1].prompt, /stopped without a task result \\(CLI error\\)/);
+    assert.equal(failures.length, 0); // not a quota/auth wall: the agy account is not parked
   `,
   "a network refused by the model API does not switch CLI (same network for every CLI)": `
     usable = new Set(["agy", "opencode"]);
@@ -99,18 +102,44 @@ const cases: Record<string, string> = {
     assert.ok(existsSync(file("inbox", "T-9703")));
     assert.match(journalText(), /retry 2 \\(task failure\\)/);
   `,
+  "a failed task result with an error marker is not rerun on another CLI": `
+    usable = new Set(["agy", "opencode"]);
+    await run("T-9707", ["ERROR: the branch does not build\\n" + result("failed", "the branch does not build")]);
+    assert.deepEqual(calls.map((c) => c.cli), ["agy"]);
+    assert.equal(readDoc(file("inbox", "T-9707")).meta.attempt, "2");
+    assert.match(journalText(), /retry 2 \\(task failure\\)/);
+  `,
   "a quota wall still parks the account and switches CLI as before": `
     usable = new Set(["agy", "opencode"]);
     await run("T-9704", ["You've hit your usage limit. Try again at 3:05 PM.", result("done", "on opencode")]);
     assert.deepEqual(calls.map((c) => c.cli), ["agy", "opencode"]);
     assert.ok(existsSync(file("done", "T-9704")));
+    assert.deepEqual(failures, [{ cli: "agy", name: "default", failure: "quota" }]);
     assert.match(journalText(), /T-9704 agy\\/default out of quota, rerunning here with opencode\\/default|T-9704 agy\\/default 额度用完，立即改用 opencode\\/default/);
+  `,
+  "an earlier CLI failure still counts toward attempts when the next CLI hits quota": `
+    usable = new Set(["agy", "opencode"]);
+    await run("T-9708", [AGY_ERROR, "You've hit your usage limit. Try again at 3:05 PM."]);
+    assert.deepEqual(calls.map((c) => c.cli), ["agy", "opencode"]);
+    assert.ok(existsSync(file("inbox", "T-9708")) && !existsSync(file("failed", "T-9708")));
+    const requeued = readDoc(file("inbox", "T-9708"));
+    assert.equal(requeued.meta.attempt, "2");
+    assert.match(requeued.body, /Attempt 1 failed/);
+    assert.match(journalText(), /retry 2 \\(agent CLI unavailable\\)/);
+    assert.deepEqual(failures, [{ cli: "opencode", name: "default", failure: "quota" }]);
   `,
 };
 
 for (const [name, body] of Object.entries(cases)) test(name, () => {
+  // pickTask's CLI gate (chooseCli) only lets tasks through for CLIs found on PATH; CI runners have none installed.
+  const bin = resolve(process.env.NOOP_HOME!, "bin");
+  mkdirSync(bin, { recursive: true });
+  for (const cli of ["claude", "agy", "opencode", "devin"]) {
+    const f = resolve(bin, cli);
+    if (!existsSync(f)) writeFileSync(f, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  }
   const proc = Bun.spawnSync([process.execPath, "--preload", "./test/preload.ts", "--eval", `${setup}${body}\n    process.exit(0);`],
-    { cwd: resolve(import.meta.dir, ".."), stdout: "pipe", stderr: "pipe", timeout: 90_000 });
+    { cwd: resolve(import.meta.dir, ".."), env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` }, stdout: "pipe", stderr: "pipe", timeout: 90_000 });
   expect(proc.stderr.toString()).toBe("");
   expect(proc.exitCode).toBe(0);
 }, 120_000);
