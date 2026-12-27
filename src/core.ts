@@ -996,14 +996,14 @@ export const MEMORY_KEEP = ["focus.md", "owner.md", "principles.md"];
  *  At 12000 characters the window held focus.md (9.4k) and owner.md whole and only the first ~1000 characters of
  *  principles.md (15.9k): the judge decided with almost none of the owner's principles (T-16282, 2026-12-20). */
 export const MEMORY_BUDGET = 16000;
-export const readMemory = () => readAll(P("memory"), MEMORY_BUDGET, MEMORY_KEEP);
+export const readMemory = (loaded = "") => readAll(P("memory"), MEMORY_BUDGET, loaded ? [] : MEMORY_KEEP, loaded);
 
 /** policies/ for every task and judge prompt. autonomy.md holds the must-ask list and the hard limits, and it sorts first by
  *  name, so once the folder outgrew the old 12000-character window it was the file cut away whole (15.5k on 2026-12-20,
  *  T-16282): keep it, and give the folder room for the rest. */
 export const POLICY_KEEP = ["autonomy.md"];
 export const POLICY_BUDGET = 18000;
-export const readPolicies = () => readAll(P("policies"), POLICY_BUDGET, POLICY_KEEP);
+export const readPolicies = (loaded = "") => readAll(P("policies"), POLICY_BUDGET, POLICY_KEEP, loaded);
 
 /** Append-only logs (merged by line union across hosts) and archives of superseded entries: never inlined into a prompt
  *  or rules.md, only named, so they do not crowd out the files in force. */
@@ -1014,18 +1014,23 @@ export const isMemoryArchive = (name: string) => /archive/i.test(name);
  *  that outgrows its budget does not lose whole files (the alphabetically first ones) without a trace. Files named in
  *  `keep` go last, in that order, so the cut takes the other files first instead of whichever sort first by name.
  *  Logs and archives are skipped (named only). A kept file that is cut loses its end, not its start: principles.md opens
- *  with its standing rules, and a tail cut had left every prompt with only its closing statistics (T-12079). */
-export function readAll(dir: string, tail = 12000, keep: string[] = []): string {
+ *  with its standing rules, and a tail cut had left every prompt with only its closing statistics (T-12079).
+ *  `loaded` is text the reader already has (rules.md, see loadedRules in rules.ts): a file found whole in it is named
+ *  instead of repeated, except the kept ones. */
+export function readAll(dir: string, tail = 12000, keep: string[] = [], loaded = ""): string {
   const rank = (name: string) => keep.indexOf(name); // -1 for the rest: they stay first, in name order
   const skipped: string[] = [];
+  const known: string[] = [];
   const files = list(dir).filter((p) => {
     const name = basename(p);
     if (!keep.includes(name) && (MEMORY_LOGS.has(name) || isMemoryArchive(name))) { skipped.push(name); return false; }
+    if (loaded && !keep.includes(name) && loaded.includes(readFileSync(p, "utf8").trim())) { known.push(name); return false; }
     return true;
   });
   const parts = files.map((p) => ({ name: basename(p), text: `### ${basename(p)}\n${readFileSync(p, "utf8").trim()}` }))
     .sort((a, b) => rank(a.name) - rank(b.name));
-  const skipNote = skipped.length ? `[not inlined (logs and archives): ${skipped.join(", ")}; read them in ${dir}]\n` : "";
+  const skipNote = (skipped.length ? `[not inlined (logs and archives): ${skipped.join(", ")}; read them in ${dir}]\n` : "")
+    + (known.length ? `[in force, already in your user instructions (~/.claude/CLAUDE.md imports rules.md, where each starts with its path in brackets): ${known.join(", ")}; if you do not see them there, read them in ${dir} before you start]\n` : "");
   const joined = parts.map((x) => x.text).join("\n\n");
   if (joined.length <= tail) return skipNote + joined;
   const cut = joined.length - tail;

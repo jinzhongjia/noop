@@ -107,9 +107,10 @@ The machine then runs other work and wakes you later with your notes; check the 
 # Briefing
 The owner reads a short Briefing of conclusions in order. Tasks the owner started and decision cards enter it automatically; do not set "attention" for them. Set "attention" only when the owner must know this result even though nobody asked: "risk" (something is about to break, be lost or cost money), "milestone" (a goal the owner set is reached) or "blocker" (work is stuck on something only the owner can clear). Each agent gets ${FLAGS_PER_DAY} flags per 24 hours, routine tasks may only flag a blocker, and a flag over the allowance arrives as a normal message. The owner can mark a flag "not important", which takes one flag off your next day: flagging ordinary progress wastes the owner's attention and lowers the owner's trust in every flag you raise.`;
 
-/** `skills`: names Codex would load from a `$name` in this text (see `unmentionSkills`); the task itself keeps its `$`. */
+/** `skills`: names Codex would load from a `$name` in this text (see `unmentionSkills`); the task itself keeps its `$`.
+ *  `rules`: the rules.md this run loads by itself (loadedRules); what is in it is not repeated here. */
 export function buildPrompt(meta: Record<string, string>, body: string, cfg: Cfg, resourceNote = "", limits = runLimits(cfg),
-  skills = codexSkillNames(meta.workspace || ROOT)): string {
+  skills = codexSkillNames(meta.workspace || ROOT), rules = ""): string {
   const agent = meta.agent || "lead";
   const host = meta.claimed_by || "?";
   const shared = `You are **${agentName(agent)}**, a permanent member of ${cfg.owner?.name ?? "the owner"}'s AI agent fleet, running headless on host \`${host}\`.
@@ -123,10 +124,10 @@ ${readTail(P("agents", agent, "profile.md"))}
 ${readTail(P("agents", agent, "memory.md"), 8000) || "(empty)"}
 
 # Fleet-wide policy
-${readPolicies()}
+${readPolicies(rules)}
 
 # Owner profile & principles
-${readMemory()}
+${readMemory(rules)}
 
 # Owner decision precedents (follow them; never re-ask a decided question)
 ${precedents(25) || "(none yet)"}
