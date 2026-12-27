@@ -214,6 +214,8 @@ const TAG_ALIASES: Record<string, string> = {
   "windows": "os:windows|windows-vm", "os:windows": "os:windows|windows-vm",
   macos: "os:macos", mac: "os:macos", osx: "os:macos", darwin: "os:macos", "os:mac": "os:macos", "os:darwin": "os:macos",
   linux: "os:linux",
+  // bare CLI names → the cli:<name> tag machines report (docker is excluded: it is detected as a plain "docker" tag)
+  ...Object.fromEntries(["gh", "cargo", "bun", "node", "claude", "codex", "agy", "opencode", "devin"].map((c) => [c, `cli:${c}`])),
 };
 /** Rewrites each requirement through the alias table ("os:android" → "android"); unknown words stay as written. */
 export function normalizeRequires(req?: string): string {

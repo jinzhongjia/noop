@@ -47,6 +47,16 @@ test("a queued card with a misspelled tag is corrected in place", () => {
   expect(readDoc(inbox("T-0001")).meta.parked).toBeFalsy();
 });
 
+test("a parked card that requires bare gh becomes cli:gh and is released", () => {
+  beat({ host: "macbook", caps: [...macbook.caps, "cli:gh"] });
+  add("T-0001", "gh", 30);
+  noteUnservable(cfg, "linux-box");
+  const { meta } = readDoc(inbox("T-0001"));
+  expect(meta.requires).toBe("cli:gh");
+  expect(meta.parked).toBeFalsy();
+  expect(meta.unservable_since).toBeFalsy();
+});
+
 test("tasks no machine can take go to lead once, in one task, with the reason", () => {
   add("T-0001", "iphone 真机,ios,bench", 11);
   add("T-0002", "windows-vm,bench", 11);

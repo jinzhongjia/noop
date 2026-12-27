@@ -1298,6 +1298,7 @@ For each task decide:
   or screenshots; "ios" for iOS simulators; "android" for an Android emulator; "os:windows|windows-vm" for Windows; "a|b" = either;
   "" when any host will do). Only require what the work cannot be done without, and only words some host below has;
   one single host must have all of them, including those the task already requires.
+  A CLI tool is written "cli:<name>" (e.g. "cli:gh", "cli:cargo", "cli:bun"), never the bare name.
   Tags: ${Object.entries(TAG_GLOSSARY).map(([k, d]) => `${k} = ${d}`).join("; ")}.
 - cli: "claude" for engineering, debugging, design, UI or judgement; "codex" for routine triage, monitoring, reports, first-pass reviews${clis.filter((c) => !["claude", "codex"].includes(c)).map((c) => `; "${c}" only when the task asks for ${cliName(c)}`).join("")}.
   A suggestion only — never pick against an agent's fixed CLI below. Installed in this fleet: ${clis.join(", ") || "(unknown)"}; never suggest another.
