@@ -177,7 +177,8 @@ test.skipIf(process.platform === "win32" )("libghostty: a re-attach is repainted
   await until(() => !!c.pipe);
   // draw something, then clear it: a raw replay would repeat "OLDTEXT", the screen snapshot must not contain it
   c.pipe.send(new TextEncoder().encode("printf 'OLDTEXT\\n'; printf '\\033[2J\\033[3J\\033[H'; printf '\\033[1;31mKEEP\\033[0m ok\\n'; echo pid=$$\n"));
-  await until(() => /pid=\d+/.test(text(c)));
+  // the real output only: the shell prompt's own OSC 3008 sequence also contains "pid=<n>" and appears before the command runs
+  await until(() => /KEEP\x1b\[0m ok\r\npid=\d+/.test(text(c)));
   c.pipe.close();
   await until(() => c.pipeClosed);
   c.frames.length = 0; c.pipe = undefined; c.pipeClosed = false;
