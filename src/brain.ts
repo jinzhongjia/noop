@@ -268,8 +268,12 @@ export class ClaudeProcessModel implements Model {
     };
     return {
       send: async (text: string) => {
-        stdin.write(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n");
-        stdin.flush();
+        // A process that already exited (quota/auth failure) makes the write fail with EPIPE; swallow it so nextResult()
+        // reports the real reason from stdout/stderr instead of a bare EPIPE.
+        try {
+          stdin.write(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n");
+          stdin.flush();
+        } catch {}
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           return await Promise.race([nextResult(), new Promise<string>((_, rej) => { timer = setTimeout(() => rej(new Error("model timeout")), this.timeoutMs); })]);
