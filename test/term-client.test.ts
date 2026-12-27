@@ -93,3 +93,38 @@ test("a late close of the previous socket does not close the next attempt", asyn
   a.ws.onclose!(); // the old socket reports its close late
   expect(s.state).toBe("connecting");
 });
+
+test("the terminal id goes with the ticket request, resumed output repaints, and kill reaches the machine", async () => {
+  const { ws, sent } = fake();
+  const calls: any[] = [];
+  const s = new TermSession({
+    api: async (m, p, b) => { calls.push(b); return { ok: true, status: 200, data: { ticket: "T" } }; },
+    wsBase: "https://h", token: "t", open: () => ws, changed: () => {}, term: async () => "ab".repeat(16),
+  });
+  await s.start("box-1");
+  expect(calls[0]).toEqual({ host: "box-1", term: "ab".repeat(16) });
+  ws.onmessage!({ data: JSON.stringify({ type: "ready" }) });
+  ws.onmessage!({ data: JSON.stringify({ type: "resumed" }) });
+  expect(s.state).toBe("live");
+  ws.onmessage!({ data: new TextEncoder().encode("old screen\r\n").buffer });
+  expect(text(s)).toContain("old screen");
+  sent.length = 0;
+  s.kill();
+  expect(JSON.parse(String(sent[0]))).toEqual({ type: "kill" });
+});
+
+test("output redraws at once after a quiet moment and a burst is folded into one more redraw", async () => {
+  const { ws } = fake();
+  let n = 0;
+  const s = new TermSession({ api: async () => ({ ok: true, status: 200, data: { ticket: "T" } }), wsBase: "https://h", token: "t", open: () => ws, changed: () => { n++; } });
+  await s.start("box-1");
+  ws.onmessage!({ data: JSON.stringify({ type: "ready" }) });
+  const before = n, bytes = () => new TextEncoder().encode("x").buffer;
+  ws.onmessage!({ data: bytes() });
+  expect(n).toBe(before + 1); // leading edge: no wait
+  for (let i = 0; i < 20; i++) ws.onmessage!({ data: bytes() });
+  expect(n).toBe(before + 1); // the burst waits for the frame timer
+  await Bun.sleep(40);
+  expect(n).toBe(before + 2);
+  s.close();
+});

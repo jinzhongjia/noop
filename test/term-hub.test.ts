@@ -166,6 +166,43 @@ test("a machine that registers over a live socket is announced in the chat", asy
   expect(events().some((t) => /box-1/.test(t) && /(registered its terminal again|终端在已有连接时又注册)/.test(t))).toBe(true);
 });
 
+test("after one good code the same login opens terminals without another for the grace period; another login or an expired grace asks again", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const session = await ownerSession(hub), other = await ownerSession(hub);
+  const machine = await machineOnline(hub);
+  expect((await openTerminal(hub, session, "box-1", null)).status).toBe(403); // never verified
+  const first = await openTerminal(hub, session); // a fresh code
+  expect(first.status).toBe(200);
+  expect((await openTerminal(hub, session, "box-1", null)).status).not.toBe(403); // no code needed now
+  expect((await openTerminal(hub, other, "box-1", null)).status).toBe(403); // the grace belongs to the login that proved it
+  hub.set("term_unlock", { session, until: Date.now() - 1 });
+  expect((await openTerminal(hub, session, "box-1", null)).status).toBe(403); // expired
+  // a terminal id the client wants back reaches the machine, a malformed one does not
+  const code = await freshCode(hub);
+  const t = await hub.handle(req("/api/term/ticket", { token: session, body: { host: "box-1", totp: code, term: "ab".repeat(16) } }));
+  const { ticket } = await t.json() as any;
+  machine.sent.length = 0;
+  await hub.handle(req(`/api/term?ticket=${ticket}&cols=80&rows=24&token=${session}`, { ws: true }));
+  expect(JSON.parse(String(machine.sent[0])).term).toBe("ab".repeat(16));
+  const code2 = await freshCode(hub);
+  const t2 = await hub.handle(req("/api/term/ticket", { token: session, body: { host: "box-1", totp: code2, term: "../x" } }));
+  machine.sent.length = 0;
+  await hub.handle(req(`/api/term?ticket=${(await t2.json() as any).ticket}&cols=80&rows=24&token=${session}`, { ws: true }));
+  expect(JSON.parse(String(machine.sent[0])).term).toBeUndefined();
+});
+
+test("the owner may send resize and kill to the machine, nothing else", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const session = await ownerSession(hub);
+  const machine = await machineOnline(hub);
+  const { owner } = await openTerminal(hub, session);
+  await hub.handle(req(`/api/term/pipe?id=${JSON.parse(String(machine.sent[0])).id}`, { token: "machine-key", host: "box-1", ws: true }));
+  const pipe = pairs.at(-1)!;
+  hub.webSocketMessage(owner, JSON.stringify({ type: "kill", extra: "x" }));
+  expect(JSON.parse(String(pipe.sent.at(-1)))).toEqual({ type: "kill" });
+  expect(owner.closed ?? null).toBeNull();
+});
+
 test("frames that are too big or owner text that is not a resize end the session", async () => {
   const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
   const session = await ownerSession(hub);

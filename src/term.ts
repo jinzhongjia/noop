@@ -8,8 +8,9 @@
 //   2. the owner opens a terminal → the Worker sends {"type":"open",id,cols,rows} on it;
 //   3. we dial /api/term/pipe?id=<id> and start the shell on a pty in $HOME; binary frames are the pty's bytes both ways,
 //      text frames are {"type":"resize",cols,rows} in, {"type":"ready"|"exit",…} out;
-//   4. either end closing ends the session; the shell is killed when its pipe closes, after 30 min without input, or
-//      after 12 hours.
+//   4. closing the pipe (or 30 min without input, or 12 hours) only detaches: the shell keeps running and the next open with the
+//      same `term` id repaints it from the last 256 KiB of output. It ends when it exits, on {"type":"kill"}, after 12 h unattended,
+//      or when the terminal is switched off.
 import { homedir } from "node:os";
 import { type Cfg } from "./core";
 
@@ -17,8 +18,12 @@ export const MAX_SESSIONS = 4;
 export const IDLE_MS = 30 * 60_000;
 export const MAX_MS = 12 * 3600_000;
 /** Output is batched this long before it is sent: a frame costs the Worker 1/20 of a request (AGENTS.md budget). */
-export const BATCH_MS = 12;
+export const BATCH_MS = 8;
 export const FRAME = 48 * 1024;
+/** Shells that keep running with nobody attached: how long, how many in all, and how much output is kept to repaint the screen. */
+export const DETACH_MS = 12 * 3600_000;
+export const MAX_TERMS = 8;
+export const RING = 256 * 1024;
 const MAX_BUFFERED = 8 * 1024 * 1024;
 
 /** Is this machine to offer a terminal? `veto` (loadConfig: `enabled = false` in this machine's own config.local.toml) beats the app's switch. */
@@ -63,27 +68,66 @@ export const spawnPty: SpawnPty = ({ shell, cwd, env, cols, rows, onData, onExit
   };
 };
 
-type Env = { wsBase: string; token: string; host: string; spawn: SpawnPty; cwd: string; shell: string; idleMs: number; maxMs: number };
+/** A shell that outlives the page that opened it (like Paseo's terminals): it keeps running while nobody is attached, and
+ *  its recent output is kept so the next attach can repaint the screen. */
+interface Term {
+  id: string;
+  pty: Pty;
+  ring: Uint8Array[]; ringBytes: number;
+  /** The session currently looking at it, if any. */
+  at: Attached | null;
+  detachedAt: number | null;
+  cols: number; rows: number;
+  dead: boolean;
+}
+interface Attached { send(b: Uint8Array): void; text(o: unknown): void; end(why: string): void }
 
-/** One terminal: dial the pipe the Worker is waiting on, then wire it to a shell. Returns a function that ends it. */
-export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?: unknown }, onDone: () => void): () => void {
+type Env = { wsBase: string; token: string; host: string; spawn: SpawnPty; cwd: string; shell: string; idleMs: number; maxMs: number; detachMs: number; terms: Map<string, Term> };
+
+/** Keep the last RING bytes of a shell's output for the next attach. */
+export function pushRing(t: { ring: Uint8Array[]; ringBytes: number }, b: Uint8Array) {
+  t.ring.push(b); t.ringBytes += b.length;
+  while (t.ringBytes > RING && t.ring.length > 1) t.ringBytes -= t.ring.shift()!.length;
+  if (t.ringBytes > RING) { const only = t.ring[0].subarray(t.ring[0].length - RING); t.ring = [only]; t.ringBytes = only.length; }
+}
+
+const TERM_ID = /^[0-9a-f]{32}$/;
+
+/** One attach: dial the pipe the Worker is waiting on, then wire it to a shell (a new one, or the one `open.term` names if
+ *  it is still running). Closing the pipe detaches; the shell itself ends when it exits, after `detachMs` unattended, or on {"type":"kill"}.
+ *  Returns a function that detaches it. */
+export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?: unknown; term?: unknown }, onDone: () => void): () => void {
   const id = String(open.id ?? "");
   if (!/^[0-9a-f]{32}$/.test(id)) { onDone(); return () => {}; }
+  const tid = TERM_ID.test(String(open.term ?? "")) ? String(open.term) : id;
   const ws = new WebSocket(`${o.wsBase}/api/term/pipe?id=${id}`, { headers: { Authorization: `Bearer ${o.token}`, "x-noop-host": o.host } } as any);
   ws.binaryType = "arraybuffer";
-  let pty: Pty | null = null, ended = false, queue: Uint8Array[] = [], queued = 0, timer: ReturnType<typeof setTimeout> | null = null;
+  let term: Term | null = null, ended = false, queue: Uint8Array[] = [], queued = 0, timer: ReturnType<typeof setTimeout> | null = null, lastFlush = 0;
   let lastInput = Date.now();
   let ping: ReturnType<typeof setInterval> | undefined;
+  const started = Date.now();
+  const me: Attached = {
+    send: (b) => {
+      queue.push(b); queued += b.length;
+      if (queued >= FRAME) { if (timer) clearTimeout(timer); flush(); return; }
+      if (timer) return;
+      // Leading edge: the first bytes after a quiet moment (an echoed keystroke) go out at once; a burst is batched.
+      const since = Date.now() - lastFlush;
+      if (since >= BATCH_MS) flush(); else timer = setTimeout(flush, BATCH_MS - since);
+    },
+    text: (x) => { try { ws.send(JSON.stringify(x)); } catch {} },
+    end: (why) => end(why),
+  };
   const end = (why = "") => {
     if (ended) return;
     ended = true;
     clearInterval(ping); clearInterval(watch); if (timer) clearTimeout(timer);
-    pty?.kill();
+    if (term && term.at === me) { term.at = null; term.detachedAt = Date.now(); } // the shell stays
     try { ws.close(1000, why.slice(0, 100)); } catch {}
     onDone();
   };
-  const flush = () => {
-    timer = null;
+  function flush() {
+    timer = null; lastFlush = Date.now();
     if (ended || !queued) return;
     const all = new Uint8Array(queued);
     let at = 0;
@@ -91,34 +135,50 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
     queue = []; queued = 0;
     if (ws.bufferedAmount > MAX_BUFFERED) return end("client too slow");
     for (let i = 0; i < all.length; i += FRAME) try { ws.send(all.subarray(i, i + FRAME)); } catch { return end("send failed"); }
-  };
+  }
   const watch = setInterval(() => {
     if (Date.now() - lastInput > o.idleMs) end("idle");
     else if (Date.now() - started > o.maxMs) end("time limit");
   }, Math.min(30_000, Math.max(50, o.idleMs)));
-  const started = Date.now();
+  const cols = size(open.cols, 10, 500, 80), rows = size(open.rows, 3, 200, 24);
   ws.onopen = () => {
     ping = setInterval(() => { try { ws.send("ping"); } catch {} }, 60_000); // answered by the Worker without waking it
     try {
-      pty = o.spawn({
-        shell: o.shell, cwd: o.cwd, env: shellEnv(), cols: size(open.cols, 10, 500, 80), rows: size(open.rows, 3, 200, 24),
-        onData: (b) => { queue.push(b.slice()); queued += b.length; if (queued >= FRAME) { if (timer) clearTimeout(timer); flush(); } else timer ??= setTimeout(flush, BATCH_MS); },
-        onExit: (code) => { if (ended) return; flush(); try { ws.send(JSON.stringify({ type: "exit", code })); } catch {} end("exited"); },
+      const old = o.terms.get(tid);
+      if (old && !old.dead) { // coming back to a shell that kept running: take it over and repaint what it showed
+        term = old;
+        const prev = old.at; old.at = me; old.detachedAt = null;
+        prev?.end("taken over by another window");
+        me.text({ type: "resumed" });
+        for (const c of old.ring) { queue.push(c); queued += c.length; }
+        flush();
+        if (cols !== old.cols || rows !== old.rows) { old.cols = cols; old.rows = rows; old.pty.resize(cols, rows); }
+        return;
+      }
+      if (o.terms.size >= MAX_TERMS) throw new Error("too many shells are running on this machine");
+      const t: Term = { id: tid, pty: null as unknown as Pty, ring: [], ringBytes: 0, at: me, detachedAt: null, cols, rows, dead: false };
+      t.pty = o.spawn({
+        shell: o.shell, cwd: o.cwd, env: shellEnv(), cols, rows,
+        onData: (b) => { const c = b.slice(); pushRing(t, c); t.at?.send(c); },
+        onExit: (code) => { t.dead = true; o.terms.delete(tid); const a = t.at; if (a) { a.text({ type: "exit", code }); a.end("exited"); } },
       });
+      o.terms.set(tid, t); term = t;
     } catch (err) {
-      try { ws.send(JSON.stringify({ type: "exit", code: 127, error: String((err as Error).message ?? err).slice(0, 200) })); } catch {}
+      me.text({ type: "exit", code: 127, error: String((err as Error).message ?? err).slice(0, 200) });
       end("spawn failed");
     }
   };
   ws.onmessage = (m) => {
-    if (!pty) return;
-    if (typeof m.data === "string") { // control: a resize; "pong" and anything else is ignored
+    const t = term;
+    if (!t || t.at !== me) return;
+    if (typeof m.data === "string") { // control: a resize or kill; "pong" and anything else is ignored
       let d: any; try { d = JSON.parse(m.data); } catch { return; }
-      if (d?.type === "resize") pty.resize(size(d.cols, 10, 500, 80), size(d.rows, 3, 200, 24));
+      if (d?.type === "resize") { t.cols = size(d.cols, 10, 500, 80); t.rows = size(d.rows, 3, 200, 24); t.pty.resize(t.cols, t.rows); }
+      else if (d?.type === "kill") { t.pty.kill(); } // onExit then reports it and ends this attach
       return;
     }
     lastInput = Date.now();
-    pty.write(new Uint8Array(m.data as ArrayBuffer));
+    t.pty.write(new Uint8Array(m.data as ArrayBuffer));
   };
   ws.onclose = () => end("closed");
   ws.onerror = () => end("error");
@@ -126,14 +186,16 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
 }
 
 /** Keep the control socket to the Worker open and answer its "open" requests. Returns a stop function (tests; the daemon never stops it). */
-export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; idleMs?: number; maxMs?: number } = {}): (() => void) | null {
+export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; idleMs?: number; maxMs?: number; detachMs?: number } = {}): (() => void) | null {
   if (!termEnabled(cfg, host)) return null;
   if (process.platform === "win32") { console.log("terminal: not supported on Windows yet"); return null; }
   if (!termBase(cfg) || !cfg.server?.token) return null;
   const base = termBase(cfg).replace(/^http/i, "ws");
   // the machine key goes over this socket and the relay is not authenticated any other way: no plaintext off this machine
   if (!/^wss:\/\//i.test(base) && !/^ws:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?(\/|$)/i.test(base)) { console.log("terminal: refused, the Worker address must be https:// (plain http only for localhost)"); return null; }
-  const env: Env = { wsBase: base, token: cfg.server.token, host, spawn: opts.spawn ?? spawnPty, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS };
+  const env: Env = { wsBase: base, token: cfg.server.token, host, spawn: opts.spawn ?? spawnPty, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS, detachMs: opts.detachMs ?? DETACH_MS, terms: new Map() };
+  // shells nobody has come back to for detachMs are let go
+  const sweep = setInterval(() => { for (const t of [...env.terms.values()]) if (t.at == null && t.detachedAt != null && Date.now() - t.detachedAt > env.detachMs) { t.dead = true; env.terms.delete(t.id); t.pty.kill(); } }, Math.min(60_000, Math.max(50, env.detachMs)));
   const live = new Set<() => void>();
   let backoff = 5_000, stopped = false, current: WebSocket | null = null;
   const connect = () => {
@@ -158,7 +220,7 @@ export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; 
   };
   connect();
   console.log(`terminal: offered to the owner via ${termBase(cfg)} (shell ${env.shell}, cwd ${env.cwd})`);
-  return () => { stopped = true; current?.close(); for (const s of [...live]) s(); };
+  return () => { stopped = true; clearInterval(sweep); current?.close(); for (const s of [...live]) s(); for (const t of [...env.terms.values()]) { t.dead = true; t.pty.kill(); } env.terms.clear(); };
 }
 
 /** Follow the setting while the daemon runs: switching the terminal on or off in the app starts or stops the offer (and any

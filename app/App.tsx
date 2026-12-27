@@ -7297,6 +7297,21 @@ function HelpSheet(props: { open: boolean; onClose: () => void }) {
 // ---------------------------------------------------------------- chat
 
 /** The pages of the stack: the channel, what the sidebar opens, and settings with the pages it pushes on phones. */
+const TERM_FONT_SIZE = "noop.term.fontSize", TERM_FONT_FAMILY = "noop.term.fontFamily";
+/** The id of the shell this device last opened on a machine, kept so the page finds it again (the machine keeps shells running). */
+const termIds = new Map<string, string>();
+const termKey = (host: string) => `noop.term.id.${host}`;
+function termIdFor(host: string): () => Promise<string> {
+  return async () => {
+    let id = termIds.get(host) ?? (await Storage.getItem(termKey(host))) ?? "";
+    if (!/^[0-9a-f]{32}$/.test(id)) id = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join(""); // a name for the owner's own shell, not a secret: the Worker only lets the owner's login ask for it
+    termIds.set(host, id);
+    void Storage.setItem(termKey(host), id);
+    return id;
+  };
+}
+function forgetTermId(host: string) { termIds.delete(host); void Storage.removeItem(termKey(host)); }
+
 /**
  * A shell in the machine's Home folder (cloud/src/term.ts, src/term.ts). The Worker asks for a fresh 2FA code each time; the
  * keys go to the shell as typed (`captureKeys="all"`), and a phone, which has no key events for its soft keyboard, types
@@ -7310,12 +7325,29 @@ function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
     wsBase: props.hub.cfg.url, token: props.hub.cfg.token,
     open: (u) => openSocket(u) as unknown as TermSocket,
     changed: () => tick.update((n) => n + 1),
+    term: termIdFor(props.host),
   });
-  cleanup(() => session.close());
+  cleanup(() => session.close()); // leaving the page only detaches: the shell keeps running on the machine
   const totp = signal("");
   const line = signal("");
+  // font: size and family, kept on this device
+  const fontSize = signal(13), fontFamily = signal("");
+  let bounds = { width: 0, height: 0 };
+  const cell = () => ({ w: fontSize() * 0.6, h: Math.round(fontSize() * 1.31) });
+  const fit = () => { if (bounds.width) session.resize(bounds.width / cell().w - 2, bounds.height / cell().h); };
+  const family = () => fontFamily().trim() || MONO;
+  void Promise.all([Storage.getItem(TERM_FONT_SIZE), Storage.getItem(TERM_FONT_FAMILY)]).then(([sz, fam]) => {
+    const n = Number(sz);
+    if (n >= 9 && n <= 28) fontSize.set(Math.round(n));
+    if (fam) fontFamily.set(fam);
+    fit();
+  }).catch(() => {});
+  const setSize = (n: number) => { n = Math.max(9, Math.min(28, n)); fontSize.set(n); void Storage.setItem(TERM_FONT_SIZE, String(n)); fit(); };
+  const setFamily = (v: string) => { fontFamily.set(v); void Storage.setItem(TERM_FONT_FAMILY, v); };
   const start = () => { const c = untracked(totp).trim(); totp.set(""); void session.start(props.host, c); };
-  const CELL_W = 7.8, CELL_H = 17;
+  // Opening the page goes straight to the shell (the Worker only asks for a code when the last one is older than its grace
+  // period; then the field below appears). A shell still running from last time comes back with its screen.
+  void session.start(props.host);
   const key = (e: { key: string; modifiers: { control: boolean; alt: boolean; shift: boolean; platform: boolean } }) => {
     const b = keyToBytes({ key: e.key, ctrl: e.modifiers.control, alt: e.modifiers.alt, shift: e.modifiers.shift, meta: e.modifiers.platform }, session.screen.appCursor);
     if (b != null) session.input(b);
@@ -7337,15 +7369,29 @@ function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
           </If>
         </View>
       </If>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <Button testID="term-font-smaller" label="A−" variant="secondary" size="sm" accessibilityLabel={L("Smaller text", "字体变小")} onPress={() => setSize(fontSize() - 1)} />
+        <Text style={{ fontSize: 13, color: colors.muted, minWidth: 28, textAlign: "center" }}>{fontSize()}</Text>
+        <Button testID="term-font-larger" label="A+" variant="secondary" size="sm" accessibilityLabel={L("Larger text", "字体变大")} onPress={() => setSize(fontSize() + 1)} />
+        <Input
+          autoComplete="off" autoCorrect={false} autoCapitalize="none" testID="term-font-family"
+          accessibilityLabel={L("Font family", "字体")} placeholder={L("Font (e.g. JetBrains Mono)", "字体（如 JetBrains Mono）")}
+          value={fontFamily()} onChange={({ value }) => setFamily(value)}
+          style={{ width: 200, fontFamily: MONO, fontSize: 13, color: colors.text }}
+        />
+        <If when={st() === "live"}>
+          <Button testID="term-kill" label={L("End shell", "结束 shell")} variant="secondary" size="sm" onPress={() => { session.kill(); forgetTermId(props.host); }} />
+        </If>
+      </View>
       <View
         focusable captureKeys="all" testID="term-screen"
         onKeyDown={key}
-        onLayout={({ bounds }) => session.resize(bounds.size.width / CELL_W - 2, bounds.size.height / CELL_H)}
+        onLayout={({ bounds: b }) => { bounds = { width: b.size.width, height: b.size.height }; fit(); }}
         style={{ flex: 1, backgroundColor: TERM_BG, borderRadius: 8, padding: 8, overflow: "hidden" }}
       >
         <Each of={(tick(), session.screen.visible())}>
           {(row) => (
-            <Text style={{ fontFamily: MONO, fontSize: 13, lineHeight: CELL_H, color: TERM_FG, numberOfLines: 1 }}>
+            <Text style={{ fontFamily: family(), fontSize: fontSize(), lineHeight: cell().h, color: TERM_FG, numberOfLines: 1 }}>
               {row().length ? row().map((r) => (
                 <Text style={{ color: termColor(r.inverse ? (r.bg ?? 0) : r.fg) ?? (r.inverse ? TERM_BG : TERM_FG), backgroundColor: termColor(r.inverse ? (r.fg ?? 7) : r.bg) ?? (r.inverse ? TERM_FG : undefined), fontWeight: r.bold ? "700" : "400", opacity: r.dim ? 0.6 : 1, textDecorationLine: r.underline ? "underline" : "none" }}>{r.text}</Text>
               )) : " "}
@@ -8210,30 +8256,39 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   keymap.bind("mod+,", openTeam, { when: "always" });
   keymap.bind("mod+b", () => setSidebarOpen(!untracked(sidebarOpen)), { when: "always" });
   keymap.bind("mod+shift+l", toggleTheme, { when: "always" });
-  keymap.bind(
-    {
-      "/": () => composer?.focus(),
-      "shift+/": () => help.set(!untracked(help)),
-      j: () => step(1),
-      k: () => step(-1),
-      r: () => target() && reply(target()!),
-      g: jumpToEnd,
-      "shift+g": jumpToEnd,
-      ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [String(i + 1), () => choose(i)])),
-    },
-    { when: "notEditing" },
-  );
+  // Not on the terminal page: there every key is the shell's (typing `clear` with a decision waiting hit R, which replied
+  // to it and left the page for the chat).
+  effect(() => {
+    if (top().name === "terminal") return;
+    cleanup(keymap.bind(
+      {
+        "/": () => composer?.focus(),
+        "shift+/": () => help.set(!untracked(help)),
+        j: () => step(1),
+        k: () => step(-1),
+        r: () => target() && reply(target()!),
+        g: jumpToEnd,
+        "shift+g": jumpToEnd,
+        ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [String(i + 1), () => choose(i)])),
+      },
+      { when: "notEditing" },
+    ));
+  });
   // The same moves with Alt work while typing, so the cursor never has to leave the composer.
-  keymap.bind(
-    {
-      "alt+j": () => step(1),
-      "alt+k": () => step(-1),
-      "alt+r": () => target() && reply(target()!),
-      "alt+g": jumpToEnd,
-      ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`alt+${i + 1}`, () => choose(i)])),
-    },
-    { when: "always" },
-  );
+  // (not on the terminal page, where Alt+letter is the shell's: readline's Alt+B, Alt+F, Alt+R…)
+  effect(() => {
+    if (top().name === "terminal") return;
+    cleanup(keymap.bind(
+      {
+        "alt+j": () => step(1),
+        "alt+k": () => step(-1),
+        "alt+r": () => target() && reply(target()!),
+        "alt+g": jumpToEnd,
+        ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`alt+${i + 1}`, () => choose(i)])),
+      },
+      { when: "always" },
+    ));
+  });
   // Escape is NSH's: it closes the newest menu, alert or dialog, else leaves the focused field, else goes back a page. A
   // binding takes the key from all of them, so it exists only while there is something NSH does not do by itself. The command
   // list has its own. Touch devices with a hardware keyboard do not leave a field or a page by themselves.
