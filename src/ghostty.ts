@@ -19,6 +19,7 @@ type Ex = {
   ghostty_formatter_format_alloc(f: number, a: number, outp: number, outn: number): number;
   ghostty_formatter_free(f: number): void;
   ghostty_free(a: number, p: number, n: number): void;
+  ghostty_formatter_format_buf(f: number, buf: number, cap: number, outn: number): number;
 };
 
 let inst: Ex | null | undefined; // undefined = not tried yet
@@ -36,7 +37,7 @@ const OPT_EMIT = 1, OPT_TRIM = 3, OPT_EXTRAS = 5, EMIT_VT = 1;
 const EXTRAS = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 11);
 
 export class GhosttyScreen {
-  private dead = false; private freed = false; private buf = 0; private cap = 0;
+  private dead = false; private freed = false; private buf = 0; private cap = 0; private sbuf = 0; private scap = 0;
   private constructor(private x: Ex, private t: number, private f: number) {}
   private u32(p: number) { return new DataView(this.x.memory.buffer).getUint32(p, true); } // memory.buffer is replaced when the heap grows: never cache a view
   /** A screen of cols x rows, or null when the wasm is unavailable or refuses (never throws). */
@@ -72,13 +73,19 @@ export class GhosttyScreen {
   /** The screen (and scrollback) as VT bytes that repaint an empty terminal; null if it cannot be produced. */
   snapshot(): Uint8Array | null {
     if (this.dead) return null;
+    // format_buf, not format_alloc: format_alloc's output (and what it allocates inside) is never given back by this wasm build,
+    // so the heap grew by a whole snapshot per call (~33 KB each, 2 GB after ~60k snapshots, then the wasm traps). Found on Linux.
     const o = this.x.ghostty_wasm_alloc(8);
     try {
-      if (this.x.ghostty_formatter_format_alloc(this.f, 0, o, o + 4) !== 0) return null;
-      const p = this.u32(o), n = this.u32(o + 4);
-      const out = n ? new Uint8Array(this.x.memory.buffer, p, n).slice() : new Uint8Array(0);
-      if (p) this.x.ghostty_free(0, p, n);
-      return out;
+      for (let tries = 0; tries < 3; tries++) {
+        if (!this.sbuf) { this.scap = Math.max(this.scap, 65536); this.sbuf = this.x.ghostty_wasm_alloc(this.scap); }
+        const rc = this.x.ghostty_formatter_format_buf(this.f, this.sbuf, this.scap, o);
+        const n = this.u32(o);
+        if (rc === 0) return new Uint8Array(this.x.memory.buffer, this.sbuf, n).slice();
+        if (n <= this.scap) return null; // failed for another reason
+        this.x.ghostty_wasm_free(this.sbuf, this.scap); this.sbuf = 0; this.scap = n + (n >> 2); // too small: n is the size it needs
+      }
+      return null;
     } catch { this.dead = true; return null; } finally { this.x.ghostty_wasm_free(o, 8); }
   }
   free() {
@@ -86,6 +93,7 @@ export class GhosttyScreen {
     try {
       if (!this.dead) { this.x.ghostty_formatter_free(this.f); this.x.ghostty_terminal_free(this.t); }
       if (this.buf) { this.x.ghostty_wasm_free(this.buf, this.cap); this.buf = 0; }
+      if (this.sbuf) { this.x.ghostty_wasm_free(this.sbuf, this.scap); this.sbuf = 0; }
     } catch {}
     this.dead = true;
   }

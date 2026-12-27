@@ -35,3 +35,25 @@ test("snapshot restores the alternate screen and keyboard/cursor modes, and leav
   expect(vis(r)).toBe(vis(direct));
   g.free();
 });
+
+test("snapshots do not leak wasm heap", () => {
+  const g = GhosttyScreen.open(80, 24)!;
+  const heap = () => ((g as any).x.memory as WebAssembly.Memory).buffer.byteLength;
+  g.write(new TextEncoder().encode("\x1b[31mhello\x1b[0m world\r\n".repeat(800)));
+  g.snapshot();
+  const before = heap();
+  for (let i = 0; i < 3000; i++) g.snapshot();
+  expect(heap() - before).toBeLessThan(8 * 1024 * 1024); // format_alloc grew it ~65 KB per call (~200 MB here)
+  g.free();
+});
+
+test("a snapshot bigger than the first buffer is grown into and complete", () => {
+  const g = GhosttyScreen.open(200, 60)!;
+  let s = "";
+  for (let i = 0; i < 3000; i++) s += `\x1b[3${i % 8}mline ${i} ${"x".repeat(150 + (i % 40))}\x1b[0m\r\n`;
+  g.write(new TextEncoder().encode(s));
+  const snap = g.snapshot()!;
+  expect(snap.length).toBeGreaterThan(65536);
+  expect(new TextDecoder().decode(snap)).toContain("line 2999");
+  g.free();
+});
