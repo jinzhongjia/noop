@@ -63,6 +63,24 @@ const cases: Record<string, string> = {
     assert.match(journalText(), /T-9701 agy\\/default failed before a result, rerunning here with opencode\\/default|T-9701 agy\\/default 未返回结果，立即改用 opencode\\/default/);
     assert.match(calls[1].prompt, /stopped without a task result \\(CLI error\\)/);
   `,
+  "a network refused by the model API does not switch CLI (same network for every CLI)": `
+    usable = new Set(["agy", "opencode"]);
+    const blocked = "API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed: usually an unsupported region, or a VPN, proxy or hosting network · signing in again won't change this · check your VPN or network and retry";
+    await run("T-9705", [blocked]);
+    assert.deepEqual(calls.map((c) => c.cli), ["agy"]);
+    assert.ok(existsSync(file("inbox", "T-9705")) && !existsSync(file("done", "T-9705")));
+    assert.match(journalText(), /retry 2 \\(network refused by the model API\\)/);
+    assert.doesNotMatch(journalText(), /T-9705 .*switch to/);
+  `,
+  "a gateway 5xx does not switch CLI": `
+    usable = new Set(["agy", "opencode"]);
+    const out = "API Error: 503 No available accounts: no available accounts. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway.";
+    await run("T-9706", [out]);
+    assert.deepEqual(calls.map((c) => c.cli), ["agy"]);
+    assert.ok(existsSync(file("inbox", "T-9706")) && !existsSync(file("done", "T-9706")));
+    assert.match(journalText(), /retry 2 \\(model API outage\\)/);
+    assert.doesNotMatch(journalText(), /T-9706 .*switch to/);
+  `,
   "each allowed CLI is tried once, then the normal retry path takes over": `
     usable = new Set(["agy", "opencode"]);
     await run("T-9702", [AGY_ERROR, AGY_ERROR]);

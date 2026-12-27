@@ -350,6 +350,9 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     const cliFailure = isCliFailure(out, res); // CLI/API failure, not a task the agent intentionally reported failed
     const failure = cliFailure ? classify(out) : null; // quota/auth walls park the account; other CLI failures only switch CLI
     if (!cliFailure) break;
+    // A network refused by the provider, or a gateway 5xx, follows the same network/gateway for every CLI on this host:
+    // switching CLIs would only repeat the wall (and commit a switch per hop). Leave them to the normal retry path.
+    if (!failure && (networkBlocked(out) || failureKind(res.summary, out) === "gateway")) break;
     tried.add(acctKey(acct));
     if (failure) await reportFailure(acct, failure, out, cfg, { model: model === "default" ? undefined : model }); // puts this account on cooldown / needs-login
     const next: typeof first | null = hop < 4 ? failoverAccount(cfg, acct, wanted, installed, crossOk, (a) => tried.has(acctKey(a))) : null;

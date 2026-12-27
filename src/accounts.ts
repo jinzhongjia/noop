@@ -441,7 +441,7 @@ export function networkBlocked(output: string): boolean {
 
 /** A CLI that could not start or reach its own backend (bad model config, TLS/DNS/connection failure): its login may
  *  be fine, so it must not park the account, but another CLI on the same host may still work. */
-const CLI_UNAVAILABLE = /failed to construct executor|plan model not specified|agent executor error|TLS handshake timeout|Can't reach the API server|workspace routing discovery (?:failed|timed out)|\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT)\b/i;
+const CLI_UNAVAILABLE = /failed to construct executor|plan model not specified|agent executor error|TLS handshake timeout|Can't reach the API server|workspace routing discovery (?:failed|timed out)|getaddrinfo\b/i;
 export function cliUnavailable(output: string): boolean {
   return CLI_UNAVAILABLE.test(output.slice(-4000));
 }
