@@ -85,7 +85,7 @@ interface Term {
 }
 interface Attached { send(b: Uint8Array): void; drain(): void; text(o: unknown): void; end(why: string): void }
 
-type Env = { wsBase: string; token: string; host: string; spawn: SpawnPty; cwd: string; shell: string; idleMs: number; maxMs: number; detachMs: number; ghostty?: string; terms: Map<string, Term> };
+type Env = { wsBase: string; token: string; host: string; spawn: SpawnPty; cwd: string; shell: string; idleMs: number; maxMs: number; detachMs: number; terms: Map<string, Term> };
 
 /** Keep the last RING bytes of a shell's output for the next attach. */
 export function pushRing(t: { ring: Uint8Array[]; ringBytes: number }, b: Uint8Array) {
@@ -162,7 +162,7 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
         return;
       }
       if (o.terms.size >= MAX_TERMS) throw new Error("too many shells are running on this machine");
-      const t: Term = { id: tid, pty: null as unknown as Pty, ring: [], ringBytes: 0, screen: GhosttyScreen.open(o.ghostty, cols, rows), at: me, detachedAt: null, cols, rows, dead: false };
+      const t: Term = { id: tid, pty: null as unknown as Pty, ring: [], ringBytes: 0, screen: GhosttyScreen.open(cols, rows), at: me, detachedAt: null, cols, rows, dead: false };
       t.pty = o.spawn({
         shell: o.shell, cwd: o.cwd, env: shellEnv(), cols, rows,
         onData: (b) => { const c = b.slice(); if (t.screen) t.screen.write(c); else pushRing(t, c); t.at?.send(c); },
@@ -199,7 +199,7 @@ export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; 
   const base = termBase(cfg).replace(/^http/i, "ws");
   // the machine key goes over this socket and the relay is not authenticated any other way: no plaintext off this machine
   if (!/^wss:\/\//i.test(base) && !/^ws:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?(\/|$)/i.test(base)) { console.log("terminal: refused, the Worker address must be https:// (plain http only for localhost)"); return null; }
-  const env: Env = { wsBase: base, token: cfg.server.token, host, spawn: opts.spawn ?? spawnPty, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS, detachMs: opts.detachMs ?? DETACH_MS, ghostty: process.env.NOOP_GHOSTTY_LIB || (cfg.terminal as any)?.ghostty || undefined, terms: new Map() };
+  const env: Env = { wsBase: base, token: cfg.server.token, host, spawn: opts.spawn ?? spawnPty, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS, detachMs: opts.detachMs ?? DETACH_MS, terms: new Map() };
   // shells nobody has come back to for detachMs are let go
   const sweep = setInterval(() => { for (const t of [...env.terms.values()]) if (t.at == null && t.detachedAt != null && Date.now() - t.detachedAt > env.detachMs) { t.dead = true; t.screen?.free(); if (env.terms.get(t.id) === t) env.terms.delete(t.id); t.pty.kill(); } }, Math.min(60_000, Math.max(50, env.detachMs)));
   const live = new Set<() => void>();

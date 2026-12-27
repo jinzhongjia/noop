@@ -167,9 +167,8 @@ test.skipIf(process.platform === "win32")("the last output before the shell exit
   expect(before).toContain("last-words");
 });
 
-// EXPERIMENT (T-0086): with libghostty-vt present the re-attach repaints from its screen snapshot, not the raw output ring.
-const GH = process.env.NOOP_GHOSTTY_LIB;
-test.skipIf(process.platform === "win32" || !GH)("libghostty: a re-attach is repainted from the screen snapshot (exact screen, not a raw replay)", async () => {
+// EXPERIMENT (T-0086): with libghostty-vt (embedded wasm) the re-attach repaints from its screen snapshot, not the raw output ring.
+test.skipIf(process.platform === "win32" )("libghostty: a re-attach is repainted from the screen snapshot (exact screen, not a raw replay)", async () => {
   const c = fakeWorker();
   stop = startTermHost(cfgFor(server!.port as number), "box-1");
   await until(() => !!c.host);
