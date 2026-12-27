@@ -11,8 +11,13 @@ export type PrState = {
   mergeStateStatus?: string; // BLOCKED when a required check or review is missing, even if every reported check is green
   reviewDecision: string | null;
   headRefOid: string;
-  statusCheckRollup: { __typename?: string; name?: string; context?: string; status?: string; conclusion?: string; state?: string }[];
+  statusCheckRollup: { __typename?: string; name?: string; context?: string; status?: string; conclusion?: string; state?: string; detailsUrl?: string }[];
+  /** Workflow runs on the head commit; without them every reported check counts. */
+  runs?: WorkflowRun[];
 };
+
+/** One entry of `repos/{repo}/actions/runs`. A re-run keeps its id and gets a new run_started_at. */
+export type WorkflowRun = { id: number; name?: string | null; workflow_id: number; event: string; status: string; conclusion: string | null; run_started_at: string };
 
 const repoList = (v: unknown): string[] => [v ?? []].flat().map((r) => String(r).trim().toLowerCase()).filter(Boolean);
 
@@ -35,6 +40,22 @@ export function parsePrRef(ref: string, repo?: string): { repo: string; number: 
 
 const GREEN = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
 
+/** Finds the runs on a head that a newer run of the same workflow and event replaced: `old` maps each to the newest one,
+ *  `by` lists those newest ones. By run, not by check name: a run canceled early reports jobs under their unexpanded
+ *  `name:` expression. */
+function replacedRuns(runs: WorkflowRun[]): { old: Map<string, string>; by: WorkflowRun[] } {
+  const groups = Map.groupBy(runs, (r) => `${r.workflow_id} ${r.event}`);
+  const old = new Map<string, string>();
+  const by: WorkflowRun[] = [];
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const [newest, ...rest] = group.sort((a, b) => Date.parse(b.run_started_at) - Date.parse(a.run_started_at) || b.id - a.id);
+    by.push(newest);
+    for (const r of rest) old.set(String(r.id), String(newest.id));
+  }
+  return { old, by };
+}
+
 /** Every reason the PR may not be merged by an agent; empty = allowed. Pure, so it is tested without GitHub. */
 export function mergeRefusals(cfg: Cfg, repo: string, pr: PrState | null): string[] {
   const allowed = agentMergeRepos(cfg);
@@ -50,12 +71,25 @@ export function mergeRefusals(cfg: Cfg, repo: string, pr: PrState | null): strin
   const checks = pr.statusCheckRollup ?? [];
   // direct_push repos have no CI by design: a PR there is merged as soon as it is conflict-free
   if (!checks.length && !directPushRepos(cfg).includes(repo.toLowerCase())) why.push("no CI checks reported (fork runs waiting for approval show none): wait or ask the owner");
+  const { old, by } = replacedRuns(pr.runs ?? []);
+  // The newer run is judged as a whole too: its jobs may not be reported yet
+  for (const r of by) {
+    const name = `newest run of ${r.name ?? "workflow"} (${r.event})`;
+    if (r.status !== "completed") why.push(`${name} is still running`);
+    else if (!GREEN.has((r.conclusion ?? "").toUpperCase())) why.push(`${name} ${r.conclusion ?? "has no result"}`);
+  }
+  const runOf = (c: (typeof checks)[number]) => c.detailsUrl?.match(/\/actions\/runs\/(\d+)/)?.[1] ?? "";
   for (const c of checks) {
     const name = c.name ?? c.context ?? "check";
     // CheckRun: status + conclusion; StatusContext: state
     const done = c.__typename === "StatusContext" || c.state ? (c.state ?? "") : c.status === "COMPLETED" ? (c.conclusion ?? "") : "";
     if (!done || done === "PENDING" || done === "EXPECTED") why.push(`${name} is still running`);
-    else if (!GREEN.has(done)) why.push(`${name} ${done.toLowerCase()}`);
+    else if (!GREEN.has(done)) {
+      // In a replaced run a canceled check says nothing; a failed one is only answered by a real success, not by a skip
+      const newest = old.get(runOf(c));
+      if (newest && (done === "CANCELLED" || checks.some((n) => runOf(n) === newest && n.name === c.name && n.conclusion === "SUCCESS"))) continue;
+      why.push(`${name} ${done.toLowerCase()}`);
+    }
   }
   return why;
 }
@@ -77,6 +111,8 @@ export async function prMergeCmd(cfg: Cfg, ref: string, o: { repo?: string; meth
     const r = await gh(["pr", "view", String(target.number), "-R", target.repo, "--json", "state,isDraft,mergeable,mergeStateStatus,reviewDecision,headRefOid,statusCheckRollup"]);
     if (r.code !== 0) throw new Error(`gh pr view ${label} failed: ${r.err.trim()}`);
     pr = JSON.parse(r.out) as PrState;
+    const runs = await gh(["api", `repos/${target.repo}/actions/runs?head_sha=${pr.headRefOid}&per_page=100`, "--jq", "[.workflow_runs[] | {id, name, workflow_id, event, status, conclusion, run_started_at}]"]);
+    if (runs.code === 0) pr.runs = JSON.parse(runs.out) as WorkflowRun[];
   }
   const why = mergeRefusals(cfg, target.repo, pr);
   if (why.length) throw new Error(`refused to merge ${label}:\n- ${why.join("\n- ")}`);

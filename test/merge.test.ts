@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { agentMergeRepos, mergePrompt, mergeRefusals, parsePrRef, pushCmd, repoFromRemote, type PrState } from "../src/merge";
+import { agentMergeRepos, mergePrompt, mergeRefusals, parsePrRef, pushCmd, repoFromRemote, type PrState, type WorkflowRun } from "../src/merge";
 
 const cfg = { gates: { agent_merge: ["huacnlee/omamail", "Huacnlee/Noop"] } };
 const green: PrState = {
@@ -39,6 +39,51 @@ describe("mergeRefusals", () => {
     expect(mergeRefusals(cfg, "huacnlee/omamail", status)).toEqual(["ci is still running"]);
     expect(mergeRefusals(cfg, "huacnlee/omamail", { ...green, statusCheckRollup: [] })[0]).toContain("no CI checks");
     expect(mergeRefusals(cfg, "huacnlee/omamail", { ...green, mergeStateStatus: "BLOCKED" })[0]).toContain("branch protection");
+  });
+  describe("several runs on one head", () => {
+    const job = (run: number, name: string, conclusion: string, status = "COMPLETED") =>
+      ({ __typename: "CheckRun", name, status, conclusion, detailsUrl: `https://github.com/huacnlee/omamail/actions/runs/${run}/job/1${run}` });
+    const run = (id: number, conclusion: string | null, started: string, o: Partial<WorkflowRun> = {}): WorkflowRun =>
+      ({ id, name: "ci", workflow_id: 7, event: "pull_request", status: conclusion ? "completed" : "in_progress", conclusion, run_started_at: `2026-12-26T${started}Z`, ...o });
+    const refusals = (statusCheckRollup: PrState["statusCheckRollup"], runs?: WorkflowRun[]) => mergeRefusals(cfg, "huacnlee/omamail", { ...green, statusCheckRollup, runs });
+    const old = run(1, "cancelled", "05:22:46");
+
+    test("an older canceled run does not count once a newer one is green", () => {
+      const checks = [job(1, "test", "CANCELLED"), job(2, "test", "SUCCESS"), job(2, "emulator", "SKIPPED")];
+      expect(refusals(checks, [run(2, "success", "05:24:10"), old])).toEqual([]);
+      expect(refusals(checks)).toEqual(["test cancelled"]); // runs unknown: everything counts
+    });
+    test("nor does its job with an unexpanded name", () => {
+      const raw = "github.event_name == 'pull_request' && 'walks' || 'full'";
+      expect(refusals([job(1, raw, "CANCELLED"), job(2, "walks", "SUCCESS")], [old, run(2, "success", "05:24:10")])).toEqual([]);
+    });
+    test("a failed check of an older run counts until the newer run really passes it", () => {
+      const was = run(1, "failure", "05:22:46");
+      const failed = job(1, "test", "FAILURE");
+      // a label event started a run that skips the job
+      for (const c of ["skipped", "success"]) {
+        const runs = [was, run(2, c, "05:24:10")];
+        expect(refusals([failed, job(2, "test", "SKIPPED")], runs)).toEqual(["test failure"]);
+        expect(refusals([failed, job(2, "lint", "SUCCESS")], runs)).toEqual(["test failure"]);
+      }
+      expect(refusals([failed, job(2, "test", "SUCCESS")], [was, run(2, "success", "05:24:10")])).toEqual([]);
+    });
+    test("a newest run that is canceled, failed or running refuses, whatever the older one says", () => {
+      const was = run(1, "success", "05:22:46");
+      for (const c of ["cancelled", "failure"])
+        expect(refusals([job(1, "test", "SUCCESS"), job(2, "test", c.toUpperCase())], [was, run(2, c, "05:24:10")])).toEqual([`newest run of ci (pull_request) ${c}`, `test ${c}`]);
+      expect(refusals([job(1, "test", "SUCCESS"), job(2, "test", "", "IN_PROGRESS")], [was, run(2, null, "05:24:10")])).toContain("test is still running");
+      // its jobs are not reported yet
+      expect(refusals([job(1, "test", "SUCCESS")], [was, run(2, null, "05:24:10")])).toEqual(["newest run of ci (pull_request) is still running"]);
+    });
+    test("an older run started again is the newest", () => {
+      expect(refusals([job(1, "test", "CANCELLED"), job(2, "test", "SUCCESS")], [run(1, "cancelled", "08:30:05"), run(2, "success", "05:24:10")])).toContain("test cancelled");
+    });
+    test("another workflow or event does not replace a run", () => {
+      const checks = [job(1, "test", "CANCELLED"), job(2, "test", "SUCCESS")];
+      expect(refusals(checks, [old, run(2, "success", "05:24:10", { workflow_id: 8 })])).toEqual(["test cancelled"]);
+      expect(refusals(checks, [old, run(2, "success", "05:24:10", { event: "push" })])).toEqual(["test cancelled"]);
+    });
   });
   test("closed, draft, conflicting or changes-requested PRs are refused", () => {
     const bad = { ...green, state: "MERGED", isDraft: true, mergeable: "CONFLICTING", reviewDecision: "CHANGES_REQUESTED" };
