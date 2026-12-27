@@ -166,3 +166,25 @@ test.skipIf(process.platform === "win32")("the last output before the shell exit
   const before = c.frames.slice(0, exitAt).filter((f): f is Uint8Array => typeof f !== "string").map((b) => new TextDecoder().decode(b)).join("");
   expect(before).toContain("last-words");
 });
+
+// EXPERIMENT (T-0086): with libghostty-vt present the re-attach repaints from its screen snapshot, not the raw output ring.
+const GH = process.env.NOOP_GHOSTTY_LIB;
+test.skipIf(process.platform === "win32" || !GH)("libghostty: a re-attach is repainted from the screen snapshot (exact screen, not a raw replay)", async () => {
+  const c = fakeWorker();
+  stop = startTermHost(cfgFor(server!.port as number), "box-1");
+  await until(() => !!c.host);
+  const term = "9a".repeat(16);
+  c.host.send(JSON.stringify({ type: "open", id: "9b".repeat(16), term, cols: 80, rows: 24 }));
+  await until(() => !!c.pipe);
+  // draw something, then clear it: a raw replay would repeat "OLDTEXT", the screen snapshot must not contain it
+  c.pipe.send(new TextEncoder().encode("printf 'OLDTEXT\\n'; clear; printf '\\033[1;31mKEEP\\033[0m ok\\n'; echo pid=$$\n"));
+  await until(() => /pid=\d+/.test(text(c)));
+  c.pipe.close();
+  await until(() => c.pipeClosed);
+  c.frames.length = 0; c.pipe = undefined; c.pipeClosed = false;
+  c.host.send(JSON.stringify({ type: "open", id: "9c".repeat(16), term, cols: 80, rows: 24 }));
+  await until(() => !!c.pipe);
+  await until(() => text(c).includes("KEEP"));
+  expect(text(c)).not.toContain("OLDTEXT");
+  c.pipe.send(JSON.stringify({ type: "kill" }));
+});

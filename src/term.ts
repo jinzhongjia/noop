@@ -11,6 +11,7 @@
 //   4. closing the pipe (or 30 min without input, or 12 hours) only detaches: the shell keeps running and the next open with the
 //      same `term` id repaints it from the last 256 KiB of output. It ends when it exits, on {"type":"kill"}, after 12 h unattended,
 //      or when the terminal is switched off.
+import { GhosttyScreen } from "./ghostty";
 import { homedir } from "node:os";
 import { type Cfg } from "./core";
 
@@ -74,6 +75,8 @@ interface Term {
   id: string;
   pty: Pty;
   ring: Uint8Array[]; ringBytes: number;
+  /** libghostty screen model (experiment, optional): when present it, not `ring`, repaints the next attach. */
+  screen: GhosttyScreen | null;
   /** The session currently looking at it, if any. */
   at: Attached | null;
   detachedAt: number | null;
@@ -82,7 +85,7 @@ interface Term {
 }
 interface Attached { send(b: Uint8Array): void; drain(): void; text(o: unknown): void; end(why: string): void }
 
-type Env = { wsBase: string; token: string; host: string; spawn: SpawnPty; cwd: string; shell: string; idleMs: number; maxMs: number; detachMs: number; terms: Map<string, Term> };
+type Env = { wsBase: string; token: string; host: string; spawn: SpawnPty; cwd: string; shell: string; idleMs: number; maxMs: number; detachMs: number; ghostty?: string; terms: Map<string, Term> };
 
 /** Keep the last RING bytes of a shell's output for the next attach. */
 export function pushRing(t: { ring: Uint8Array[]; ringBytes: number }, b: Uint8Array) {
@@ -151,17 +154,19 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
         const prev = old.at; old.at = me; old.detachedAt = null;
         prev?.end("taken over by another window");
         me.text({ type: "resumed" });
-        for (const c of old.ring) { queue.push(c); queued += c.length; }
+        const snap = old.screen?.snapshot();
+        if (snap) { const reset = new TextEncoder().encode("\x1bc"); queue.push(reset, snap); queued += reset.length + snap.length; } // exact screen from libghostty
+        else for (const c of old.ring) { queue.push(c); queued += c.length; }
         flush();
-        if (cols !== old.cols || rows !== old.rows) { old.cols = cols; old.rows = rows; old.pty.resize(cols, rows); }
+        if (cols !== old.cols || rows !== old.rows) { old.cols = cols; old.rows = rows; old.pty.resize(cols, rows); old.screen?.resize(cols, rows); }
         return;
       }
       if (o.terms.size >= MAX_TERMS) throw new Error("too many shells are running on this machine");
-      const t: Term = { id: tid, pty: null as unknown as Pty, ring: [], ringBytes: 0, at: me, detachedAt: null, cols, rows, dead: false };
+      const t: Term = { id: tid, pty: null as unknown as Pty, ring: [], ringBytes: 0, screen: GhosttyScreen.open(o.ghostty, cols, rows), at: me, detachedAt: null, cols, rows, dead: false };
       t.pty = o.spawn({
         shell: o.shell, cwd: o.cwd, env: shellEnv(), cols, rows,
-        onData: (b) => { const c = b.slice(); pushRing(t, c); t.at?.send(c); },
-        onExit: (code) => { t.dead = true; if (o.terms.get(tid) === t) o.terms.delete(tid); const a = t.at; if (a) { a.drain(); a.text({ type: "exit", code }); a.end("exited"); } }, // (a late exit of a shell already let go must not drop a newer one)
+        onData: (b) => { const c = b.slice(); if (t.screen) t.screen.write(c); else pushRing(t, c); t.at?.send(c); },
+        onExit: (code) => { t.dead = true; t.screen?.free(); if (o.terms.get(tid) === t) o.terms.delete(tid); const a = t.at; if (a) { a.drain(); a.text({ type: "exit", code }); a.end("exited"); } }, // (a late exit of a shell already let go must not drop a newer one)
       });
       o.terms.set(tid, t); term = t;
     } catch (err) {
@@ -174,7 +179,7 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
     if (!t || t.at !== me) return;
     if (typeof m.data === "string") { // control: a resize or kill; "pong" and anything else is ignored
       let d: any; try { d = JSON.parse(m.data); } catch { return; }
-      if (d?.type === "resize") { t.cols = size(d.cols, 10, 500, 80); t.rows = size(d.rows, 3, 200, 24); t.pty.resize(t.cols, t.rows); }
+      if (d?.type === "resize") { t.cols = size(d.cols, 10, 500, 80); t.rows = size(d.rows, 3, 200, 24); t.pty.resize(t.cols, t.rows); t.screen?.resize(t.cols, t.rows); }
       else if (d?.type === "kill") { t.pty.kill(); } // onExit then reports it and ends this attach
       return;
     }
@@ -194,9 +199,9 @@ export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; 
   const base = termBase(cfg).replace(/^http/i, "ws");
   // the machine key goes over this socket and the relay is not authenticated any other way: no plaintext off this machine
   if (!/^wss:\/\//i.test(base) && !/^ws:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?(\/|$)/i.test(base)) { console.log("terminal: refused, the Worker address must be https:// (plain http only for localhost)"); return null; }
-  const env: Env = { wsBase: base, token: cfg.server.token, host, spawn: opts.spawn ?? spawnPty, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS, detachMs: opts.detachMs ?? DETACH_MS, terms: new Map() };
+  const env: Env = { wsBase: base, token: cfg.server.token, host, spawn: opts.spawn ?? spawnPty, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS, detachMs: opts.detachMs ?? DETACH_MS, ghostty: process.env.NOOP_GHOSTTY_LIB || (cfg.terminal as any)?.ghostty || undefined, terms: new Map() };
   // shells nobody has come back to for detachMs are let go
-  const sweep = setInterval(() => { for (const t of [...env.terms.values()]) if (t.at == null && t.detachedAt != null && Date.now() - t.detachedAt > env.detachMs) { t.dead = true; if (env.terms.get(t.id) === t) env.terms.delete(t.id); t.pty.kill(); } }, Math.min(60_000, Math.max(50, env.detachMs)));
+  const sweep = setInterval(() => { for (const t of [...env.terms.values()]) if (t.at == null && t.detachedAt != null && Date.now() - t.detachedAt > env.detachMs) { t.dead = true; t.screen?.free(); if (env.terms.get(t.id) === t) env.terms.delete(t.id); t.pty.kill(); } }, Math.min(60_000, Math.max(50, env.detachMs)));
   const live = new Set<() => void>();
   let backoff = 5_000, stopped = false, current: WebSocket | null = null;
   const connect = () => {
@@ -221,7 +226,7 @@ export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; 
   };
   connect();
   console.log(`terminal: offered to the owner via ${termBase(cfg)} (shell ${env.shell}, cwd ${env.cwd})`);
-  return () => { stopped = true; clearInterval(sweep); current?.close(); for (const s of [...live]) s(); for (const t of [...env.terms.values()]) { t.dead = true; t.pty.kill(); } env.terms.clear(); };
+  return () => { stopped = true; clearInterval(sweep); current?.close(); for (const s of [...live]) s(); for (const t of [...env.terms.values()]) { t.dead = true; t.screen?.free(); t.pty.kill(); } env.terms.clear(); };
 }
 
 /** Follow the setting while the daemon runs: switching the terminal on or off in the app starts or stops the offer (and any
