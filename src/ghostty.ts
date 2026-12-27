@@ -36,7 +36,7 @@ const OPT_EMIT = 1, OPT_TRIM = 3, OPT_EXTRAS = 5, EMIT_VT = 1;
 const EXTRAS = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 11);
 
 export class GhosttyScreen {
-  private dead = false; private buf = 0; private cap = 0;
+  private dead = false; private freed = false; private buf = 0; private cap = 0;
   private constructor(private x: Ex, private t: number, private f: number) {}
   private u32(p: number) { return new DataView(this.x.memory.buffer).getUint32(p, true); } // memory.buffer is replaced when the heap grows: never cache a view
   /** A screen of cols x rows, or null when the wasm is unavailable or refuses (never throws). */
@@ -63,10 +63,12 @@ export class GhosttyScreen {
   write(b: Uint8Array) {
     if (this.dead || !b.length) return;
     if (b.length > this.cap) { if (this.buf) this.x.ghostty_wasm_free(this.buf, this.cap); this.cap = Math.max(b.length, 65536); this.buf = this.x.ghostty_wasm_alloc(this.cap); }
-    new Uint8Array(this.x.memory.buffer, this.buf, b.length).set(b);
-    this.x.ghostty_terminal_vt_write(this.t, this.buf, b.length);
+    try {
+      new Uint8Array(this.x.memory.buffer, this.buf, b.length).set(b);
+      this.x.ghostty_terminal_vt_write(this.t, this.buf, b.length);
+    } catch { this.dead = true; } // a wasm trap: give this screen up (snapshot() then returns null and the raw-output ring is used)
   }
-  resize(cols: number, rows: number) { if (!this.dead) this.x.ghostty_terminal_resize(this.t, cols, rows, 8, 16); }
+  resize(cols: number, rows: number) { if (!this.dead) try { this.x.ghostty_terminal_resize(this.t, cols, rows, 8, 16); } catch { this.dead = true; } }
   /** The screen (and scrollback) as VT bytes that repaint an empty terminal; null if it cannot be produced. */
   snapshot(): Uint8Array | null {
     if (this.dead) return null;
@@ -77,11 +79,14 @@ export class GhosttyScreen {
       const out = n ? new Uint8Array(this.x.memory.buffer, p, n).slice() : new Uint8Array(0);
       if (p) this.x.ghostty_free(0, p, n);
       return out;
-    } finally { this.x.ghostty_wasm_free(o, 8); }
+    } catch { this.dead = true; return null; } finally { this.x.ghostty_wasm_free(o, 8); }
   }
   free() {
-    if (this.dead) return; this.dead = true;
-    this.x.ghostty_formatter_free(this.f); this.x.ghostty_terminal_free(this.t);
-    if (this.buf) { this.x.ghostty_wasm_free(this.buf, this.cap); this.buf = 0; }
+    if (this.freed) return; this.freed = true;
+    try {
+      if (!this.dead) { this.x.ghostty_formatter_free(this.f); this.x.ghostty_terminal_free(this.t); }
+      if (this.buf) { this.x.ghostty_wasm_free(this.buf, this.cap); this.buf = 0; }
+    } catch {}
+    this.dead = true;
   }
 }
