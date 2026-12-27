@@ -176,7 +176,7 @@ test.skipIf(process.platform === "win32" )("libghostty: a re-attach is repainted
   c.host.send(JSON.stringify({ type: "open", id: "9b".repeat(16), term, cols: 80, rows: 24 }));
   await until(() => !!c.pipe);
   // draw something, then clear it: a raw replay would repeat "OLDTEXT", the screen snapshot must not contain it
-  c.pipe.send(new TextEncoder().encode("printf 'OLDTEXT\\n'; clear; printf '\\033[1;31mKEEP\\033[0m ok\\n'; echo pid=$$\n"));
+  c.pipe.send(new TextEncoder().encode("printf 'OLDTEXT\\n'; printf '\\033[2J\\033[3J\\033[H'; printf '\\033[1;31mKEEP\\033[0m ok\\n'; echo pid=$$\n"));
   await until(() => /pid=\d+/.test(text(c)));
   c.pipe.close();
   await until(() => c.pipeClosed);
