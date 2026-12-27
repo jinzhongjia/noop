@@ -1390,7 +1390,8 @@ describe("channel", () => {
     await app.press("id:terminal-linux-box");
     await app.waitFor("That machine has no terminal on"); // opening the page asks for the shell at once, with no code and the shell's saved id
     expect(asked.length).toBe(1);
-    expect(asked[0]).toMatchObject({ host: "linux-box", term: expect.stringMatching(/^[0-9a-f]{32}$/) });
+    expect((asked[0] as { host: string }).host).toBe("linux-box");
+    expect(/^[0-9a-f]{32}$/.test((asked[0] as { term: string }).term)).toBe(true);
     expect((asked[0] as { totp?: string }).totp).toBeUndefined();
     await app.type("id:term-totp", "123456");
     await app.press("id:term-open");
