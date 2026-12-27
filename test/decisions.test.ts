@@ -229,13 +229,75 @@ test("a fresh menu card closes the older unanswered one and parks its idle task"
   expect(core.readDoc(core.P("tasks", "rejected", "T-0401.md")).meta.approval).toBe("superseded:T-0402");
 });
 
-import { chosenOptions } from "../src/decisions";
+import { answerAccepts, chosenOptions, pickedLabels } from "../src/decisions";
+test("multi-select answers by position or 全部 pick the offered options (D-0021/D-0024)", () => {
+  const letters = "A: [lead] engine — 30 min | B: [lead] edges — 30 min | C: [lead] walkthrough — 30 min | D: [reporter] OMS — 20 min";
+  const numbers = "1. [lead] attribution — 30 min | 2. [lead] verify — 30 min";
+  // owner answered "1,2,3" against A/B/C/D: means A,B,C — includes the recommendation, not an override
+  expect(pickedLabels(letters, "1,2,3")).toEqual(["A", "B", "C"]);
+  expect(answerAccepts(letters, "A", "1,2,3")).toBe(true);
+  expect(answerAccepts(letters, "D", "1,2,3")).toBe(false);
+  // "1，2  但是注意…" — free-text condition after the picks does not change the picks
+  expect(answerAccepts(letters, "A", "1，2  但是注意master已经合并了新的PR提交")).toBe(true);
+  expect(pickedLabels(letters, "A 但是这次切换到使用vmpal的mcp")).toEqual(["A"]);
+  // "全部" picks every offered option, including the recommendation
+  expect(pickedLabels(numbers, "全部")).toEqual(["1", "2"]);
+  expect(answerAccepts(numbers, "1", "全部")).toBe(true);
+  expect(answerAccepts(numbers, "2", "全部")).toBe(true);
+  // genuine overrides still read as overrides
+  expect(answerAccepts(numbers, "1", "2")).toBe(false);
+  expect(answerAccepts(letters, "A", "B")).toBe(false);
+  expect(answerAccepts(letters, "A", "随便改改")).toBe(false);
+  // recommendation and answer are both mapped onto the offered labels (letter recommendation on numeric options)
+  expect(answerAccepts(numbers, "A", "A")).toBe(true);
+  expect(answerAccepts(numbers, "A", "1")).toBe(true);
+  expect(answerAccepts(letters, "1", "A")).toBe(true);
+  // "all…" only means every option as a whole answer, not a sentence starting with "all right"
+  expect(pickedLabels(numbers, "all right, use 2")).toEqual(["all right, use 2"]);
+  expect(answerAccepts(numbers, "1", "all right, use 2")).toBe(false);
+  expect(pickedLabels(letters, "A,B")).toEqual(["A", "B"]);
+  expect(answerAccepts(letters, "B", "A,B")).toBe(true);
+  expect(pickedLabels(letters, "A,1")).toEqual(["A"]);
+  // a letter list only when it is the whole answer: these sentences start with a letter + comma but pick only that letter
+  expect(pickedLabels(letters, "B, a small fix first")).toEqual(["B"]);
+  expect(answerAccepts(letters, "A", "B, a small fix first")).toBe(false);
+  expect(answerAccepts(letters, "B", "B, a small fix first")).toBe(true);
+  expect(pickedLabels(letters, "B，A 不行")).toEqual(["B"]);
+  expect(answerAccepts(letters, "A", "B，A 不行")).toBe(false);
+  expect(pickedLabels(letters, "A, I agree")).toEqual(["A"]);
+  expect(answerAccepts(letters, "A", "A, I agree")).toBe(true);
+  expect(pickedLabels(letters, "A, B.")).toEqual(["A", "B"]);
+  expect(chosenOptions("A: merge now | B: request changes | C: leave open", "B, a small fix first")).toContain("> B: request changes");
+  expect(chosenOptions("A: merge now | B: request changes | C: leave open", "B, a small fix first")).not.toContain("A: merge now");
+  expect(chosenOptions("A: merge now | B: request changes | C: leave open", "B，A 不行")).not.toContain("A: merge now");
+  // an option label the parser cannot read must keep its slot: with "A（推荐）：…" first, "A" still means the first option
+  const labelled = "A（推荐）：Fix it first | B：Merge as is | C：Close";
+  expect(chosenOptions(labelled, "A")).toContain("> A（推荐）：Fix it first");
+  expect(chosenOptions(labelled, "A")).not.toContain("Merge as is");
+  expect(chosenOptions(labelled, "1")).toContain("> A（推荐）：Fix it first");
+  expect(chosenOptions(labelled, "1")).not.toContain("Merge as is");
+  expect(chosenOptions(labelled, "2")).toContain("> B：Merge as is");
+  expect(chosenOptions(labelled, "2")).not.toContain("Close");
+  expect(chosenOptions(labelled, "全部")).toContain("> A（推荐）：Fix it first");
+  expect(chosenOptions(labelled, "全部")).toContain("> B：Merge as is");
+  expect(chosenOptions(labelled, "全部")).toContain("> C：Close");
+  expect(pickedLabels(labelled, "2")).toEqual(["B"]);
+  expect(answerAccepts(labelled, "A", "A")).toBe(true);
+  expect(answerAccepts(labelled, "A", "1")).toBe(true);
+  expect(answerAccepts(labelled, "A", "B")).toBe(false);
+  expect(answerAccepts(labelled, "B", "2")).toBe(true);
+  expect(answerAccepts(labelled, "B", "A")).toBe(false);
+});
 test("chosenOptions quotes the picked option text (D-1180)", () => {
   const opts = "A: 不接受，回复作者在应用侧实现 — 不新增公开 API | B: 接受这个 API — 长期兼容 | C: 只接受部分平台";
   expect(chosenOptions(opts, "A")).toContain("> A: 不接受");
   expect(chosenOptions(opts, "A")).not.toContain("B: 接受");
   expect(chosenOptions(opts, "随便改改")).toBe("");
   expect(chosenOptions("1: x | 2: y | 3: z", "1,3")).toContain("> 3: z");
+  // numbers by position against letter labels, and 全部 → every option text
+  expect(chosenOptions(opts, "1,3")).toContain("> A: 不接受");
+  expect(chosenOptions(opts, "1,3")).toContain("> C: 只接受部分平台");
+  expect(chosenOptions("1: x | 2: y", "全部")).toContain("> 2: y");
 });
 
 test("amendDecision updates the closed decision record, shadow score, and precedents", async () => {
