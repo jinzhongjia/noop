@@ -44,7 +44,7 @@ import { sendPush, newVapidKeys, type Jwk, type PushSub, type Vapid } from "./pu
 import { CORS, Mcp } from "./mcp";
 import { L, setLang } from "./i18n";
 import { DailyReport, NSMETRY_URL, telemetryOn } from "./telemetry";
-import { HOST_NAME, MAX_SESSIONS, SESSION_ID, Tickets, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
+import { HOST_NAME, MAX_SESSIONS, SESSION_ID, TERM_GRACE_MS, Tickets, unlockedFor, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
 import { ipAllowed, normalizeAllowList, parseAllowList } from "./ipallow";
 import { notificationFor, type NotifyRules } from "../../app/notify";
 
@@ -1231,14 +1231,20 @@ export class Hub extends DurableObject<Env> {
       return json({ ok: true, enabled: [...list].sort() });
     }
     if (p === "/api/term/ticket" && m === "POST") {
-      const body = (await req.json().catch(() => null)) as { host?: unknown; totp?: unknown } | null;
+      const body = (await req.json().catch(() => null)) as { host?: unknown; totp?: unknown; term?: unknown } | null;
       const host = String(body?.host ?? "");
       if (!HOST_NAME.test(host) || !hostSockets(this.termSockets, host).length) return json({ error: L("That machine has no terminal on (switch it on in Settings → Machines, or set [terminal] enabled = true there)", "这台机器没有开启终端（在 设置 → 机器 里开启，或在它的配置里写 [terminal] enabled = true）"), code: "host_offline" }, 404);
       if (this.level() === "shed") return json({ error: L("Over today's free-plan budget; terminals are off until 00:00 UTC", "今日免费额度已用尽，终端暂停到 UTC 零点"), code: "shed" }, 503);
       if (openSessions(this.termSockets) >= MAX_SESSIONS) return json({ error: L("Too many open terminals", "打开的终端太多了"), code: "busy" }, 429);
-      const bad = await this.askTotp(req, body?.totp, L(`asked for a terminal on ${host}`, `想在 ${host} 上打开终端`));
-      if (bad) return bad;
-      return json({ ticket: this.tickets.issue(who.session, host, req.headers.get("user-agent") ?? "") });
+      // a code given within the last TERM_GRACE_MS opens terminals for the same login without asking again; a new code is always accepted and renews it
+      const unlocked = unlockedFor(this.get("term_unlock"), who.session);
+      if (!unlocked || body?.totp) {
+        const bad = await this.askTotp(req, body?.totp, L(`asked for a terminal on ${host}`, `想在 ${host} 上打开终端`));
+        if (bad) return bad;
+        this.set("term_unlock", { session: who.session, until: Date.now() + TERM_GRACE_MS });
+      }
+      const until = Number(this.get("term_unlock")?.until) || 0;
+      return json({ ticket: this.tickets.issue(who.session, host, req.headers.get("user-agent") ?? "", Date.now(), typeof body?.term === "string" ? body.term : ""), unlocked_until: until });
     }
     if (p === "/api/term" && m === "GET") {
       if (!ws) return json({ error: "websocket expected" }, 426);
@@ -1251,7 +1257,7 @@ export class Hub extends DurableObject<Env> {
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server, ["to", sessionTag(id)]);
       server.serializeAttachment({ host: t.host });
-      try { target.send(JSON.stringify({ type: "open", id, ...size })); } catch { try { server.close(1011, "host offline"); } catch {} }
+      try { target.send(JSON.stringify({ type: "open", id, ...size, ...(t.term ? { term: t.term } : {}) })); } catch { try { server.close(1011, "host offline"); } catch {} }
       setTimeout(() => { // the machine never answered: free the slot instead of leaving a dead terminal
         if (!this.ctx.getWebSockets(sessionTag(id)).some((w) => this.ctx.getTags(w).includes("tp"))) try { server.close(1011, "host did not answer"); } catch {}
       }, 15_000);

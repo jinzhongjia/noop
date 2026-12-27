@@ -18,6 +18,8 @@
 export const HOST_NAME = /^[A-Za-z0-9._-]{1,64}$/;
 export const SESSION_ID = /^[0-9a-f]{32}$/;
 export const TICKET_TTL_MS = 60_000;
+/** After a correct 2FA code the same login may open terminals without one for this long (the owner's call: not at every open). */
+export const TERM_GRACE_MS = 12 * 3600_000;
 export const MAX_SESSIONS = 4;
 /** One frame, either way. A paste or a burst of output beyond this is split by the sender; a larger one is dropped. */
 export const MAX_FRAME = 64 * 1024;
@@ -35,20 +37,25 @@ export interface Sockets { byTag(tag: string): Sock[]; tagsOf(ws: Sock): string[
 
 /** Pending tickets live in memory only: a ticket is used within seconds, and one lost to an eviction is simply asked for again. */
 export class Tickets {
-  private m = new Map<string, { session: string; host: string; exp: number; ua: string }>();
-  issue(session: string, host: string, ua: string, now = Date.now()): string {
+  private m = new Map<string, { session: string; host: string; exp: number; ua: string; term: string }>();
+  /** `term`: the id of a terminal the client wants to come back to (the machine keeps shells alive after a disconnect), or "". */
+  issue(session: string, host: string, ua: string, now = Date.now(), term = ""): string {
     for (const [k, v] of this.m) if (v.exp <= now) this.m.delete(k);
     const t = randomHex(32);
-    this.m.set(t, { session, host, exp: now + TICKET_TTL_MS, ua });
+    this.m.set(t, { session, host, exp: now + TICKET_TTL_MS, ua, term: SESSION_ID.test(term) ? term : "" });
     return t;
   }
   /** Single use: a ticket that was redeemed, expired or belongs to another session gets nothing. */
-  redeem(ticket: string, session: string, now = Date.now()): { host: string; ua: string } | null {
+  redeem(ticket: string, session: string, now = Date.now()): { host: string; ua: string; term: string } | null {
     const t = this.m.get(ticket);
     this.m.delete(ticket);
-    return t && t.exp > now && t.session === session ? { host: t.host, ua: t.ua } : null;
+    return t && t.exp > now && t.session === session ? { host: t.host, ua: t.ua, term: t.term } : null;
   }
 }
+
+/** Has this login passed a 2FA code for a terminal within the grace period? `unlock` is the stored {session, until}. */
+export const unlockedFor = (unlock: { session?: unknown; until?: unknown } | null | undefined, session: string, now = Date.now()) =>
+  !!unlock && unlock.session === session && Number(unlock.until) > now;
 
 export const hostSockets = (s: Sockets, host: string) => s.byTag(`th:${host}`).filter((w) => w.readyState === undefined || w.readyState === 1);
 export const connectedHosts = (s: Sockets, known: string[]) => known.filter((h) => HOST_NAME.test(h) && hostSockets(s, h).length > 0);
@@ -63,12 +70,15 @@ export function forward(s: Sockets, ws: Sock, data: string | ArrayBuffer): boole
   const fromOwner = tags.includes("to");
   const size = typeof data === "string" ? data.length : data.byteLength;
   if (size > MAX_FRAME) return false;
-  if (fromOwner && typeof data === "string") { // the only text the owner may send is a resize
+  if (fromOwner && typeof data === "string") { // the only text the owner may send is a resize, or "kill" to end the shell for good
     try {
       const d = JSON.parse(data) as { type?: unknown };
+      if (d?.type === "kill") data = JSON.stringify({ type: "kill" });
+      else {
       if (d?.type !== "resize") return false;
       const { cols, rows } = clampSize((d as { cols?: unknown }).cols, (d as { rows?: unknown }).rows);
       data = JSON.stringify({ type: "resize", cols, rows });
+      }
     } catch { return false; }
   }
   const want = fromOwner ? "tp" : "to";

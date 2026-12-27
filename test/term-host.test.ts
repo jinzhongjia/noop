@@ -69,7 +69,9 @@ test.skipIf(process.platform === "win32")("open → a real shell in Home: input,
   expect(c.frames.find((f) => typeof f === "string" && f.includes('"exit"'))).toContain('"code":3');
 });
 
-test.skipIf(process.platform === "win32")("closing the pipe kills the shell; a bad id is ignored; the limit holds", async () => {
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test.skipIf(process.platform === "win32")("a bad id is ignored; closing the pipe leaves the shell running and the same term id gets it back, repainted", async () => {
   const c = fakeWorker();
   stop = startTermHost(cfgFor(server!.port as number), "box-1");
   await until(() => !!c.host);
@@ -77,13 +79,38 @@ test.skipIf(process.platform === "win32")("closing the pipe kills the shell; a b
   c.host.send(JSON.stringify({ type: "other" }));
   await Bun.sleep(200);
   expect(c.pipe).toBeUndefined();
-  c.host.send(JSON.stringify({ type: "open", id: "cd".repeat(16) }));
+  const term = "ab".repeat(16);
+  c.host.send(JSON.stringify({ type: "open", id: "cd".repeat(16), term }));
   await until(() => !!c.pipe);
   c.pipe.send(new TextEncoder().encode("echo pid=$$\n"));
   await until(() => /pid=\d+/.test(text(c)));
   const pid = Number(text(c).match(/pid=(\d+)/)![1]);
   c.pipe.close();
-  await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
+  await until(() => c.pipeClosed);
+  await Bun.sleep(150);
+  expect(alive(pid)).toBe(true); // detached, not killed
+  c.frames.length = 0; c.pipe = undefined; c.pipeClosed = false;
+  c.host.send(JSON.stringify({ type: "open", id: "ef".repeat(16), term, cols: 100, rows: 30 }));
+  await until(() => !!c.pipe);
+  await until(() => text(c).includes(`pid=${pid}`)); // the old screen comes back
+  expect(c.frames.some((f) => typeof f === "string" && f.includes('"resumed"'))).toBe(true);
+  c.pipe.send(new TextEncoder().encode("echo again=$$ size=$(stty size)\n"));
+  await until(() => text(c).includes(`again=${pid} size=30 100`)); // same shell, resized
+  c.pipe.send(JSON.stringify({ type: "kill" }));
+  await until(() => !alive(pid));
+});
+
+test.skipIf(process.platform === "win32")("a shell nobody comes back to is let go after the detach time", async () => {
+  const c = fakeWorker();
+  stop = startTermHost(cfgFor(server!.port as number), "box-1", { detachMs: 200 });
+  await until(() => !!c.host);
+  c.host.send(JSON.stringify({ type: "open", id: "12".repeat(16) }));
+  await until(() => !!c.pipe);
+  c.pipe.send(new TextEncoder().encode("echo pid=$$\n"));
+  await until(() => /pid=\d+/.test(text(c)));
+  const pid = Number(text(c).match(/pid=(\d+)/)![1]);
+  c.pipe.close();
+  await until(() => !alive(pid));
 });
 
 test.skipIf(process.platform === "win32")("a session with no input for the idle time ends", async () => {
@@ -125,4 +152,17 @@ test("superviseTerm starts and stops the offer as the setting changes, with no r
     expect(events.length).toBe(3);
     done();
   });
+});
+
+test.skipIf(process.platform === "win32")("the last output before the shell exits still arrives, before the exit message", async () => {
+  const c = fakeWorker();
+  stop = startTermHost(cfgFor(server!.port as number), "box-1");
+  await until(() => !!c.host);
+  c.host.send(JSON.stringify({ type: "open", id: "34".repeat(16) }));
+  await until(() => !!c.pipe);
+  c.pipe.send(new TextEncoder().encode("echo last-words; exit 0\n"));
+  await until(() => c.frames.some((f) => typeof f === "string" && f.includes('"exit"')));
+  const exitAt = c.frames.findIndex((f) => typeof f === "string" && f.includes('"exit"'));
+  const before = c.frames.slice(0, exitAt).filter((f): f is Uint8Array => typeof f !== "string").map((b) => new TextDecoder().decode(b)).join("");
+  expect(before).toContain("last-words");
 });

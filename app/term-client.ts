@@ -21,6 +21,8 @@ const READY_MS = 16_000;
 const CHUNK = 32 * 1024;
 /** The ticket request must not hang the page in "connecting". */
 const TICKET_MS = 15_000;
+/** Output redraws at most this often (about 60 per second). */
+const FRAME_MS = 16;
 const enc = new TextEncoder();
 
 export class TermSession {
@@ -33,7 +35,7 @@ export class TermSession {
   private timers: ReturnType<typeof setTimeout>[] = [];
   private ping: ReturnType<typeof setInterval> | undefined;
 
-  constructor(private o: { api: Api; wsBase: string; token: string; open: (url: string) => TermSocket; changed: () => void }, public cols = 80, public rows = 24) {
+  constructor(private o: { api: Api; wsBase: string; token: string; open: (url: string) => TermSocket; changed: () => void; /** The id of the shell to come back to (the machine keeps shells running after the page closes). */ term?: () => Promise<string> }, public cols = 80, public rows = 24) {
     this.screen = new TermScreen(cols, rows);
   }
 
@@ -50,7 +52,9 @@ export class TermSession {
     this.set("connecting");
     let timer: ReturnType<typeof setTimeout> | undefined;
     const r = await Promise.race([
-      this.o.api("POST", "/api/term/ticket", { host, ...(totp ? { totp } : {}) }),
+      this.o.term
+        ? this.o.term().then((term) => this.o.api("POST", "/api/term/ticket", { host, ...(totp ? { totp } : {}), ...(term ? { term } : {}) }))
+        : this.o.api("POST", "/api/term/ticket", { host, ...(totp ? { totp } : {}) }),
       new Promise<{ ok: boolean; status: number; data: Record<string, unknown> }>((res) => { timer = setTimeout(() => res({ ok: false, status: 0, data: { error: "The terminal request timed out", code: "timeout" } }), TICKET_MS); }),
     ]);
     clearTimeout(timer);
@@ -75,13 +79,25 @@ export class TermSession {
       } else if (m.data instanceof ArrayBuffer || ArrayBuffer.isView(m.data)) {
         const v = m.data as ArrayBufferView;
         this.screen.write(m.data instanceof ArrayBuffer ? new Uint8Array(m.data) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
-        this.o.changed();
+        this.paint();
       }
     };
     ws.onclose = () => { if (this.ws === ws && this.state !== "closed") this.finish(this.state === "connecting" ? "Could not open the terminal" : "Disconnected"); };
     ws.onerror = () => {};
     return true;
   }
+
+  /** Redraw after output: the first change after a quiet moment at once (an echoed key), a burst at most every FRAME_MS. */
+  private paint() {
+    if (this.paintTimer) { this.dirty = true; return; }
+    this.o.changed();
+    this.paintTimer = setTimeout(() => { this.paintTimer = null; if (this.dirty) { this.dirty = false; this.paint(); } }, FRAME_MS);
+  }
+  private paintTimer: ReturnType<typeof setTimeout> | null = null;
+  private dirty = false;
+
+  /** End the shell for good (the machine kills it), unlike `close()`, which only detaches and leaves it running. */
+  kill() { try { this.ws?.send(JSON.stringify({ type: "kill" })); } catch {} }
 
   private fail(why: string) { try { this.ws?.close(1000, "gave up"); } catch {} this.finish(why); }
   private finish(why: string) {
@@ -105,7 +121,7 @@ export class TermSession {
     this.o.changed();
   }
 
-  close() { this.closing = true; try { this.ws?.close(1000, "closed"); } catch {} this.finish("Closed"); }
+  close() { this.closing = true; if (this.paintTimer) clearTimeout(this.paintTimer); this.paintTimer = null; try { this.ws?.close(1000, "closed"); } catch {} this.finish("Closed"); }
 }
 
 // xterm's default 16 colors (VS Code's dark theme values: readable on both light and dark pages when drawn on a dark panel)
