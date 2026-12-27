@@ -163,11 +163,11 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
       }
       if (o.terms.size >= MAX_TERMS) throw new Error("too many shells are running on this machine");
       const t: Term = { id: tid, pty: null as unknown as Pty, ring: [], ringBytes: 0, screen: GhosttyScreen.open(cols, rows), at: me, detachedAt: null, cols, rows, dead: false };
-      t.pty = o.spawn({
+      try { t.pty = o.spawn({
         shell: o.shell, cwd: o.cwd, env: shellEnv(), cols, rows,
         onData: (b) => { const c = b.slice(); pushRing(t, c); t.screen?.write(c); t.at?.send(c); },
         onExit: (code) => { t.dead = true; t.screen?.free(); if (o.terms.get(tid) === t) o.terms.delete(tid); const a = t.at; if (a) { a.drain(); a.text({ type: "exit", code }); a.end("exited"); } }, // (a late exit of a shell already let go must not drop a newer one)
-      });
+      }); } catch (e) { t.screen?.free(); throw e; } // a failed spawn never enters o.terms, so nothing else would free the screen
       o.terms.set(tid, t); term = t;
     } catch (err) {
       me.text({ type: "exit", code: 127, error: String((err as Error).message ?? err).slice(0, 200) });

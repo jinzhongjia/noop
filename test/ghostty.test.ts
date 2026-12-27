@@ -10,7 +10,7 @@ const setup = () => {
   const restore = () => { const r = new TermScreen(100, 30); r.write("\x1bc"); r.write(g.snapshot()!); return r; };
   return { g, direct, feed, restore };
 };
-const vis = (s: TermScreen) => JSON.stringify(s.visible());
+const vis = (s: TermScreen) => JSON.stringify(s.rows());
 
 test("snapshot restores scrollback, colours, styles and the cursor exactly", () => {
   const { g, direct, feed, restore } = setup();
@@ -42,7 +42,7 @@ test("snapshots do not leak wasm heap", () => {
   g.write(new TextEncoder().encode("\x1b[31mhello\x1b[0m world\r\n".repeat(800)));
   g.snapshot();
   const before = heap();
-  for (let i = 0; i < 3000; i++) g.snapshot();
+  for (let i = 0; i < 3000; i++) expect(g.snapshot()).not.toBeNull();
   expect(heap() - before).toBeLessThan(8 * 1024 * 1024); // format_alloc grew it ~65 KB per call (~200 MB here)
   g.free();
 });

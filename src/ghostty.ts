@@ -63,7 +63,12 @@ export class GhosttyScreen {
   }
   write(b: Uint8Array) {
     if (this.dead || !b.length) return;
-    if (b.length > this.cap) { if (this.buf) this.x.ghostty_wasm_free(this.buf, this.cap); this.cap = Math.max(b.length, 65536); this.buf = this.x.ghostty_wasm_alloc(this.cap); }
+    if (b.length > this.cap) {
+      const cap = Math.max(b.length, 65536), p = this.x.ghostty_wasm_alloc(cap);
+      if (!p) { this.dead = true; return; } // out of wasm memory: give the screen up (the raw ring still repaints)
+      if (this.buf) this.x.ghostty_wasm_free(this.buf, this.cap);
+      this.buf = p; this.cap = cap;
+    }
     try {
       new Uint8Array(this.x.memory.buffer, this.buf, b.length).set(b);
       this.x.ghostty_terminal_vt_write(this.t, this.buf, b.length);
@@ -76,9 +81,10 @@ export class GhosttyScreen {
     // format_buf, not format_alloc: format_alloc's output (and what it allocates inside) is never given back by this wasm build,
     // so the heap grew by a whole snapshot per call (~33 KB each, 2 GB after ~60k snapshots, then the wasm traps). Found on Linux.
     const o = this.x.ghostty_wasm_alloc(8);
+    if (!o) { this.dead = true; return null; }
     try {
       for (let tries = 0; tries < 3; tries++) {
-        if (!this.sbuf) { this.scap = Math.max(this.scap, 65536); this.sbuf = this.x.ghostty_wasm_alloc(this.scap); }
+        if (!this.sbuf) { this.scap = Math.max(this.scap, 65536); this.sbuf = this.x.ghostty_wasm_alloc(this.scap); if (!this.sbuf) { this.dead = true; return null; } }
         const rc = this.x.ghostty_formatter_format_buf(this.f, this.sbuf, this.scap, o);
         const n = this.u32(o);
         if (rc === 0) return new Uint8Array(this.x.memory.buffer, this.sbuf, n).slice();
