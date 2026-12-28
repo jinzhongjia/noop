@@ -7104,6 +7104,9 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
       <If when={is("discord")}>
         <DiscordSettings settings={props.settings} Wrap={Section} />
       </If>
+      <If when={is("github")}>
+        <GithubSettings hub={props.hub} settings={props.settings} Wrap={Section} />
+      </If>
       <If when={is("storage")}>
         <Section title={L("Image retention", "图片保留")} hint={MEDIA_HINT()}>
           <MediaDaysChoices settings={props.settings} />
