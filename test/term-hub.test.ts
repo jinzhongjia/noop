@@ -191,6 +191,35 @@ test("after one good code the same login opens terminals without another for the
   expect(JSON.parse(String(machine.sent[0])).term).toBeUndefined();
 });
 
+test("a task or folder the owner asks for reaches the machine's open message, cleaned; bad values are dropped and the chat says where", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const session = await ownerSession(hub);
+  const machine = await machineOnline(hub);
+  const opened = async (body: Record<string, unknown>) => {
+    const t = await hub.handle(req("/api/term/ticket", { token: session, body: { host: "box-1", totp: await freshCode(hub), ...body } }));
+    machine.sent.length = 0;
+    await hub.handle(req(`/api/term?ticket=${(await t.json() as any).ticket}&cols=80&rows=24&token=${session}`, { ws: true }));
+    const msg = JSON.parse(String(machine.sent[0]));
+    pairs.at(-1)!.close(); // free the slot (4 open terminals at most)
+    return msg;
+  };
+  const a = await opened({ task: "T-0136", repo: "jinzhongjia/noop" });
+  expect([a.task, a.repo, a.cwd]).toEqual(["T-0136", "jinzhongjia/noop", undefined]);
+  const b = await opened({ cwd: "~/work/noop" });
+  expect([b.cwd, b.task]).toEqual(["~/work/noop", undefined]);
+  const c = await opened({ task: "T-1", cwd: "/etc" }); // a task wins over a folder: one meaning per open
+  expect([c.task, c.cwd]).toEqual(["T-1", undefined]);
+  for (const bad of [{ cwd: "a\u0000b" }, { cwd: "a\nb" }, { cwd: "x".repeat(513) }, { cwd: 5 }, { task: "../x" }, { task: "a b" }, { task: "T-1".repeat(30) }]) {
+    const d = await opened(bad as Record<string, unknown>);
+    expect([d.cwd, d.task, d.repo]).toEqual([undefined, undefined, undefined]); // opens in Home, as before
+  }
+  const e = await opened({ task: "T-9", repo: "bad\u0007repo" });
+  expect([e.task, e.repo]).toEqual(["T-9", undefined]);
+  const texts = (hub.sql.exec("SELECT json FROM events").toArray() as any[]).map((r) => JSON.parse(r.json).text as string);
+  expect(texts.some((t) => /Terminal opened on box-1 · T-0136 /.test(t) || /终端已在 box-1 · T-0136 /.test(t))).toBe(true);
+  expect(texts.some((t) => /~\/work\/noop/.test(t))).toBe(true);
+});
+
 test("the owner may send resize and kill to the machine, nothing else", async () => {
   const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
   const session = await ownerSession(hub);

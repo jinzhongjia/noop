@@ -1,9 +1,9 @@
 // Remote terminal, machine side: a fake Worker (Bun.serve) asks for a terminal and talks to a real pty shell.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pickShell, shellEnv, startTermHost, superviseTerm, termEnabled } from "../src/term";
+import { pickShell, shellEnv, startTermHost, superviseTerm, termCwd, termEnabled } from "../src/term";
 
 type Ctl = { host?: any; pipe?: any; pipeAuth?: string | null; frames: (string | Uint8Array)[]; pipeClosed: boolean; hostAuth?: string | null };
 import type { TermStop } from "../src/term";
@@ -298,4 +298,72 @@ test.skipIf(process.platform === "win32")("a window closed before the holder ans
   await until(() => !!c.pipe);
   await Bun.sleep(300);
   expect(c.frames.some((f) => typeof f === "string" && f.includes('"resumed"'))).toBe(false); // a fresh shell, the first was reaped
+});
+
+// A fake home with a workspace root, a work dir and a folder outside all of them.
+function tree() {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "noop-termcwd-")));
+  const home = join(base, "home"), work = join(base, "work"), outside = join(base, "outside");
+  const ws = join(home, ".noop", "work");
+  for (const d of [home, join(ws, "noop-T-0136"), join(ws, "noop-T-0137"), join(ws, "other-T-0137"), join(work, "noop"), outside]) mkdirSync(d, { recursive: true });
+  symlinkSync(outside, join(home, "escape"));
+  return { base, home, ws, work, outside, cfg: { resources: { work_dirs: [work] } } as any };
+}
+
+test("termCwd: a task's workspace, else the repo's checkout, else Home", () => {
+  const t = tree();
+  expect(termCwd(t.cfg, { task: "T-0136", repo: "jinzhongjia/noop" }, t.home)).toEqual({ dir: join(t.ws, "noop-T-0136"), fellBack: false });
+  expect(termCwd(t.cfg, { task: "T-0136" }, t.home).dir).toBe(join(t.ws, "noop-T-0136")); // no repo named: the one "<repo>-<task>" folder
+  expect(termCwd(t.cfg, { task: "T-0137" }, t.home)).toEqual({ dir: t.home, fellBack: true }); // two folders end in -T-0137: ambiguous
+  expect(termCwd(t.cfg, { task: "T-0137", repo: "other" }, t.home).dir).toBe(join(t.ws, "other-T-0137"));
+  expect(termCwd(t.cfg, { task: "T-9999", repo: join(t.work, "noop") }, t.home).dir).toBe(join(t.work, "noop")); // the worktree is gone: the checkout
+  expect(termCwd(t.cfg, { task: "T-9999", repo: "nobody/nothing" }, t.home)).toEqual({ dir: t.home, fellBack: true });
+  expect(termCwd(t.cfg, { task: "../x" }, t.home)).toEqual({ dir: t.home, fellBack: true });
+  expect(termCwd(t.cfg, {}, t.home)).toEqual({ dir: t.home, fellBack: false });
+});
+
+test("termCwd: a folder must be a real directory inside Home, the workspace root or a work dir", () => {
+  const t = tree();
+  expect(termCwd(t.cfg, { cwd: "~/.noop/work/noop-T-0136" }, t.home).dir).toBe(join(t.ws, "noop-T-0136"));
+  expect(termCwd(t.cfg, { cwd: join(t.work, "noop") }, t.home).dir).toBe(join(t.work, "noop"));
+  for (const bad of [t.outside, join(t.home, "..", "outside"), join(t.ws, "..", "..", "..", "outside"), join(t.home, "escape"), join(t.home, "missing"), "/etc", "/", "a\u0000b", "x".repeat(513)])
+    expect(termCwd(t.cfg, { cwd: bad }, t.home)).toEqual({ dir: t.home, fellBack: true }); // traversal, a symlink out, a missing folder, junk
+});
+
+test.skipIf(process.platform === "win32")("open with a task starts the shell in that task's workspace; out of bounds starts in Home; a shell that is back keeps its folder", async () => {
+  const t = tree();
+  const c = fakeWorker();
+  const real = process.env.HOME!;
+  // the daemon asks homedir(); point the allowed roots at the tree through the config instead of moving HOME
+  stop = startTermHost(cfgFor(server!.port as number, { resources: { workspace_dir: t.ws, work_dirs: [t.work] } }), "box-1");
+  await until(() => !!c.host);
+  const open = async (msg: Record<string, unknown>, cmd = "pwd\n") => {
+    c.frames.length = 0; c.pipe = undefined; c.pipeClosed = false;
+    c.host.send(JSON.stringify({ type: "open", cols: 100, rows: 30, ...msg }));
+    await until(() => !!c.pipe);
+    c.pipe.send(new TextEncoder().encode(cmd));
+  };
+  await open({ id: "01".repeat(16), term: "a1".repeat(16), task: "T-0136", repo: "jinzhongjia/noop" });
+  await until(() => text(c).includes(join(t.ws, "noop-T-0136")));
+  expect(c.frames.some((f) => typeof f === "string" && f.includes('"cwd"') && f.includes('"fellBack":false'))).toBe(true);
+  c.pipe.close(); await until(() => c.pipeClosed);
+  // coming back to it with another folder does not move it
+  await open({ id: "02".repeat(16), term: "a1".repeat(16), cwd: t.outside });
+  await until(() => text(c).includes(join(t.ws, "noop-T-0136")));
+  c.pipe.send(JSON.stringify({ type: "kill" }));
+  // a folder outside every allowed root: a new shell in Home, and it is told so
+  await open({ id: "03".repeat(16), term: "b2".repeat(16), cwd: t.outside }, "echo here=$(pwd -P)\n");
+  await until(() => /here=\//.test(text(c)));
+  expect(text(c)).not.toContain(t.outside);
+  expect(text(c)).toContain(`here=${realpathSync(real)}`);
+  expect(c.frames.some((f) => typeof f === "string" && f.includes('"fellBack":true'))).toBe(true);
+  c.pipe.send(JSON.stringify({ type: "kill" }));
+});
+
+test("termCwd: a bare repo name with no checkout is not resolved against the daemon's own folder", () => {
+  const t = tree();
+  const was = process.cwd();
+  process.chdir(join(t.work)); // `noop` would resolve to <work>/noop if it were taken relative
+  try { expect(termCwd(t.cfg, { task: "T-9999", repo: "nosuchrepo" }, t.home)).toEqual({ dir: t.home, fellBack: true }); }
+  finally { process.chdir(was); }
 });

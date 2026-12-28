@@ -1,6 +1,6 @@
 # Remote terminal
 
-Open a shell in a machine's Home folder (the primary or any worker) from the web client or the app: **Settings → Machines → the machine → Open terminal**. No workspace is involved; you land in `$HOME` and work from there.
+Open a shell in a machine's Home folder (the primary or any worker) from the web client or the app: **Settings → Machines → the machine → Open terminal**. By default you land in `$HOME`. From a task's page, **Open terminal on <machine>** (shown when the task's machine offers a terminal) opens the shell in that task's workspace instead, to take over a stuck headless task; see *Opening in a task's folder* below.
 
 Off by default. Two ways to turn it on for a machine:
 
@@ -30,7 +30,19 @@ owner   ──ws──► /api/term?ticket=     Worker tells the machine {"type"
 machine ──ws──► /api/term/pipe?id=    the machine starts the shell on a pty in $HOME; the Worker pairs the two sockets
 ```
 
-Binary frames are keystrokes (owner → machine) and shell output (machine → owner). Text frames are `{"type":"resize"}` one way and `{"type":"ready"|"exit"}` the other.
+## Opening in a task's folder
+
+`POST /api/term/ticket` and the `{"type":"open"}` message to the machine take an optional target, either `task` (+ `repo`) or `cwd` (a task wins if both come). The Worker checks only the shape (task ids `[A-Za-z0-9._-]`, at most 64; `repo`/`cwd` at most 512 characters, no NUL or control characters; a malformed field is dropped, so the shell opens in Home) and announces the target in the chat line ("Terminal opened on <machine> · <task>"). It stores nothing and adds no polling; the task page asks `/api/term/hosts` once when it opens to know whether to show the button.
+
+The machine decides what it means (`termCwd` in `src/term.ts`):
+
+- **`task`**: `<workspace root>/<repo>-<task>` (the task's worktree; `workspaceRoot`/`workspaceName` in `src/workspaces.ts`). Without a `repo` the one folder `*-<task>` in the workspace root; two matches are ambiguous and fall back. If the worktree is gone, the repo's own checkout (`localCheckout`). Otherwise Home.
+- **`cwd`**: `~` is expanded, then the real path (symlinks and `..` resolved) must be an existing directory inside Home, the workspace root, or a `[resources].work_dirs` entry. Anything else (outside those roots, a symlink pointing out, a missing folder) opens in Home, and the machine tells the page (`{"type":"cwd","dir":…,"fellBack":true}`), which shows it in the header.
+- Only a **new** shell picks its folder. Coming back to a running shell (same `term` id) keeps its folder and repaints, whatever target the page sent.
+
+A task's shell has its own persistent id (`noop.term.id.<machine>.<task>`), so it never replaces the machine's default Home shell. The 2FA, the 12 h grace, single-use tickets, and the 4-terminal / 8-shell limits are unchanged.
+
+Binary frames are keystrokes (owner → machine) and shell output (machine → owner). Text frames are `{"type":"resize"}` one way and `{"type":"ready"|"cwd"|"exit"}` the other.
 
 Code: Worker `cloud/src/term.ts` and `Hub.term()` in `cloud/src/index.ts`; machine `src/term.ts` (daemon side) and `src/term-holder.ts` (the process that holds the shells); client `app/term-client.ts` (socket + ticket), `app/term-screen.ts` (a small VT screen emulator), `app/term-keys.ts` (key → bytes), `TerminalPage` in `app/App.tsx`.
 
