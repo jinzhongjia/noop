@@ -335,7 +335,7 @@ test.skipIf(process.platform === "win32")("open with a task starts the shell in 
   const c = fakeWorker();
   const real = process.env.HOME!;
   // the daemon asks homedir(); point the allowed roots at the tree through the config instead of moving HOME
-  stop = startTermHost(cfgFor(server!.port as number, { resources: { workspace_dir: t.ws, work_dirs: [t.work] } }), "box-1");
+  stop = startTermHost(cfgFor(server!.port as number, { resources: { workspace_dir: t.ws, work_dirs: [t.work] } }), "box-1", opt());
   await until(() => !!c.host);
   const open = async (msg: Record<string, unknown>, cmd = "pwd\n") => {
     c.frames.length = 0; c.pipe = undefined; c.pipeClosed = false;
