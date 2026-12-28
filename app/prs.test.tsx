@@ -66,7 +66,7 @@ describe("PRs demo API", () => {
 
 describe("Pull Requests workspace in the app", () => {
   test("opens Pull Requests from sidebar, shows internal review & private reports, filters conflicts/stale RC, and merges", async () => {
-    const app = await open("./App.tsx", { network: {}, width: 1280, height: 820, platform: "macos" });
+    const app = await open("./App.tsx", { storage: { "hub.lang": "en" }, network: {}, width: 1280, height: 820, platform: "macos" });
     await app.waitFor("id:try-demo");
     await app.press("id:try-demo");
     await app.waitFor("id:sidebar-prs");
@@ -115,5 +115,27 @@ describe("Pull Requests workspace in the app", () => {
     await app.waitFor("id:pr-merge-confirm-btn");
     await app.press("id:pr-merge-confirm-btn");
     await app.waitUntil(() => !app.shows("id:pr-row-longbridge-nsh-8625"));
+  });
+
+  test("Alt+2 resolve-and-merge on a conflicting PR is ignored while the search field has focus", async () => {
+    const app = await open("./App.tsx", { storage: { "hub.lang": "en" }, network: {}, width: 1280, height: 820, platform: "macos" });
+    await app.waitFor("id:try-demo");
+    await app.press("id:try-demo");
+    await app.waitFor("id:sidebar-prs");
+    await app.press("id:sidebar-prs");
+    await app.waitFor("id:prs-page");
+    await app.press("id:prs-filter-conflicts");
+    await app.waitFor("id:pr-row-longbridge-nsh-8631");
+    await app.press("id:pr-row-longbridge-nsh-8631");
+    await app.waitFor("id:pr-resolve-conflict-btn");
+
+    // typing in the search field: Alt+2 must not dispatch anything
+    await app.press("id:prs-search-toggle");
+    await app.waitFor("id:prs-search");
+    await app.type("id:prs-search", "");
+    await app.keyboard.press("alt+2");
+    await app.wait(600);
+    expect(app.shows("text:/Assigned to|Dispatched/")).toBe(false);
+    expect(app.shows("text:/Merging|Dispatching/")).toBe(false);
   });
 });

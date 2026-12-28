@@ -76,12 +76,22 @@ export function startCloudBridge(cfg: Cfg) {
   const saveCursor = () => { try { writeFileSync(cursorFile, JSON.stringify({ url: base(cfg), after, seen: seen.slice(-500) })); } catch {} };
   let after = sameHub ? Number(saved.after) || 0 : 0, n = 0, busy = false, lastStatus = "", lastShape = "", lastPush = 0, lastSlack = "", lastPrs = "";
   let watchers = 1; // owner clients connected (the Worker reports it); until it says otherwise, assume someone looks
-  const pushPrs = async (force = false) => {
-    const snap = getPrSnapshot();
-    const raw = JSON.stringify(snap);
-    if (!force && raw === lastPrs) return;
-    const r = await call(cfg, "/api/host/prs", { method: "PUT", body: raw });
-    if (r) lastPrs = raw;
+  // One snapshot upload in flight: overlapping PUTs can land out of order and the Worker keeps whichever arrives last.
+  // A push requested meanwhile is remembered and sent (with the then-latest snapshot) once the running one finishes.
+  let prsUploading: Promise<void> | null = null, prsAgain = false, prsForce = false;
+  const pushPrs = (force = false): Promise<void> => {
+    prsAgain = true; prsForce ||= force;
+    if (prsUploading) return prsUploading;
+    return (prsUploading = (async () => {
+      while (prsAgain) {
+        const f = prsForce; prsAgain = false; prsForce = false;
+        const raw = JSON.stringify(getPrSnapshot());
+        if (!f && raw === lastPrs) continue;
+        const r = await call(cfg, "/api/host/prs", { method: "PUT", body: raw });
+        if (r) lastPrs = raw;
+        else break; // Worker unreachable: the next change or refresh retries
+      }
+    })().finally(() => { prsUploading = null; }));
   };
   onPrsChanged(() => { if (watchers > 0) void pushPrs(); });
   // push the dashboard at once when its shape changes (an answered decision must leave "待你决定" at once); live agent
@@ -166,7 +176,7 @@ export function startCloudBridge(cfg: Cfg) {
       await pushPrs(true);
       await pushStatus(true);
     } else if (it.type === "pr_action") {
-      await dispatchPrAction(loadConfig(), it).catch((e) => console.error(`pr action: ${e}`));
+      await dispatchPrAction(loadConfig(), { ...it, opId: it.opId || `cloud-inbox:${base(cfg)}:${it.seq}` }).catch((e) => console.error(`pr action: ${e}`));
       await pushPrs(true);
       await pushStatus(true);
     } else if (it.type === "settings") {

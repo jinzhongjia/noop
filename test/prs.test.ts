@@ -335,6 +335,40 @@ describe("ownerMergePr, ownerOverridePr & dispatchPrAction", () => {
     }
   });
 
+  test("dispatchPrAction: exact PR identity, distinct conflict action, concurrency, opId replay", async () => {
+    setPrRunners({ gh: async () => ({ code: 0, out: "{}", err: "" }), git: async () => ({ code: 1, out: "tree\nsrc/x.rs\n", err: "" }) });
+    const files: string[] = [];
+    const track = (r: any) => { if (r.ok) files.push(P("tasks", "inbox", `${r.taskId}.md`)); return r; };
+    try {
+      const a = track(await dispatchPrAction({}, { repo: "longbridge/nsh", number: 77771, action: "review" }));
+      const b = track(await dispatchPrAction({}, { repo: "longbridge/nsh", number: 7777, action: "review" }));
+      expect(b.reused).toBeUndefined();
+      expect(b.taskId).not.toBe(a.taskId);
+      const c = track(await dispatchPrAction({}, { repo: "longbridge/nsh", number: 77772, action: "resolve_conflict" }));
+      const d = track(await dispatchPrAction({}, { repo: "longbridge/nsh", number: 77772, action: "resolve_conflict_and_merge" }));
+      expect(d.reused).toBeUndefined();
+      expect(d.taskId).not.toBe(c.taskId);
+      const [e, f] = (await Promise.all([
+        dispatchPrAction({}, { repo: "longbridge/nsh", number: 77773, action: "review" }),
+        dispatchPrAction({}, { repo: "longbridge/nsh", number: 77773, action: "review" }),
+      ])).map(track);
+      expect(e.taskId).toBe(f.taskId);
+      const g = track(await dispatchPrAction({}, { repo: "longbridge/nsh", number: 77774, action: "custom", note: "x", opId: "op-replay-1" }));
+      const h = track(await dispatchPrAction({}, { repo: "longbridge/nsh", number: 77774, action: "custom", note: "x", opId: "op-replay-1" }));
+      expect(h.taskId).toBe(g.taskId);
+    } finally {
+      for (const f of files) try { rmSync(f, { force: true }); } catch {}
+    }
+  });
+
+  test("API risk detection: blank line after heading, and history cannot clear current head", () => {
+    const flags = { apiChange: false, perfRegression: false };
+    expect(detectBodyRisks("## Public API\n\nAdds Tree::onItemPress.\n", flags).apiChange).toBe(true);
+    const ledger = "# x\n\n## 2026-12-01 · head aaaaaaaaaa · ✅ Approve\n- No API change.\n";
+    expect(parseReviewLedger(ledger, "bbbbbbbbbbbb").currentHeadText).toBeUndefined();
+    expect(parseReviewLedger(ledger, "aaaaaaaaaa123").currentHeadText).toContain("No API change");
+  });
+
   test("refreshPrSnapshot fetches GraphQL once and populates snapshot", async () => {
     setPrRunners({
       gh: async (args) => {

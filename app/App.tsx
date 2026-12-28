@@ -387,11 +387,15 @@ function createHub(cfg: Config) {
     }
   }
 
+  // Every write to `prs` (pushed frame, refresh reply, newer GET) bumps this; a GET that finished after a later write is stale.
+  let prsEpoch = 0;
   async function loadPrs() {
+    const mine = ++prsEpoch;
     try {
       const r = await hubFetch(`${cfg.url}/api/prs`, { headers });
       if (r.ok) {
-        prs.set((await r.json()) as PrSnapshot);
+        const snap = (await r.json()) as PrSnapshot;
+        if (mine === prsEpoch) prs.set(snap);
       } else if (r.status === 404) {
         prs.update((p) => ({
           ...p,
@@ -413,7 +417,7 @@ function createHub(cfg: Config) {
       const r = await hubFetch(`${cfg.url}/api/prs/refresh`, { method: "POST", headers, body: JSON.stringify({ force }) });
       if (r.ok) {
         const data = (await r.json()) as PrSnapshot & { queued?: boolean };
-        if (Array.isArray(data.items)) prs.set(data);
+        if (Array.isArray(data.items)) { prsEpoch++; prs.set(data); }
         else if (!data.queued) await loadPrs();
       } else if (r.status === 404) {
         prs.update((p) => ({
@@ -450,7 +454,7 @@ function createHub(cfg: Config) {
       try {
         const d = JSON.parse(String(m.data)) as HubEvent & { $status?: Status; $prs?: PrSnapshot };
         if (d.$status) status.set(d.$status);
-        else if (d.$prs) prs.set(d.$prs);
+        else if (d.$prs) { prsEpoch++; prs.set(d.$prs); }
         else events.update((evs) => merge(evs, [d]));
       } catch {
         /* not JSON */
@@ -6475,19 +6479,19 @@ function GithubSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title
     return m === "merge" || m === "rebase" ? m : "squash";
   };
   const syncedRepos = () => props.hub.prs().repos ?? [];
-  const addRepo = () => {
+  const addRepo = async () => {
     const raw = untracked(draft).trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
     const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/.exec(raw);
     if (!m) return;
     const slug = m[1];
     draft.set("");
     const next = currentRepos().includes(slug) ? currentRepos() : [...currentRepos(), slug];
-    save({ github: { repos: next } });
+    await save({ github: { repos: next } }); // the refresh must reach the daemon after the settings patch
     void props.hub.refreshPrs(true);
   };
-  const removeRepo = (slug: string) => {
+  const removeRepo = async (slug: string) => {
     const next = currentRepos().filter((x) => x !== slug);
-    save({ github: { repos: next } });
+    await save({ github: { repos: next } });
     void props.hub.refreshPrs(true);
   };
   const Wrap = props.Wrap;

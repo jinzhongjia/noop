@@ -7,7 +7,7 @@
 // - Token-saving agent dispatch for conflicts (zero-token git merge-tree preflight + T-16383 hold-until-merged),
 //   stale Request Changes (>7d follow-up / close evaluation), review, and CI fixes.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type {
   PrActionKind,
@@ -119,6 +119,8 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
   reportPaths: string[];
   risks: PrRiskFlags;
   unreviewedHead?: boolean;
+  /** Raw text of the entry that is authoritative for the current head (absent when no entry covers this head). */
+  currentHeadText?: string;
 } {
   const risks: PrRiskFlags = { apiChange: false, perfRegression: false };
   const rawSections = content.split(/^##\s+/m).slice(1);
@@ -203,8 +205,9 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
   if (!latest) return { rounds, reportPaths: [...reportPaths], risks, unreviewedHead };
   // An owner override on the current head outranks later ordinary reviews of the same head
   const ownerLatest = [...entries].reverse().find((e) => e.ownerOverride && e.matchesHead && e.verdict !== "note");
-  const { raw: _, ...entry } = ownerLatest ?? latest;
-  return { entry, rounds, reportPaths: [...reportPaths], risks, unreviewedHead };
+  const chosen = ownerLatest ?? latest;
+  const { raw: _, ...entry } = chosen;
+  return { entry, rounds, reportPaths: [...reportPaths], risks, unreviewedHead, ...(chosen.matchesHead ? { currentHeadText: chosen.raw } : {}) };
 }
 
 /** Also inspect PR body for explicit `## Public API` sections or slower perf rows when ledger didn't explicitly clear them. */
@@ -212,7 +215,7 @@ export function detectBodyRisks(body: string, base: PrRiskFlags, ledgerText = ""
   const risks: PrRiskFlags = { ...base };
   const ledgerClearsApi = NO_API_RE.test(ledgerText);
   if (!risks.apiChange && !ledgerClearsApi) {
-    const apiSec = body.match(/^#{1,3}\s*Public API[^\n]*\n([\s\S]*?)(?=^#{1,3}\s|$)/im)?.[1]?.trim() ?? "";
+    const apiSec = body.match(/^#{1,3}\s*Public API[^\n]*\n([\s\S]*?)(?=^#{1,3}\s|(?![\s\S]))/im)?.[1]?.trim() ?? "";
     if (apiSec && !/^(?:none|n\/a|无|no public api(?:\s+change)?\.?)$/i.test(apiSec.replace(/^[-*]\s*/, "").trim())) {
       risks.apiChange = true;
       risks.apiSummary = apiSec.split("\n").map((l) => l.trim()).find(Boolean)?.slice(0, 140);
@@ -527,7 +530,7 @@ export function normalizePrNode(
   const parsedLedger = ledgerRaw
     ? parseReviewLedger(ledgerRaw, headSha)
     : { rounds: [], reportPaths: [], risks: { apiChange: false, perfRegression: false } };
-  const risks = detectBodyRisks(body, parsedLedger.risks, ledgerRaw ?? "");
+  const risks = detectBodyRisks(body, parsedLedger.risks, parsedLedger.currentHeadText ?? "");
 
   const resolved = resolveReviewStatus({
     author,
@@ -554,7 +557,12 @@ export function normalizePrNode(
     mergeableRaw === "MERGEABLE" || mergeableRaw === "CONFLICTING" ? mergeableRaw : "UNKNOWN";
 
   const nowMs = opts.nowMs ?? Date.now();
-  const lastTouch = Date.parse(String(commitNode?.committedDate ?? node.updatedAt ?? node.createdAt ?? ""));
+  // the latest of: head commit, the review that set the status (an owner override resets the clock), PR activity
+  const lastTouch = Math.max(
+    ...[commitNode?.committedDate, resolved.reviewedAt, commitNode?.committedDate ? undefined : (node.updatedAt ?? node.createdAt)]
+      .map((v) => Date.parse(String(v ?? "")))
+      .filter(Number.isFinite),
+  );
   const staleRcDays =
     resolved.status === "changes_requested" && Number.isFinite(lastTouch)
       ? Math.max(0, Math.floor((nowMs - lastTouch) / 86_400_000))
@@ -959,10 +967,13 @@ export async function ownerOverridePr(
   });
 
   // Update cached item immediately
+  let staleCache = false;
   snapshot = {
     ...snapshot,
     items: sortPrs(snapshot.items.map((x) => {
       if (x.id !== prId) return x;
+      // cached head differs from the head that was reviewed: don't attach the verdict to the wrong head; refresh below
+      if (!shaMatches(x.headSha, live.headRefOid)) { staleCache = true; return x; }
       return {
         ...x,
         reviewStatus: targetStatus,
@@ -982,6 +993,7 @@ export async function ownerOverridePr(
       };
     })),
   };
+  if (staleCache) void refreshPrSnapshot(cfg, { force: true }).catch(() => {});
 
   let taskId: string | undefined;
   if (input.dispatchFix && targetStatus === "changes_requested") {
@@ -1066,20 +1078,36 @@ export async function preflightConflicts(cfg: Cfg, repo: string, number: number,
   return { checked: true, clean: false, conflictFiles: [...new Set(files)], commitSummary };
 }
 
+const escRe = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /** Find an existing open task already handling this PR for the same kind of action (prevents duplicate token spend). */
-function findExistingPrTask(prId: string, action: PrActionKind): string | null {
+export function findExistingPrTask(prId: string, action: PrActionKind): string | null {
   const target = prId.toLowerCase();
   const [repo, num] = target.split("#");
-  const url = `github.com/${repo}/pull/${num}`;
+  // legacy task text: the PR reference must end at a boundary (#123 must not match #1234)
+  const refRe = new RegExp(`(?<![\\w/.-])${escRe(target)}(?!\\d)|github\\.com/${escRe(repo)}/pull/${num}(?!\\d)`);
   for (const state of ["active", "inbox", "waiting", "blocked"]) {
     for (const p of list(P("tasks", state), /^T-.*\.md$/)) {
       const { meta, body } = readDoc(p);
-      const hay = `${meta.title ?? ""}\n${body.slice(0, 1200)}`.toLowerCase();
-      if (!hay.includes(target) && !hay.includes(url)) continue;
+      const metaPr = String(meta.pr ?? "").toLowerCase();
+      if (metaPr ? metaPr !== target : !refRe.test(`${meta.title ?? ""}\n${body.slice(0, 1200)}`.toLowerCase())) continue;
       const metaAction = String(meta.pr_action ?? "");
-      if (metaAction && metaAction === action) return meta.id;
+      if (metaAction) { if (metaAction === action) return meta.id; continue; } // an explicit, different action is never reused
       if ((action === "resolve_conflict" || action === "resolve_conflict_and_merge") && /conflict|冲突/i.test(meta.title ?? "")) return meta.id;
       if (action === "review" && /review|审查/i.test(meta.title ?? "")) return meta.id;
+    }
+  }
+  return null;
+}
+
+/** A task already created for this command id (any state), so a redelivered command returns the same task. */
+function findTaskByOp(opId: string): string | null {
+  const root = P("tasks");
+  if (!existsSync(root)) return null;
+  for (const state of readdirSync(root)) {
+    for (const p of list(P("tasks", state), /^T-.*\.md$/)) {
+      const { meta } = readDoc(p);
+      if (meta.pr_op === opId) return meta.id;
     }
   }
   return null;
@@ -1116,9 +1144,9 @@ export async function dispatchPrAction(
   const prUrl = `https://github.com/${repo}/pull/${number}`;
   const opId = input.opId || `action:${action}:${prId}:${Date.now()}`;
 
-  // Token-saving dedupe: reuse an existing active/queued task for the same PR & action
-  if (action !== "custom") {
-    const existing = findExistingPrTask(prId, action);
+  // Token-saving dedupe: reuse an existing active/queued task for the same PR & action (re-checked under the lock below)
+  {
+    const existing = (input.opId ? findTaskByOp(opId) : null) ?? (action !== "custom" ? findExistingPrTask(prId, action) : null);
     if (existing) {
       const message = L(`Already tracked by ${existing}`, `已在任务 ${existing} 中处理`);
       recordOp({ id: opId, prId, kind: "action", state: "done", message, taskId: existing });
@@ -1140,6 +1168,7 @@ export async function dispatchPrAction(
   let body = "";
   const extra: Record<string, string> = { origin: "owner", pr: prId, pr_action: action };
   if (headSha) extra.pr_head = headSha.slice(0, 12);
+  if (input.opId) extra.pr_op = opId;
 
   if (action === "resolve_conflict" || action === "resolve_conflict_and_merge") {
     const pre = await preflightConflicts(cfg, repo, number, baseRef, headSha);
@@ -1147,7 +1176,7 @@ export async function dispatchPrAction(
     title = autoMerge
       ? L(`Resolve conflicts & merge ${prId}${titleSuffix}`, `解决冲突并合并 ${prId}${titleSuffix}`)
       : L(`Resolve conflicts on ${prId}${titleSuffix}`, `解决 ${prId} 代码冲突${titleSuffix}`);
-    const preflightSection = pre.checked
+    const preflightSection = pre.checked && (pre.clean || pre.conflictFiles.length)
       ? pre.conflictFiles.length
         ? `\n## Zero-token git preflight (exact conflicting files)\n${pre.conflictFiles.map((f) => `- ${f}`).join("\n")}\n${pre.commitSummary ? `\nRecent commits on both sides:\n\`\`\`\n${pre.commitSummary}\n\`\`\`\n` : ""}`
         : `\n## Zero-token git preflight\n\`git merge-tree\` against \`origin/${baseRef}\` merged cleanly with no textual conflict markers; verify the build/tests and push the merge commit.\n`
@@ -1162,7 +1191,7 @@ ${preflightSection}
 4. Run targeted build + tests for the affected crates/modules, then push normally to \`${headRepo}\` branch \`${headRef || "<head>"}\` and leave one short signed comment listing the resolved files.
 5. ${autoMerge
   ? `Owner explicitly authorized merging ONLY ${prId} right after conflicts are cleanly resolved and targeted tests pass: merge with \`gh pr merge ${number} -R ${repo} --${defaultMergeMethodOf(cfg)} --match-head-commit <new-head>\`.`
-  : `After pushing, DO NOT finish yet: return \`waiting\` with \`wait_kind: "event"\` and a zero-token \`wait_check\` (\`gh pr view ${number} -R ${repo} --json state,mergeable\`) so this task automatically re-merges \`${baseRef}\` if another conflict appears before merge, and exits cleanly once the PR is MERGED or CLOSED.`}
+  : `After pushing, DO NOT finish yet: return \`waiting\` with \`wait_kind: "event"\` and a zero-token \`wait_check\` (\`test "$(gh pr view ${number} -R ${repo} --json state,mergeable -q '.state+" "+.mergeable')" = "OPEN MERGEABLE"\`, which exits zero only while the PR is OPEN and MERGEABLE) so this task automatically re-merges \`${baseRef}\` if another conflict appears before merge, and exits cleanly once the PR is MERGED or CLOSED.`}
 6. If a conflict requires a product or public API decision, stop and ask via \`needs_decision\`.${note ? `\n\n## Owner note\n${note}` : ""}`;
     if (autoMerge) extra.gate_override = `owner-pr-merge:${prId}`;
   } else if (action === "followup_stale") {
@@ -1195,12 +1224,20 @@ ${failedChecks ? `## Failing checks\n${failedChecks}\n` : ""}
     body = `Owner instruction for ${prUrl} (${prId}, head \`${headSha.slice(0, 12) || "latest"}\`):\n\n${note || "Check this PR and take the appropriate next step."}`;
   }
 
-  const taskId = await locked(async () => {
+  const { taskId, reused } = await locked(async () => {
+    // the duplicate check must be atomic with creation: two concurrent identical requests reach this point together
+    const dup = (input.opId ? findTaskByOp(opId) : null) ?? (action !== "custom" ? findExistingPrTask(prId, action) : null);
+    if (dup) return { taskId: dup, reused: true };
     const id = newTask(title, body, { agent, repo, priority: "high", source: "owner", extra });
     journal(hostName(cfg), `🤖 PR action ${action} on ${prId} → ${id}`);
     await _commitPush(`pr action ${action} ${prId} ${id}`).catch(() => {});
-    return id;
+    return { taskId: id, reused: false };
   });
+  if (reused) {
+    const message = L(`Already tracked by ${taskId}`, `已在任务 ${taskId} 中处理`);
+    recordOp({ id: opId, prId, kind: "action", state: "done", message, taskId });
+    return { ok: true, taskId, reused: true, message };
+  }
 
   // Immediately link activeTask in cached snapshot
   snapshot = {

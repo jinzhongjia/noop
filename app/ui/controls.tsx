@@ -158,8 +158,8 @@ export function Button(props: {
       onMouseLeave={() => over.set(false)}
       hoverStyle={hover()}
       activeStyle={idle() || props.checked ? undefined : { ...press(), transform: [{ scale: give.control }] }}
-      // a primary button's fill is the ring's own tone, so its focus shows as the halo
-      focusStyle={focusRing(0, variant() === "primary" && !props.checked)}
+      // borderless buttons (and a primary one, whose fill is the ring's own tone) have no edge to recolor: the halo takes the ring color
+      focusStyle={focusRing(0, !hasBorder())}
       style={{
         minHeight: m().height,
         maxWidth: "100%",

@@ -29,7 +29,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
   const pace = opts.pace ?? 1; // 0 in tests: the team answers at once
   const iso = (agoMin = 0) => new Date(now() - agoMin * MIN).toISOString();
   const listeners = new Set<Listener>();
-  let seq = 0, taskSeq = 120, cardSeq = 40;
+  let seq = 0, taskSeq = 124, cardSeq = 40;
 
   const events: HubEvent[] = [];
   const tasks: Task[] = [];
@@ -69,6 +69,10 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
       t("T-0117", L("Draft the launch blog post", "起草发布博客"), "lead", "active", 5, {
         request: L("Write a launch post for the new website, friendly and short.", "给新网站写一篇发布博客，亲切简短。"),
         activity: { at: iso(0), step: "Write · posts/launch.md", steps: 6 }, channel: "website",
+      }),
+      t("T-0124", L("Review macOS secondary window vibrancy #8640", "审查 macOS 次窗口毛玻璃 #8640"), "reviewer", "active", 12, {
+        request: L("Review longbridge/nsh#8640 and verify the unfocused rendering on macOS.", "审查 longbridge/nsh#8640，并在 macOS 上验证失焦渲染效果。"),
+        activity: { at: iso(1), step: "Running macOS visual check…", steps: 9 },
       }),
       t("T-0116", L("Fix the flaky login test", "修复不稳定的登录测试"), "dev", "done", 40, {
         request: L("The login test fails one run in ten on CI. Find out why and fix it.", "登录测试在 CI 上十次挂一次，查清原因并修好。"),
@@ -628,6 +632,13 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
     };
   }
 
+  /** The PR snapshot, with the default merge method the settings page saved. */
+  function prSnapshot(): PrSnapshot {
+    const saved = (settingsView?.current as { github?: { default_merge_method?: string } } | undefined)?.github?.default_merge_method;
+    const defaultMergeMethod = saved === "merge" || saved === "rebase" || saved === "squash" ? saved : "squash";
+    return { items: demoPrs, repos: [...new Set(demoPrs.map((x) => x.repo))], updatedAt: iso(0), defaultMergeMethod, ops: demoPrOps };
+  }
+
   function channelsView(): { channels: Channel[] } {
     return {
       channels: channels.map((c) => {
@@ -724,21 +735,9 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         return ok({ events: events.filter((e) => !since || e.ts > since).slice(-300) });
       }
       case "GET /api/status": return ok(status());
-      case "GET /api/prs": return ok({
-        items: demoPrs,
-        repos: [...new Set(demoPrs.map((x) => x.repo))],
-        updatedAt: iso(0),
-        defaultMergeMethod: "squash",
-        ops: demoPrOps,
-      } satisfies PrSnapshot);
+      case "GET /api/prs": return ok(prSnapshot());
       case "POST /api/prs/refresh": {
-        const snap: PrSnapshot = {
-          items: demoPrs,
-          repos: [...new Set(demoPrs.map((x) => x.repo))],
-          updatedAt: iso(0),
-          defaultMergeMethod: "squash",
-          ops: demoPrOps,
-        };
+        const snap = prSnapshot();
         push({ $prs: snap });
         return ok(snap);
       }
@@ -747,10 +746,13 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         const hit = demoPrs.find((x) => x.id === prId);
         if (!hit) return { status: 400, data: { error: "PR not found" } };
         if (hit.mergeable === "CONFLICTING") return { status: 400, data: { error: L("PR has merge conflicts.", "该 PR 存在代码冲突。") } };
+        const pinned = String(b.headSha ?? "").toLowerCase();
+        const live = hit.headSha.toLowerCase();
+        if (!pinned || !(live.startsWith(pinned) || pinned.startsWith(live))) return { status: 400, data: { error: L("The PR head changed; refresh and review again.", "PR 的 head 已变化，请刷新后重新确认。") } };
         demoPrs = demoPrs.filter((x) => x.id !== prId);
         const msg = L(`Merged ${prId} (${String(b.method ?? "squash")})`, `已合并 ${prId}（${String(b.method ?? "squash")}）`);
         demoPrOps = [{ id: `merge:${prId}`, prId, kind: "merge" as const, state: "done" as const, message: msg, at: iso(0) }, ...demoPrOps].slice(0, 10);
-        push({ $prs: { items: demoPrs, repos: [...new Set(demoPrs.map((x) => x.repo))], updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+        push({ $prs: prSnapshot() });
         say({ from: "hub", kind: "notice", text: `🔀 ${msg} — ${hit.title}` });
         return ok({ ok: true, message: msg });
       }
@@ -761,7 +763,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         demoPrs = demoPrs.map((x) => (x.id === prId ? { ...x, title } : x));
         const msg = L(`Updated title for ${prId}`, `已更新 ${prId} 标题`);
         demoPrOps = [{ id: `title:${prId}:${Date.now()}`, prId, kind: "action" as const, state: "done" as const, message: msg, at: iso(0) }, ...demoPrOps].slice(0, 10);
-        push({ $prs: { items: demoPrs, repos: [...new Set(demoPrs.map((x) => x.repo))], updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+        push({ $prs: prSnapshot() });
         return ok({ ok: true, title, message: msg });
       }
       case "POST /api/prs/override": {
@@ -778,7 +780,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         }));
         const msg = nextStatus === "approved" ? L(`Marked ${prId} as Approved`, `已将 ${prId} 改为 Approved`) : L(`Marked ${prId} as Request Changes`, `已将 ${prId} 改为 Request Changes`);
         demoPrOps = [{ id: `override:${prId}:${Date.now()}`, prId, kind: "override" as const, state: "done" as const, message: msg, at: iso(0) }, ...demoPrOps].slice(0, 10);
-        push({ $prs: { items: demoPrs, repos: [...new Set(demoPrs.map((x) => x.repo))], updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+        push({ $prs: prSnapshot() });
         return ok({ ok: true, message: msg });
       }
       case "POST /api/prs/action": {
@@ -795,7 +797,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         demoPrs = demoPrs.map((x) => x.id !== prId ? x : { ...x, activeTask: { id, title, state: "active", agent: "dev", step: "git merge origin/main" } });
         const msg = L(`Dispatched ${id}`, `已派发任务 ${id}`);
         demoPrOps = [{ id: `action:${prId}:${Date.now()}`, prId, kind: "action" as const, state: "done" as const, message: msg, taskId: id, at: iso(0) }, ...demoPrOps].slice(0, 10);
-        push({ $prs: { items: demoPrs, repos: [...new Set(demoPrs.map((x) => x.repo))], updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+        push({ $prs: prSnapshot() });
         pushStatus();
         return ok({ ok: true, taskId: id, message: msg });
       }

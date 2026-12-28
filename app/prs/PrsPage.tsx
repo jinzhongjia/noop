@@ -235,12 +235,14 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
   const mergeMethod = signal<PrMergeMethod>("squash");
   const busyOp = signal<string | null>(null);
   const splitHover = signal<"left" | "right" | null>(null);
-  const feedback = signal<{ tone: "info" | "success" | "danger"; text: string } | null>(null);
+  const feedback = signal<{ tone: "info" | "success" | "danger"; text: string; opId?: string } | null>(null);
 
   // Dialog states
   const mergeConfirmOpen = signal(false);
   const mergeSubjectDraft = signal("");
   const mergeBodyDraft = signal("");
+  /** What the open merge dialog was confirmed against: PR identity, head SHA and method. */
+  const mergeTarget = signal<{ id: string; headSha: string; method: PrMergeMethod } | null>(null);
   const editTitleOpen = signal(false);
   const editTitleDraft = signal("");
   const overrideOpen = signal(false);
@@ -267,6 +269,12 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
     return [...set].sort();
   });
 
+  // A repository filter whose repository has no PR left would hide everything with nothing to select: drop it.
+  effect(() => {
+    const r = repoFilter();
+    if (r && snap().updatedAt && !reposWithPrs().includes(r)) repoFilter.set("");
+  });
+
   // Preserve selection by domain ID across filter/refresh; auto-select first on wide desktop
   const current = computed<PrItem | null>(() => {
     const list = filtered();
@@ -289,6 +297,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
     if (target !== lastPrTarget) {
       lastPrTarget = target;
       mergeConfirmOpen.set(false);
+      mergeTarget.set(null);
       editTitleOpen.set(false);
       overrideOpen.set(false);
       customOpen.set(false);
@@ -311,6 +320,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
   function openMergeConfirm(pr: PrItem) {
     mergeSubjectDraft.set(`${cleanTitle(pr.title)} (#${pr.number})`);
     mergeBodyDraft.set(pr.body || "");
+    mergeTarget.set({ id: pr.id, headSha: pr.headSha, method: untracked(mergeMethod) });
     mergeConfirmOpen.set(true);
   }
 
@@ -322,6 +332,14 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
   // ---- Actions
   async function runMerge(pr: PrItem, opts?: { subject?: string; body?: string }) {
     if (busyOp()) return;
+    // The dialog confirms the PR, head and method it was opened for; anything else needs a fresh confirmation.
+    const t = untracked(mergeTarget);
+    if (!t || t.id !== pr.id || t.headSha !== pr.headSha || t.method !== untracked(mergeMethod)) {
+      mergeConfirmOpen.set(false);
+      mergeTarget.set(null);
+      feedback.set({ tone: "info", text: L("The pull request changed. Review it and confirm again.", "合并请求已变化，请重新确认。") });
+      return;
+    }
     busyOp.set("merge");
     feedback.set(null);
     const subject = opts?.subject?.trim();
@@ -330,7 +348,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
         repo: pr.repo,
         number: pr.number,
         headSha: pr.headSha,
-        method: mergeMethod(),
+        method: t.method,
         ...(subject ? { subject } : {}),
         ...(opts?.body !== undefined ? { body: opts.body } : {}),
       });
@@ -341,7 +359,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
         const msg = r.data.queued
           ? L(`Merge queued for ${shortRepoName(pr.repo)}#${pr.number}…`, `已提交合并 ${shortRepoName(pr.repo)}#${pr.number}…`)
           : String(r.data.message ?? L("Merged.", "已合并。"));
-        feedback.set({ tone: "success", text: msg });
+        feedback.set({ tone: "success", text: msg, ...(r.data.queued && typeof r.data.opId === "string" ? { opId: r.data.opId } : {}) });
         b.onToast?.(msg);
       }
     } finally {
@@ -355,14 +373,22 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
     if (next === pr.title.trim()) { editTitleOpen.set(false); return; }
     busyOp.set("title");
     feedback.set(null);
+    // The response can arrive after the owner moved to another PR (or the head changed): it must not touch that PR's dialog or feedback.
+    const target = `${pr.id}@${pr.headSha}`;
+    const stillHere = () => { const c = untracked(current); return !!c && `${c.id}@${c.headSha}` === target; };
     try {
       const r = await b.api("POST", "/api/prs/title", { repo: pr.repo, number: pr.number, title: next });
       if (!r.ok) {
-        feedback.set({ tone: "danger", text: String(r.data.error ?? L("Failed to update title.", "修改标题失败。")) });
+        if (stillHere()) feedback.set({ tone: "danger", text: String(r.data.error ?? L("Failed to update title.", "修改标题失败。")) });
       } else {
-        editTitleOpen.set(false);
-        const msg = String(r.data.message ?? L("Title updated.", "标题已更新。"));
-        feedback.set({ tone: "success", text: msg });
+        // `queued` only means the primary has been asked; the edit is not done until it runs.
+        const msg = r.data.queued
+          ? L("Title change sent to primary…", "标题修改已发送给主机…")
+          : String(r.data.message ?? L("Title updated.", "标题已更新。"));
+        if (stillHere()) {
+          editTitleOpen.set(false);
+          feedback.set({ tone: r.data.queued ? "info" : "success", text: msg });
+        }
         b.onToast?.(msg);
       }
     } finally {
@@ -385,7 +411,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
           : taskId
             ? L(`Assigned to ${taskId}`, `已派发任务 ${taskId}`)
             : String(r.data.message ?? L("Dispatched.", "已派发。"));
-        feedback.set({ tone: "info", text: msg });
+        feedback.set({ tone: "info", text: msg, ...(r.data.queued && typeof r.data.opId === "string" ? { opId: r.data.opId } : {}) });
         b.onToast?.(msg);
       }
     } finally {
@@ -409,7 +435,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
         const msg = r.data.queued
           ? L("Updating review state…", "正在更新评审状态…")
           : String(r.data.message ?? L("Review state updated.", "评审状态已更新。"));
-        feedback.set({ tone: "success", text: msg });
+        feedback.set({ tone: "success", text: msg, ...(r.data.queued && typeof r.data.opId === "string" ? { opId: r.data.opId } : {}) });
         b.onToast?.(msg);
       }
     } finally {
@@ -441,7 +467,10 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
       const next = list[Math.max(0, Math.min(list.length - 1, idx < 0 ? 0 : idx + delta))];
       if (next) pickPr(next.id);
     };
-    const act = (slot: 1 | 2 | 3) => {
+    // Alt+2 on a conflicting PR dispatches resolve-and-merge without a dialog, so it must not fire while a text field
+    // (the PR search) has focus: that binding is registered separately under "notEditing".
+    const act = (slot: 1 | 2 | 3, conflictMergeOnly = false) => {
+      if (conflictMergeOnly !== (slot === 2 && untracked(current)?.mergeable === "CONFLICTING")) return;
       if (untracked(mergeConfirmOpen) || untracked(editTitleOpen) || untracked(overrideOpen) || untracked(customOpen)) return;
       const pr = untracked(current);
       if (!pr) return;
@@ -473,7 +502,9 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
       },
       { when: "always" },
     );
+    const unbindConflictMerge = keymap.bind({ "alt+2": () => act(2, true) }, { when: "notEditing" });
     cleanup(unbind);
+    cleanup(unbindConflictMerge);
   });
 
   // ---- List column (minimal, high-signal, zero redundant counts)
@@ -605,7 +636,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
         {/* Single compact row: repo links on the left, search + refresh icons on the right */}
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 26 }}>
           <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 2 }}>
-            <If when={reposWithPrs().length > 1}>
+            <If when={reposWithPrs().length > 1 || !!repoFilter()}>
               <RepoLink label={L("All", "全部")} active={repoFilter() === ""} onPress={() => repoFilter.set("")} />
               <Each of={reposWithPrs()} key={(r) => r}>
                 {(r) => (
@@ -703,6 +734,24 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
     const hasRisk = () => hasPrRisk(pr());
     const runningOp = () => (snap().ops ?? []).find((o) => o.prId === pr().id && o.state === "running");
     const lastOp = () => (snap().ops ?? []).find((o) => o.prId === pr().id);
+    // Queue feedback ("Merge queued…") belongs to one operation: once that operation settles, its own result replaces it.
+    const fb = () => {
+      const f = feedback();
+      if (!f?.opId) return f;
+      const op = (snap().ops ?? []).find((o) => o.id === f.opId);
+      return op && op.state !== "running" ? null : f;
+    };
+    // History = every ledger round except the entry the summary already shows (matched by identity, not position:
+    // an owner override can be displayed while a newer ordinary review sits above it).
+    const earlierRounds = () => {
+      const shown = pr().ledger;
+      const rounds = pr().ledgerRounds ?? [];
+      if (!shown) return rounds.slice(1);
+      const same = (r: (typeof rounds)[number]) =>
+        r.date === shown.date && r.round === shown.round && r.headSha === shown.headSha && r.summary === shown.summary;
+      const i = rounds.findIndex(same);
+      return i < 0 ? rounds : rounds.filter((_, j) => j !== i);
+    };
     const ci = () => pr().ci;
     const ciLabel = () => {
       const c = ci();
@@ -948,27 +997,28 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                       </Text>
                     </View>
                   </If>
-                  <If when={(pr().ledgerRounds?.length ?? 0) > 1}>
-                    <View
-                      role="button"
-                      onPress={() => roundsExpanded.set(!roundsExpanded())}
-                      focusStyle={focusRing()}
-                      style={{ cursor: "default" }}
-                    >
-                      <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.muted }}>
-                        {roundsExpanded()
-                          ? L("Hide earlier rounds", "收起历史轮次")
-                          : L(`${pr().ledgerRounds!.length - 1} earlier rounds`, `查看前 ${pr().ledgerRounds!.length - 1} 轮评审`)}
-                      </Text>
-                    </View>
-                  </If>
                 </View>
               </View>
             </If>
 
-            <If when={roundsExpanded() && (pr().ledgerRounds?.length ?? 0) > 1}>
+            <If when={earlierRounds().length > 0}>
+              <View
+                role="button"
+                onPress={() => roundsExpanded.set(!roundsExpanded())}
+                focusStyle={focusRing()}
+                style={{ cursor: "default" }}
+              >
+                <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.muted }}>
+                  {roundsExpanded()
+                    ? L("Hide earlier rounds", "收起历史轮次")
+                    : L(`${earlierRounds().length} earlier rounds`, `查看前 ${earlierRounds().length} 轮评审`)}
+                </Text>
+              </View>
+            </If>
+
+            <If when={roundsExpanded() && earlierRounds().length > 0}>
               <View style={{ gap: 10, paddingTop: 4 }}>
-                <Each of={pr().ledgerRounds!.slice(1)} key={(r, i) => `${r.date}-${r.headSha ?? i}`}>
+                <Each of={earlierRounds()} key={(r, i) => `${r.date}-${r.headSha ?? i}`}>
                   {(r) => (
                     <View style={{ paddingLeft: 12, borderLeftWidth: 2, borderLeftColor: colors.line, gap: 2 }}>
                       <Text style={{ fontSize: 12, color: colors.faint }}>
@@ -1091,22 +1141,22 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
           </If>
 
           {/* Live feedback banner */}
-          <If when={feedback() || runningOp() || (lastOp()?.state === "error")}>
+          <If when={fb() || runningOp() || (lastOp()?.state === "error")}>
             <View
               style={{
                 paddingHorizontal: 14,
                 paddingVertical: 10,
                 borderRadius: 10,
                 borderCurve: "continuous",
-                backgroundColor: feedback()?.tone === "danger" || lastOp()?.state === "error" ? tints.danger : feedback()?.tone === "success" ? tints.up : tints.info,
+                backgroundColor: fb()?.tone === "danger" || lastOp()?.state === "error" ? tints.danger : fb()?.tone === "success" ? tints.up : tints.info,
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 8,
               }}
             >
               <If when={!!runningOp()}><Spinner size={13} tint={colors.info} /></If>
-              <Text style={{ flex: 1, fontSize: 13, color: feedback()?.tone === "danger" || lastOp()?.state === "error" ? colors.danger : feedback()?.tone === "success" ? colors.up : colors.text }}>
-                {runningOp()?.message ?? feedback()?.text ?? lastOp()?.message ?? ""}
+              <Text style={{ flex: 1, fontSize: 13, color: fb()?.tone === "danger" || lastOp()?.state === "error" ? colors.danger : fb()?.tone === "success" ? colors.up : colors.text }}>
+                {runningOp()?.message ?? fb()?.text ?? lastOp()?.message ?? ""}
               </Text>
             </View>
           </If>
@@ -1689,10 +1739,11 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                   testID="pr-custom-submit"
                   variant="primary"
                   pill
-                  disabled={!customNote().trim()}
+                  disabled={!customNote().trim() || !!busyOp()}
                   label={L("Dispatch", "派发任务")}
                   onPress={() => {
                     const text = untracked(customNote).trim();
+                    if (untracked(busyOp)) return;
                     customOpen.set(false);
                     if (text) void runAction(pr(), "custom", text);
                   }}
