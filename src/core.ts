@@ -994,16 +994,19 @@ export function readTail(p: string, tail = 12000): string {
 export const MEMORY_KEEP = ["focus.md", "owner.md", "principles.md"];
 /** memory/ for every task and judge prompt. Kept files go last, in MEMORY_KEEP order, so principles.md is the last one cut.
  *  At 12000 characters the window held focus.md (9.4k) and owner.md whole and only the first ~1000 characters of
- *  principles.md (15.9k): the judge decided with almost none of the owner's principles (T-16282, 2026-12-20). */
-export const MEMORY_BUDGET = 16000;
-export const readMemory = () => readAll(P("memory"), MEMORY_BUDGET, MEMORY_KEEP);
+ *  principles.md (15.9k): the judge decided with almost none of the owner's principles (T-16282, 2026-12-20).
+ *  work-style.md is where the owner's standing instructions from chat go; it sorts last by name, so it is the next file kept
+ *  whole. At 16000 most of it was cut, and a machine whose Claude does not load rules.md broke rules nobody had shown it:
+ *  12 of 47 NSH PRs from that machine named no model in their commits, 1 of 41 from one that loads it (T-17529, 2026-12-28). */
+export const MEMORY_BUDGET = 28000;
+export const readMemory = (loaded = "") => readAll(P("memory"), MEMORY_BUDGET, loaded ? [] : MEMORY_KEEP, loaded);
 
 /** policies/ for every task and judge prompt. autonomy.md holds the must-ask list and the hard limits, and it sorts first by
  *  name, so once the folder outgrew the old 12000-character window it was the file cut away whole (15.5k on 2026-12-20,
- *  T-16282): keep it, and give the folder room for the rest. */
+ *  T-16282): keep it, and give the folder room for the rest (22.5k on 2026-12-28, when nsh-docs.md was cut away). */
 export const POLICY_KEEP = ["autonomy.md"];
-export const POLICY_BUDGET = 18000;
-export const readPolicies = () => readAll(P("policies"), POLICY_BUDGET, POLICY_KEEP);
+export const POLICY_BUDGET = 26000;
+export const readPolicies = (loaded = "") => readAll(P("policies"), POLICY_BUDGET, POLICY_KEEP, loaded);
 
 /** Append-only logs (merged by line union across hosts) and archives of superseded entries: never inlined into a prompt
  *  or rules.md, only named, so they do not crowd out the files in force. */
@@ -1014,18 +1017,23 @@ export const isMemoryArchive = (name: string) => /archive/i.test(name);
  *  that outgrows its budget does not lose whole files (the alphabetically first ones) without a trace. Files named in
  *  `keep` go last, in that order, so the cut takes the other files first instead of whichever sort first by name.
  *  Logs and archives are skipped (named only). A kept file that is cut loses its end, not its start: principles.md opens
- *  with its standing rules, and a tail cut had left every prompt with only its closing statistics (T-12079). */
-export function readAll(dir: string, tail = 12000, keep: string[] = []): string {
+ *  with its standing rules, and a tail cut had left every prompt with only its closing statistics (T-12079).
+ *  `loaded` is text the reader already has (rules.md, see loadedRules in rules.ts): a file found whole in it is named
+ *  instead of repeated, except the kept ones. */
+export function readAll(dir: string, tail = 12000, keep: string[] = [], loaded = ""): string {
   const rank = (name: string) => keep.indexOf(name); // -1 for the rest: they stay first, in name order
   const skipped: string[] = [];
+  const known: string[] = [];
   const files = list(dir).filter((p) => {
     const name = basename(p);
     if (!keep.includes(name) && (MEMORY_LOGS.has(name) || isMemoryArchive(name))) { skipped.push(name); return false; }
+    if (loaded && !keep.includes(name) && loaded.includes(readFileSync(p, "utf8").trim())) { known.push(name); return false; }
     return true;
   });
   const parts = files.map((p) => ({ name: basename(p), text: `### ${basename(p)}\n${readFileSync(p, "utf8").trim()}` }))
     .sort((a, b) => rank(a.name) - rank(b.name));
-  const skipNote = skipped.length ? `[not inlined (logs and archives): ${skipped.join(", ")}; read them in ${dir}]\n` : "";
+  const skipNote = (skipped.length ? `[not inlined (logs and archives): ${skipped.join(", ")}; read them in ${dir}]\n` : "")
+    + (known.length ? `[in force, already in your user instructions (~/.claude/CLAUDE.md imports rules.md, where each starts with its path in brackets): ${known.join(", ")}; if you do not see them there, read them in ${dir} before you start]\n` : "");
   const joined = parts.map((x) => x.text).join("\n\n");
   if (joined.length <= tail) return skipNote + joined;
   const cut = joined.length - tail;
@@ -1055,8 +1063,22 @@ export function readAll(dir: string, tail = 12000, keep: string[] = []): string 
 
 /** The hub's daily journal files; agents may leave other notes in journal/ that sort after them by name. */
 export const JOURNAL_DAY = /^\d{4}-\d{2}-\d{2}\.md$/;
-export const recentJournal = (days = 2) =>
-  list(P("journal"), JOURNAL_DAY).slice(-days).map((p) => readFileSync(p, "utf8").slice(-4000)).join("\n");
+/** Scheduler bookkeeping, about a third of the journal's lines and nothing an agent can act on: tasks parked, planned,
+ *  requeued or handed between machines, routines queued or skipped, usage limits, daemon restarts. Matched by wording, not
+ *  by emoji alone: ↩️ also marks a card the judge sent back or an agent withdrew, ↻ a rerun with the owner's follow-up. */
+const JOURNAL_NOISE = new RegExp("^- [\\d:]+ `[^`]*` (?:" + [
+  "🅿️ \\S+ parked until", "🧭 \\S+ planned:", "♻️ (?:requeued|dropped the stale claim)", "💾 ",
+  "↩️ (?:took back|收回|dropped the queued copy|删除 \\S+ 的排队副本|\\S+?[:：] ?(?:dropped this run|本次运行的结果不采用))",
+  "⏰ (?:routine `[^`]*`(?: skipped:| →|: \\S+ supersedes)|\\S+ (?:wait over|等待结束))",
+  "↻ \\S+ requeued \\(", "⏸ \\d", "🔄 daemon self-update", "🟢 daemon started", "\\S+ hit usage limit",
+].join("|") + ")", "u");
+export const recentJournal = (days = 2, tail = 3500) =>
+  list(P("journal"), JOURNAL_DAY).slice(-days).map((p) => {
+    const text = readFileSync(p, "utf8").split("\n").filter((l) => !JOURNAL_NOISE.test(l)).join("\n");
+    if (text.length <= tail) return text;
+    const end = text.slice(-tail);
+    return end.slice(end.indexOf("\n") + 1) || end; // start on a whole line
+  }).join("\n");
 
 export function precedents(n = 30): string {
   // the latest answers, not the last file names: by name every P-… batch and D-C… card sorts after every D-0… card
