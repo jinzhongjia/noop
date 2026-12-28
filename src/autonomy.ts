@@ -205,27 +205,14 @@ export async function proposeBatch(cfg: Cfg, host: string) {
   const all = list(P("tasks", "proposed"), /^T-.*\.md$/).filter((p) => readDoc(p).meta.id === fileId(p));
   const openPath = list(P("decisions", "open")).find((p) => readDoc(p).meta.kind === "proposals");
   const listed = openPath ? (readDoc(openPath).meta.items ?? "").split(",").filter(Boolean) : [];
-  // An unanswered batch must not hide later work: a proposal the owner has not been shown yet goes before one
-  // he already saw and left unanswered, so a rebuild surfaces new tasks instead of re-offering the same nine
-  // forever. Priority breaks ties, then path order, so the oldest of a group is still first.
-  const offered = new Set(listed);
-  const meta_ = new Map(all.map((p) => [p, readDoc(p).meta])); // one read per file, not one per comparator call
-  const rank = (p: string): [number, number] => {
-    const m = meta_.get(p)!;
-    return [offered.has(m.id) ? 1 : 0, m.priority === "high" ? 0 : m.priority === "low" ? 2 : 1];
-  };
-  const items = [...all].sort((a, b) => {
-    const [ra, rb] = [rank(a), rank(b)];
-    return ra[0] - rb[0] || ra[1] - rb[1] || a.localeCompare(b);
-  }).slice(0, 9);
-  const itemIds = items.map((p) => meta_.get(p)!.id);
+  const meta_ = new Map(all.map((p) => [p, readDoc(p).meta]));
+  const proposed = new Set(all.map((p) => meta_.get(p)!.id));
   if (openPath) {
     // An unanswered batch must not block later work forever: rebuild it when it went stale
     // (its tasks left tasks/proposed) or new proposals arrived, but notify at most every few hours.
     const { meta } = readDoc(openPath);
-    // judged against every proposed task, not against the nine above: once an unanswered batch is rebuilt
+    // judged against every proposed task, not against the nine on the card: once an unanswered batch is rebuilt
     // with newer items, an older one can drop out of the slice without having been acted on
-    const proposed = new Set(all.map((p) => meta_.get(p)!.id));
     const stale = listed.some((t) => !proposed.has(t));
     // Only proposals that arrived after this batch went out make it fresh. Measuring against every proposed task
     // meant a backlog larger than nine rebuilt the menu on every renotify window forever (26 proposals → a new
@@ -245,14 +232,40 @@ export async function proposeBatch(cfg: Cfg, host: string) {
     const waitHours = stale || arrived ? (cfg.autonomy?.renotify_hours ?? 3) : (cfg.autonomy?.rotate_hours ?? 24);
     const age = Date.now() - Date.parse(meta.notified ?? meta.created);
     if (alive && age < waitHours * 3600_000) return;
-    closeBatch(openPath, itemIds.length ? "superseded (rebuilt)" : "superseded (nothing left)");
-    if (!itemIds.length) return;
+    closeBatch(openPath, all.length ? "superseded (rebuilt)" : "superseded (nothing left)");
+    if (!all.length) return;
   } else {
-    if (!items.length) return;
-    const oldest = Math.min(...items.map((p) => Date.parse(meta_.get(p)!.created)));
+    if (!all.length) return;
+    const oldest = Math.min(...all.map((p) => Date.parse(meta_.get(p)!.created)));
     const batchWait = (cfg.autonomy?.batch_minutes ?? 15) * 60_000;
-    if (Date.now() - oldest < batchWait && items.length < 5) return; // let a few accumulate
+    if (Date.now() - oldest < batchWait && all.length < 5) return; // let a few accumulate
   }
+
+  // Two full batches can alternate forever and hide the rest. Only consult local history when
+  // rebuilding a card whose unlisted candidates alone overflow it, never on the throttled ticks.
+  const offered = new Set(listed);
+  const lastShown = new Map<string, number>();
+  const batchSize = 9;
+  const unlisted = [...proposed].filter((id) => !offered.has(id));
+  if (openPath && unlisted.length > batchSize) {
+    for (const path of list(P("decisions", "closed"), /^P-.*\.md$/)) {
+      const { meta } = readDoc(path);
+      const when = Date.parse(meta.created);
+      if (!Number.isFinite(when)) continue;
+      for (const id of (meta.items ?? "").split(",")) {
+        if (proposed.has(id)) lastShown.set(id, Math.max(lastShown.get(id) ?? 0, when));
+      }
+    }
+  }
+  const rank = (p: string) => {
+    const m = meta_.get(p)!;
+    return [offered.has(m.id) ? 1 : 0, lastShown.get(m.id) ?? 0, m.priority === "high" ? 0 : m.priority === "low" ? 2 : 1];
+  };
+  const items = all.sort((a, b) => {
+    const [ra, rb] = [rank(a), rank(b)];
+    return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2] || a.localeCompare(b);
+  }).slice(0, batchSize);
+  const itemIds = items.map((p) => meta_.get(p)!.id);
   const id = nextId("P", P("decisions"));
   const lines = items.map((p, i) => {
     const m = readDoc(p).meta;

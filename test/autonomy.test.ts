@@ -121,6 +121,35 @@ test("an ignored backlog larger than nine is rotated daily, not re-notified ever
   expect(sent.length).toBe(2);
 });
 
+test("daily rotation reaches beyond two full batches even for low priority proposals", async () => {
+  const ids = Array.from({ length: 20 }, (_, i) => `T-${1001 + i}`);
+  for (const [i, id] of ids.entries()) {
+    writeDoc(P("tasks", "proposed", `${id}.md`), {
+      id, title: id, agent: "lead", created: ago(6000), priority: i < 18 ? "normal" : "low",
+    }, "body");
+  }
+  const shown = new Set<string>();
+  for (let round = 1; round <= 3; round++) {
+    await A.proposeBatch(cfg, "pc");
+    const path = P("decisions", "open", `P-000${round}.md`);
+    const { meta, body } = readDoc(path);
+    const batch = meta.items.split(",");
+    expect(batch).toHaveLength(9);
+    if (round === 1) expect(batch).toEqual(ids.slice(0, 9));
+    if (round === 3) expect(batch.slice(0, 2)).toEqual(ids.slice(18));
+    for (const id of batch) shown.add(id);
+    writeDoc(path, { ...meta, created: ago((4 - round) * 1500), notified: ago((4 - round) * 1500) }, body);
+  }
+  expect(shown.size).toBe(20);
+  expect(files("tasks", "proposed")).toHaveLength(20);
+  expect(sent).toHaveLength(3);
+
+  // A new arrival still leads the next refresh even when the backlog spans several cards.
+  task("proposed", "T-1021", "followup:T-0000", ago(5));
+  await A.proposeBatch(cfg, "pc");
+  expect(readDoc(P("decisions", "open", "P-0004.md")).meta.items.split(",")[0]).toBe("T-1021");
+});
+
 test("a high-priority proposal is not queued behind nine normal ones", async () => {
   for (let i = 1; i <= 9; i++) task("proposed", `T-000${i}`, "followup:T-0000");
   writeDoc(P("tasks", "proposed", "T-0020.md"), { id: "T-0020", title: "urgent", agent: "lead", source: "followup:T-0000", created: ago(5), priority: "high" }, "body");
