@@ -10,6 +10,7 @@ import {
   type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, atFollowupLimit, guardMemory, heartbeat, hostCaps, hostName, journal,
   list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
 } from "./core";
+import { applyApprovedConfig, expireConfigCards, isConfigCard, proposeModelConfig } from "./model-proposal";
 import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, tellWithdrawn, withdrawDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
@@ -632,6 +633,8 @@ async function answerReplies(cfg: Cfg, host: string, queued: ReturnType<typeof p
     } else if (open.has(r.id)) {
       closeDecision(r.id, r.answer, `owner(${r.source})`);
       journal(host, `✔ ${r.id} owner answered via ${r.source}: ${r.answer}`);
+      const applied = await applyApprovedConfig(r.id, host).catch((e) => { journal(host, `⚠️ ${r.id} config not applied: ${e}`); return "not applied"; });
+      if (applied) await notify(L(`${r.id}: ${applied}`, `${r.id}：${applied === "not applied" ? "未应用" : "已应用 " + applied.replace(/^applied /, "")}`), cfg);
       await notify(L(`Got ${r.id}: ${r.answer} — task requeued`, `收到 ${r.id}：${r.answer} — 任务已重新排队`), cfg);
     } else if (wordsToAnsweredCard(r.id, r.answer) && !/^override\b/i.test(r.answer)) {
       // words to a card answered in the meantime (or from another channel): a new message about it, not a duplicate answer
@@ -1176,6 +1179,7 @@ export async function tick(cfg: Cfg, background = false) {
   await retryLogins(cfg);
   if (primary || pendingLoginIds().size) await handleReplies(cfg, host);
   if (primary) await planInbox(cfg, host);
+  if (primary) for (const id of expireConfigCards()) journal(host, `⚙️ ${id} config proposal expired unanswered; nothing changed`);
   if (primary) {
     const toRoute = [...pendingRoute.splice(0), ...list(P("decisions", "open")).map((p) => readDoc(p).meta)
       .filter((m) => !m.held && m.kind !== "proposals").map((m) => m.id)];
@@ -1488,8 +1492,10 @@ async function daemon(cfg: Cfg) {
       },
       amend_task: async (op) => { const title = await appendFollowUp(op.id, op.text); return title ? { ok: true, id: op.id, title } : { ok: false, error: `${op.id} cannot be continued` }; },
       cancel_task: async (op) => { const r = await cancelTask(op.id); return { ok: r === "cancelled", id: op.id, result: r }; },
+      propose_model_config: async (op) => proposeModelConfig(op, host),
       answer_decision: async (op) => {
         const open = existsSync(P("decisions", "open", `${op.id}.md`));
+        if (isConfigCard(op.id)) return { ok: false, error: `${op.id} changes settings: only the owner answers it, on the card itself` };
         answerFromChat(op.id, op.answer, !open);
         return { ok: true, id: op.id, ...(open ? {} : { amended: true }) };
       },
@@ -1784,9 +1790,10 @@ async function main() {
       };
       await pull();
       if (id.startsWith("P-")) { if (!resolveProposals(id, ans.join(" "), `owner(cli@${host})`)) process.exit(1); journal(host, `${id} owner approved via cli: ${ans.join(" ")}`); await commitPush(`[${host}] approve ${id}`); return void (await echo()); }
+      if (process.env.NOOP_AGENT && isConfigCard(id)) { console.error(`${id} changes settings: only the owner answers it, not an agent`); process.exit(1); }
       if (!closeDecision(id, ans.join(" "), `owner(cli@${host})`)) {
         if (!overrideJudge(id, ans.join(" "), `cli@${host}`, host)) { console.error("no such open decision"); process.exit(1); }
-      } else journal(host, `✔ ${id} owner answered via cli: ${ans.join(" ")}`);
+      } else { journal(host, `✔ ${id} owner answered via cli: ${ans.join(" ")}`); const applied = await applyApprovedConfig(id, host); if (applied) console.log(`${id}: ${applied}`); }
       await commitPush(`[${host}] decide ${id}`);
       return void (await echo());
     }

@@ -556,6 +556,7 @@ How to decide:
   you cannot tell, do not remember; say what you took it as, so the owner can correct you.
 - A memory is wrong, outdated or should go (${L(`"delete that one", "that is wrong"`, `"删掉那条", "记错了"`)}): find it with read_memory (query), then edit_memory; only when the
   owner asks. Without text it deletes the entry.
+- Changing a fallback chain or turning a CLI on/off: read get_model_config, then propose_model_config. It only opens a card; tell the owner to approve it there. Never claim the setting changed.
 - Answering or changing the answer to a decision card: answer_decision. Stop/drop a task only when clearly asked: cancel_task.
   Priority / who does it / which machine: set_priority / reassign_task (host when the owner names a machine; text in the task does not move it). A task in the wrong channel (${L(`"this does not belong here"`, `"这个不该在这个频道"`)}): set_task_channels.
 - Merging, releases, deploys, settings, money, messages to people: you cannot; create_task and the agent asks the owner
