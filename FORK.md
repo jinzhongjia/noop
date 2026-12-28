@@ -67,6 +67,11 @@ Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/c
 - Removed upstream files: the shell/PowerShell/client installer scripts, `deploy/cloudflare`, `website/`,
   upstream's `release.yml` (replaced by this fork's own), `website.yml`.
 
+- **Pull Requests decision workspace** (upstream `c06c08d` #745 and its follow-ups `6342dd5`, `41eedd4`, `c9aa33f`,
+  `5c86fe3`, `c1cf50a`, `3d28ae7`), ported on request: `src/prs.ts`, `app/prs/PrsPage.tsx`, `app/prs.ts`, the
+  Settings → GitHub section and the Worker's `/api/prs/*` routes. **Not taken:** upstream's removal of the Channels
+  section from the sidebar, its sidebar and Settings restyle, and the Settings command editor; the fork keeps its own.
+
 ## Still tied to upstream
 
 - **Usage statistics** go to upstream's NsMetry (`src/telemetry.ts`, `cloud/src/telemetry.ts`, `app/analytics.ts`);

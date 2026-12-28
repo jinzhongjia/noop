@@ -4,6 +4,7 @@
 import { L } from "./i18n";
 import type { HubEvent, Status, TaskInfo, SettingsView } from "./hub";
 import type { Channel } from "./channels";
+import { sortPrs, type PrItem, type PrSnapshot } from "./prs";
 
 /** normalizeUrl("demo"): the address that selects the demo. */
 export const DEMO_URL = "http://demo";
@@ -36,6 +37,8 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
   const channels: { slug: string; name: string; goal: string; created: string; archived: boolean }[] = [];
   const files = new Map<string, { content: string; updated: string }>();
   const docs = new Map<string, string>();
+  let demoPrs: PrItem[] = [];
+  let demoPrOps: NonNullable<PrSnapshot["ops"]> = [];
   let demoSecrets: { name: string; updated: string }[] = [{ name: "DISCORD_BOT_TOKEN", updated: iso(60 * 24 * 3) }, { name: "SLACK_APP_TOKEN", updated: iso(60 * 24 * 3) }, { name: "SLACK_USER_TOKEN", updated: iso(60 * 24 * 3) }];
   const DEMO_IP = "203.0.113.7";
   const demoAllowList: string[] = [];
@@ -95,6 +98,466 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
     files.set("reports/2026-weekly.md", { updated: iso(60 * 26), content: L(
       "# This week\n\n- 12 tasks finished, 1 waiting for a decision.\n- Login test fixed; dependency audit running.\n",
       "# 本周\n\n- 完成 12 个任务，1 个等你决定。\n- 登录测试已修好；依赖检查进行中。\n") });
+    files.set("reviews/longbridge__nsh#8625.md", { updated: iso(25), content:
+      "# longbridge/nsh#8625\n\n## 2026-12-28 · T-0116 · head 83f618fe6 · ✅ Approve · round 3\n- Android 14 + 16 emulators verified: side, top and custom drawer panels do not move during back gesture; bottom sheets and full-size dialogs behave identically to main.\n- No API change. Peak memory & frame timings unchanged.\n- Pre-existing issue noted (not blocking): detent sheet at medium height jumps on cancelled back gesture -> follow-up queued.\n- security: S1 · full diff read · nothing found\n" });
+    files.set("reviews/longbridge__nsh#8559.md", { updated: iso(55), content:
+      "# longbridge/nsh#8559\n\n## 2026-12-28 · T-0118 · head 95b78b76c9 · ❌ Request Changes · round 2\n- Important: every plain text pays +10 instructions in measure() and +3.2% in prepare() with inline views.\n- Public API: none.\n- Fix ready on branch agent/T-0118-headless-line.\n" });
+    files.set("reviews/longbridge__gpui-kit#5259.md", { updated: iso(60 * 24 * 11), content:
+      "# longbridge/gpui-kit#5259\n\n## 2026-12-17 · T-0114 · head e2aaa17d6b · ❌ Request Changes · round 1\n- Important: Public API `CarouselContent::spring` adds a new config name when existing wrapper already achieves identical offsets.\n- Author has not replied for 11 days.\n" });
+
+    demoPrs = sortPrs([
+      {
+        id: "longbridge/nsh#8625",
+        repo: "longbridge/nsh",
+        number: 8625,
+        url: "https://github.com/longbridge/nsh/pull/8625",
+        title: "android: Skip predictive-back preview for side and top modal panels",
+        body: "Skips Android 14+ predictive-back vertical preview transform for side and top modal panels while keeping bottom sheets and centered dialogs unchanged.\n\n## Testing\n- Verified on Android 14 and Android 16 emulators.\n- Bottom sheets, cards and full-size dialogs keep the existing back preview.\n\n## Public API\nNone.",
+        excerpt: "Skips Android 14+ predictive-back vertical preview for side and top modal panels while preserving bottom sheets.",
+        author: "H2Sxxa",
+        isDraft: false,
+        createdAt: iso(60 * 5),
+        updatedAt: iso(25),
+        baseRef: "main",
+        headRef: "fix/android-back-preview",
+        headSha: "83f618fe6a0123456789",
+        maintainerCanModify: true,
+        additions: 64,
+        deletions: 18,
+        changedFiles: 3,
+        mergeable: "MERGEABLE",
+        allowedMethods: ["squash", "merge", "rebase"],
+        reviewStatus: "approved",
+        reviewSource: "github",
+        reviewStale: false,
+        reviewedAt: iso(25),
+        staleRcDays: 0,
+        risks: { apiChange: false, perfRegression: false, security: "S1 · full diff read · nothing found" },
+        ledger: {
+          date: "2026-12-28",
+          taskId: "T-0116",
+          headSha: "83f618fe6",
+          verdict: "approve",
+          round: 3,
+          summary: "Android 14 + 16 实机/模拟器验证通过：侧边与顶部面板不再误移，底部 Sheet 行为与 main 一致。无 Public API 变更，无性能回退。",
+          matchesHead: true,
+        },
+        ledgerPath: "reviews/longbridge__nsh#8625.md",
+        latestReview: { author: "huacnlee", state: "APPROVED", body: "✅ LGTM: verified on Android 14 & 16 emulators, no API change.", at: iso(25) },
+        unresolvedThreads: 0,
+        ci: {
+          state: "pending",
+          total: 15,
+          passed: 14,
+          failed: 0,
+          pending: 1,
+          checks: [
+            { name: "cargo test (nsh-base)", status: "passed" },
+            { name: "android jvm unit tests", status: "passed" },
+            { name: "macos build", status: "pending" },
+          ],
+        },
+        linkedTasks: [
+          { id: "T-0116", title: L("Fix the flaky login test", "Android 14+ 模拟器复核 #8625"), state: "done", agent: "reviewer", updatedAt: iso(25), summary: L("Verified on Android 14 & 16; no regressions.", "Android 14 / 16 模拟器对比通过，无回归。") },
+        ],
+        privateReports: [
+          { path: "reviews/longbridge__nsh#8625.md", name: "Internal review notes", kind: "file", subtitle: "Private review ledger · Round 3" },
+          { path: "/media/demo-report.md", name: "flaky-login-test.md", kind: "media", subtitle: "T-0116 · 私有验证报告" },
+        ],
+        story: [
+          { at: iso(25), kind: "review", text: "✅ Approve (第 3 轮)：Android 14 + 16 模拟器验证通过，无 API 变更与性能回退。", taskId: "T-0116" },
+          { at: iso(180), kind: "review", text: "❌ Request Changes (第 1 轮)：Sheet 侧栏面板漏判，已要求改为按 bounds 判定。" },
+        ],
+        decisionId: "D-0041",
+        involvesMe: true,
+      },
+      {
+        id: "longbridge/nsh#8631",
+        repo: "longbridge/nsh",
+        number: 8631,
+        url: "https://github.com/longbridge/nsh/pull/8631",
+        title: "android: Let the Android development host take `nsh test --attach` steps",
+        body: "Wires the Android dev host socket so `nsh test --attach` can drive running debug builds without reinstalling.",
+        excerpt: "Wires Android dev host socket so `nsh test --attach` drives running debug builds without reinstalling.",
+        author: "rmmxgg-sys",
+        isDraft: false,
+        createdAt: iso(60 * 4),
+        updatedAt: iso(40),
+        baseRef: "main",
+        headRef: "feat/android-attach",
+        headSha: "1122334455667788",
+        maintainerCanModify: true,
+        additions: 142,
+        deletions: 29,
+        changedFiles: 5,
+        mergeable: "CONFLICTING",
+        allowedMethods: ["squash", "merge"],
+        reviewStatus: "approved",
+        reviewSource: "github",
+        reviewStale: false,
+        reviewedAt: iso(45),
+        staleRcDays: 0,
+        risks: { apiChange: false, perfRegression: false },
+        ledger: {
+          date: "2026-12-28",
+          headSha: "112233445",
+          verdict: "approve",
+          round: 1,
+          summary: "实现干净，attach 协议与 iOS/macOS 保持一致。因 main 新合入热重载提交产生 1 处冲突。",
+          matchesHead: true,
+        },
+        unresolvedThreads: 0,
+        ci: { state: "none", total: 0, passed: 0, failed: 0, pending: 0, checks: [] },
+        story: [{ at: iso(45), kind: "review", text: "✅ Approve (第 1 轮)：attach 逻辑完整，等待合并 main 解决 1 处冲突。" }],
+        involvesMe: true,
+      },
+      {
+        id: "longbridge/nsh#8559",
+        repo: "longbridge/nsh",
+        number: 8559,
+        url: "https://github.com/longbridge/nsh/pull/8559",
+        title: "text: Keep headless line height tight when lineHeight < 1.2em",
+        body: "Ensures headless text lines do not expand beyond explicit tight lineHeight values.",
+        excerpt: "Ensures headless text lines do not expand beyond explicit tight lineHeight values.",
+        author: "songkeys",
+        isDraft: false,
+        createdAt: iso(60 * 18),
+        updatedAt: iso(55),
+        baseRef: "main",
+        headRef: "text-headless-line-height",
+        headSha: "95b78b76c9abcdef",
+        maintainerCanModify: true,
+        additions: 88,
+        deletions: 21,
+        changedFiles: 4,
+        mergeable: "MERGEABLE",
+        allowedMethods: ["squash"],
+        reviewStatus: "changes_requested",
+        reviewSource: "ledger",
+        reviewStale: false,
+        reviewedAt: iso(55),
+        staleRcDays: 0,
+        risks: {
+          apiChange: false,
+          perfRegression: true,
+          perfSummary: "measure() +10 instructions, prepare() +3.2% with inline views (zero-regression violation).",
+          security: "S1 · nothing found",
+        },
+        ledger: {
+          date: "2026-12-28",
+          taskId: "T-0118",
+          headSha: "95b78b76c9",
+          verdict: "changes_requested",
+          round: 2,
+          summary: "Important: 每条普通文本测量多出 +10 条指令，带内联视图时 prepare() 慢 +3.2%。已在内部验证零回退方案。",
+          matchesHead: true,
+        },
+        ledgerPath: "reviews/longbridge__nsh#8559.md",
+        unresolvedThreads: 1,
+        ci: { state: "passed", total: 12, passed: 12, failed: 0, pending: 0, checks: [{ name: "cargo test", status: "passed" }] },
+        privateReports: [
+          { path: "reviews/longbridge__nsh#8559.md", name: "Internal review notes", kind: "file", subtitle: "Private review ledger · Round 2" },
+        ],
+        story: [{ at: iso(55), kind: "review", text: "❌ Request Changes (第 2 轮)：检测到性能回退 +3.2%，不予放行。", taskId: "T-0118" }],
+        involvesMe: true,
+      },
+      {
+        id: "longbridge/gpui-kit#5259",
+        repo: "longbridge/gpui-kit",
+        number: 5259,
+        url: "https://github.com/longbridge/gpui-kit/pull/5259",
+        title: "carousel: Add spring configuration option to CarouselContent",
+        body: "Adds `CarouselContent::spring` to customize slide transition physics.\n\n## Public API\n- `CarouselContent::spring(Spring)`",
+        excerpt: "Adds `CarouselContent::spring` to customize slide transition physics.",
+        author: "chrissantamaria",
+        isDraft: false,
+        createdAt: iso(60 * 24 * 12),
+        updatedAt: iso(60 * 24 * 11),
+        baseRef: "main",
+        headRef: "feat/carousel-spring",
+        headSha: "e2aaa17d6b123456",
+        maintainerCanModify: true,
+        additions: 95,
+        deletions: 12,
+        changedFiles: 3,
+        mergeable: "MERGEABLE",
+        allowedMethods: ["squash", "merge"],
+        reviewStatus: "changes_requested",
+        reviewSource: "github",
+        reviewStale: false,
+        reviewedAt: iso(60 * 24 * 11),
+        staleRcDays: 11,
+        risks: {
+          apiChange: true,
+          apiSummary: "Adds public method CarouselContent::spring; wrapper already covers the case.",
+          perfRegression: false,
+        },
+        ledger: {
+          date: "2026-12-17",
+          taskId: "T-0114",
+          headSha: "e2aaa17d6b",
+          verdict: "changes_requested",
+          round: 1,
+          summary: "新增 Public API `CarouselContent::spring` 必要性不足，11 天未更新，建议评估关闭或改为默认调优。",
+          matchesHead: true,
+        },
+        ledgerPath: "reviews/longbridge__gpui-kit#5259.md",
+        unresolvedThreads: 2,
+        ci: { state: "passed", total: 8, passed: 8, failed: 0, pending: 0, checks: [{ name: "cargo test", status: "passed" }] },
+        privateReports: [
+          { path: "reviews/longbridge__gpui-kit#5259.md", name: "Internal review notes", kind: "file", subtitle: "Private review ledger · Round 1" },
+        ],
+        story: [{ at: iso(60 * 24 * 11), kind: "review", text: "❌ Request Changes (第 1 轮)：Public API 必要性存疑，滞留已 11 天。", taskId: "T-0114" }],
+        involvesMe: true,
+      },
+      {
+        id: "longbridge/gpui-fast#914",
+        repo: "longbridge/gpui-fast",
+        number: 914,
+        url: "https://github.com/longbridge/gpui-fast/pull/914",
+        title: "metal: Reuse intermediate atlas staging buffer across frame passes",
+        body: "Avoids reallocating the temporary Metal staging buffer on frames with dynamic glyph uploads.\n\n## Benchmark\n- 120fps scroll frame time: -0.42ms p95 on M3 Max.\n- Peak RSS: -18 MB under 40k-line editor scroll.\n\n## Public API\nNone.",
+        excerpt: "Reuses the Metal atlas staging buffer across frame passes, cutting p95 frame time by 0.42ms.",
+        author: "huacnlee",
+        isDraft: false,
+        createdAt: iso(90),
+        updatedAt: iso(35),
+        baseRef: "main",
+        headRef: "perf/metal-atlas-staging",
+        headSha: "aa44bb55cc667788",
+        maintainerCanModify: true,
+        additions: 112,
+        deletions: 48,
+        changedFiles: 4,
+        mergeable: "MERGEABLE",
+        allowedMethods: ["squash", "rebase"],
+        reviewStatus: "approved",
+        reviewSource: "ledger",
+        reviewStale: false,
+        reviewedAt: iso(35),
+        staleRcDays: 0,
+        risks: { apiChange: false, perfRegression: false },
+        ledger: {
+          date: "2026-12-28",
+          taskId: "T-0119",
+          headSha: "aa44bb55c",
+          verdict: "approve",
+          round: 2,
+          summary: "实测 M3 Max 120fps 滚动 p95 降 0.42ms，峰值内存降 18MB，Metal 验证层无越界或生命周期告警，无 Public API 变更。",
+          matchesHead: true,
+        },
+        unresolvedThreads: 0,
+        ci: { state: "passed", total: 10, passed: 10, failed: 0, pending: 0, checks: [{ name: "macos metal bench", status: "passed" }, { name: "cargo test", status: "passed" }] },
+        story: [{ at: iso(35), kind: "review", text: "✅ Approve (第 2 轮)：M3 Max 实测收益明确，Metal validation 全绿。" }],
+        involvesMe: true,
+      },
+      {
+        id: "longbridge/gpui-kit#5288",
+        repo: "longbridge/gpui-kit",
+        number: 5288,
+        url: "https://github.com/longbridge/gpui-kit/pull/5288",
+        title: "table: Keep sticky header border crisp at 2x HiDPI scaling",
+        body: "Snaps sticky table header divider coordinates to physical device pixels so 0.5pt borders never blur on Retina displays.",
+        excerpt: "Snaps sticky table header borders to device pixels for crisp rendering on 2x Retina displays.",
+        author: "cosformula",
+        isDraft: false,
+        createdAt: iso(140),
+        updatedAt: iso(48),
+        baseRef: "main",
+        headRef: "fix/table-sticky-hairline",
+        headSha: "bb55cc66dd778899",
+        maintainerCanModify: true,
+        additions: 24,
+        deletions: 9,
+        changedFiles: 2,
+        mergeable: "MERGEABLE",
+        allowedMethods: ["squash", "merge"],
+        reviewStatus: "approved",
+        reviewSource: "github",
+        reviewStale: false,
+        reviewedAt: iso(48),
+        staleRcDays: 0,
+        risks: { apiChange: false, perfRegression: false },
+        ledger: {
+          date: "2026-12-28",
+          taskId: "T-0120",
+          headSha: "bb55cc66d",
+          verdict: "approve",
+          round: 1,
+          summary: "改动干净，2x / 3x 下表头分割线无虚化，无 API 变更与性能影响。",
+          matchesHead: true,
+        },
+        latestReview: { author: "huacnlee", state: "APPROVED", body: "LGTM, crisp on 2x Retina.", at: iso(48) },
+        unresolvedThreads: 0,
+        ci: { state: "passed", total: 11, passed: 11, failed: 0, pending: 0, checks: [{ name: "cargo test", status: "passed" }] },
+        story: [{ at: iso(48), kind: "review", text: "✅ Approve (第 1 轮)：像素对齐验证通过。" }],
+        involvesMe: true,
+      },
+      {
+        id: "huacnlee/noop#748",
+        repo: "huacnlee/noop",
+        number: 748,
+        url: "https://github.com/huacnlee/noop/pull/748",
+        title: "scheduler: Prefer idle Apple Silicon hosts for Xcode packaging tasks",
+        body: "Weights host selection toward idle Apple Silicon machines when a task requires `xcode` or `ios`, reducing queue wait times.",
+        excerpt: "Prefers idle Apple Silicon hosts when dispatching `xcode` / `ios` packaging tasks.",
+        author: "wenlingang",
+        isDraft: false,
+        createdAt: iso(200),
+        updatedAt: iso(62),
+        baseRef: "main",
+        headRef: "feat/prefer-idle-xcode-host",
+        headSha: "cc66dd77ee889900",
+        maintainerCanModify: true,
+        additions: 47,
+        deletions: 14,
+        changedFiles: 2,
+        mergeable: "MERGEABLE",
+        allowedMethods: ["squash", "merge"],
+        reviewStatus: "approved",
+        reviewSource: "github",
+        reviewStale: false,
+        reviewedAt: iso(62),
+        staleRcDays: 0,
+        risks: { apiChange: false, perfRegression: false },
+        ledger: {
+          date: "2026-12-28",
+          taskId: "T-0121",
+          headSha: "cc66dd77e",
+          verdict: "approve",
+          round: 1,
+          summary: "调度单测全绿，预算模拟无新增请求，符合 Cloudflare Free 额度约束。",
+          matchesHead: true,
+        },
+        latestReview: { author: "huacnlee", state: "APPROVED", body: "Looks clean.", at: iso(62) },
+        unresolvedThreads: 0,
+        ci: { state: "passed", total: 6, passed: 6, failed: 0, pending: 0, checks: [{ name: "bun test", status: "passed" }] },
+        story: [{ at: iso(62), kind: "review", text: "✅ Approve (第 1 轮)：单测与预算校验通过。" }],
+        involvesMe: true,
+      },
+      {
+        id: "longbridge/gpui-fast#908",
+        repo: "longbridge/gpui-fast",
+        number: 908,
+        url: "https://github.com/longbridge/gpui-fast/pull/908",
+        title: "text: Batch subpixel glyph lookup keys before shaping pass",
+        body: "Batches glyph cache lookups per run to reduce hash map contention on large CJK documents.",
+        excerpt: "Batches glyph cache lookups per run; currently has a merge conflict in `crates/gpui/src/text_system.rs`.",
+        author: "laredoer",
+        isDraft: false,
+        createdAt: iso(60 * 18),
+        updatedAt: iso(110),
+        baseRef: "main",
+        headRef: "perf/batch-glyph-lookup",
+        headSha: "dd77ee88ff990011",
+        maintainerCanModify: true,
+        additions: 138,
+        deletions: 64,
+        changedFiles: 3,
+        mergeable: "CONFLICTING",
+        allowedMethods: ["squash", "rebase"],
+        reviewStatus: "approved",
+        reviewSource: "github",
+        reviewStale: false,
+        reviewedAt: iso(120),
+        staleRcDays: 0,
+        risks: { apiChange: false, perfRegression: false },
+        ledger: {
+          date: "2026-12-28",
+          headSha: "dd77ee88f",
+          verdict: "approve",
+          round: 1,
+          summary: "CJK 长文档测速快 8.4%，但与刚合入的 main 在 `text_system.rs` 有 1 处冲突。",
+          matchesHead: true,
+        },
+        unresolvedThreads: 0,
+        ci: { state: "passed", total: 9, passed: 9, failed: 0, pending: 0, checks: [{ name: "cargo test", status: "passed" }] },
+        story: [{ at: iso(110), kind: "review", text: "✅ Approve：性能收益 8.4%，待解决 1 处冲突。" }],
+        involvesMe: true,
+      },
+      {
+        id: "longbridge/nsh#8512",
+        repo: "longbridge/nsh",
+        number: 8512,
+        url: "https://github.com/longbridge/nsh/pull/8512",
+        title: "ios: Expose custom spring stiffness on Sheet detent transitions",
+        body: "Adds `detentSpring` prop to `Sheet` for fine-grained iOS detent animations.\n\n## Public API\n- `SheetProps.detentSpring`",
+        excerpt: "Adds custom `detentSpring` prop to iOS `Sheet`; stale for 9 days awaiting API simplification.",
+        author: "lexcao",
+        isDraft: false,
+        createdAt: iso(60 * 24 * 10),
+        updatedAt: iso(60 * 24 * 9),
+        baseRef: "main",
+        headRef: "feat/ios-sheet-detent-spring",
+        headSha: "ee88ff9900112233",
+        maintainerCanModify: true,
+        additions: 84,
+        deletions: 19,
+        changedFiles: 4,
+        mergeable: "MERGEABLE",
+        allowedMethods: ["squash", "merge"],
+        reviewStatus: "changes_requested",
+        reviewSource: "github",
+        reviewStale: false,
+        reviewedAt: iso(60 * 24 * 9),
+        staleRcDays: 9,
+        risks: {
+          apiChange: true,
+          apiSummary: "Introduces `SheetProps.detentSpring`; consider reusing `LayoutAnimationAnimation` instead.",
+          perfRegression: false,
+        },
+        ledger: {
+          date: "2026-12-19",
+          headSha: "ee88ff990",
+          verdict: "changes_requested",
+          round: 1,
+          summary: "建议复用现有 `LayoutAnimationAnimation` 而不是新造 prop，已滞留 9 天。",
+          matchesHead: true,
+        },
+        unresolvedThreads: 1,
+        ci: { state: "passed", total: 14, passed: 14, failed: 0, pending: 0, checks: [{ name: "ios build", status: "passed" }] },
+        story: [{ at: iso(60 * 24 * 9), kind: "review", text: "❌ Request Changes (第 1 轮)：需复用统一动画配置，已滞留 9 天。" }],
+        involvesMe: true,
+      },
+      {
+        id: "longbridge/nsh#8640",
+        repo: "longbridge/nsh",
+        number: 8640,
+        url: "https://github.com/longbridge/nsh/pull/8640",
+        title: "macos: Preserve vibrancy backdrop when secondary window loses focus",
+        body: "Keeps secondary macOS window material calm and consistent on blur without flashing opaque gray.",
+        excerpt: "Prevents secondary macOS glass windows from flashing opaque gray when unfocused.",
+        author: "shanexi",
+        isDraft: false,
+        createdAt: iso(45),
+        updatedAt: iso(12),
+        baseRef: "main",
+        headRef: "fix/macos-secondary-vibrancy",
+        headSha: "ff99001122334455",
+        maintainerCanModify: true,
+        additions: 36,
+        deletions: 11,
+        changedFiles: 2,
+        mergeable: "MERGEABLE",
+        allowedMethods: ["squash", "merge"],
+        reviewStatus: "pending",
+        reviewSource: "none",
+        reviewStale: false,
+        staleRcDays: 0,
+        risks: { apiChange: false, perfRegression: false },
+        unresolvedThreads: 0,
+        ci: { state: "pending", total: 12, passed: 8, failed: 0, pending: 4, checks: [{ name: "macos tests", status: "pending" }] },
+        activeTask: {
+          id: "T-0124",
+          title: L("Review macOS secondary window vibrancy #8640", "审查 macOS 次窗口毛玻璃 #8640"),
+          state: "active",
+          agent: "reviewer",
+          step: "Running macOS visual check…",
+        },
+        story: [{ at: iso(12), kind: "task", text: "Reviewer 正在 macOS 实机验证失焦渲染效果。", taskId: "T-0124" }],
+        involvesMe: true,
+      },
+    ]);
 
     settingsView = {
       current: {},
@@ -261,6 +724,81 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         return ok({ events: events.filter((e) => !since || e.ts > since).slice(-300) });
       }
       case "GET /api/status": return ok(status());
+      case "GET /api/prs": return ok({
+        items: demoPrs,
+        repos: [...new Set(demoPrs.map((x) => x.repo))],
+        updatedAt: iso(0),
+        defaultMergeMethod: "squash",
+        ops: demoPrOps,
+      } satisfies PrSnapshot);
+      case "POST /api/prs/refresh": {
+        const snap: PrSnapshot = {
+          items: demoPrs,
+          repos: [...new Set(demoPrs.map((x) => x.repo))],
+          updatedAt: iso(0),
+          defaultMergeMethod: "squash",
+          ops: demoPrOps,
+        };
+        push({ $prs: snap });
+        return ok(snap);
+      }
+      case "POST /api/prs/merge": {
+        const prId = `${String(b.repo ?? "").toLowerCase()}#${Number(b.number)}`;
+        const hit = demoPrs.find((x) => x.id === prId);
+        if (!hit) return { status: 400, data: { error: "PR not found" } };
+        if (hit.mergeable === "CONFLICTING") return { status: 400, data: { error: L("PR has merge conflicts.", "该 PR 存在代码冲突。") } };
+        demoPrs = demoPrs.filter((x) => x.id !== prId);
+        const msg = L(`Merged ${prId} (${String(b.method ?? "squash")})`, `已合并 ${prId}（${String(b.method ?? "squash")}）`);
+        demoPrOps = [{ id: `merge:${prId}`, prId, kind: "merge" as const, state: "done" as const, message: msg, at: iso(0) }, ...demoPrOps].slice(0, 10);
+        push({ $prs: { items: demoPrs, repos: [...new Set(demoPrs.map((x) => x.repo))], updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+        say({ from: "hub", kind: "notice", text: `🔀 ${msg} — ${hit.title}` });
+        return ok({ ok: true, message: msg });
+      }
+      case "POST /api/prs/title": {
+        const prId = `${String(b.repo ?? "").toLowerCase()}#${Number(b.number)}`;
+        const title = String(b.title ?? "").trim().slice(0, 256);
+        if (!title) return { status: 400, data: { error: L("Title cannot be empty.", "标题不能为空。") } };
+        demoPrs = demoPrs.map((x) => (x.id === prId ? { ...x, title } : x));
+        const msg = L(`Updated title for ${prId}`, `已更新 ${prId} 标题`);
+        demoPrOps = [{ id: `title:${prId}:${Date.now()}`, prId, kind: "action" as const, state: "done" as const, message: msg, at: iso(0) }, ...demoPrOps].slice(0, 10);
+        push({ $prs: { items: demoPrs, repos: [...new Set(demoPrs.map((x) => x.repo))], updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+        return ok({ ok: true, title, message: msg });
+      }
+      case "POST /api/prs/override": {
+        const prId = `${String(b.repo ?? "").toLowerCase()}#${Number(b.number)}`;
+        const nextStatus = b.status === "approved" ? "approved" : "changes_requested";
+        const reason = String(b.reason ?? "").trim();
+        demoPrs = sortPrs(demoPrs.map((x) => x.id !== prId ? x : {
+          ...x,
+          reviewStatus: nextStatus,
+          reviewSource: "owner",
+          reviewStale: false,
+          staleRcDays: 0,
+          ledger: { date: iso(0).slice(0, 10), headSha: x.headSha.slice(0, 9), verdict: nextStatus === "approved" ? "approve" : "changes_requested", summary: reason || `Owner override: ${nextStatus}`, ownerOverride: true, matchesHead: true },
+        }));
+        const msg = nextStatus === "approved" ? L(`Marked ${prId} as Approved`, `已将 ${prId} 改为 Approved`) : L(`Marked ${prId} as Request Changes`, `已将 ${prId} 改为 Request Changes`);
+        demoPrOps = [{ id: `override:${prId}:${Date.now()}`, prId, kind: "override" as const, state: "done" as const, message: msg, at: iso(0) }, ...demoPrOps].slice(0, 10);
+        push({ $prs: { items: demoPrs, repos: [...new Set(demoPrs.map((x) => x.repo))], updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+        return ok({ ok: true, message: msg });
+      }
+      case "POST /api/prs/action": {
+        const prId = `${String(b.repo ?? "").toLowerCase()}#${Number(b.number)}`;
+        const action = String(b.action ?? "review");
+        const id = `T-${String(++taskSeq).padStart(4, "0")}`;
+        const hit = demoPrs.find((x) => x.id === prId);
+        const title = action === "resolve_conflict" || action === "resolve_conflict_and_merge"
+          ? L(`Resolve conflicts on ${prId}`, `解决 ${prId} 代码冲突`)
+          : action === "followup_stale"
+            ? L(`Follow up stale RC ${prId}`, `跟进滞留 RC ${prId}`)
+            : L(`Review ${prId}`, `审查 ${prId}`);
+        tasks.unshift({ id, title, agent: "dev", state: "active", host: "linux-box", created: iso(0), started: iso(0), updated: iso(0), cli: "claude", activity: { at: iso(0), step: "git merge origin/main", steps: 1 } });
+        demoPrs = demoPrs.map((x) => x.id !== prId ? x : { ...x, activeTask: { id, title, state: "active", agent: "dev", step: "git merge origin/main" } });
+        const msg = L(`Dispatched ${id}`, `已派发任务 ${id}`);
+        demoPrOps = [{ id: `action:${prId}:${Date.now()}`, prId, kind: "action" as const, state: "done" as const, message: msg, taskId: id, at: iso(0) }, ...demoPrOps].slice(0, 10);
+        push({ $prs: { items: demoPrs, repos: [...new Set(demoPrs.map((x) => x.repo))], updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+        pushStatus();
+        return ok({ ok: true, taskId: id, message: msg });
+      }
       case "POST /api/messages": {
         const text = String(b.text ?? "");
         const prior = b.client_id ? events.find((e) => e.client_id === b.client_id) : undefined;

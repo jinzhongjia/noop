@@ -70,6 +70,19 @@ export interface Palette {
   up: string;
   switchOn: string;
   down: string;
+  /** High-contrast GitHub-like Approved green pill fill & foreground. */
+  prApproved: string;
+  prApprovedFg: string;
+  /** High-contrast Request Changes red pill fill & foreground. */
+  prRc: string;
+  prRcFg: string;
+  /** Soft accent tinted button fill & hover (Nex `button-tinted`). */
+  buttonTinted: string;
+  buttonTintedHover: string;
+  /** Translucent hover/press/rim tokens over glass surfaces. */
+  glassRim: string;
+  glassHover: string;
+  glassPressed: string;
 }
 
 /** An object whose getters read the theme's tokens: reads in a reactive
@@ -119,6 +132,15 @@ export const colors: Palette = tokens<keyof Palette>({
   up: "up",
   switchOn: "switch-on",
   down: "down",
+  prApproved: "pr-approved",
+  prApprovedFg: "pr-approved-fg",
+  prRc: "pr-rc",
+  prRcFg: "pr-rc-fg",
+  buttonTinted: "button-tinted",
+  buttonTintedHover: "button-tinted-hover",
+  glassRim: "glass-rim",
+  glassHover: "glass-hover",
+  glassPressed: "glass-pressed",
 });
 
 /** `color` at opacity `a`. */
