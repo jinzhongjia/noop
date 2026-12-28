@@ -36,7 +36,7 @@ test("a proposal opens a card and leaves settings.json untouched", async () => {
   expect(JSON.parse(readDoc(P("decisions", "open", `${r.card}.md`)).meta.config_patch)).toEqual({ chat: steps });
   // declining or ignoring changes nothing
   ignoreDecision(r.card, "owner(app)");
-  expect(await applyApprovedConfig(r.card, "h1")).toBe("not applied");
+  expect(await applyApprovedConfig(r.card, "h1", which)).toBe("not applied");
   expect(readFileSync(SET(), "utf8")).toBe(before);
 });
 
@@ -44,13 +44,13 @@ test("owner answer A applies the patch through saveSettings; B does not", async 
   reset();
   const a: any = proposeModelConfig({ role: "judge", steps, reason: "r" }, "h1", cfg(), which);
   closeDecision(a.card, "B", "owner(app)");
-  expect(await applyApprovedConfig(a.card, "h1")).toBe("not applied");
+  expect(await applyApprovedConfig(a.card, "h1", which)).toBe("not applied");
   expect(existsSync(SET())).toBe(false);
   const b: any = proposeModelConfig({ role: "judge", steps, reason: "r" }, "h1", cfg(), which);
   closeDecision(b.card, "A", "owner(app)");
-  expect(await applyApprovedConfig(b.card, "h1")).toBe("applied judge");
+  expect(await applyApprovedConfig(b.card, "h1", which)).toBe("applied judge");
   expect(roleChain(cfg(), "judge")).toEqual(steps);
-  expect(await applyApprovedConfig(b.card, "h1")).toBeNull(); // not applied twice
+  expect(await applyApprovedConfig(b.card, "h1", which)).toBeNull(); // not applied twice
 });
 
 test("only an owner answer applies: the judge, the system and the assistant do not", async () => {
@@ -59,7 +59,7 @@ test("only an owner answer applies: the judge, the system and the assistant do n
   expect((await judge(r.card, cfg()))?.verdict).toBe("hold"); // no model is even asked
   const asJudge: any = r;
   closeDecision(asJudge.card, "A", "judge");
-  expect(await applyApprovedConfig(r.card, "h1")).toBeNull();
+  expect(await applyApprovedConfig(r.card, "h1", which)).toBeNull();
   expect(existsSync(SET())).toBe(false);
   // the assistant's own answer_decision tool is refused for these cards
   const o: any = proposeModelConfig({ role: "planner", steps, reason: "r2" }, "h1", cfg(), which);
@@ -113,7 +113,7 @@ test("a CLI switch becomes a change to every chain; the card shows no secrets", 
   expect(Object.keys(patch).sort()).toEqual(["chat", "execution", "judge", "planner"]);
   for (const chain of Object.values<any>(patch)) expect(chain.some((s: any) => s.cli === "devin")).toBe(false);
   closeDecision(r.card, "A", "owner(app)");
-  await applyApprovedConfig(r.card, "h1");
+  await applyApprovedConfig(r.card, "h1", which);
   for (const role of ["chat", "execution", "planner", "judge"] as const) expect(roleChain(cfg(), role).some((s) => s.cli === "devin")).toBe(false);
   expect(readFileSync(SET(), "utf8")).not.toMatch(/token|api_key|claude_accounts/);
   // turning it on again adds it back; a no-op is refused
@@ -129,7 +129,30 @@ test("a forged patch on a card is cleaned again at apply time", async () => {
   const { meta, body } = readDoc(f);
   require("../src/core").writeDoc(f, { ...meta, config_patch: JSON.stringify({ chat: [{ cli: "evil", model: "" }], claude_accounts: { a: 1 } }) }, body);
   closeDecision(r.card, "A", "owner(app)");
-  expect(await applyApprovedConfig(r.card, "h1")).toContain("not applied");
+  expect(await applyApprovedConfig(r.card, "h1", which)).toContain("not applied");
   expect(existsSync(SET())).toBe(false);
+  reset();
+});
+
+test("approval re-checks expiry, installed CLIs and the baseline chain", async () => {
+  reset();
+  const open = () => proposeModelConfig({ role: "judge", steps, reason: "r" }, "h1", cfg(), which) as any;
+  let r = open(); closeDecision(r.card, "A", "owner(app)");
+  expect(await applyApprovedConfig(r.card, "h1", which, cfg(), Date.now() + 25 * 3600_000)).toContain("expired");
+  expect(existsSync(SET())).toBe(false);
+  reset(); r = open(); closeDecision(r.card, "A", "owner(app)");
+  expect(await applyApprovedConfig(r.card, "h1", (b) => (b === "claude" ? "/bin/claude" : null))).toContain("no installed CLI");
+  expect(existsSync(SET())).toBe(false);
+  reset(); r = open(); closeDecision(r.card, "A", "owner(app)");
+  writeFileSync(SET(), JSON.stringify({ fallbacks: { judge: [{ cli: "claude", model: "new-setting" }] } }));
+  expect(await applyApprovedConfig(r.card, "h1", which)).toContain("changed since");
+  reset();
+});
+
+test("proposal validation: unknown or uninstalled CLIs", () => {
+  reset();
+  expect((proposeModelConfig({ cli: "evil", enabled: true, reason: "r" }, "h1", cfg(), which) as any).ok).toBe(false);
+  expect((proposeModelConfig({ cli: "codex", enabled: true, reason: "r" }, "h1", cfg(), which) as any).ok).toBe(false);
+  expect((proposeModelConfig({ role: "chat", steps: [{ cli: "claude", model: "" }, { cli: "codex", model: "" }], reason: "r" }, "h1", cfg(), which) as any).ok).toBe(false);
   reset();
 });

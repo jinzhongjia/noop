@@ -2,7 +2,7 @@
 // A proposal becomes a decision card with the before/after chains. Only the owner's own answer "A" applies it: the daemon
 // re-validates the patch stored on the card and saves it through saveSettings. B, ignore, or 24 h without an answer change nothing.
 import { existsSync } from "node:fs";
-import { type Cfg, type FallbackRole, type FallbackStep, FALLBACK_ROLES, L, P, cleanFallbackSteps, journal, list, loadConfig, now, nextId, readDoc, roleChain, writeDoc } from "./core";
+import { AGENT_CLIS, type Cfg, type FallbackRole, type FallbackStep, FALLBACK_ROLES, L, P, cleanFallbackSteps, journal, list, loadConfig, now, nextId, readDoc, roleChain, writeDoc } from "./core";
 import { closeDecision, pickedLabels } from "./decisions";
 import { fallbacksPatch, saveSettings } from "./server";
 
@@ -25,10 +25,13 @@ export function buildPatch(cfg: Cfg, op: ProposalOp, which: (b: string) => unkno
     for (const s of op.steps) if (!s || typeof s !== "object" || Object.keys(s).some((k) => k !== "cli" && k !== "model")) return { error: "each step takes only cli and model" };
     const clean = cleanFallbackSteps(op.steps, { uniqueCli: op.role === "execution" });
     if (!clean || clean.length !== op.steps.length) return { error: "a step has an unknown cli, an invalid model id, or repeats an earlier one" };
-    if (!mayRun(clean, which)) return { error: "none of those CLIs is installed on this machine" };
+    const missing = clean.find((s) => !which(s.cli));
+    if (missing) return { error: `${missing.cli} is not installed on this machine` };
     patch[op.role as FallbackRole] = clean;
   } else if (op.cli !== undefined) {
     if (typeof op.enabled !== "boolean") return { error: "enabled (true/false) required with cli" };
+    if (!AGENT_CLIS.includes(op.cli)) return { error: `${op.cli} is not a known CLI` };
+    if (op.enabled && !which(op.cli)) return { error: `${op.cli} is not installed on this machine` };
     for (const role of FALLBACK_ROLES) {
       const cur = roleChain(cfg, role);
       const has = cur.some((s) => s.cli === op.cli);
@@ -58,6 +61,7 @@ export function proposeModelConfig(op: ProposalOp, host: string, cfg: Cfg = load
   const today = [...cards, ...list(P("decisions", "closed")).map((p) => readDoc(p).meta)].filter((m) => m.source === PROPOSAL_SOURCE && (m.created ?? "").startsWith(day));
   if (today.length >= PROPOSALS_PER_DAY) return { ok: false, error: `at most ${PROPOSALS_PER_DAY} config proposals a day` };
   const id = nextId("D", P("decisions"));
+  const before: Patch = Object.fromEntries(roles.map((r) => [r, roleChain(cfg, r as FallbackRole)]));
   const reason = String(op.reason ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
   const lines = roles.map((r) => `- ${r}: ${fmt(roleChain(cfg, r as FallbackRole))}  ⇒  ${fmt(patch[r as FallbackRole]!)}`);
   const scope = L(
@@ -68,14 +72,14 @@ export function proposeModelConfig(op: ProposalOp, host: string, cfg: Cfg = load
   const options = [L("A: apply this change", "A: 按此修改"), L("B: keep the current setup", "B: 保持现状")];
   writeDoc(P("decisions", "open", `${id}.md`), {
     id, agent: "chat", host, created: now(), source: PROPOSAL_SOURCE, question: L("Change fallback settings?", "修改 fallback 设置？"),
-    recommendation: "", options: options.join(" | "), config_roles: roles.join(","), config_patch: JSON.stringify(patch), expires: new Date(Date.now() + PROPOSAL_TTL_MS).toISOString(),
+    recommendation: "", options: options.join(" | "), config_roles: roles.join(","), config_patch: JSON.stringify(patch), config_before: JSON.stringify(before), expires: new Date(Date.now() + PROPOSAL_TTL_MS).toISOString(),
   }, body);
   journal(host, `⚙️ ${id} config proposal opened (${roles.join(",")}); nothing changed until the owner answers A`);
   return { ok: true, card: id, note: "A decision card was opened for the owner. Nothing is changed until they approve it." };
 }
 
 /** After the owner answered `id`: if it was a config proposal and they picked A, apply it. Returns what happened, or null for other cards. */
-export async function applyApprovedConfig(id: string, host: string): Promise<string | null> {
+export async function applyApprovedConfig(id: string, host: string, which: (b: string) => unknown = Bun.which, cfg: Cfg = loadConfig(), at = Date.now()): Promise<string | null> {
   const f = P("decisions", "closed", `${id}.md`);
   if (!existsSync(f)) return null;
   const { meta } = readDoc(f);
@@ -83,11 +87,21 @@ export async function applyApprovedConfig(id: string, host: string): Promise<str
   if (!/^owner/.test(meta.answered_by ?? "") || meta.config_applied) return null;
   const picks = pickedLabels(meta.options, meta.answer);
   if (picks.length !== 1 || picks[0] !== "A") return "not applied";
+  if (meta.expires && Date.parse(meta.expires) <= at) return "not applied: the card expired";
   let raw: unknown;
   try { raw = JSON.parse(meta.config_patch); } catch { return "not applied: card patch unreadable"; }
   const clean = fallbacksPatch(raw); // whitelist again: only known roles with valid CLIs and model ids
   const roles = Object.keys(clean);
   if (!roles.length || roles.some((r) => !clean[r])) return "not applied: nothing valid in the patch";
+  // the world may have moved while the card was open: re-check what the proposal assumed
+  const unusable = roles.find((r) => !mayRun(clean[r]!, which));
+  if (unusable) return `not applied: no installed CLI left in the ${unusable} chain`;
+  if (meta.config_before) {
+    let before: Record<string, unknown> = {};
+    try { before = JSON.parse(meta.config_before); } catch { return "not applied: card baseline unreadable"; }
+    const changed = roles.find((r) => JSON.stringify(roleChain(cfg, r as FallbackRole)) !== JSON.stringify(before[r]));
+    if (changed) return `not applied: the ${changed} chain changed since this card was opened; ask again`;
+  }
   await saveSettings({ fallbacks: clean });
   const { body } = readDoc(f);
   writeDoc(f, { ...meta, config_applied: now() }, body);

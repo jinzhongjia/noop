@@ -450,10 +450,13 @@ export function writeOp(name: string, a: any, st: ToolStore): WriteOp | string {
         op.steps = [];
         for (const x of a.steps.slice(0, 7)) {
           if (!x || typeof x !== "object" || Object.keys(x).some((k) => k !== "cli" && k !== "model")) return "each step takes only cli and model";
-          op.steps.push({ cli: s((x as any).cli), model: s((x as any).model) });
+          const m = (x as any).model;
+          if (m !== undefined && typeof m !== "string") return "model must be a string";
+          op.steps.push({ cli: s((x as any).cli), model: s(m) });
         }
       } else if (a.cli !== undefined) {
         if (typeof a.enabled !== "boolean") return "enabled (true/false) required with cli";
+        if (a.steps !== undefined) return "give role+steps, or cli+enabled, not both";
         op.cli = s(a.cli); op.enabled = a.enabled;
       } else return "give role+steps, or cli+enabled";
       return op;
