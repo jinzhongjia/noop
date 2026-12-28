@@ -11,9 +11,12 @@
 //   4. closing the pipe (or 30 min without input, or 12 hours) only detaches: the shell keeps running and the next open with the
 //      same `term` id repaints it from the last 256 KiB of output. It ends when it exits, on {"type":"kill"}, after 12 h unattended,
 //      or when the terminal is switched off.
+//   5. while detached, OSC 7501/9/777 in the shell's output raise one notice (src/term-osc.ts, handleOsc below).
 import { GhosttyScreen } from "./ghostty";
 import { homedir } from "node:os";
 import { type Cfg } from "./core";
+import { OscParser, type OscEvent } from "./term-osc";
+import { notify } from "./notify";
 
 export const MAX_SESSIONS = 4;
 export const IDLE_MS = 30 * 60_000;
@@ -25,6 +28,8 @@ export const FRAME = 48 * 1024;
 export const DETACH_MS = 12 * 3600_000;
 export const MAX_TERMS = 8;
 export const RING = 256 * 1024;
+/** Offline reminders from OSC 7501/9/777: at most one per shell per this long (free-plan budget, AGENTS.md). */
+export const OSC_COOLDOWN_MS = 30_000;
 const MAX_BUFFERED = 8 * 1024 * 1024;
 
 /** Is this machine to offer a terminal? `veto` (loadConfig: `enabled = false` in this machine's own config.local.toml) beats the app's switch. */
@@ -82,16 +87,38 @@ interface Term {
   detachedAt: number | null;
   cols: number; rows: number;
   dead: boolean;
+  /** OSC 7501/9/777 reader (independent of `screen`), the last 7501 state seen, and when we last sent a reminder. */
+  osc: OscParser; oscState: string | null; lastNoteAt: number;
 }
+/** What a detached shell wants to tell the owner. */
+export interface TermNotice { host: string; term: string; text: string; app?: string; state?: string }
 interface Attached { send(b: Uint8Array): void; drain(): void; text(o: unknown): void; end(why: string): void }
 
-type Env = { wsBase: string; token: string; host: string; spawn: SpawnPty; cwd: string; shell: string; idleMs: number; maxMs: number; detachMs: number; terms: Map<string, Term> };
+type Env = { wsBase: string; token: string; host: string; spawn: SpawnPty; cwd: string; shell: string; idleMs: number; maxMs: number; detachMs: number; terms: Map<string, Term>; onNotice: (n: TermNotice) => void; oscCooldownMs: number };
 
 /** Keep the last RING bytes of a shell's output for the next attach. */
 export function pushRing(t: { ring: Uint8Array[]; ringBytes: number }, b: Uint8Array) {
   t.ring.push(b); t.ringBytes += b.length;
   while (t.ringBytes > RING && t.ring.length > 1) t.ringBytes -= t.ring.shift()!.length;
   if (t.ringBytes > RING) { const only = t.ring[0].subarray(t.ring[0].length - RING); t.ring = [only]; t.ringBytes = only.length; }
+}
+
+/** Turn OSC events from a shell's output into at most one reminder, and only while nobody is attached. */
+export function handleOsc(t: Term, events: OscEvent[], o: Pick<Env, "host" | "onNotice" | "oscCooldownMs">, now = Date.now()) {
+  for (const e of events) {
+    let text: string, app: string | undefined, state: string | undefined;
+    if (e.kind === "state") {
+      const changed = t.oscState !== e.state;
+      t.oscState = e.state;
+      if (!changed || !["blocked", "done", "error"].includes(e.state)) continue;
+      app = e.app; state = e.state;
+      text = `${e.app ?? "terminal"} ${e.state}${e.message ? `: ${e.message}` : ""}`;
+    } else text = e.title && e.title !== e.body ? `${e.title}: ${e.body}` : e.body;
+    if (t.at != null) continue; // somebody is looking at it
+    if (t.lastNoteAt && now - t.lastNoteAt < o.oscCooldownMs) continue;
+    t.lastNoteAt = now;
+    try { o.onNotice({ host: o.host, term: t.id, text, app, state }); } catch {}
+  }
 }
 
 const TERM_ID = /^[0-9a-f]{32}$/;
@@ -162,10 +189,10 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
         return;
       }
       if (o.terms.size >= MAX_TERMS) throw new Error("too many shells are running on this machine");
-      const t: Term = { id: tid, pty: null as unknown as Pty, ring: [], ringBytes: 0, screen: GhosttyScreen.open(cols, rows), at: me, detachedAt: null, cols, rows, dead: false };
+      const t: Term = { id: tid, pty: null as unknown as Pty, ring: [], ringBytes: 0, screen: GhosttyScreen.open(cols, rows), at: me, detachedAt: null, cols, rows, dead: false, osc: new OscParser(), oscState: null, lastNoteAt: 0 };
       try { t.pty = o.spawn({
         shell: o.shell, cwd: o.cwd, env: shellEnv(), cols, rows,
-        onData: (b) => { const c = b.slice(); pushRing(t, c); t.screen?.write(c); t.at?.send(c); },
+        onData: (b) => { const c = b.slice(); pushRing(t, c); t.screen?.write(c); try { handleOsc(t, t.osc.feed(c), o); } catch {} t.at?.send(c); },
         onExit: (code) => { t.dead = true; t.screen?.free(); if (o.terms.get(tid) === t) o.terms.delete(tid); const a = t.at; if (a) { a.drain(); a.text({ type: "exit", code }); a.end("exited"); } }, // (a late exit of a shell already let go must not drop a newer one)
       }); } catch (e) { t.screen?.free(); throw e; } // a failed spawn never enters o.terms, so nothing else would free the screen
       o.terms.set(tid, t); term = t;
@@ -192,14 +219,16 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
 }
 
 /** Keep the control socket to the Worker open and answer its "open" requests. Returns a stop function (tests; the daemon never stops it). */
-export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; idleMs?: number; maxMs?: number; detachMs?: number } = {}): (() => void) | null {
+export function startTermHost(cfg: Cfg, host: string, opts: { spawn?: SpawnPty; idleMs?: number; maxMs?: number; detachMs?: number; onNotice?: (n: TermNotice) => void; oscCooldownMs?: number } = {}): (() => void) | null {
   if (!termEnabled(cfg, host)) return null;
   if (process.platform === "win32") { console.log("terminal: not supported on Windows yet"); return null; }
   if (!termBase(cfg) || !cfg.server?.token) return null;
   const base = termBase(cfg).replace(/^http/i, "ws");
   // the machine key goes over this socket and the relay is not authenticated any other way: no plaintext off this machine
   if (!/^wss:\/\//i.test(base) && !/^ws:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?(\/|$)/i.test(base)) { console.log("terminal: refused, the Worker address must be https:// (plain http only for localhost)"); return null; }
-  const env: Env = { wsBase: base, token: cfg.server.token, host, spawn: opts.spawn ?? spawnPty, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS, detachMs: opts.detachMs ?? DETACH_MS, terms: new Map() };
+  const env: Env = { wsBase: base, token: cfg.server.token, host, spawn: opts.spawn ?? spawnPty, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS, detachMs: opts.detachMs ?? DETACH_MS, terms: new Map(),
+    // the existing notice path (chat timeline + phone push); event-driven, no polling, no change to the Worker protocol
+    onNotice: opts.onNotice ?? ((n) => { void notify(`Terminal on ${n.host}: ${n.text}`, cfg, { kind: "notice" }).catch(() => {}); }), oscCooldownMs: opts.oscCooldownMs ?? OSC_COOLDOWN_MS };
   // shells nobody has come back to for detachMs are let go
   const sweep = setInterval(() => { for (const t of [...env.terms.values()]) if (t.at == null && t.detachedAt != null && Date.now() - t.detachedAt > env.detachMs) { t.dead = true; t.screen?.free(); if (env.terms.get(t.id) === t) env.terms.delete(t.id); t.pty.kill(); } }, Math.min(60_000, Math.max(50, env.detachMs)));
   const live = new Set<() => void>();
