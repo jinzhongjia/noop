@@ -406,5 +406,6 @@ export { Icon, type IconName } from "./icons";
 
 export { Tooltip, TooltipContent } from "./tooltip";
 export * from "./tokens";
+export * from "./glass";
 export * from "./controls";
 export * from "./page";
