@@ -357,6 +357,9 @@ export class Hub extends DurableObject<Env> {
   tickets = new Tickets();
   /** Probes in flight: nonce → called with each socket that answered. Memory only; a probe lives for seconds. */
   termProbes = new Map<string, (ws: WebSocket) => void>();
+  /** When each terminal-name alert last went out (memory only): a second copy or an impostor reconnects every few seconds, one chat notice per quarter hour is enough. */
+  termAlertAt = new Map<string, number>();
+  termAlertDue(key: string): boolean { const now = Date.now(); if (now - (this.termAlertAt.get(key) ?? 0) < 900_000) return false; this.termAlertAt.set(key, now); if (this.termAlertAt.size > 200) this.termAlertAt.clear(); return true; }
   get termSockets(): Sockets { return { byTag: (t) => this.ctx.getWebSockets(t), tagsOf: (w) => this.ctx.getTags(w as WebSocket) }; }
   /** Public IPs machines called from lately (memory only, never billed): an allow-list edit that would shut one out asks twice. */
   machineIps = new Map<string, number>();
@@ -1210,7 +1213,7 @@ export class Hub extends DurableObject<Env> {
       const cred = this.credential(req, url);
       const claim = claimTermHost(this.sql, MACHINE_TOKEN.test(cred) ? await sha256(cred) : null, hostName);
       if (claim !== "ok") {
-        this.append({ from: "hub", kind: "notice", text: L(`A key tried to register the terminal name ${hostName} but ${claim === "name_taken" ? "another machine key owns that name" : "it is bound to a different name"} (IP ${ip || "unknown"}). Refused.`, `有密钥想注册终端名 ${hostName}，但${claim === "name_taken" ? "该名字已属于另一台机器的密钥" : "它已绑定了别的名字"}（IP ${ip || "未知"}），已拒绝。`) });
+        if (this.termAlertDue(`refused:${hostName}`)) this.append({ from: "hub", kind: "notice", text: L(`A key tried to register the terminal name ${hostName} but ${claim === "name_taken" ? "another machine key owns that name" : "it is bound to a different name"} (IP ${ip || "unknown"}). Refused.`, `有密钥想注册终端名 ${hostName}，但${claim === "name_taken" ? "该名字已属于另一台机器的密钥" : "它已绑定了别的名字"}（IP ${ip || "未知"}），已拒绝。`) });
         return json({ error: "terminal name belongs to another machine key" }, 403);
       }
       // A socket already under this name is replaced, but first asked whether it is still alive: after a restart, a sleep or a
@@ -1219,7 +1222,7 @@ export class Hub extends DurableObject<Env> {
       const old = hostSockets(this.termSockets, hostName);
       const alive = old.length ? await this.probeTermSockets(old) : [];
       for (const o of old) try { o.close(1000, "replaced"); } catch {}
-      if (alive.length) {
+      if (alive.length && this.termAlertDue(`twice:${hostName}`)) {
         const was = alive.map((w) => (w as unknown as WebSocket).deserializeAttachment?.() as { ip?: string } | null).map((a) => a?.ip).filter(Boolean).join(", ");
         this.append({ from: "hub", kind: "notice", text: L(`${hostName} registered its terminal again while its earlier connection was still answering (new IP ${ip || "unknown"}${was ? `, earlier IP ${was}` : ""}). If no second copy of Noop is running on it, another holder of its machine key may be posing as it.`, `${hostName} 的终端在旧连接仍然响应时又注册了一次（新连接 IP ${ip || "未知"}${was ? `，旧连接 IP ${was}` : ""}）。如果这台机器上没有第二个 Noop 在运行，可能是持有它机器密钥的另一方在冒充。`) });
       }

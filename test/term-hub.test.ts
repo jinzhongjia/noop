@@ -174,6 +174,14 @@ test("a registration over a socket that still answers its probe is announced, wi
   expect(n).toContain("1.1.1.1");
 });
 
+test("two live copies reconnecting over each other raise one alert, not one per reconnect", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const reg = async () => { await hub.handle(new Request("https://hub.test/api/term/host", { headers: { authorization: "Bearer machine-key", "x-noop-host": "box-1", upgrade: "websocket" } })); answerProbes(pairs.at(-1)!, hub); };
+  await reg();
+  for (let i = 0; i < 4; i++) await reg();
+  expect(notices(hub).filter((t) => /box-1/.test(t) && /终端在旧连接仍然响应|registered its terminal again/.test(t)).length).toBe(1);
+});
+
 test("a leftover socket that never answers is replaced without an alert", async () => {
   const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
   const first = await machineOnline(hub);
