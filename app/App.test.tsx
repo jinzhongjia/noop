@@ -277,6 +277,22 @@ describe("login", () => {
     await app.type("id:settings-search", "nothing-like-this");
     await app.waitFor("id:settings-search-empty");
   });
+  test("Settings → Terminal sets the terminal font size and family on this device", async () => {
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: { ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 } } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.waitFor("id:settings-tab-terminal");
+    await app.press("id:settings-tab-terminal");
+    await app.waitFor("id:term-font-larger");
+    await app.press("id:term-font-larger");
+    await app.press("id:term-font-larger");
+    expect(app.shows("text:15")).toBe(true);
+    await app.press("id:term-font-smaller");
+    expect(app.shows("text:14")).toBe(true);
+    await app.type("id:term-font-family", "Iosevka");
+    expect(app.shows("id:term-font-family")).toBe(true);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/settings-terminal.png`);
+  });
   test("the iOS account menu is the system sheet, and its settings row closes it", async () => {
     const app = await open("./App.tsx", { storage: STORAGE, network: hub([]), width: 390, height: 844, platform: "ios" });
     await app.press("label:Menu");
@@ -1401,6 +1417,7 @@ describe("channel", () => {
     expect(app.shows("id:term-line")).toBe(false); // no shell, so no input line
     expect(app.shows("id:term-font-larger")).toBe(false); // the font is set in Settings → Terminal, not on the page
     expect(app.shows("Reconnect")).toBe(true);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/terminal-page.png`);
   });
 
   test("a machine's terminal is switched on with a 2FA code and off without one", async () => {
