@@ -36,6 +36,8 @@ export interface ToolStore {
   act(op: WriteOp): Promise<Record<string, unknown>>;
   /** Live state of a GitHub PR or issue (only where `gh` runs: the daemon). */
   github?(repo: string, number: number): Promise<Record<string, unknown>>;
+  /** Which model each role uses and the fallback order (only where the config lives: the daemon). Whitelisted fields only. */
+  models?(): Record<string, unknown>;
 }
 
 export const TASK_STATES = ["inbox", "active", "waiting", "blocked", "failed", "done"] as const;
@@ -298,6 +300,8 @@ export const TOOLS: Tool[] = [
   { name: "github_status", title: "GitHub PR/issue state", annotations: RO, only: "brain",
     inputSchema: obj({ ref: str("A PR or issue: URL, owner/repo#123, or #123 with repo"), repo: str("owner/repo when ref is only a number") }, ["ref"]),
     description: "Live state of a GitHub PR or issue (state, merged, review decision, checks, last commits/comments). Use it for any status question about a PR or issue." },
+  { name: "get_model_config", title: "Models and fallback order", annotations: RO, only: "brain", inputSchema: obj({}),
+    description: "Which CLI and model each stage uses (chat, execution = tasks/routines/PR review/reports, planner, judge), in fallback order, and which are cooling down now. Read-only; use it for any question about models or fallbacks." },
   // ---- write
   { name: "send_message", title: "Message the fleet", annotations: RW, write: true, only: "mcp",
     inputSchema: obj({ text: str("The message, as the owner would type it in chat"), reply_to: str("Optional: task id (T-…) or event id this replies to") }, ["text"]),
@@ -453,6 +457,7 @@ export async function runTool(st: ToolStore, name: string, a: any, base = ""): P
       if (!st.github) return bad("GitHub is not reachable here");
       try { return ok(await st.github(r.repo, r.number)); } catch (e) { return bad(`github_status failed: ${e instanceof Error ? e.message : e}`); }
     }
+    case "get_model_config": return st.models ? ok(st.models()) : bad("model config is not reachable here");
     case "list_tasks": return ok({ tasks: listTasks(st, s(a.state) || "open", s(a.query), Number(a.limit) || 50, Number(a.offset) || 0) });
     case "get_task": {
       const id = s(a.id);

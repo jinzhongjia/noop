@@ -34,7 +34,7 @@ import { prMergeCmd, pushCmd } from "./merge";
 import { sharedSecrets } from "./secrets";
 import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onSettingsSaved, startServer, status as hubStatus } from "./server";
-import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, logBrain, think } from "./brain";
+import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
 import { startCloudBridge } from "./cloud";
 import { superviseTerm } from "./term";
@@ -44,7 +44,7 @@ import { AGENT_CLIS, L, cliName, allowedClis, cliPolicy, executionModel, failove
 import { acpRun } from "./acp-run";
 import { devinGate } from "./devin-gate";
 import { versionLine } from "./version";
-import { accountEnv, accountsStatus, classify, cliUnavailable, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
+import { accountEnv, accountsInfo, accountsStatus, classify, cliUnavailable, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
 import { watchSimulator } from "./simulator";
@@ -1474,6 +1474,10 @@ async function daemon(cfg: Cfg) {
   });
   const store = localStore({
     status: hubStatus, feed: () => feed("", 2000), github: githubItem,
+    models: () => {
+      const c = loadConfig();
+      return modelConfigView(c, accountsInfo(c).flatMap((a) => [...(a.state === "cooldown" ? [{ cli: a.cli, until: a.until }] : []), ...(a.cooling_models ?? []).map((m) => ({ cli: a.cli, model: m.model, until: m.until }))]));
+    },
     acts: {
       ...dataActs(host),
       // said on a task's page: it stays in that conversation, however the model read it
