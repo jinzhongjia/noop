@@ -48,9 +48,8 @@ function replacedRuns(runs: WorkflowRun[]): { old: Map<string, string>; by: Work
   const old = new Map<string, string>();
   const by: WorkflowRun[] = [];
   for (const group of groups.values()) {
-    if (group.length < 2) continue;
     const [newest, ...rest] = group.sort((a, b) => Date.parse(b.run_started_at) - Date.parse(a.run_started_at) || b.id - a.id);
-    by.push(newest);
+    by.push(newest); // a workflow's only run counts too: it may still be queued with no jobs reported
     for (const r of rest) old.set(String(r.id), String(newest.id));
   }
   return { old, by };

@@ -81,8 +81,8 @@ describe("mergeRefusals", () => {
     });
     test("another workflow or event does not replace a run", () => {
       const checks = [job(1, "test", "CANCELLED"), job(2, "test", "SUCCESS")];
-      expect(refusals(checks, [old, run(2, "success", "05:24:10", { workflow_id: 8 })])).toEqual(["test cancelled"]);
-      expect(refusals(checks, [old, run(2, "success", "05:24:10", { event: "push" })])).toEqual(["test cancelled"]);
+      expect(refusals(checks, [old, run(2, "success", "05:24:10", { workflow_id: 8 })])).toEqual(["newest run of ci (pull_request) cancelled", "test cancelled"]);
+      expect(refusals(checks, [old, run(2, "success", "05:24:10", { event: "push" })])).toEqual(["newest run of ci (pull_request) cancelled", "test cancelled"]);
     });
   });
   test("closed, draft, conflicting or changes-requested PRs are refused", () => {

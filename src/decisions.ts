@@ -160,6 +160,8 @@ export function answerAccepts(options: string | undefined, recommendation: strin
   if (!rec) return false;
   const labels = optionLabels(options);
   const picked = pickedLabels(options, answer);
+  // a free-text recommendation is one token, like a free-text answer
+  if (!/^([A-Z](?:,[A-Z])*|\d+(?:,\d+)*)$/.test(rec)) return picked.includes(rec);
   return rec.split(",").filter(Boolean).map((r) => mapLabel(labels, r)).every((r) => picked.includes(r));
 }
 

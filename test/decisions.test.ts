@@ -372,3 +372,9 @@ test("amendDecision leaves closed card untouched when the task is missing", () =
   expect(closed(id).answer).toBe("A");
   expect(closed(id).amended).toBeUndefined();
 });
+
+test("a free-text recommendation matches the identical free-text answer", () => {
+  const r = "ship after review, then monitor";
+  expect(answerAccepts("A: x | B: y", r, r)).toBe(true);
+  expect(answerAccepts("A: x | B: y", r, "A")).toBe(false);
+});
