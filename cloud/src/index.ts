@@ -44,7 +44,7 @@ import { sendPush, newVapidKeys, type Jwk, type PushSub, type Vapid } from "./pu
 import { CORS, Mcp } from "./mcp";
 import { L, setLang } from "./i18n";
 import { DailyReport, NSMETRY_URL, telemetryOn } from "./telemetry";
-import { HOST_NAME, MAX_SESSIONS, SESSION_ID, TERM_GRACE_MS, Tickets, unlockedFor, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
+import { cleanTarget, targetNote, HOST_NAME, MAX_SESSIONS, SESSION_ID, TERM_GRACE_MS, Tickets, unlockedFor, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
 import { ipAllowed, normalizeAllowList, parseAllowList } from "./ipallow";
 import { notificationFor, type NotifyRules } from "../../app/notify";
 
@@ -1231,7 +1231,7 @@ export class Hub extends DurableObject<Env> {
       return json({ ok: true, enabled: [...list].sort() });
     }
     if (p === "/api/term/ticket" && m === "POST") {
-      const body = (await req.json().catch(() => null)) as { host?: unknown; totp?: unknown; term?: unknown } | null;
+      const body = (await req.json().catch(() => null)) as { host?: unknown; totp?: unknown; term?: unknown; cwd?: unknown; task?: unknown; repo?: unknown } | null;
       const host = String(body?.host ?? "");
       if (!HOST_NAME.test(host) || !hostSockets(this.termSockets, host).length) return json({ error: L("That machine has no terminal on (switch it on in Settings → Machines, or set [terminal] enabled = true there)", "这台机器没有开启终端（在 设置 → 机器 里开启，或在它的配置里写 [terminal] enabled = true）"), code: "host_offline" }, 404);
       if (this.level() === "shed") return json({ error: L("Over today's free-plan budget; terminals are off until 00:00 UTC", "今日免费额度已用尽，终端暂停到 UTC 零点"), code: "shed" }, 503);
@@ -1244,7 +1244,7 @@ export class Hub extends DurableObject<Env> {
         this.set("term_unlock", { session: who.session, until: Date.now() + TERM_GRACE_MS });
       }
       const until = Number(this.get("term_unlock")?.until) || 0;
-      return json({ ticket: this.tickets.issue(who.session, host, req.headers.get("user-agent") ?? "", Date.now(), typeof body?.term === "string" ? body.term : ""), unlocked_until: until });
+      return json({ ticket: this.tickets.issue(who.session, host, req.headers.get("user-agent") ?? "", Date.now(), typeof body?.term === "string" ? body.term : "", cleanTarget(body)), unlocked_until: until });
     }
     if (p === "/api/term" && m === "GET") {
       if (!ws) return json({ error: "websocket expected" }, 426);
@@ -1257,11 +1257,11 @@ export class Hub extends DurableObject<Env> {
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server, ["to", sessionTag(id)]);
       server.serializeAttachment({ host: t.host });
-      try { target.send(JSON.stringify({ type: "open", id, ...size, ...(t.term ? { term: t.term } : {}) })); } catch { try { server.close(1011, "host offline"); } catch {} }
+      try { target.send(JSON.stringify({ type: "open", id, ...size, ...(t.term ? { term: t.term } : {}), ...t.target })); } catch { try { server.close(1011, "host offline"); } catch {} }
       setTimeout(() => { // the machine never answered: free the slot instead of leaving a dead terminal
         if (!this.ctx.getWebSockets(sessionTag(id)).some((w) => this.ctx.getTags(w).includes("tp"))) try { server.close(1011, "host did not answer"); } catch {}
       }, 15_000);
-      this.append({ from: "hub", kind: "notice", text: L(`Terminal opened on ${t.host} from ${deviceOf(t.ua)}.`, `终端已在 ${t.host} 上打开（来自 ${deviceOf(t.ua)}）。`) });
+      this.append({ from: "hub", kind: "notice", text: L(`Terminal opened on ${t.host}${targetNote(t.target)} from ${deviceOf(t.ua)}.`, `终端已在 ${t.host}${targetNote(t.target)} 上打开（来自 ${deviceOf(t.ua)}）。`) });
       return new Response(null, { status: 101, webSocket: client });
     }
     return json({ error: "not found" }, 404);

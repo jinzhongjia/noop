@@ -2781,7 +2781,7 @@ function createAttachments() {
   return { list, note, attach, unattach, attachUris, attachText, paste };
 }
 
-function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (folded: Folded | null) => void; onActions?: (acts: TaskActs | null) => void }) {
+function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (folded: Folded | null) => void; onActions?: (acts: TaskActs | null) => void; onTerminal?: (host: string, task: string) => void }) {
   // a task past the status snapshot's newest few is read on its own
   const older = signal<(TaskInfo & { decisions?: string[]; events?: HubEvent[] }) | null>(null);
   const missing = signal(false);
@@ -2793,6 +2793,10 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   void props.hub.api("GET", `/api/tasks/get?id=${encodeURIComponent(props.id)}`).then((r) => {
     if (r.ok) older.set(r.data as TaskInfo); else missing.set(true);
   });
+  // "Open terminal": only when the machine the task runs on offers a remote terminal right now
+  const termHosts = signal<string[]>([]);
+  void props.hub.api("GET", "/api/term/hosts").then((r) => { if (r.ok) termHosts.set(((r.data as { hosts?: string[] }).hosts ?? [])); }).catch(() => {});
+  const canTerm = () => !!props.onTerminal && !!t()?.host && termHosts().includes(t()!.host!);
   const cancellable = () => ["active", "inbox", "nohost", "waiting", "parked", "blocked", "proposed"].includes(t()?.state ?? "");
   const cancelling = signal(false);
   async function cancel() {
@@ -2917,6 +2921,11 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
           </Text>
           </View>
         </PageHeader>
+        <If when={canTerm()}>
+          <View style={{ flexDirection: "row", marginTop: 10 }}>
+            <Button testID="task-open-terminal" label={L(`Open terminal on ${t()!.host}`, `在 ${t()!.host} 打开终端`)} variant="secondary" size="sm" onPress={() => props.onTerminal!(t()!.host!, props.id)} />
+          </View>
+        </If>
         <If when={t()!.state === "active" ? activityLine(t()!.activity) : null}>
           {(a) => (
             <Text testID="task-activity" style={{ marginTop: 10, fontSize: 13.5, lineHeight: 19, color: a().quiet ? colors.warn : colors.muted }}>{a().text}</Text>
@@ -7308,13 +7317,15 @@ function HelpSheet(props: { open: boolean; onClose: () => void }) {
 const TERM_FONT_SIZE = "noop.term.fontSize", TERM_FONT_FAMILY = "noop.term.fontFamily";
 /** The id of the shell this device last opened on a machine, kept so the page finds it again (the machine keeps shells running). */
 const termIds = new Map<string, string>();
-const termKey = (host: string) => `noop.term.id.${host}`;
-function termIdFor(host: string): () => Promise<string> {
+/** The machine's own shell keeps `noop.term.id.<machine>`; a task's shell has its own id, so opening one never replaces the other. */
+const termKey = (host: string, task = "") => `noop.term.id.${host}${task ? `.${task}` : ""}`;
+function termIdFor(host: string, task = ""): () => Promise<string> {
+  const key = termKey(host, task);
   return async () => {
-    let id = termIds.get(host) ?? (await Storage.getItem(termKey(host))) ?? "";
+    let id = termIds.get(key) ?? (await Storage.getItem(key)) ?? "";
     if (!/^[0-9a-f]{32}$/.test(id)) id = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join(""); // a name for the owner's own shell, not a secret: the Worker only lets the owner's login ask for it
-    termIds.set(host, id);
-    void Storage.setItem(termKey(host), id);
+    termIds.set(key, id);
+    void Storage.setItem(key, id);
     return id;
   };
 }
@@ -7324,7 +7335,7 @@ function termIdFor(host: string): () => Promise<string> {
  * keys go to the shell as typed (`captureKeys="all"`), and a phone, which has no key events for its soft keyboard, types
  * into the line below and sends it with Return.
  */
-function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
+function TerminalPage(props: { hub: Hub; host: string; task?: string; repo?: string; wide: boolean }) {
   const tick = signal(0);
   const st = () => (tick(), session.state);
   const session = new TermSession({
@@ -7332,7 +7343,7 @@ function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
     wsBase: props.hub.cfg.url, token: props.hub.cfg.token,
     open: (u) => openSocket(u) as unknown as TermSocket,
     changed: () => tick.update((n) => n + 1),
-    term: termIdFor(props.host),
+    term: termIdFor(props.host, props.task),
   });
   cleanup(() => session.close()); // leaving the page only detaches: the shell keeps running on the machine
   const totp = signal("");
@@ -7351,10 +7362,11 @@ function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
   }).catch(() => {});
   const setSize = (n: number) => { n = Math.max(9, Math.min(28, n)); fontSize.set(n); void Storage.setItem(TERM_FONT_SIZE, String(n)); fit(); };
   const setFamily = (v: string) => { fontFamily.set(v); void Storage.setItem(TERM_FONT_FAMILY, v); };
-  const start = () => { const c = untracked(totp).trim(); totp.set(""); void session.start(props.host, c); };
+  const target = props.task ? { task: props.task, ...(props.repo ? { repo: props.repo } : {}) } : {};
+  const start = () => { const c = untracked(totp).trim(); totp.set(""); void session.start(props.host, c, target); };
   // Opening the page goes straight to the shell (the Worker only asks for a code when the last one is older than its grace
   // period; then the field below appears). A shell still running from last time comes back with its screen.
-  void session.start(props.host);
+  void session.start(props.host, "", target);
   const key = (e: { key: string; modifiers: { control: boolean; alt: boolean; shift: boolean; platform: boolean } }) => {
     const b = keyToBytes({ key: e.key, ctrl: e.modifiers.control, alt: e.modifiers.alt, shift: e.modifiers.shift, meta: e.modifiers.platform }, session.screen.appCursor);
     if (b != null) session.input(b);
@@ -7376,6 +7388,9 @@ function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
           </If>
         </View>
       </If>
+      <Text testID="term-where" style={{ fontSize: 13, color: colors.muted, fontFamily: MONO }}>
+        {(tick(), [props.host, props.task ? L(`Task ${props.task}`, `任务 ${props.task}`) : "", session.dir, session.fellBack ? L("(not found or not allowed: opened in Home)", "（找不到或不在允许范围：已在 Home 打开）") : ""].filter(Boolean).join(" · "))}
+      </Text>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
         <Button testID="term-font-smaller" label="A−" variant="secondary" size="sm" accessibilityLabel={L("Smaller text", "字体变小")} onPress={() => setSize(fontSize() - 1)} />
         <Text style={{ fontSize: 13, color: colors.muted, minWidth: 28, textAlign: "center" }}>{fontSize()}</Text>
@@ -7422,7 +7437,7 @@ function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
 }
 type Route =
   | { name: "channel" }
-  | { name: "terminal"; host: string }
+  | { name: "terminal"; host: string; task?: string; repo?: string }
   | { name: "team" }
   | { name: "task"; id: string }
   | { name: "host"; host: string }
@@ -8797,7 +8812,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "tasks": return L("All tasks", "全部任务");
       case "reports": return L("Reports", "报告");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
-      case "terminal": return L(`Terminal ${r.host}`, `终端 ${r.host}`);
+      case "terminal": return r.task ? L(`Terminal ${r.host} · ${r.task}`, `终端 ${r.host} · ${r.task}`) : L(`Terminal ${r.host}`, `终端 ${r.host}`);
       case "notify": return L("Notifications", "通知");
       case "settings": return phoneSectionTitle(r.section);
       case "member": return displayName(r.id);
@@ -8897,11 +8912,11 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   const content = (r: Route) => {
     switch (r.name) {
       case "channel": return channelPage();
-      case "task": return <TaskDetail hub={hub} id={r.id} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} />;
+      case "task": return <TaskDetail hub={hub} id={r.id} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} onTerminal={(host, task) => nav.push({ name: "terminal", host, task })} />;
       case "tasks": return <TaskHistory hub={hub} wide={wide()} onTask={openTask} />;
       case "reports": return <ReportsPage docs={allReports()} wide={wide()} width={chatRoom()} onOpen={(d) => reading.set({ src: d.src, name: d.name, at: readerAt() })} />;
       case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} onTask={openTask} onTerminal={() => nav.push({ name: "terminal", host: r.host })} />;
-      case "terminal": return <TerminalPage hub={hub} host={r.host} wide={wide()} />;
+      case "terminal": return <TerminalPage hub={hub} host={r.host} task={r.task} repo={r.repo} wide={wide()} />;
       case "team":
         return (
           <If

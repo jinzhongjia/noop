@@ -6,7 +6,7 @@
 //
 //   1. one hibernating socket to /api/term/host (the Worker answers our "ping" without waking up, so idle costs nothing);
 //   2. the owner opens a terminal → the Worker sends {"type":"open",id,cols,rows} on it;
-//   3. we dial /api/term/pipe?id=<id> and attach to a shell on a pty in $HOME; binary frames are the pty's bytes both ways,
+//   3. we dial /api/term/pipe?id=<id> and start the shell on a pty in $HOME (or in the folder `open` asks for: see termCwd); binary frames are the pty's bytes both ways,
 //      text frames are {"type":"resize",cols,rows} in, {"type":"ready"|"exit",…} out;
 //   4. closing the pipe (or 30 min without input, or 12 hours) only detaches: the shell keeps running and the next open with the
 //      same `term` id repaints it from its screen. It ends when it exits, on {"type":"kill"}, after 12 h unattended,
@@ -18,9 +18,12 @@
 // Switching the terminal off is different: that destroys every shell (destroyAll) and the holder exits.
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
+import { readdirSync, realpathSync, statSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
 import { type Cfg } from "./core";
 import { selfCommand } from "./self";
 import { CTL, DETACH_MS, HOLDER_PROTOCOL, FrameReader, IN, MAX_TERMS, OUT, Out, RING, TERM_ID, ctlFrame, dataFrame, holderSocketPath, parseCtl, pushRing, size, splitData, spawnPty, type SpawnPty, type Pty } from "./term-holder";
+import { localCheckout, workspaceName, workspaceRoot } from "./workspaces";
 
 export { DETACH_MS, MAX_TERMS, RING, pushRing, spawnPty };
 export type { SpawnPty, Pty };
@@ -54,6 +57,40 @@ interface Attached { send(b: Uint8Array): void; drain(): void; text(o: unknown):
 interface AttachReq { tid: string; cols: number; rows: number; shell: string; cwd: string; env: Record<string, string> }
 
 const BAD_HOLDER = /different version|did not answer/;
+const expand = (p: string, home: string) => resolve(p.replace(/^~(?=$|\/)/, home));
+const real = (p: string) => { try { return realpathSync(p); } catch { return ""; } };
+const isDir = (p: string) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+const TASK = /^[A-Za-z0-9._-]{1,64}$/;
+
+/** Where a new shell starts. `open.task` (+ `repo`): that task's workspace under the workspace root, else the repo's main checkout;
+ *  `open.cwd`: a folder. Either way the real path (symlinks and `..` resolved) must be an existing directory inside Home, the
+ *  workspace root or a `[resources].work_dirs` entry; anything else, or nothing asked, is Home. `fellBack` says a request was not honoured. */
+export function termCwd(cfg: Cfg, open: { cwd?: unknown; task?: unknown; repo?: unknown }, home = homedir()): { dir: string; fellBack: boolean } {
+  const roots = [home, workspaceRoot(cfg, home), ...((cfg.resources?.work_dirs ?? []) as string[]).map((d) => expand(String(d), home))].map(real).filter(Boolean);
+  const allowed = (p: string) => { const r = real(p); return r && isDir(r) && roots.some((root) => r === root || r.startsWith(root.endsWith(sep) ? root : root + sep)) ? r : ""; };
+  const text = (v: unknown) => (typeof v === "string" && v.length <= 512 && !/[\u0000-\u001f\u007f]/.test(v) ? v : "");
+  const task = text(open.task), repo = text(open.repo), cwd = text(open.cwd);
+  const want = !!(open.task || open.cwd);
+  const found = (() => {
+    if (open.task) {
+      if (!TASK.test(task)) return "";
+      const root = workspaceRoot(cfg, home);
+      const direct = repo ? allowed(join(root, workspaceName(repo, task))) : "";
+      if (direct) return direct;
+      if (!repo) { // no repo named: the one folder "<repo>-<task>" in the workspace root
+        let names: string[] = []; try { names = readdirSync(root).filter((n) => n.endsWith(`-${task}`)); } catch {}
+        const hits = names.map((n) => allowed(join(root, n))).filter(Boolean);
+        if (hits.length === 1) return hits[0];
+      }
+      if (!repo) return "";
+      const co = localCheckout(repo, cfg);
+      return !/^[~/]/.test(repo) && co === resolve(repo) ? "" : allowed(co); // "no checkout found" comes back as a path relative to the daemon's own folder: not a place // the worktree is gone: the repo's own checkout
+    }
+    return cwd ? allowed(expand(cwd, home)) : "";
+  })();
+  return { dir: found || home, fellBack: want && !found };
+}
+
 
 /** The daemon's side of the Term Holder socket: one connection, shared by all sessions. */
 export class HolderLink {
@@ -188,12 +225,12 @@ function defaultSpawnHolder(path: string, detachMs?: number) {
   proc.unref();
 }
 
-type Env = { wsBase: string; token: string; host: string; link: HolderLink; cwd: string; shell: string; idleMs: number; maxMs: number };
+type Env = { wsBase: string; token: string; host: string; link: HolderLink; cfg: Cfg; cwd: string; shell: string; idleMs: number; maxMs: number };
 
 /** One attach: dial the pipe the Worker is waiting on, then wire it to a shell held by the Term Holder (a new one, or the one
  *  `open.term` names if it is still running). Closing the pipe detaches; the shell itself ends when it exits, after `detachMs`
  *  unattended, or on {"type":"kill"}. Returns a function that detaches it. */
-export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?: unknown; term?: unknown }, onDone: () => void): () => void {
+export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?: unknown; term?: unknown; cwd?: unknown; task?: unknown; repo?: unknown }, onDone: () => void): () => void {
   const id = String(open.id ?? "");
   if (!/^[0-9a-f]{32}$/.test(id)) { onDone(); return () => {}; }
   const tid = TERM_ID.test(String(open.term ?? "")) ? String(open.term) : id;
@@ -241,9 +278,12 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
   const cols = size(open.cols, 10, 500, 80), rows = size(open.rows, 3, 200, 24);
   ws.onopen = () => {
     ping = setInterval(() => { try { ws.send("ping"); } catch {} }, 60_000); // answered by the Worker without waking it
-    o.link.attach({ tid, cols, rows, shell: o.shell, cwd: o.cwd, env: shellEnv() }, me).then(() => {
+    // only a NEW shell picks its folder (the holder ignores cwd for one that is still running)
+    const where = open.task || open.cwd ? termCwd(o.cfg, open, o.cwd) : { dir: o.cwd, fellBack: false };
+    o.link.attach({ tid, cols, rows, shell: o.shell, cwd: where.dir, env: shellEnv() }, me).then(() => {
       if (ended) return;
       attached = true;
+      if (open.task || open.cwd) me.text({ type: "cwd", dir: where.dir, fellBack: where.fellBack });
       for (const d of early.splice(0)) handle(d);
     }, (err) => {
       me.text({ type: "exit", code: 127, error: String((err as Error).message ?? err).slice(0, 200) });
@@ -287,7 +327,7 @@ export function startTermHost(cfg: Cfg, host: string, opts: { sock?: string; spa
   // the machine key goes over this socket and the relay is not authenticated any other way: no plaintext off this machine
   if (!/^wss:\/\//i.test(base) && !/^ws:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?(\/|$)/i.test(base)) { console.log("terminal: refused, the Worker address must be https:// (plain http only for localhost)"); return null; }
   const link = new HolderLink(opts.sock, opts.spawnHolder, opts.detachMs);
-  const env: Env = { wsBase: base, token: cfg.server.token, host, link, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS };
+  const env: Env = { wsBase: base, token: cfg.server.token, host, link, cfg, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS };
   const live = new Set<() => void>();
   let backoff = 5_000, stopped = false, current: WebSocket | null = null;
   const connect = () => {
