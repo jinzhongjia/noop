@@ -934,8 +934,10 @@ export async function runOneShot(o: {
 }
 
 /** One quick structured call for routing (the planner's fallback chain in order); null when none answered.
- * Uses `onAccounts` so shared keys (Settings → Keys) and account failover apply here just as in chat and judge. */
-export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
+ * Uses `onAccounts` so shared keys (Settings → Keys) and account failover apply here just as in chat and judge.
+ * `onFail` sees each failed attempt's output: the planner runs every tick, often while no task can start, so a network
+ *  the model API refuses has to be reported from here too or a whole outage passes without a word. */
+export async function quickAsk(prompt: string, cfg: Cfg, logFile: string, onFail?: (output: string) => void): Promise<any> {
   const steps = roleChain(cfg, "planner").filter((s) => Bun.which(s.cli));
   const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
   const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
@@ -946,7 +948,7 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string): Promi
       const { out, err } = await runOneShot({ cli: step.cli, model: step.model, prompt, cfg, account: a, timeoutMs, lowReasoning: true });
       log += `${step.cli}/${a.name} ${step.model}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
       const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
-      try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
+      try { return { result: JSON.parse(m![1]), output: out }; } catch { onFail?.(`${out}\n${err}`); return { result: null, output: `${out}\n${err}` }; }
     }, { onlyUsable: anyUsable, model: step.model });
     if (result) break;
   }
