@@ -8,7 +8,9 @@
 //
 // Only an owner session may open a terminal: the machine key (HUB_TOKEN, held by every machine) cannot, so a stolen
 // worker can not open a shell on the others. It could still register a machine's name to *receive* that machine's
-// terminals (the key is shared, so names are not proof): a re-registration over a live socket is announced in the chat.
+// terminals. Per-machine tokens (machines.ts) claim the first name they register and keep it, and nobody else can take it;
+// the root key and old shared keys are not bound, so a re-registration over a socket that still answers the Worker's
+// probe is announced in the chat with both IPs (a leftover socket that stays silent is replaced without an alert).
 // The authenticator (2FA, required) is asked again for every terminal. Every open is announced too, so a hijacked
 // session shows up.
 //

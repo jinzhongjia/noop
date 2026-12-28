@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pickShell, shellEnv, startTermHost, superviseTerm, termEnabled } from "../src/term";
 
-type Ctl = { host?: any; pipe?: any; pipeAuth?: string | null; frames: (string | Uint8Array)[]; pipeClosed: boolean; hostAuth?: string | null };
+type Ctl = { host?: any; pipe?: any; pipeAuth?: string | null; frames: (string | Uint8Array)[]; hostFrames: string[]; pipeClosed: boolean; hostAuth?: string | null };
 let server: ReturnType<typeof Bun.serve> | null = null, stop: (() => void) | null = null;
 afterEach(() => { stop?.(); stop = null; server?.stop(true); server = null; });
 
 function fakeWorker() {
-  const c: Ctl = { frames: [], pipeClosed: false };
+  const c: Ctl = { frames: [], hostFrames: [], pipeClosed: false };
   server = Bun.serve({
     port: 0,
     fetch(req, s) {
@@ -21,7 +21,7 @@ function fakeWorker() {
     },
     websocket: {
       open(ws: any) { if (ws.data.kind === "host") c.host = ws; else c.pipe = ws; },
-      message(ws: any, m: any) { if (ws.data.kind === "pipe") c.frames.push(typeof m === "string" ? m : new Uint8Array(m)); },
+      message(ws: any, m: any) { if (ws.data.kind === "host" && typeof m === "string") c.hostFrames.push(m); if (ws.data.kind === "pipe") c.frames.push(typeof m === "string" ? m : new Uint8Array(m)); },
       close(ws: any) { if (ws.data.kind === "pipe") c.pipeClosed = true; },
     },
   });
@@ -67,6 +67,15 @@ test.skipIf(process.platform === "win32")("open → a real shell in Home: input,
   c.pipe.send(new TextEncoder().encode("exit 3\n"));
   await until(() => c.frames.some((f) => typeof f === "string" && f.includes('"exit"')));
   expect(c.frames.find((f) => typeof f === "string" && f.includes('"exit"'))).toContain('"code":3');
+});
+
+test("the Worker's liveness probe is answered with the same nonce", async () => {
+  const c = fakeWorker();
+  stop = startTermHost(cfgFor(server!.port as number), "box-1");
+  await until(() => !!c.host);
+  c.host.send(JSON.stringify({ type: "probe", n: "abc123" }));
+  await until(() => c.hostFrames.some((f) => f.includes("probe-ack")));
+  expect(JSON.parse(c.hostFrames.find((f) => f.includes("probe-ack")) as string)).toEqual({ type: "probe-ack", n: "abc123" });
 });
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
