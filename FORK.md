@@ -22,8 +22,8 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 
 ## Upstream sync
 
-Upstream commits are reviewed up to **`e58cbdf`** (huacnlee/noop `main`, 2026-12-27). The next review starts from
-`git log e58cbdf..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
+Upstream commits are reviewed up to **`812a892`** (huacnlee/noop `main`, 2026-12-28). The next review starts from
+`git log 812a892..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
 (`Ported from upstream huacnlee/noop@<hash>`).
 
 From `5783df7..51b1a1b`, taken: `385e100`, `7c12221`, `c8cc933`, `b2eea3d`, `c63fbb8`, `975c646`, `cf0dfbb`,
@@ -35,6 +35,9 @@ From `5783df7..51b1a1b`, taken: `385e100`, `7c12221`, `c8cc933`, `b2eea3d`, `c63
 From `51b1a1b..e58cbdf`, taken: `9c05dde`, `0835752`, `360c826`, `581422e`, `def4307`, `bc9c8de`, `a2720ea`, `e58cbdf`,
 `0fab074`, `bc5ff1f`, and the lockfile of `8100bb2` (NSH 0.11.1, pinned in `mise.toml`). Skipped: `a157e6b`, `bcad5cd` (self-update),
 `ffbec8f` (model name in the signature; the fork's signature differs). Earlier ports `#702`..`#718` are listed in git log.
+
+From `e58cbdf..812a892`, taken: `976a18a`, `1ea8f1d`, `aa60ea0`, `52e51b8`, `1cb9628`, `812a892`. Skipped: `04fbfb4` (#735; the fork's
+`onAccounts` already has `onlyUsable` and its router call uses it), `a32bde4` (#738, self-update).
 
 Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
 `backend/test/*.spec.ts` → `test/*.test.ts`, `App.tsx` and `src/state/` → `app/`, `src/ui/` → `app/ui/`;
