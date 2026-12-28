@@ -92,6 +92,11 @@ test("failoverAccount respects custom fallbacks.execution order and omits exclud
   const all = () => true;
   expect(failoverAccount(cfg, { cli: "claude", name: "a", dir: "" }, ["claude"], all)?.cli).toBe("opencode");
   expect(failoverAccount(cfg, { cli: "claude", name: "a", dir: "" }, ["claude"], (c) => c !== "opencode")).toBeNull();
+  // accounts this run already tried are skipped, so a broken CLI cannot be picked again
+  expect(failoverAccount(cfg, { cli: "claude", name: "a", dir: "" }, ["claude"], all, undefined, (a) => a.cli === "opencode")).toBeNull();
+  const base = { accounts: cfg.accounts };
+  expect(failoverAccount(base, { cli: "claude", name: "a", dir: "" }, ["claude"], all, undefined, (a) => a.cli === "codex")?.cli).toBe("agy");
+  expect(failoverAccount(base, { cli: "claude", name: "a", dir: "" }, ["claude"], all, undefined, (a) => a.cli !== "claude")).toBeNull();
 });
 
 test("onAccounts skips cooling accounts immediately when onlyUsable is true", async () => {
@@ -262,6 +267,27 @@ test("ClaudeProcessModel captures stderr on early exit so quota/auth failures ar
       stderr: "pipe",
     });
     return { proc, system: "SYS" };
+  };
+  const conv = await sh.open("SYS");
+  try {
+    await expect(conv.send("hi")).rejects.toThrow(/429 rate limit exceeded/);
+  } finally {
+    conv.close();
+  }
+});
+
+test("ClaudeProcessModel still reports the real error when the stdin write hits EPIPE (Linux)", async () => {
+  const sh = new ClaudeProcessModel("", "sh", 5000, undefined);
+  // override spawn to run a tiny script that writes a quota error to stderr and exits 1
+  (sh as any).spawn = () => {
+    const proc = Bun.spawn(["sh", "-c", "echo 'API Error: 429 rate limit exceeded' >&2; exit 1"], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    // Linux throws EPIPE from write() once the child is gone; macOS does not. Force it so the test is not timing dependent.
+    const stdin = { write: () => { throw Object.assign(new Error("EPIPE: broken pipe, write"), { code: "EPIPE" }); }, flush() {}, end() {} };
+    return { proc: { stdin, stdout: proc.stdout, stderr: proc.stderr, kill: () => proc.kill() } as any, system: "SYS" };
   };
   const conv = await sh.open("SYS");
   try {

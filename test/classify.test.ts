@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { classify, isTransientOverload, networkBlocked, quotaCooldownUntil, reportFailure, statedReset, usable } from "../src/accounts";
+import { classify, cliUnavailable, isTransientOverload, networkBlocked, quotaCooldownUntil, reportFailure, statedReset, usable } from "../src/accounts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HOME_DIR, P } from "../src/core";
@@ -64,6 +64,17 @@ test("Claude's login that reached its time limit enters the auth failover path",
   expect(classify("load test reached its time limit; 3 of 40 tests failed")).toBeNull();
 });
 
+test("a CLI that never got a model reply is reported as CLI unavailable, not as a login problem", () => {
+  // Antigravity's ACP server when it cannot reach daily-cloudcode-pa.googleapis.com: login succeeded, model config did not.
+  const agy = "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n[exit 1] acp: ⚠ failed to construct executor: plan model not specified; you must specify a valid model";
+  expect(cliUnavailable(agy)).toBe(true);
+  expect(classify(agy)).toBeNull(); // not a quota/auth wall: the account stays usable, another CLI is tried
+  expect(failureKind(`agent returned no result block. tail: ${agy}`, agy)).toBe("cli");
+  expect(cliUnavailable("ERROR: Reconnecting... 5/5 (workspace routing discovery failed)")).toBe(true);
+  expect(cliUnavailable("Post https://x: net/http: TLS handshake timeout")).toBe(true);
+  expect(cliUnavailable("Error: bun: command not found")).toBe(false);
+});
+
 test("the production gateway 503 is not exhausted API credit", () => {
   expect(classify("API Error: 503 No available accounts: no available accounts. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway.")).toBeNull();
 });
@@ -106,6 +117,10 @@ test("a network Anthropic refuses is neither a login nor a quota problem", () =>
   const gw = "API Error: 503 No available accounts: no available accounts (request id: x). This is a server-side issue, usually temporary — try again in a moment.";
   expect(failureKind("agent returned no result block", gw)).toBe("gateway");
   expect(failureKind("agent returned no result block", "API Error: 529 overloaded")).toBe("tooling"); // quota wall: handled by failover
+  // the connection to the model API dropped mid-run (T-J0893); the hook error after it is only the CLI shutting down
+  const dropped = "API Error: Connection dropped (ECONNRESET). A VPN, firewall, or security software can cause this. Check those or switch networks, then try again.\n[exit 1] SessionEnd hook [node x.mjs SessionEnd] failed: Hook cancelled";
+  expect(failureKind("agent returned no result block", dropped)).toBe("gateway");
+  expect(failureKind("agent returned no result block", "git fetch: ECONNRESET\n[exit 1] boom")).toBe("tooling"); // only the model API's own drop counts
 });
 
 test("a ChatGPT web-page 403 is the network, not the medic", () => {

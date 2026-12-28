@@ -43,7 +43,7 @@ import { Speech } from "nsh-extra";
 import fs from "fs/promises";
 import type { InputRef, InputStyle, JSX, ScrollRef, ViewStyle } from "nsh";
 import type { SpeechSession } from "nsh-extra";
-import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewCustomNode, type TextViewInline } from "nsh/base";
+import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewClasses, type TextViewCustomNode, type TextViewInline } from "nsh/base";
 // MenuButton through the namespace: runtimes before NSH's native iOS controls (longbridge/nsh#1736) lack the export, and
 // a missing named import would fail to link. Without it iOS keeps the drawn menu.
 import * as nshBase from "nsh/base";
@@ -65,7 +65,7 @@ import { badgeCount } from "./badge";
 import { attachmentName, docTitle, isDoc, isImage, recentDocs } from "./files";
 import logoDark from "./logo-dark.png";
 import logoLight from "./logo-light.png";
-import { parseHubMarkdown } from "./markdown";
+import { parseHubMarkdown, wideTables } from "./markdown";
 import { messageTags, taskTagId } from "./message-tags";
 import { type Channel, channelDigest, sortChannels } from "./channels";
 import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./read";
@@ -239,6 +239,8 @@ import {
 } from "./hub";
 import { notificationFor, type NotifyRules } from "./notify";
 import { type McpServer, mcpServers, mcpProblem, mcpVars, formatPairs, parsePairs, splitCommand, joinCommand } from "./mcp-servers";
+import { TermSession, termColor, TERM_BG, TERM_FG, type TermSocket } from "./term-client";
+import { keyToBytes } from "./term-keys";
 import { DEMO_CODE, DEMO_EMAIL, DEMO_TOKEN, DEMO_TOTP, DEMO_URL, hubFetch, isDemo, openSocket, type Socket } from "./demo";
 // Email sign-in code length (cloud/src/index.ts CODE_LEN): letters and digits, case-insensitive.
 const CODE_LEN = 8;
@@ -797,8 +799,8 @@ function Custom(props: { node: TextViewCustomNode; small: boolean }) {
   );
 }
 
-/** Selectable message Markdown. */
-function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean }) {
+/** Selectable message Markdown. `classes`: of its parts (`wideTables`). */
+function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean; classes?: TextViewClasses }) {
   const small = !!(props.muted || props.quiet);
   const k = () => props.scale ?? 1;
   const fontSize = () => (props.quiet ? 13 : props.muted ? size.small : size.text) * k();
@@ -813,6 +815,7 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
       <TextView
         document={doc()}
         selectable
+        classes={props.classes}
         onLinkPress={({ url }) => {
           const task = taskTagId(url);
           if (task) taskLink(task);
@@ -1417,6 +1420,10 @@ function DocAttachment(props: { src: string; name: string; testID?: string }) {
 const releaseKeyboard = () => { if (platform.os === "macos") Keyboard.dismiss(); };
 
 const DOC_SCALES = [0.875, 1, 1.125, 1.25, 1.4];
+/** The reader's text column, its side padding included. */
+const DOC_COLUMN = 760;
+/** The most a wide table reaches past the text on each side, so on a very wide window it still belongs to the text. */
+const DOC_TABLE_ROOM = 200;
 /** The narrowest reader that also lists recent reports: a 220pt list plus room for the text. */
 const DOC_LIST_MIN_PANE = 600;
 /** The reader's report list is folded away to give the text the whole pane; kept for the session. */
@@ -1440,6 +1447,7 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
   // left on macOS, caption buttons on the right on Windows and Linux): keep the buttons clear of them
   const edge = () => hasWindow && props.mode === "dialog" && !!props.expanded;
   const step = signal(1);
+  const padding = () => (props.wide ? 28 : 20);
   // looked up once per report, so a re-render never fetches again by itself
   const cell = computed(() => { const src = props.doc.src; return untracked(() => docBody(src)); });
   const body = () => cell()();
@@ -1451,6 +1459,8 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
     const t = setTimeout(() => shown.set(src), 16);
     cleanup(() => clearTimeout(t));
   });
+  // only a report with a table takes the classes: TextView lays a very long list out in full when it has any
+  const tables = () => (/\||<table/i.test(body().text ?? "") ? wideTables(DOC_COLUMN, padding(), DOC_TABLE_ROOM) : undefined);
   const ready = () => shown() === props.doc.src && body().text !== null;
   const btn = (p: { id: string; icon: IconName; label: string; on?: boolean; disabled?: boolean; pop?: boolean; onPress: () => void }) => (
     <IconButton testID={p.id} icon={p.icon} label={p.label} size="sm" selected={p.on} disabled={p.disabled} pop={p.pop} onPress={p.onPress} />
@@ -1522,8 +1532,8 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
           </View>
         </Scroll>
       </If>
-      <Scroll style={{ flex: 1 }} onTouchStartCapture={releaseKeyboard}>
-        <View selectable style={{ width: "100%", maxWidth: 760, alignSelf: "center", gap: 12, paddingHorizontal: props.wide ? 28 : 20, paddingTop: 28, paddingBottom: 48 }}>
+      <Scroll class="@container" style={{ flex: 1 }} onTouchStartCapture={releaseKeyboard}>
+        <View selectable style={{ width: "100%", maxWidth: DOC_COLUMN, alignSelf: "center", gap: 12, paddingHorizontal: padding(), paddingTop: 28, paddingBottom: 48 }}>
           <If when={ready()} else={
             <View style={{ gap: 10, alignItems: "flex-start" }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1535,7 +1545,7 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
               </If>
             </View>
           }>
-            <Rich text={body().text ?? ""} scale={DOC_SCALES[step()]} report />
+            <Rich text={body().text ?? ""} scale={DOC_SCALES[step()]} report classes={tables()} />
           </If>
         </View>
       </Scroll>
@@ -3078,7 +3088,74 @@ const accountTitle = (a: { cli: string; name: string; label?: string }) => a.lab
 
 const ago = (iso?: string) => { const s = since(iso); return s === L("just now", "刚刚") || !s ? s : L(`${s} ago`, `${s}前`); };
 
-function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (id: string) => void }) {
+/**
+ * Settings → Machines → one machine: switch its remote terminal on or off. Turning it on asks for a fresh 2FA code (the Worker
+ * checks it, cloud/src/index.ts) and the machine picks the change up from its settings within about a minute; turning it off
+ * needs nothing. A machine that was set to offer a terminal in its own config.local.toml shows as on and can only be changed there.
+ */
+function TerminalSwitch(props: { hub: Hub; host: string; onOpen: () => void }) {
+  const on = signal(false), online = signal(false), asking = signal(false), busy = signal(false), loaded = signal(false);
+  const totp = signal(""), error = signal("");
+  const load = async () => {
+    const r = await props.hub.api("GET", "/api/term/hosts").catch(() => null);
+    if (!r?.ok) return;
+    const d = r.data as { hosts?: string[]; enabled?: string[] };
+    on.set((d.enabled ?? []).includes(props.host)); online.set((d.hosts ?? []).includes(props.host)); loaded.set(true);
+  };
+  void load();
+  // while the machine has not taken the change yet, look again every few seconds
+  const poll = setInterval(() => { if (untracked(on) !== untracked(online)) void load(); }, 5000);
+  cleanup(() => clearInterval(poll));
+  const set = async (enabled: boolean, code = "") => {
+    busy.set(true); error.set("");
+    try {
+      const r = await props.hub.api("POST", "/api/term/enable", { host: props.host, enabled, ...(code ? { totp: code } : {}) });
+      if (!r.ok) { error.set(String(r.data.error ?? `HTTP ${r.status}`)); totp.set(""); return; } // each code works once: type a new one
+      on.set(enabled); asking.set(false); totp.set("");
+      if (!enabled) online.set(false);
+    } finally { busy.set(false); }
+  };
+  const toggle = (next: boolean) => { if (next) { asking.set(true); error.set(""); } else { asking.set(false); void set(false); } };
+  const config = () => online() && !on(); // on from the machine's own config: nothing to switch here
+  return (
+    <If when={loaded()}>
+      <View style={{ gap: 8, marginTop: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <Text style={{ fontSize: 14, color: colors.muted }}>{L("Remote terminal", "远程终端")}</Text>
+          <If when={!config()}>
+            <Switch testID={`term-enabled-${props.host}`} label={L("Remote terminal", "远程终端")} checked={on() || asking()} disabled={busy()} onChange={toggle} />
+          </If>
+          <If when={config()}>
+            <Text testID={`term-config-${props.host}`} style={{ fontSize: 13, color: colors.faint }}>{L("On in this machine's config.local.toml", "已在这台机器的 config.local.toml 开启")}</Text>
+          </If>
+          <If when={online()}>
+            <Button testID={`terminal-${props.host}`} label={L("Open terminal", "打开终端")} variant="secondary" onPress={props.onOpen} />
+          </If>
+          <If when={on() && !online()}>
+            <Text testID={`term-waiting-${props.host}`} style={{ fontSize: 13, color: colors.faint }}>{L("Waiting for the machine to pick it up (about a minute)", "等这台机器读到设置（约一分钟）")}</Text>
+          </If>
+        </View>
+        <If when={asking()}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <Input
+              autoComplete="off" autoCorrect={false} testID="term-enable-totp" keyboardType="number-pad" maxLength={6}
+              accessibilityLabel={L("2FA code", "两步验证码")} placeholder={L("2FA code", "两步验证码")}
+              value={totp()} onChange={({ value }) => totp.set(value)} onSubmit={() => { void set(true, untracked(totp).trim()); }}
+              style={{ width: 140, fontFamily: MONO, fontSize: 15, color: colors.text }}
+            />
+            <Button testID="term-enable-confirm" label={L("Turn on", "开启")} variant="primary" disabled={busy()} onPress={() => { void set(true, untracked(totp).trim()); }} />
+            <Button testID="term-enable-cancel" label={L("Cancel", "取消")} variant="secondary" onPress={() => { asking.set(false); error.set(""); totp.set(""); }} />
+          </View>
+        </If>
+        <If when={error()}>
+          <Text testID="term-enable-error" style={{ fontSize: 13, color: colors.muted }}>{error()}</Text>
+        </If>
+      </View>
+    </If>
+  );
+}
+
+function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (id: string) => void; onTerminal: () => void }) {
   const h = () => props.hub.status()?.hosts.find((x) => x.host === props.host);
   const clisWithAccounts = () => [...new Set((h()?.accounts ?? []).map((a) => a.cli))];
   // The owner pins how this machine signs in; "auto" fails over between subscription and API key by itself.
@@ -3132,6 +3209,7 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
             <If when={h()!.rev}>
               <RevLink host={h()!} />
             </If>
+            <TerminalSwitch hub={props.hub} host={props.host} onOpen={props.onTerminal} />
             <If when={h()!.lan}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <Text style={{ fontSize: 14, color: colors.muted }}>{L("LAN IP", "局域网 IP")}</Text>
@@ -4799,7 +4877,7 @@ function Section(props: { title?: string; hint?: string; testID?: string; glass?
 /** A row of a section, at least 48 pt tall: a label (and a line under it), then a value, a control or a chevron. */
 /** The code a machine runs: the short commit, a link to it on GitHub. */
 function RevLink(props: { host: HostInfo }) {
-  const short = () => (props.host.rev ?? "").slice(0, 7);
+  const short = () => [props.host.release, (props.host.rev ?? "").slice(0, 7)].filter(Boolean).join(" · ");
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       <Text style={{ fontSize: 14, color: colors.muted }}>{L("Version", "版本")}</Text>
@@ -5932,6 +6010,11 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
   const timer = setInterval(() => clock.set(Date.now()), 5000);
   cleanup(() => clearInterval(timer));
   const request = () => props.hub.status()?.update?.at;
+  // the Worker's release and commit as "v1.4.6 · abc1234"; either alone when only one was injected at deploy
+  const workerLine = () => {
+    const w = props.hub.status()?.worker;
+    return [w?.version, w?.rev?.slice(0, 7)].filter(Boolean).join(" · ") || undefined;
+  };
   const toneColor = (t: UpdateLine["tone"]) => (t === "ok" ? colors.up : t === "bad" ? colors.danger : colors.muted);
   // This app's own code: the release it was built for, or the OTA package it runs (nsh/updater).
   const ota = runningPackage();
@@ -5971,6 +6054,7 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
       <If when={shell}>
         <SetRow label={L("App shell", "外壳")} value={shell?.tone === "ok" ? shellText : undefined} detail={shell?.tone === "bad" ? shellText : undefined} tone={shell?.tone === "bad" ? "danger" : undefined} testID="version-shell" below={<ShellUpdate state={shellUpdate()} onUpdate={() => void (promptForUpdate ? askForUpdate(false) : updates.installShell())} />} />
       </If>
+      <SetRow label={L("Cloud Worker", "云端 Worker")} value={workerLine() ?? L("Unknown", "未知")} testID="version-worker" />
       <Each of={hosts()} key={(h) => h.host}>
         {(h) => {
           const line = () => updateLine(h(), request(), clock());
@@ -5978,7 +6062,7 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
             <SetRow
               label={h().host}
               badge={h().primary ? <PrimaryBadge host={h().host} /> : undefined}
-              value={h().rev?.slice(0, 7) ?? L("Unknown", "未知")}
+              value={h().release ?? h().rev?.slice(0, 7) ?? L("Unknown", "未知")}
               chevron={!!props.onMachine}
               onPress={props.onMachine ? () => props.onMachine!(h().host) : undefined}
               testID={`version-${h().host}`}
@@ -6638,7 +6722,7 @@ function Grouped(props: { testID?: string; settings?: Settings; children: JSX.El
     <View style={{ flex: 1, backgroundColor: platform.os === "ios" ? (isDark() ? "#1c1c1e" : "#f2f2f2") : colors.background }}>
       <If when={props.settings}><SaveNote settings={props.settings!} /></If>
       <Scroll testID={props.testID} style={{ flex: 1 }}>
-        <View style={{ width: "100%", maxWidth: 640, alignSelf: "center", gap: 24, paddingTop: 16, paddingBottom: Math.max(32, safeArea().bottom + 16) }}>{props.children}</View>
+        <View style={{ width: "100%", maxWidth: 880, alignSelf: "center", gap: 24, paddingTop: 16, paddingBottom: Math.max(32, safeArea().bottom + 16) }}>{props.children}</View>
       </Scroll>
     </View>
   );
@@ -7221,8 +7305,124 @@ function HelpSheet(props: { open: boolean; onClose: () => void }) {
 // ---------------------------------------------------------------- chat
 
 /** The pages of the stack: the channel, what the sidebar opens, and settings with the pages it pushes on phones. */
+const TERM_FONT_SIZE = "noop.term.fontSize", TERM_FONT_FAMILY = "noop.term.fontFamily";
+/** The id of the shell this device last opened on a machine, kept so the page finds it again (the machine keeps shells running). */
+const termIds = new Map<string, string>();
+const termKey = (host: string) => `noop.term.id.${host}`;
+function termIdFor(host: string): () => Promise<string> {
+  return async () => {
+    let id = termIds.get(host) ?? (await Storage.getItem(termKey(host))) ?? "";
+    if (!/^[0-9a-f]{32}$/.test(id)) id = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join(""); // a name for the owner's own shell, not a secret: the Worker only lets the owner's login ask for it
+    termIds.set(host, id);
+    void Storage.setItem(termKey(host), id);
+    return id;
+  };
+}
+
+/**
+ * A shell in the machine's Home folder (cloud/src/term.ts, src/term.ts). The Worker asks for a fresh 2FA code each time; the
+ * keys go to the shell as typed (`captureKeys="all"`), and a phone, which has no key events for its soft keyboard, types
+ * into the line below and sends it with Return.
+ */
+function TerminalPage(props: { hub: Hub; host: string; wide: boolean }) {
+  const tick = signal(0);
+  const st = () => (tick(), session.state);
+  const session = new TermSession({
+    api: (m, p, b) => props.hub.api(m, p, b),
+    wsBase: props.hub.cfg.url, token: props.hub.cfg.token,
+    open: (u) => openSocket(u) as unknown as TermSocket,
+    changed: () => tick.update((n) => n + 1),
+    term: termIdFor(props.host),
+  });
+  cleanup(() => session.close()); // leaving the page only detaches: the shell keeps running on the machine
+  const totp = signal("");
+  const line = signal("");
+  // font: size and family, kept on this device
+  const fontSize = signal(13), fontFamily = signal("");
+  let bounds = { width: 0, height: 0 };
+  const cell = () => ({ w: fontSize() * 0.6, h: Math.round(fontSize() * 1.31) });
+  const fit = () => { if (bounds.width) session.resize(bounds.width / cell().w - 2, bounds.height / cell().h); };
+  const family = () => fontFamily().trim() || MONO;
+  void Promise.all([Storage.getItem(TERM_FONT_SIZE), Storage.getItem(TERM_FONT_FAMILY)]).then(([sz, fam]) => {
+    const n = Number(sz);
+    if (n >= 9 && n <= 28) fontSize.set(Math.round(n));
+    if (fam) fontFamily.set(fam);
+    fit();
+  }).catch(() => {});
+  const setSize = (n: number) => { n = Math.max(9, Math.min(28, n)); fontSize.set(n); void Storage.setItem(TERM_FONT_SIZE, String(n)); fit(); };
+  const setFamily = (v: string) => { fontFamily.set(v); void Storage.setItem(TERM_FONT_FAMILY, v); };
+  const start = () => { const c = untracked(totp).trim(); totp.set(""); void session.start(props.host, c); };
+  // Opening the page goes straight to the shell (the Worker only asks for a code when the last one is older than its grace
+  // period; then the field below appears). A shell still running from last time comes back with its screen.
+  void session.start(props.host);
+  const key = (e: { key: string; modifiers: { control: boolean; alt: boolean; shift: boolean; platform: boolean } }) => {
+    const b = keyToBytes({ key: e.key, ctrl: e.modifiers.control, alt: e.modifiers.alt, shift: e.modifiers.shift, meta: e.modifiers.platform }, session.screen.appCursor);
+    if (b != null) session.input(b);
+  };
+  const quick: [string, string][] = [["Esc", "\x1b"], ["Tab", "\t"], ["^C", "\x03"], ["^D", "\x04"], ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["←", "\x1b[D"], ["→", "\x1b[C"]];
+  return (
+    <View style={{ flex: 1, gap: 8, padding: props.wide ? 16 : 8 }}>
+      <If when={st() === "closed" || st() === "idle"}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <Input
+            autoComplete="off" autoCorrect={false} testID="term-totp" keyboardType="number-pad" maxLength={6}
+            accessibilityLabel={L("2FA code", "两步验证码")} placeholder={L("2FA code", "两步验证码")}
+            value={totp()} onChange={({ value }) => totp.set(value)} onSubmit={start}
+            style={{ width: 140, fontFamily: MONO, fontSize: 15, color: colors.text }}
+          />
+          <Button testID="term-open" label={st() === "closed" && session.error ? L("Reconnect", "重新连接") : L("Open terminal", "打开终端")} variant="primary" onPress={start} />
+          <If when={(tick(), session.error)}>
+            <Text style={{ fontSize: 13, color: colors.muted, flexShrink: 1 }}>{session.error}</Text>
+          </If>
+        </View>
+      </If>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <Button testID="term-font-smaller" label="A−" variant="secondary" size="sm" accessibilityLabel={L("Smaller text", "字体变小")} onPress={() => setSize(fontSize() - 1)} />
+        <Text style={{ fontSize: 13, color: colors.muted, minWidth: 28, textAlign: "center" }}>{fontSize()}</Text>
+        <Button testID="term-font-larger" label="A+" variant="secondary" size="sm" accessibilityLabel={L("Larger text", "字体变大")} onPress={() => setSize(fontSize() + 1)} />
+        <Input
+          autoComplete="off" autoCorrect={false} autoCapitalize="none" testID="term-font-family"
+          accessibilityLabel={L("Font family", "字体")} placeholder={L("Font (e.g. JetBrains Mono)", "字体（如 JetBrains Mono）")}
+          value={fontFamily()} onChange={({ value }) => setFamily(value)}
+          style={{ width: 200, fontFamily: MONO, fontSize: 13, color: colors.text }}
+        />
+        <If when={st() === "live"}>
+          <Button testID="term-kill" label={L("End shell", "结束 shell")} variant="secondary" size="sm" onPress={() => session.kill()} />
+        </If>
+      </View>
+      <View
+        focusable captureKeys="all" testID="term-screen"
+        onKeyDown={key}
+        onLayout={({ bounds: b }) => { bounds = { width: b.size.width, height: b.size.height }; fit(); }}
+        style={{ flex: 1, backgroundColor: TERM_BG, borderRadius: 8, padding: 8, overflow: "hidden" }}
+      >
+        <Each of={(tick(), session.screen.visible())}>
+          {(row) => (
+            <Text style={{ fontFamily: family(), fontSize: fontSize(), lineHeight: cell().h, color: TERM_FG, numberOfLines: 1 }}>
+              {row().length ? row().map((r) => (
+                <Text style={{ color: termColor(r.inverse ? (r.bg ?? 0) : r.fg) ?? (r.inverse ? TERM_BG : TERM_FG), backgroundColor: termColor(r.inverse ? (r.fg ?? 7) : r.bg) ?? (r.inverse ? TERM_FG : undefined), fontWeight: r.bold ? "700" : "400", opacity: r.dim ? 0.6 : 1, textDecorationLine: r.underline ? "underline" : "none" }}>{r.text}</Text>
+              )) : " "}
+            </Text>
+          )}
+        </Each>
+      </View>
+      <If when={st() === "live"}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <Each of={quick}>{(q) => <Button label={q()[0]} variant="secondary" size="sm" onPress={() => session.input(session.screen.appCursor && /^\x1b\[[A-D]$/.test(q()[1]) ? q()[1].replace("[", "O") : q()[1])} />}</Each>
+          <Input
+            autoComplete="off" autoCorrect={false} autoCapitalize="none" testID="term-line"
+            accessibilityLabel={L("Type here and press Return", "在此输入，回车发送")} placeholder={L("Type here, Return sends", "在此输入，回车发送")}
+            value={line()} onChange={({ value }) => line.set(value)} onSubmit={() => { session.input(untracked(line) + "\r"); line.set(""); }}
+            style={{ flex: 1, minWidth: 160, fontFamily: MONO, fontSize: 14, color: colors.text }}
+          />
+        </View>
+      </If>
+    </View>
+  );
+}
 type Route =
   | { name: "channel" }
+  | { name: "terminal"; host: string }
   | { name: "team" }
   | { name: "task"; id: string }
   | { name: "host"; host: string }
@@ -8063,30 +8263,39 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   keymap.bind("mod+,", openTeam, { when: "always" });
   keymap.bind("mod+b", () => setSidebarOpen(!untracked(sidebarOpen)), { when: "always" });
   keymap.bind("mod+shift+l", toggleTheme, { when: "always" });
-  keymap.bind(
-    {
-      "/": () => composer?.focus(),
-      "shift+/": () => help.set(!untracked(help)),
-      j: () => step(1),
-      k: () => step(-1),
-      r: () => target() && reply(target()!),
-      g: jumpToEnd,
-      "shift+g": jumpToEnd,
-      ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [String(i + 1), () => choose(i)])),
-    },
-    { when: "notEditing" },
-  );
+  // Not on the terminal page: there every key is the shell's (typing `clear` with a decision waiting hit R, which replied
+  // to it and left the page for the chat).
+  effect(() => {
+    if (top().name === "terminal") return;
+    cleanup(keymap.bind(
+      {
+        "/": () => composer?.focus(),
+        "shift+/": () => help.set(!untracked(help)),
+        j: () => step(1),
+        k: () => step(-1),
+        r: () => target() && reply(target()!),
+        g: jumpToEnd,
+        "shift+g": jumpToEnd,
+        ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [String(i + 1), () => choose(i)])),
+      },
+      { when: "notEditing" },
+    ));
+  });
   // The same moves with Alt work while typing, so the cursor never has to leave the composer.
-  keymap.bind(
-    {
-      "alt+j": () => step(1),
-      "alt+k": () => step(-1),
-      "alt+r": () => target() && reply(target()!),
-      "alt+g": jumpToEnd,
-      ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`alt+${i + 1}`, () => choose(i)])),
-    },
-    { when: "always" },
-  );
+  // (not on the terminal page, where Alt+letter is the shell's: readline's Alt+B, Alt+F, Alt+R…)
+  effect(() => {
+    if (top().name === "terminal") return;
+    cleanup(keymap.bind(
+      {
+        "alt+j": () => step(1),
+        "alt+k": () => step(-1),
+        "alt+r": () => target() && reply(target()!),
+        "alt+g": jumpToEnd,
+        ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`alt+${i + 1}`, () => choose(i)])),
+      },
+      { when: "always" },
+    ));
+  });
   // Escape is NSH's: it closes the newest menu, alert or dialog, else leaves the focused field, else goes back a page. A
   // binding takes the key from all of them, so it exists only while there is something NSH does not do by itself. The command
   // list has its own. Touch devices with a hardware keyboard do not leave a field or a page by themselves.
@@ -8588,6 +8797,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "tasks": return L("All tasks", "全部任务");
       case "reports": return L("Reports", "报告");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
+      case "terminal": return L(`Terminal ${r.host}`, `终端 ${r.host}`);
       case "notify": return L("Notifications", "通知");
       case "settings": return phoneSectionTitle(r.section);
       case "member": return displayName(r.id);
@@ -8690,7 +8900,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "task": return <TaskDetail hub={hub} id={r.id} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} />;
       case "tasks": return <TaskHistory hub={hub} wide={wide()} onTask={openTask} />;
       case "reports": return <ReportsPage docs={allReports()} wide={wide()} width={chatRoom()} onOpen={(d) => reading.set({ src: d.src, name: d.name, at: readerAt() })} />;
-      case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} onTask={openTask} />;
+      case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} onTask={openTask} onTerminal={() => nav.push({ name: "terminal", host: r.host })} />;
+      case "terminal": return <TerminalPage hub={hub} host={r.host} wide={wide()} />;
       case "team":
         return (
           <If

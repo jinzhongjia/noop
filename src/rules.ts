@@ -9,8 +9,9 @@
 //     listed with its path too (nothing is cut in the middle, nothing disappears without a trace),
 //   - a memory file that outgrows FILE_BUDGET makes the primary host queue one compaction task (maybeCompactMemory):
 //     an agent merges duplicates and moves superseded entries verbatim to memory/archive/, with a diff in reports/.
-import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { DATA, HOME_DIR, MEMORY_LOGS, P, isMemoryArchive, list, newTask, readDoc, writeDoc } from "./core";
 
 export const RULES_FILE = join(HOME_DIR, "rules.md");
@@ -45,7 +46,7 @@ export function buildRules(data = DATA, budget = RULES_BUDGET): RulesBuild {
       if (dir === "memory" && LOGS.has(f)) { omitted.push({ path, chars: text.length, why: "log" }); continue; }
       if (dir === "memory" && isArchive(f)) { omitted.push({ path, chars: text.length, why: "archive" }); continue; }
       if (dir === "memory" && text.length > FILE_BUDGET) oversized.push({ path, chars: text.length });
-      const part = `<!-- ${path} -->\n${text}`;
+      const part = `[${path}]\n${text}`; // visible: Claude drops HTML comments, and a prompt names files it expects here
       if (used + part.length + 2 > budget) { omitted.push({ path, chars: text.length, why: "budget" }); continue; }
       used += part.length + 2;
       parts.push(part);
@@ -75,8 +76,23 @@ export function writeRules(): boolean {
   const old = existsSync(RULES_FILE) ? readFileSync(RULES_FILE, "utf8") : "";
   if (old === body) return false;
   mkdirSync(HOME_DIR, { recursive: true });
-  writeFileSync(RULES_FILE, body);
+  const tmp = `${RULES_FILE}.${process.pid}.tmp`; // renamed into place: an agent starting right now reads the old or the new file, never half of one
+  writeFileSync(tmp, body);
+  renameSync(tmp, RULES_FILE);
   return true;
+}
+
+/** rules.md as a Claude Code run with this config folder loads it, or "" when its CLAUDE.md does not import the file.
+ *  Every Claude task carried policies/ and memory/ twice, once here and once in its prompt: about 34k of the prompt's
+ *  characters (T-17474, 2026-12-27). An isolated account folder has no such CLAUDE.md, and gets them in the prompt. */
+export function loadedRules(configDir = join(homedir(), ".claude"), file = RULES_FILE): string {
+  try {
+    // Claude ends an import at a space or a backslash and skips code fences: a line it would not follow does not count here
+    const text = readFileSync(join(configDir, "CLAUDE.md"), "utf8").replace(/^(```|~~~)[\s\S]*?(^\1|$(?![\s\S]))/gm, "");
+    const imports = [...text.matchAll(/^@([^\s\\]+)[ \t]*\r?$/gm)].map((m) => m[1]);
+    const at = (p: string) => resolve(configDir, p.replace(/^~(?=\/)/, homedir()));
+    return imports.some((p) => at(p) === resolve(file)) ? readFileSync(file, "utf8") : "";
+  } catch { return ""; }
 }
 
 const OPEN = ["inbox", "proposed", "active", "waiting", "blocked"];

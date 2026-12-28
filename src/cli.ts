@@ -7,22 +7,24 @@ import { $ } from "bun";
 import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
-  type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, guardMemory, heartbeat, hostCaps, hostName, journal,
+  type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, atFollowupLimit, guardMemory, heartbeat, hostCaps, hostName, journal,
   list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
 } from "./core";
 import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, tellWithdrawn, withdrawDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
 import { startScopes } from "./scope";
-import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, atFollowupLimit, buildPrompt, isCliFailure, parseResult, quickAsk, runAgent, runLimits } from "./runner";
-import { maybeCompactMemory, writeRules } from "./rules";
+import { reapTaskTmp, taskTmpEnv } from "./tasktmp";
+import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, hasResultBlock, isCliFailure, parseResult, quickAsk, runAgent, runLimits } from "./runner";
+import { loadedRules, maybeCompactMemory, writeRules } from "./rules";
 import { answersFollowUp, backoffMinutes, CHECKED_FALLBACK_MIN, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta } from "./waits";
 import { benchCmd, leaseHeld, recoverLease, resetAgents } from "./bench";
-import { allowedParallel, budget, canRunHeavy, ensureDisk, pressureOf, sample } from "./resources";
+import { allowedParallel, budget, canRunHeavy, ensureDisk, openTaskIds, pressureOf, sample } from "./resources";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { init } from "./setup";
 import { bridgeRestart, stayAwake } from "./awake";
+import { WakeWatch } from "./stall";
 import { computeMetrics, evolutionMetrics } from "./metrics";
 import { writeUsageReport } from "./usage-report";
 import { checkUnrunnable, supervise, type Withdrawn } from "./supervisor";
@@ -35,19 +37,21 @@ import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
 import { startCloudBridge } from "./cloud";
+import { superviseTerm } from "./term";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
-import { AGENT_CLIS, L, cliName, allowedClis, cliPolicy, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, knownWorkers, pausedTags, unrunnableReason, whyUnservable, runningRev, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
+import { AGENT_CLIS, L, cliName, allowedClis, cliPolicy, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, knownWorkers, pausedTags, unrunnableReason, whyUnservable, runningRev, runningRelease, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { acpRun } from "./acp-run";
 import { devinGate } from "./devin-gate";
 import { versionLine } from "./version";
-import { accountEnv, accountsStatus, classify, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
+import { accountEnv, accountsStatus, classify, cliUnavailable, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
 import { watchSimulator } from "./simulator";
 import { refreshModelCatalogs } from "./models";
 import { checkSlack, postCmd, replyCmd, sendCmd, superviseSlack, threadCmd } from "./slack";
 import * as discord from "./discord";
+import { rollbackTask } from "./snapshot";
 import { strayWorkspaces, taskWorkspace, workspaceRoot } from "./workspaces";
 
 // ------------------------------------------------------------------ routines (scheduled task generators)
@@ -247,7 +251,11 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   const metrics = agent === "architect" ? await locked(async () => evolutionMetrics(meta.source)) : undefined;
   const metricsNote = metrics ? `\n\nFleet metrics for this run, computed at task start. Use this snapshot for the current analysis:\n\`\`\`json\n${JSON.stringify(metrics, null, 2)}\n\`\`\`` : "";
   let hopNote = "";
-  for (let hop = 0; ; hop++) { // quota / login trouble: switch account or CLI on this host instead of waiting it out
+  let unclassified: { cli: string; out: string; model: string; account: string } | null = null; // an earlier CLI failed before a result; counts if the next CLI hits quota
+  const tried = new Set<string>(); // accounts this run already used, so a broken CLI cannot bounce the run back to itself
+  const acctKey = (a: { cli: string; name: string }) => `${a.cli}\0${a.name}`;
+  for (let hop = 0; ; hop++) { // quota / login trouble or a CLI that dies before a result: switch account or CLI on this host instead of waiting it out
+    if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // cancelled before this hop: do not start it
     cli = acct.cli;
     const model = executionModel(cfg, cli) || "default";
     meta.cli_used = cli; meta.model = model; meta.account = acct.name;
@@ -271,8 +279,16 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     const workCfg = limits.checkpointMinutes
       ? { ...cfg, clis: { ...cfg.clis, timeout_minutes: limits.workMinutes } }
       : cfg;
-    out = await runAgent(cli, buildPrompt(promptMeta, `${promptBody}${hopNote}`, cfg, b.note, limits), cwd, workCfg, log, !!meta.gate_override,
-      { ...b.env, ...accountEnv(acct), NOOP_AGENT: agent }, true, acct);
+    if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // cancelled while preparing this hop: do not launch
+    // Claude reads rules.md on its own (~/.claude/CLAUDE.md); a custom command may not, so it gets the rules in the prompt.
+    // Rewritten first: a hub file that changed since the last sync would not be found in it, and be sent twice again.
+    const rules = () => {
+      if (cli !== "claude" || Array.isArray(cfg.clis?.claude?.command)) return "";
+      try { writeRules(); } catch (e) { console.error(`rules.md: ${e}`); }
+      return loadedRules(accountEnv(acct).CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR);
+    };
+    out = await runAgent(cli, buildPrompt(promptMeta, `${promptBody}${hopNote}`, cfg, b.note, limits, undefined, rules()), cwd, workCfg, log, !!meta.gate_override,
+      { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent }, true, acct);
     if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // the owner cancelled it while it ran
     if (out.includes(RUN_LIMIT)) {
       const partial = parseResult(out.slice(0, out.indexOf(RUN_LIMIT)));
@@ -292,7 +308,8 @@ async function processTask(path: string, cfg: Cfg, host: string) {
           await _commitPush(`[${host}] checkpoint ${meta.id}`);
         });
         const checkpointLog = P("logs", "runs", `${meta.id}-${Date.now()}-${cli}-checkpoint.log`);
-        const hardAt = Date.parse(limits.hardAt);
+        // the work window moves out by the time the run was paused or the host slept; its checkpoint keeps the full reserve
+        const hardAt = Math.max(Date.parse(limits.hardAt), Date.now() + limits.checkpointMinutes * 60_000);
         const remainingMinutes = Math.max(0.1, (hardAt - Date.now()) / 60_000);
         const resumeAt = hardAt + 5 * 60_000;
         const resumeMinutes = Math.max(5, Math.ceil((resumeAt - Date.now()) / 60_000));
@@ -302,11 +319,11 @@ async function processTask(path: string, cfg: Cfg, host: string) {
           totalMinutes: remainingMinutes,
           workMinutes: remainingMinutes,
           checkpointMinutes: 0,
-          checkpointAt: limits.hardAt,
-          hardAt: limits.hardAt,
+          checkpointAt: new Date(hardAt).toISOString(),
+          hardAt: new Date(hardAt).toISOString(),
         };
-        const checkpointOut = await runAgent(cli, buildPrompt(promptMeta, checkpointBody, checkpointCfg, b.note, checkpointLimits),
-          cwd, checkpointCfg, checkpointLog, !!meta.gate_override, { ...b.env, ...accountEnv(acct), NOOP_AGENT: agent }, true, acct);
+        const checkpointOut = await runAgent(cli, buildPrompt(promptMeta, checkpointBody, checkpointCfg, b.note, checkpointLimits, undefined, rules()),
+          cwd, checkpointCfg, checkpointLog, !!meta.gate_override, { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent }, true, acct);
         if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; }
         const checkpoint = parseResult(checkpointOut);
         if (checkpoint.status !== "failed" && (checkpoint.status !== "waiting" || checkpoint.wait_check)) {
@@ -340,20 +357,34 @@ async function processTask(path: string, cfg: Cfg, host: string) {
       break;
     }
     res = parseResult(out);
-    const failure = isCliFailure(out, res) ? classify(out) : null;
-    if (!failure) break;
-    await reportFailure(acct, failure, out, cfg, { model: model === "default" ? undefined : model }); // puts this account on cooldown / needs-login
-    const next: typeof first | null = hop < 4 ? failoverAccount(cfg, acct, wanted, installed, crossOk) : null;
+    const cliFailure = isCliFailure(out, res); // CLI/API failure, not a task the agent intentionally reported failed
+    if (!cliFailure || (hasResultBlock(out) && classify(out) === null)) break; // a valid task result is not a CLI failure
+    const failure = classify(out); // quota/auth walls park the account; other CLI failures only switch CLI
+    // A network refused by the provider, or a gateway 5xx, follows the same network/gateway for every CLI on this host:
+    // switching CLIs would only repeat the wall (and commit a switch per hop). Leave them to the normal retry path.
+    if (!failure && (networkBlocked(out) || failureKind(res.summary, out) === "gateway")) break;
+    if (!failure) unclassified = { cli, out, model, account: acct.name };
+    tried.add(acctKey(acct));
+    if (failure) await reportFailure(acct, failure, out, cfg, { model: model === "default" ? undefined : model }); // puts this account on cooldown / needs-login
+    const next: typeof first | null = hop < 4 ? failoverAccount(cfg, acct, wanted, installed, crossOk, (a) => tried.has(acctKey(a))) : null;
     if (next) {
       const was = `${acct.cli}/${acct.name}`;
+      const why = failure === "quota" ? "out of quota" : failure === "auth" ? "needs login" : "failed before a result";
+      const whyZh = failure === "quota" ? "额度用完" : failure === "auth" ? "需要登录" : "未返回结果";
       await locked(async () => {
         await _pull();
-        journal(host, L(`🔀 ${meta.id} ${was} ${failure === "quota" ? "out of quota" : "needs login"}, rerunning here with ${next.cli}/${next.name}`, `🔀 ${meta.id} ${was} ${failure === "quota" ? "额度用完" : "需要登录"}，立即改用 ${next.cli}/${next.name} 在本机重跑`));
+        journal(host, L(`🔀 ${meta.id} ${was} ${why}, rerunning here with ${next.cli}/${next.name}`, `🔀 ${meta.id} ${was} ${whyZh}，立即改用 ${next.cli}/${next.name} 在本机重跑`));
         await _commitPush(`[${host}] ${meta.id} switch to ${next.cli}`);
       });
-      hopNote = `\n\n> Previous attempt on ${was} stopped mid-run (${failure}). First check what is already in this workspace (\`git status\`, \`git diff\`, existing commits/branches) and continue from where it left off without redoing completed work.\n`;
+      hopNote = `\n\n> Previous attempt on ${was} stopped without a task result (${failure ?? "CLI error"}). First check what is already in this workspace (\`git status\`, \`git diff\`, existing commits/branches) and continue from where it left off without redoing completed work.\n`;
       acct = next;
       continue;
+    }
+    if (!failure) break; // every allowed CLI was tried: leave a CLI failure to the normal retry/failure path
+    if (unclassified) { // an earlier CLI failed before a result: count this run through the normal retry path
+      cli = unclassified.cli; out = unclassified.out; res = parseResult(out);
+      meta.cli_used = cli; meta.model = unclassified.model; meta.account = unclassified.account;
+      break;
     }
     await locked(async () => { // nothing usable on this host → requeue
       await _pull();
@@ -425,7 +456,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   } else if (res.status === "waiting") { // parked: the slot is free until the wait is over
     const w = waitMeta(res);
     const wakes = Number(meta.wakes ?? 0);
-    const waitBase = await parkedWaitBase(res.wait_check || undefined);
+    const waitBase = await parkedWaitBase(res.wait_check || undefined, undefined, meta.id);
     // the owner's approval covers the whole task: a wait for CI before the approved merge must not revoke it
     writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, gate_override: meta.gate_override, waiting_since: meta.waiting_since || now(), parked_at: now(), wake_at: w.wake_at, wait_kind: w.kind, wakes: wakes ? String(wakes) : undefined,
       waiting_on: res.waiting_on ?? "", wait_check: res.wait_check || undefined, wait_check_base: waitBase, wait_note: res.summary?.trim() || meta.wait_note },
@@ -727,13 +758,16 @@ export function noteUnservable(cfg: Cfg, host: string, tellOwner: (text: string)
     }
     const req = [meta.host !== "any" ? meta.host : "", meta.requires].filter(Boolean).join("+");
     if (req && !meta.parked) {
+      // a laptop that comes and goes parks the same card again every few minutes: 193 such lines for 24 tasks in two days
+      const told = meta.parked_noted === req;
       meta.parked = now();
+      meta.parked_noted = req;
       writeDoc(p, meta, body);
-      journal(host, `🅿️ ${meta.id} parked until a worker can satisfy ${req}`);
+      if (!told) journal(host, `🅿️ ${meta.id} parked until a worker can satisfy ${req}`);
     }
     const hard = (meta.requires ?? "").split(",").filter((r) => !pins.includes(r)).join(",");
     const why = whyUnservable({ ...meta, requires: hard }, known);
-    if (!why || !meta.unservable_since) { // no reason: a machine that is offline now can take it, a normal wait
+    if (!why || !meta.unservable_since) { // no reason: a machine that is offline or has just paused a tag can take it, a normal wait
       if (why || meta.unservable_since) writeDoc(p, { ...meta, unservable_since: why ? now() : undefined }, body);
       continue;
     }
@@ -799,14 +833,18 @@ async function drainAndExit(why: string, host: string) {
 
 /** What a failed run blames. A network the model API refuses is the exception: it is the owner's VPN or proxy, not
  *  this machine's tooling, so it is retried without blaming tooling. */
-export function failureKind(summary: string, out: string): "network" | "gateway" | "killed" | "tooling" | "task" {
+export function failureKind(summary: string, out: string): "network" | "cli" | "gateway" | "killed" | "tooling" | "task" {
   if (networkBlocked(out)) return "network";
   if (!/agent returned no result block/.test(summary)) return "task";
   if (out.includes(`${KILLED}\n[exit 137]`)) return "killed";
   // The model API or its gateway answered 5xx ("a server-side issue, usually temporary", "No available accounts"):
   // nothing on this machine is broken. Just retry.
+  // The same goes for a connection to the API that dropped mid-run ("Connection dropped (ECONNRESET)").
   const tail = out.slice(-4000);
-  if (/API Error: 5\d\d\b/.test(tail) && classify(tail) === null) return "gateway";
+  if (/API Error: (?:5\d\d\b|Connection dropped\b)/.test(tail) && classify(tail) === null) return "gateway";
+  // The CLI never got a model reply (executor construction failed, backend DNS/TLS/connection failure): that is not a
+  // login problem, so say which CLI was unreachable instead of telling the owner to check its login.
+  if (cliUnavailable(tail)) return "cli";
   return "tooling";
 }
 
@@ -816,14 +854,23 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
   const attempt = Number(meta.attempt ?? 1);
   const kind = failureKind(summary, out);
   const blocked = kind === "network";
+  const cliFail = kind === "cli";
   const tooling = kind === "tooling";
   if (blocked) void reportNetworkBlock(cfg, host);
-  if (tooling) {
+  if (tooling || cliFail) {
     const detail = out.slice(-300).replace(/\s+/g, " ");
-    journal(host, L(`⚠️ ${meta.id} ended without a result on ${host} (tooling issue): ${detail}`, `⚠️ ${meta.id} 在 ${host} 上没有返回结果（工具问题）：${detail}`));
-    await notify(L(`${meta.id} on ${host} ended without a result (tooling issue). Check the agent CLI (${meta.cli_used ?? "agent"}) and its login.`,
-      `${meta.id} 在 ${host} 上没有返回结果（工具问题）。请检查 agent CLI（${meta.cli_used ?? "agent"}）及其登录状态。`),
-      cfg, { kind: "notice", ref: meta.id, from: `hub@${host}` }).catch(() => {});
+    if (cliFail) {
+      const used = meta.cli_used ?? "agent";
+      journal(host, L(`⚠️ ${meta.id} ended without a result on ${host} (${used} could not start or reach its API): ${detail}`, `⚠️ ${meta.id} 在 ${host} 上没有返回结果（${used} 无法启动或连不上其 API）：${detail}`));
+      await notify(L(`${meta.id} on ${host} ended without a result: ${cliName(used)} could not start or reach its API. Check that CLI's network access and model config, or switch it off.`,
+        `${meta.id} 在 ${host} 上没有返回结果：${cliName(used)} 无法启动或连不上其 API。请检查该 CLI 的网络与模型配置，或先把它关掉。`),
+        cfg, { kind: "notice", ref: meta.id, from: `hub@${host}` }).catch(() => {});
+    } else {
+      journal(host, L(`⚠️ ${meta.id} ended without a result on ${host} (tooling issue): ${detail}`, `⚠️ ${meta.id} 在 ${host} 上没有返回结果（工具问题）：${detail}`));
+      await notify(L(`${meta.id} on ${host} ended without a result (tooling issue). Check the agent CLI (${meta.cli_used ?? "agent"}) and its login.`,
+        `${meta.id} 在 ${host} 上没有返回结果（工具问题）。请检查 agent CLI（${meta.cli_used ?? "agent"}）及其登录状态。`),
+        cfg, { kind: "notice", ref: meta.id, from: `hub@${host}` }).catch(() => {});
+    }
   }
   // Being killed for memory says nothing about the task: up to three such runs do not use up its attempts
   const kills = Number(meta.killed_runs ?? 0) + (kind === "killed" ? 1 : 0);
@@ -845,7 +892,7 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
           : { attempt: String(attempt + 1) }) },
         free ? (kept?.body ?? body) : `${kept?.body ?? body}\n\n> Attempt ${attempt} failed: ${summary.slice(0, 300)}. Try a different approach.\n`);
       if (free) journal(host, `↻ ${meta.id} queued again: its run was killed, most likely for memory (${kills} of 3)`);
-      else journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : kind === "gateway" ? "model API outage" : tooling ? "tooling issue" : kind === "killed" ? "killed again" : "task failure"})`);
+      else journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : kind === "gateway" ? "model API outage" : cliFail ? "agent CLI unavailable" : tooling ? "tooling issue" : kind === "killed" ? "killed again" : "task failure"})`);
       await _commitPush(`[${host}] retry ${meta.id}`);
     });
     return;
@@ -943,9 +990,10 @@ function markWaitsReady(ids: Set<string>) {
   }
 }
 /** Run a wait_check once: its exit code, or undefined when it timed out. */
-export async function runWaitCheck(cmd: string, timeoutMs = 60_000): Promise<number | undefined> {
+export async function runWaitCheck(cmd: string, timeoutMs = 60_000, id?: string): Promise<number | undefined> {
   // Non-login: the service already carries the user's PATH, and sourcing their profile can cost seconds (conda, etc.).
-  const proc = Bun.spawn([shellBash(), "-c", cmd], { stdout: "ignore", stderr: "ignore", cwd: homedir() });
+  const proc = Bun.spawn([shellBash(), "-c", cmd], { stdout: "ignore", stderr: "ignore", cwd: homedir(),
+    env: { ...process.env, ...(id ? taskTmpEnv(id) : {}) } }); // `$TMPDIR` means what it meant to the agent that wrote the check
   const timer = setTimeout(() => proc.kill(), timeoutMs);
   const code = await proc.exited;
   clearTimeout(timer);
@@ -955,9 +1003,9 @@ export async function runWaitCheck(cmd: string, timeoutMs = 60_000): Promise<num
  * Taking it at the daemon's first check instead lost a wait whose condition came true in between: T-11872 parked at
  * 16:10:47 on `test -f …/done/T-11867.md`, T-11867 finished at 16:11:25, the first check recorded 0 as the baseline,
  * and the check never "changed" again (T-J0186, 2026-11-29). Undefined (timed out) leaves it to the first check. */
-export async function parkedWaitBase(cmd: string | undefined, timeoutMs = 20_000): Promise<string | undefined> {
+export async function parkedWaitBase(cmd: string | undefined, timeoutMs = 20_000, id?: string): Promise<string | undefined> {
   if (!cmd) return undefined;
-  const code = await runWaitCheck(cmd, timeoutMs);
+  const code = await runWaitCheck(cmd, timeoutMs, id);
   return code === undefined ? undefined : `${code} ${cmd}`;
 }
 export async function checkWaits(now = Date.now(), everyMs?: number, host?: string, primary = true): Promise<Set<string>> {
@@ -975,7 +1023,7 @@ export async function checkWaits(now = Date.now(), everyMs?: number, host?: stri
     due.push([meta.id, meta.wait_check, p]);
   }
   await Promise.all(due.map(async ([id, cmd, path]) => {
-    const code = await runWaitCheck(cmd);
+    const code = await runWaitCheck(cmd, undefined, id);
     if (code === undefined) return; // timed out: no answer this round
     const prev = waitChecks.get(id);
     const same = prev && prev.cmd === cmd;
@@ -1140,6 +1188,8 @@ export async function tick(cfg: Cfg, background = false) {
   const busyRepos = new Set(list(P("tasks", "active"), /^T-.*\.md$/).map((p) => readDoc(p).meta)
     .filter((m) => m.claimed_by === host && m.repo).map((m) => resolve(m.repo.replace(/^~/, homedir()))));
   await ensureDisk(cfg, host, busyRepos, (t) => notify(t, cfg));
+  const open = openTaskIds();
+  void reapTaskTmp((id) => open.has(id) || runningIds.has(id)); // a run being parked is in no folder for a moment
   // shared Claude keys decide which accounts the picker sees; a 15-minute-old set is fine for picking (processTask
   // refreshes it before running), so an idle tick costs no extra request
   const queuedNow = list(P("tasks", "inbox"), /^T-.*\.md$/).length;
@@ -1173,8 +1223,9 @@ export async function tick(cfg: Cfg, background = false) {
     // a task still running here can be queued again by a host that thinks this one is offline: never start it twice
     // An excluded exclusive task waits until the tasks started after it finish; its claim just failed anyway.
     const untried = (m: Record<string, string>) => !tried.has(m.id);
-    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, (m) => !runningIds.has(m.id) && untried(m) && canStart(m), benchBusy);
+    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, (m) => !runningIds.has(m.id) && untried(m) && (wake?.mayStart(m) ?? true) && canStart(m), benchBusy);
     if (!t && tried.size) break; // keep the "could not claim" stall below
+    if (!t && wake?.justWoke()) { stall = L("this machine has just woken from sleep; it starts queued tasks once it stays awake", "本机刚从睡眠中醒来，保持清醒后才启动排队的任务"); break; }
     if (!t && running === 0 && pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running)) { stall = L("no usable AI account for the queued tasks' CLIs", "排队任务允许的 CLI 在本机都没有可用账户"); break; }
     if (!t) { stall = running > 0 ? L("no queued task this host can run now (an exclusive task may be waiting for this host to drain)", "队列里没有本机现在能跑的任务（可能有独占任务在等本机空闲）") : L("no queued task this host can run now", "队列里没有本机现在能跑的任务"); break; }
     const active = await claim(t, host);
@@ -1206,6 +1257,9 @@ export async function tick(cfg: Cfg, background = false) {
 export function stallKey(stall: string): string {
   return stall.replace(/[-+]?\d+(?:\.\d+)?/g, "#");
 }
+
+/** Sleep of this host, for what a machine that has just woken should not start (backend/src/stall.ts). Only the daemon keeps it. */
+let wake: WakeWatch | undefined;
 
 /** Journal a tick that started nothing while tasks wait, at most once an hour per reason (T-2406). */
 let lastStall = "", lastStallAt = 0;
@@ -1338,6 +1392,20 @@ export const closeTask = (host: string, tid: string, done = false) => locked(asy
   return done ? "done" : "cancelled";
 });
 
+/** The daemon's first push. The heartbeat goes up with the "daemon started" journal line: both share one lazy-push slot
+ *  (sync.ts), so a journal-only push would delay the machine's first appearance in the web client by several minutes. */
+export async function announceStart(cfg: Cfg, awakeNote: string, push: (msg: string) => Promise<unknown> = _commitPush) {
+  const host = hostName(cfg);
+  await locked(async () => {
+    await _pull();
+    let stats: ReturnType<typeof sample> | undefined;
+    try { stats = sample(cfg); } catch {} // a failed resource probe must not block the first heartbeat
+    heartbeat(cfg, running, stats);
+    journal(host, `🟢 daemon started (${hostCaps(cfg).join(", ")}; ${awakeNote})`);
+    await push(`[${host}] up`);
+  });
+}
+
 async function daemon(cfg: Cfg) {
   const host = hostName(cfg);
   const every = (cfg.host?.tick_seconds ?? 60) * 1000;
@@ -1349,6 +1417,7 @@ async function daemon(cfg: Cfg) {
     await _commitPush(`[${host}] settings: ${summary.slice(0, 60)}`);
   }));
   if (isPrimary(cfg, host)) startCloudBridge(cfg);
+  superviseTerm(host, { load: loadConfig }); // remote terminal in Home: where config.local.toml or the owner (Settings → Machines) switched it on (src/term.ts)
   // optional Slack watch (Settings → Slack): one Socket Mode connection, no AI until a message concerns the owner (src/slack.ts)
   if (isPrimary(cfg, host)) superviseSlack(host, (fn) => locked(async () => { await _pull(); if (fn() !== null) await _commitPush(`[${host}] slack batch`); }));
   // optional Discord community watch (Settings → Discord): one Gateway connection, no AI until a watched channel speaks (src/discord.ts)
@@ -1471,9 +1540,11 @@ async function daemon(cfg: Cfg) {
     await _commitPush(`[${host}] recover`);
   });
   // a worker host must not sleep while the daemon runs; the result is in the start line so every host's state is visible
+  wake = new WakeWatch();
+  wake.start();
   let awake = await stayAwake();
   const awakeNote = "how" in awake ? `awake: ${awake.how}` : L(`⚠️ cannot keep this host awake: ${awake.error}`, `⚠️ 无法阻止本机睡眠：${awake.error}`);
-  await locked(async () => { await _pull(); journal(host, `🟢 daemon started (${hostCaps(cfg).join(", ")}; ${awakeNote})`); await _commitPush(`[${host}] up`); });
+  await announceStart(cfg, awakeNote);
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => void drainAndExit("stop", host));
   // a stray rejection (a voided notify) used to kill the process → systemd restart → running work requeued
   process.on("unhandledRejection", (e) => console.error("unhandled rejection", e));
@@ -1547,7 +1618,7 @@ async function status(cfg: Cfg, brief = false) {
   const stale = !beat || Date.now() - Date.parse(beat.seen) > 5 * 60_000;
   row("heartbeat", beat ? `${(stale ? C.yellow : C.green)(ago(beat.seen))}${beat.busy ? `  ${C.dim("·")} ${C.cyan(`${beat.busy} task${beat.busy === 1 ? "" : "s"} running`)}` : C.dim("  · idle")}` : C.yellow("none yet"));
   const rev = runningRev().rev;
-  row("version", rev ? `${rev.slice(0, 7)}${beat?.rev && beat.rev !== rev ? C.yellow(`  (the running service reports ${beat.rev.slice(0, 7)})`) : ""}` : C.dim("unknown"));
+  row("version", rev ? `${runningRelease() ? runningRelease() + " " : ""}${rev.slice(0, 7)}${beat?.rev && beat.rev !== rev ? C.yellow(`  (the running service reports ${beat.rev.slice(0, 7)})`) : ""}` : C.dim("unknown"));
 
   // the server this machine actually syncs with is noop.toml's; the shared config only proposes one (adopted next tick)
   const hub = String(readHubToml().cloud?.url ?? "").replace(/\/$/, ""), shared = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -1636,6 +1707,7 @@ const HELP = `Noop — your own AI team
   noop doctor                 check dependencies (agents, gh, headless GUI tools)
   noop visual …               headless display for GUI testing: start/run/shot/record/input/stop
 
+  noop rollback <task> [--run <n>] [--dry-run]   restore the task's work tree to before its run (snapshots kept in ~/.noop/snapshots)
   noop tasks                  the work queue, routines waiting for approval and open decisions
   noop tick                   one cycle: pull → routines → replies → judge → run tasks → push
   noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy|exclusive] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex|agy|opencode|devin]
@@ -1882,6 +1954,18 @@ async function main() {
       return;
     }
     case "notify": return void console.log(await notify(rest.join(" "), cfg));
+    case "rollback": { // noop rollback <task> [--run <n>] [--dry-run]: put the task's work tree back as it was before a run
+      const { values: v, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { run: { type: "string" }, "dry-run": { type: "boolean" } } });
+      if (!positionals[0]) { console.error("usage: noop rollback <task id> [--run <n>] [--dry-run]"); process.exitCode = 2; return; }
+      try {
+        const r = await rollbackTask(positionals[0], { run: v.run ? Number(v.run) : undefined, dryRun: v["dry-run"] });
+        console.log(`${v["dry-run"] ? "Would restore" : "Restored"} ${r.run.cwd} to before the run of ${r.run.at}: ${r.restored.length} files written back, ${r.removed.length} removed.`);
+        for (const f of r.restored) console.log(`  restore ${f}`);
+        for (const f of r.removed) console.log(`  remove  ${f}`);
+        if (r.undoTree) console.log("The tree as it was is saved as the newest run: `noop rollback " + positionals[0] + "` again undoes this.");
+      } catch (e) { console.error(String((e as Error).message ?? e)); process.exitCode = 1; }
+      return;
+    }
     case "workspaces": {
       const stray = await strayWorkspaces(cfg);
       console.log(`Noop workspaces: ${workspaceRoot(cfg)}`);

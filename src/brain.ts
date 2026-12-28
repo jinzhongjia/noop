@@ -155,7 +155,7 @@ export function dataActs(host: string, io = { pull: _pull, push: _commitPush }):
       await pull();
       const f = P(...op.file.split("/"));
       mkdirSync(join(f, ".."), { recursive: true });
-      const line = `- ${op.text.replace(/\s*\n\s*/g, " ")} _(owner, ${today()}, via chat)_\n`;
+      const line = memoryLine(op.text, today());
       const prev = existsSync(f) ? readFileSync(f, "utf8") : "";
       if (prev.includes(op.text.trim())) return { ok: true, file: op.file, note: "already there" };
       writeFileSync(f, prev && !prev.endsWith("\n") ? `${prev}\n${line}` : prev + line);
@@ -182,6 +182,14 @@ export function dataActs(host: string, io = { pull: _pull, push: _commitPush }):
 export interface Model {
   /** One conversation: send a user turn, get the assistant's text. close() when done. */
   open(system: string): Promise<{ send(text: string): Promise<string>; close(): void }>;
+}
+
+/** One entry for a memory file: a single "- " line that says who asked and when. The chat model often writes that itself,
+ *  as in "… (owner, 2026-12-10, via chat)"; adding the tag again had left 98 lines with it twice (T-17474). */
+export function memoryLine(text: string, day: string): string {
+  const one = text.trim().replace(/\s*\n\s*/g, " ").replace(/^- /, "");
+  const tagged = new RegExp(`[（(][^（()）]*(?:owner|老板)[^（()）]*${day}`).test(one);
+  return `- ${one}${tagged ? "" : ` _(owner, ${day}, via chat)_`}\n`;
 }
 
 const BRAIN_DIR = join(HOME_DIR, "brain"); // empty cwd: no project CLAUDE.md, no repo context for the CLI to load
@@ -268,8 +276,12 @@ export class ClaudeProcessModel implements Model {
     };
     return {
       send: async (text: string) => {
-        stdin.write(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n");
-        stdin.flush();
+        // A process that already exited (quota/auth failure) makes the write fail with EPIPE; swallow it so nextResult()
+        // reports the real reason from stdout/stderr instead of a bare EPIPE.
+        try {
+          stdin.write(JSON.stringify({ type: "user", message: { role: "user", content: text } }) + "\n");
+          stdin.flush();
+        } catch {}
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           return await Promise.race([nextResult(), new Promise<string>((_, rej) => { timer = setTimeout(() => rej(new Error("model timeout")), this.timeoutMs); })]);

@@ -446,6 +446,19 @@ export async function saveSettings(patch: Record<string, unknown>) {
   return settingsView();
 }
 
+/** The owner switched a machine's terminal on or off in the app (the Worker has already asked for 2FA). It is kept in settings.json
+ *  (`terminal.hosts`), which every machine reads, and only for that machine's name; src/term.ts follows it. */
+export async function setTerminalHost(host: string, enabled: boolean) {
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(host)) return;
+  const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
+  const hosts: Record<string, boolean> = { ...(cur.terminal?.hosts ?? {}) };
+  if (enabled) hosts[host] = true; else delete hosts[host];
+  const next = { ...cur, terminal: { ...(cur.terminal ?? {}), hosts } };
+  if (!Object.keys(hosts).length) { delete next.terminal.hosts; if (!Object.keys(next.terminal).length) delete next.terminal; }
+  writeFileSync(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
+  await settingsHook?.(`terminal ${host} ${enabled ? "on" : "off"}`);
+}
+
 const ID = /^\s*([DLP]-[A-Z]?\d{4})\b[\s:：,，\-]*([\s\S]*)$/;
 
 /** Owner said something (local chat or via the cloud inbox): answer an open D-/P-/L- item, or hand it to lead. */

@@ -4,14 +4,14 @@ import { OFFLINE_AFTER_MINUTES } from "../cloud/src/budget";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { homedir, networkInterfaces } from "node:os";
 import { machineName } from "./machine";
-import { simulatorFault } from "./simulator";
+import { simulatorFault, simulatorFaultSince } from "./simulator";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import * as sync from "./sync";
 import { recoverMemory, snapshotMemory } from "./integrity";
 import { BUILTIN_ROUTINES } from "./builtin-routines";
 import { COMPILED } from "./self";
 import { type ModelOption, loadModelCatalog } from "./models";
-import { DEFAULT_REPO, REV } from "./version";
+import { DEFAULT_REPO, REV, VERSION } from "./version";
 
 /** Framework code (this repo). */
 export const CODE = resolve(import.meta.dir, "..");
@@ -50,6 +50,8 @@ export function loadConfig(): Cfg {
   const ui = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
   const local = read("config.local.toml") as Cfg;
   const cfg: Cfg = merge(merge(merge(sync.readHubToml(), read("config.toml")), ui), local);
+  // a machine that must never offer a shell says so in its own config.local.toml; the shared config.toml's `enabled = false` is only the default
+  if ((local as Cfg).terminal?.enabled === false) cfg.terminal = { ...cfg.terminal, veto: true };
   // built-in routines (src/builtin-routines.ts) unless config.toml defines one of the same name
   cfg.routine = Array.isArray(cfg.routine) ? cfg.routine : [];
   for (const b of BUILTIN_ROUTINES) if (!cfg.routine.some((r: any) => r.name === b.name)) {
@@ -270,12 +272,22 @@ export function unrunnableReason(reqs: string[], hostCapsList: string[][]): stri
     ?? (hostCapsList.some((caps) => norm.every((r) => capOk(r, caps))) ? "" : norm.join("+"));
 }
 
+/** How long a tag may stay paused and still count as one its machine has. An overloaded Mac gets its simulators back within
+ *  minutes to an hour; after this long somebody has to look at the machine. */
+const BRIEF_PAUSE_MS = 3 * 3600_000;
+/** The tags a machine has, with those it paused a short while ago: it is expected to offer them again by itself. A pause
+ *  without a start time (older code) counts as a long one. */
+const expectedCaps = (h: Pick<HostBeat, "caps" | "paused" | "paused_since">): string[] =>
+  [...h.caps, ...Object.keys(h.paused ?? {}).filter((t) => Date.now() - Date.parse(h.paused_since?.[t] ?? "") < BRIEF_PAUSE_MS)];
+
 /** Why no machine in `hosts` can take a task, for the people and agents who have to correct it: the tags nobody has, or
- *  which machine has which part of the set, plus any tag a machine has paused. "" when one of them, online or not, can. */
-export function whyUnservable(meta: Record<string, string>, hosts: Pick<HostBeat, "host" | "caps" | "paused">[]): string {
-  if (!hosts.length || hosts.some((h) => matches(meta, h.caps))) return "";
+ *  which machine has which part of the set, plus any tag a machine has paused. "" when one of them can, even if it is
+ *  offline or has only just paused a tag: that is a normal wait. */
+export function whyUnservable(meta: Record<string, string>, hosts: Pick<HostBeat, "host" | "caps" | "paused" | "paused_since">[]): string {
+  const expected = hosts.map((h) => ({ host: h.host, caps: expectedCaps(h) }));
+  if (!hosts.length || expected.some((h) => matches(meta, h.caps))) return "";
   const reqs = taskReqs(meta);
-  const having = (r: string) => hosts.filter((h) => capOk(r, h.caps)).map((h) => h.host);
+  const having = (r: string) => expected.filter((h) => capOk(r, h.caps)).map((h) => h.host);
   const nobody = reqs.filter((r) => !having(r).length);
   const why = nobody.length
     ? L(`no machine has ${nobody.map((r) => `"${r}"`).join(", ")}`, `没有机器带${nobody.map((r) => `「${r}」`).join("、")}标签`)
@@ -550,8 +562,10 @@ export const workerDisabled = (cfg: Cfg): boolean =>
 
 export type HostBeat = { host: string; caps: string[]; seen: string; busy: number; version: string; stats?: any;
   /** Tags this machine should have but leaves out of `caps` for now, each with the reason. */ paused?: Record<string, string>;
+  /** When each paused tag was paused, in the server's time like `seen`; older heartbeats omit it. */ paused_since?: Record<string, string>;
   /** True when this host has disabled task execution; older heartbeats omit it. */ worker_disabled?: boolean;
   /** The noop code this host runs: its commit and that commit's page. */ rev?: string; rev_url?: string;
+  /** Its release label: the tag it was built from ("v1.4.6", or "v1.4.6-3-gabc1234" past a tag); absent from older daemons. */ release?: string;
   /** Its private IPv4 address on the local network; absent when none can be found. */ lan?: string;
   /** Per running task: when its agent last showed a sign of life and what it was doing. */ activity?: Record<string, Activity>;
   /** Its AI accounts: how each signs in, as whom, its state, and which one runs next (src/accounts.ts accountsInfo). */ accounts?: unknown[];
@@ -580,6 +594,11 @@ export function runningRev(): { rev?: string; rev_url?: string } {
   return (codeRev = { rev, rev_url: rev && repo ? `https://github.com/${repo}/commit/${rev}` : undefined });
 }
 
+/** The release label of the running code: a tag-based `git describe`, never a bare hash or the "dev" fallback. */
+export function runningRelease(): string | undefined {
+  return /^v?\d+\.\d+/.test(VERSION) ? VERSION : undefined;
+}
+
 type Iface = { address: string; family: string | number; internal: boolean };
 /** Virtual adapters whose private addresses are not the machine's LAN address (VPN, proxy TUN, containers, VMs). */
 const VIRTUAL_IFACE = /^(utun|tun|tap|wg|tailscale|zt|docker|br-|veth|virbr|vmnet|vboxnet|bridge|llw|awdl|anpi|ap\d|lo|vEthernet)/i;
@@ -599,6 +618,10 @@ export const pausedTags = (): Record<string, string> | undefined => {
   const fault = simulatorFault();
   return fault ? { ios: fault } : undefined;
 };
+const pausedSince = (): Record<string, string> | undefined => {
+  const since = Date.parse(simulatorFaultSince() ?? "");
+  return since ? { ios: new Date(since + sync.clockSkewMs()).toISOString() } : undefined;
+};
 
 let beatAccounts: ((cfg: Cfg) => unknown[]) | null = null;
 /** accounts.ts imports core, so it hands its reporter in instead of being imported here. */
@@ -614,7 +637,7 @@ export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
+  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), paused_since: pausedSince(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), release: runningRelease(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
 }
 
 /** Caps of every machine that has ever written a heartbeat, paused ones included. Offline hosts stay listed, so a routine
@@ -744,6 +767,10 @@ export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0, canS
   return (running > 0 ? cands.find(({ m }) => !isExclusive(m)) : top)?.p ?? null;
 }
 
+/** Past max_followup_depth a result's followups are not created (it stops runaway chains); the run is told up front. */
+export const atFollowupLimit = (meta: Record<string, string | undefined>, cfg: Cfg): boolean =>
+  Number(meta.depth ?? 0) + 1 > (cfg.fleet?.max_followup_depth ?? 4);
+
 /** Move inbox → active and push. The Worker's compare-and-swap commit is the distributed lock between machines. */
 export const claim = (path: string, host: string) => locked(() => _claim(path, host));
 async function _claim(path: string, host: string): Promise<string | null> {
@@ -751,9 +778,14 @@ async function _claim(path: string, host: string): Promise<string | null> {
   const raw = readFileSync(path);
   const { meta, body } = readDoc(path);
   const dest = P("tasks", "active", `${meta.id}.md`);
-  writeDoc(dest, { ...meta, parked: undefined, unservable_since: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
+  writeDoc(dest, { ...meta, parked: undefined, parked_noted: undefined, unservable_since: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
   unlinkSync(path);
-  if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) return dest;
+  if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) {
+    // The winner may have claimed the task and already moved it on (waiting, done). The commit then conflicts only on the
+    // queued copy we both deleted, the pull drops our claim, and the retry has nothing left to send: true without a claim.
+    // The task is the winner's: starting it crashed the worker, and putting it back would run it twice.
+    return existsSync(dest) && readDoc(dest).meta.claimed_by === host ? dest : null;
+  }
   // undo only our claim (other pending local results stay queued); after a lost race the pull already applied the winner
   sync.revertLocal([relative(DATA, dest), relative(DATA, path)]);
   // A claim of ours restored from the sync base is a stale copy: its delete never reached the Worker, so the base still
@@ -798,6 +830,23 @@ export function guardMemory(host: string, opts: { full?: boolean } = {}) {
   } catch (e) { console.error("memory guard failed", e); }
 }
 
+/** A lesson may open with "[ttl 7d] " (or "[ttl:7d]"): temporary state ("this week's freeze") that should not sit in the
+ *  prompt tail for good. The tag is written as ", ttl 7d" inside the " _(source, date)_" suffix, so isLesson still matches. */
+const TTL_PREFIX = /^\[ttl[ :]\s*(\d{1,4})\s*d(?:ays?)?\]\s*/i;
+const TTL_TAG = /^(.*) _\(([^()]*?), (\d{4}-\d{2}-\d{2})(?:, ttl (\d+)d)?\)_\s*$/;
+/** Same lesson modulo case, spacing and punctuation (CJK letters and digits count, so two different Chinese lessons never collapse). */
+export const normLesson = (t: string) => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+type LessonLine = { text: string; source: string; date: string; ttl?: number };
+export function parseLessonLine(line: string): LessonLine | undefined {
+  if (!line.startsWith("- ")) return;
+  const m = TTL_TAG.exec(line.slice(2));
+  return m ? { text: m[1], source: m[2], date: m[3], ttl: m[4] ? Number(m[4]) : undefined } : undefined;
+}
+const lessonLine = (l: LessonLine) => `- ${l.text} _(${l.source}, ${l.date}${l.ttl ? `, ttl ${l.ttl}d` : ""})_`;
+const addDays = (date: string, n: number) => { const d = new Date(`${date}T12:00:00`); d.setDate(d.getDate() + n); return d.toLocaleDateString("sv-SE"); };
+/** A temporary lesson is expired once its date + ttl days is before `now`. */
+export const lessonExpired = (l: LessonLine, now = today()) => !!l.ttl && addDays(l.date, l.ttl) < now;
+
 export function remember(agent: string, lessons: string[] | undefined, source: string) {
   // a single lesson the model sent as a bare string (not the array the spec asks for) is still a lesson
   const list = (Array.isArray(lessons) ? lessons : typeof lessons === "string" ? [lessons] : [])
@@ -805,8 +854,80 @@ export function remember(agent: string, lessons: string[] | undefined, source: s
   if (!list.length) return;
   const f = P("agents", agent, "memory.md");
   if (!existsSync(f)) { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, `# ${agent} memory\n\n`); }
-  appendFileSync(f, list.map((l) => `- ${l} _(${source}, ${today()})_\n`).join(""));
+  const lines = readFileSync(f, "utf8").split("\n");
+  const seen = new Map<string, number>(); // normalized text -> line index of the lesson already on file
+  lines.forEach((ln, i) => { const p = parseLessonLine(ln); if (p) seen.set(normLesson(p.text), i); });
+  const fresh: string[] = [];
+  let touched = false;
+  for (const raw of list) {
+    const m = TTL_PREFIX.exec(raw);
+    const ttl = m ? Number(m[1]) : undefined;
+    const text = raw.replace(TTL_PREFIX, "").trim();
+    if (!text) continue;
+    const key = normLesson(text);
+    const at = seen.get(key);
+    if (at !== undefined && at < 0) continue; // repeated within this very call
+    if (at !== undefined) { // a repeat only refreshes the date (and a ttl, if the repeat carries one); the original text stays
+      const p = parseLessonLine(lines[at])!;
+      lines[at] = lessonLine({ ...p, date: today(), ttl: ttl ?? p.ttl });
+      touched = true;
+    } else {
+      seen.set(key, -1 - fresh.length);
+      fresh.push(lessonLine({ text, source, date: today(), ttl }));
+    }
+  }
+  if (touched) writeFileSync(f, lines.join("\n"));
+  if (fresh.length) appendFileSync(f, fresh.join("\n") + "\n");
+  archiveExpiredLessons(f, source);
   archiveAgentMemory(f, source);
+}
+
+/** Moves lessons whose ttl ran out to the archive, verbatim (the ttl tag included): archived, never deleted. */
+export function archiveExpiredLessons(f: string, source: string, now = today()): string[] {
+  const lines = readFileSync(f, "utf8").split("\n");
+  const moved = new Set<number>();
+  lines.forEach((ln, i) => { const p = parseLessonLine(ln); if (p && lessonExpired(p, now)) moved.add(i); });
+  if (!moved.size) return [];
+  const written = writeArchive(f, lines.filter((_, i) => moved.has(i)), `${source}, expired ttl`);
+  writeFileSync(f, lines.filter((_, i) => !moved.has(i)).join("\n"));
+  return written;
+}
+
+export type ConsolidationCluster = { remove: string[]; replacement?: string };
+export type ConsolidationReport = { ok: boolean; errors: string[]; removed: string[]; added: string[]; before: number; after: number };
+/** evolve-style consolidation, previewable. Each cluster names lessons (their text, any case/punctuation) to replace by one
+ *  synthesized lesson. Invariant: a cluster is never deleted without a synthesized replacement; an unknown lesson or an empty
+ *  replacement aborts the whole plan. Removed lessons go to the archive verbatim. With `dryRun` nothing on disk changes. */
+export function consolidateMemory(f: string, clusters: ConsolidationCluster[], source: string, opts: { dryRun?: boolean } = {}): ConsolidationReport {
+  const text = readFileSync(f, "utf8");
+  const lines = text.split("\n");
+  const idx = new Map<string, number>();
+  lines.forEach((ln, i) => { const p = parseLessonLine(ln); if (p) idx.set(normLesson(p.text), i); });
+  const errors: string[] = [];
+  const moved = new Set<number>();
+  const added: string[] = [];
+  clusters.forEach((c, n) => {
+    const rep = (c.replacement ?? "").trim();
+    if (!c.remove?.length) { errors.push(`cluster ${n}: nothing to remove`); return; }
+    if (!rep) { errors.push(`cluster ${n}: would delete ${c.remove.length} lesson(s) without a synthesized replacement`); return; }
+    for (const t of c.remove) {
+      const i = idx.get(normLesson(t));
+      if (i === undefined) errors.push(`cluster ${n}: no such lesson: ${t.slice(0, 60)}`);
+      else moved.add(i);
+    }
+    added.push(rep);
+  });
+  const removed = [...moved].sort((a, b) => a - b).map((i) => lines[i]);
+  const report: ConsolidationReport = { ok: !errors.length, errors, removed, added: added.map((a) => lessonLine({ text: a, source, date: today() })), before: text.length, after: text.length };
+  if (errors.length) { report.removed = []; report.added = []; return report; }
+  const kept = lines.filter((_, i) => !moved.has(i));
+  while (kept.length && kept[kept.length - 1] === "") kept.pop();
+  const out = kept.join("\n") + "\n" + report.added.join("\n") + (report.added.length ? "\n" : "");
+  report.after = out.length;
+  if (opts.dryRun) return report;
+  writeArchive(f, removed, `${source}, consolidated`);
+  writeFileSync(f, out);
+  return report;
 }
 
 /** An agent's memory.md reaches its prompt through readTail(…, 8000) in runner.ts, so a longer file loses its oldest
@@ -823,19 +944,8 @@ export const AGENT_MEMORY_KEEP = 6000;
 const ARCHIVE_LINES = 140;
 const isLesson = (line: string) => line.startsWith("- ") && /_\([^()]*\)_\s*$/.test(line);
 
-export function archiveAgentMemory(f: string, source: string): string[] {
-  const text = readFileSync(f, "utf8");
-  if (text.length <= AGENT_MEMORY_BUDGET) return [];
-  const lines = text.split("\n");
-  const moved = new Set<number>();
-  let size = text.length;
-  for (let i = 0; i < lines.length && size > AGENT_MEMORY_KEEP; i++) {
-    if (!isLesson(lines[i])) continue;
-    moved.add(i);
-    size -= lines[i].length + 1;
-  }
-  if (!moved.size) return [];
-  const old = lines.filter((_, i) => moved.has(i));
+/** Appends lines verbatim to memory-archive-<date>[-n].md next to `f` (< ~150 lines per file); returns the files written. */
+function writeArchive(f: string, old: string[], source: string): string[] {
   const written: string[] = [];
   const day = today();
   let n = 0;
@@ -848,6 +958,22 @@ export function archiveAgentMemory(f: string, source: string): string[] {
     else writeFileSync(out, `# archived memory (oldest entries, moved verbatim; ${source}, ${day})\n\n${chunk}`);
     written.push(out);
   }
+  return written;
+}
+
+export function archiveAgentMemory(f: string, source: string): string[] {
+  const text = readFileSync(f, "utf8");
+  if (text.length <= AGENT_MEMORY_BUDGET) return [];
+  const lines = text.split("\n");
+  const moved = new Set<number>();
+  let size = text.length;
+  for (let i = 0; i < lines.length && size > AGENT_MEMORY_KEEP; i++) {
+    if (!isLesson(lines[i])) continue;
+    moved.add(i);
+    size -= lines[i].length + 1;
+  }
+  if (!moved.size) return [];
+  const written = writeArchive(f, lines.filter((_, i) => moved.has(i)), source);
   writeFileSync(f, lines.filter((_, i) => !moved.has(i)).join("\n"));
   return written;
 }
@@ -868,16 +994,19 @@ export function readTail(p: string, tail = 12000): string {
 export const MEMORY_KEEP = ["focus.md", "owner.md", "principles.md"];
 /** memory/ for every task and judge prompt. Kept files go last, in MEMORY_KEEP order, so principles.md is the last one cut.
  *  At 12000 characters the window held focus.md (9.4k) and owner.md whole and only the first ~1000 characters of
- *  principles.md (15.9k): the judge decided with almost none of the owner's principles (T-16282, 2026-12-20). */
-export const MEMORY_BUDGET = 16000;
-export const readMemory = () => readAll(P("memory"), MEMORY_BUDGET, MEMORY_KEEP);
+ *  principles.md (15.9k): the judge decided with almost none of the owner's principles (T-16282, 2026-12-20).
+ *  work-style.md is where the owner's standing instructions from chat go; it sorts last by name, so it is the next file kept
+ *  whole. At 16000 most of it was cut, and a machine whose Claude does not load rules.md broke rules nobody had shown it:
+ *  12 of 47 NSH PRs from that machine named no model in their commits, 1 of 41 from one that loads it (T-17529, 2026-12-28). */
+export const MEMORY_BUDGET = 28000;
+export const readMemory = (loaded = "") => readAll(P("memory"), MEMORY_BUDGET, loaded ? [] : MEMORY_KEEP, loaded);
 
 /** policies/ for every task and judge prompt. autonomy.md holds the must-ask list and the hard limits, and it sorts first by
  *  name, so once the folder outgrew the old 12000-character window it was the file cut away whole (15.5k on 2026-12-20,
- *  T-16282): keep it, and give the folder room for the rest. */
+ *  T-16282): keep it, and give the folder room for the rest (22.5k on 2026-12-28, when nsh-docs.md was cut away). */
 export const POLICY_KEEP = ["autonomy.md"];
-export const POLICY_BUDGET = 18000;
-export const readPolicies = () => readAll(P("policies"), POLICY_BUDGET, POLICY_KEEP);
+export const POLICY_BUDGET = 26000;
+export const readPolicies = (loaded = "") => readAll(P("policies"), POLICY_BUDGET, POLICY_KEEP, loaded);
 
 /** Append-only logs (merged by line union across hosts) and archives of superseded entries: never inlined into a prompt
  *  or rules.md, only named, so they do not crowd out the files in force. */
@@ -888,18 +1017,23 @@ export const isMemoryArchive = (name: string) => /archive/i.test(name);
  *  that outgrows its budget does not lose whole files (the alphabetically first ones) without a trace. Files named in
  *  `keep` go last, in that order, so the cut takes the other files first instead of whichever sort first by name.
  *  Logs and archives are skipped (named only). A kept file that is cut loses its end, not its start: principles.md opens
- *  with its standing rules, and a tail cut had left every prompt with only its closing statistics (T-12079). */
-export function readAll(dir: string, tail = 12000, keep: string[] = []): string {
+ *  with its standing rules, and a tail cut had left every prompt with only its closing statistics (T-12079).
+ *  `loaded` is text the reader already has (rules.md, see loadedRules in rules.ts): a file found whole in it is named
+ *  instead of repeated, except the kept ones. */
+export function readAll(dir: string, tail = 12000, keep: string[] = [], loaded = ""): string {
   const rank = (name: string) => keep.indexOf(name); // -1 for the rest: they stay first, in name order
   const skipped: string[] = [];
+  const known: string[] = [];
   const files = list(dir).filter((p) => {
     const name = basename(p);
     if (!keep.includes(name) && (MEMORY_LOGS.has(name) || isMemoryArchive(name))) { skipped.push(name); return false; }
+    if (loaded && !keep.includes(name) && loaded.includes(readFileSync(p, "utf8").trim())) { known.push(name); return false; }
     return true;
   });
   const parts = files.map((p) => ({ name: basename(p), text: `### ${basename(p)}\n${readFileSync(p, "utf8").trim()}` }))
     .sort((a, b) => rank(a.name) - rank(b.name));
-  const skipNote = skipped.length ? `[not inlined (logs and archives): ${skipped.join(", ")}; read them in ${dir}]\n` : "";
+  const skipNote = (skipped.length ? `[not inlined (logs and archives): ${skipped.join(", ")}; read them in ${dir}]\n` : "")
+    + (known.length ? `[in force, already in your user instructions (~/.claude/CLAUDE.md imports rules.md, where each starts with its path in brackets): ${known.join(", ")}; if you do not see them there, read them in ${dir} before you start]\n` : "");
   const joined = parts.map((x) => x.text).join("\n\n");
   if (joined.length <= tail) return skipNote + joined;
   const cut = joined.length - tail;
@@ -929,8 +1063,22 @@ export function readAll(dir: string, tail = 12000, keep: string[] = []): string 
 
 /** The hub's daily journal files; agents may leave other notes in journal/ that sort after them by name. */
 export const JOURNAL_DAY = /^\d{4}-\d{2}-\d{2}\.md$/;
-export const recentJournal = (days = 2) =>
-  list(P("journal"), JOURNAL_DAY).slice(-days).map((p) => readFileSync(p, "utf8").slice(-4000)).join("\n");
+/** Scheduler bookkeeping, about a third of the journal's lines and nothing an agent can act on: tasks parked, planned,
+ *  requeued or handed between machines, routines queued or skipped, usage limits, daemon restarts. Matched by wording, not
+ *  by emoji alone: ↩️ also marks a card the judge sent back or an agent withdrew, ↻ a rerun with the owner's follow-up. */
+const JOURNAL_NOISE = new RegExp("^- [\\d:]+ `[^`]*` (?:" + [
+  "🅿️ \\S+ parked until", "🧭 \\S+ planned:", "♻️ (?:requeued|dropped the stale claim)", "💾 ",
+  "↩️ (?:took back|收回|dropped the queued copy|删除 \\S+ 的排队副本|\\S+?[:：] ?(?:dropped this run|本次运行的结果不采用))",
+  "⏰ (?:routine `[^`]*`(?: skipped:| →|: \\S+ supersedes)|\\S+ (?:wait over|等待结束))",
+  "↻ \\S+ requeued \\(", "⏸ \\d", "🔄 daemon self-update", "🟢 daemon started", "\\S+ hit usage limit",
+].join("|") + ")", "u");
+export const recentJournal = (days = 2, tail = 3500) =>
+  list(P("journal"), JOURNAL_DAY).slice(-days).map((p) => {
+    const text = readFileSync(p, "utf8").split("\n").filter((l) => !JOURNAL_NOISE.test(l)).join("\n");
+    if (text.length <= tail) return text;
+    const end = text.slice(-tail);
+    return end.slice(end.indexOf("\n") + 1) || end; // start on a whole line
+  }).join("\n");
 
 export function precedents(n = 30): string {
   // the latest answers, not the last file names: by name every P-… batch and D-C… card sorts after every D-0… card
@@ -948,7 +1096,7 @@ const TEMPLATE_GITHUB = "your-github";
 export function signature(agent: string, host: string, cfg: Cfg) {
   const gh = (cfg.owner?.github ?? "").trim().replace(/^@/, "");
   const who = gh && gh !== TEMPLATE_GITHUB ? `@${gh}` : "its owner"; // no login → no mention at all
-  return `🤖 [Noop](https://huacnlee.github.io/noop) (${agent}) · AI agent acting for ${who}`;
+  return `🤖 [Noop](https://github.com/jinzhongjia/noop) (${agent}) · AI agent acting for ${who}`;
 }
 
 export function agentName(agent: string): string {

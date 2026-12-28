@@ -228,7 +228,7 @@ test("reapScratch keeps fresh plain dirs and loose files, drops stale ones, and 
     expect(existsSync(join(root, "t10503-wrap", "repo"))).toBe(true);
     expect(existsSync(join(root, "t10504-deep", "apps", "repo"))).toBe(true);
   } finally { rmSync(root, { recursive: true, force: true }); }
-});
+}, 180_000); // dozens of git processes; a timed-out body also keeps running and shares the next test's reap pass
 
 test("reapScratch spreads a pass over ticks by its time budget and reports the totals once", async () => {
   const { reapScratch } = require("../src/resources");

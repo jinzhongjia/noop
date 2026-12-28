@@ -1,4 +1,4 @@
-import { TextView, type MarkdownExtension } from "nsh/base";
+import { TextView, type MarkdownExtension, type TextViewClasses } from "nsh/base";
 
 /** A GFM table's delimiter row ("|---|:--:|", "--- | ---"): dashes with optional colons, cells split by pipes. */
 const TABLE_DELIMITER = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
@@ -43,4 +43,34 @@ export function hubMarkdown(text: string): string {
  * interpreted by TextView's native document parser, never a browser/WebView. */
 export function parseHubMarkdown(text: string, report = false, extensions: MarkdownExtension[] = []) {
   return TextView.parse(report ? text : hubMarkdown(text), { math: false, html: true }, extensions);
+}
+
+/** A wide table's room grows in steps of this many points, one container query each. */
+const ROOM_STEP = 20;
+
+/**
+ * TextView classes that let a table too wide for the text reach past it, into the space beside a centered column
+ * `column` points wide (`padding` points of it on each side), by at most `most` points a side. The nearest ancestor
+ * `@container` is what the table may reach across. A table that fits keeps the text's width. A wider one takes only what
+ * it needs to show every column: first the room on the right, so it still starts at the text's left edge, then the room
+ * on the left. Past both it scrolls sideways, as it does with no room.
+ *
+ * The table's box covers the text and the room as three grid columns. Laying them out, the left one gives way only when
+ * the scroll view's own minimum (`min-content`, every column at its floor) leaves it no space; the scroll view and the
+ * right one then share the rest as text to room, which is the text's width when the table fits in it.
+ *
+ * Container queries, not styles from a measured width: new styles make every block again, which would close an opened
+ * `<details>` while the window resizes. Lists and quotes are containers themselves, so a table in one stays in it.
+ */
+export function wideTables(column: number, padding: number, most: number): TextViewClasses {
+  const text = column - 2 * padding;
+  const table: string[] = [];
+  const tableScroll: string[] = [];
+  for (let room = ROOM_STEP; room <= most; room += ROOM_STEP) {
+    // 2 points less: the hairline border of the reader dialog must not cost it a step
+    const at = `@[${column + 2 * room - 2}px]:`;
+    table.push(`${at}grid ${at}-mx-[${room}px] ${at}grid-cols-[minmax(0,${room}px)_minmax(min-content,${text}fr)_minmax(0,${room}fr)]`);
+    tableScroll.push(`${at}col-start-2 ${at}max-w-[${text + 2 * room}px]`);
+  }
+  return { table: table.join(" "), tableScroll: tableScroll.join(" "), list: "@container", blockquote: "@container" };
 }

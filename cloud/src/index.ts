@@ -46,6 +46,7 @@ import { sendPush, newVapidKeys, type Jwk, type PushSub, type Vapid } from "./pu
 import { CORS, Mcp } from "./mcp";
 import { L, setLang } from "./i18n";
 import { DailyReport, NSMETRY_URL, telemetryOn } from "./telemetry";
+import { HOST_NAME, MAX_SESSIONS, SESSION_ID, TERM_GRACE_MS, Tickets, unlockedFor, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
 import { ipAllowed, normalizeAllowList, parseAllowList } from "./ipallow";
 import { notificationFor, type NotifyRules } from "../../app/notify";
 
@@ -62,6 +63,8 @@ interface Env {
   HUB_ALLOW_IPS?: string;   // optional source-IP allow-list (IPs / CIDRs, comma or space separated); set → everyone else gets 403
   HUB_TELEMETRY?: string;   // "off": no daily usage report (telemetry.ts); from [telemetry] enabled
   HUB_DAILY_WRITE_BUDGET?: string; // optional deployment-specific SQLite row allowance for throttling
+  NOOP_VERSION?: string;    // optional release this Worker was deployed from (git describe); injected by `mise run deploy:worker`
+  NOOP_REV?: string;        // optional git commit this Worker was deployed from
   NOOP_BUILD?: string;      // optional build date the Worker reports in usage statistics; "unknown" when unset
 }
 
@@ -243,7 +246,14 @@ export class Hub extends DurableObject<Env> {
     });
   }
 
-  statusView() { return { ...(this.get("status") ?? {}), hub: { online: this.hostOnline(), seen: this.get("host_seen") } }; }
+  statusView() {
+    return {
+      ...(this.get("status") ?? {}),
+      hub: { online: this.hostOnline(), seen: this.get("host_seen") },
+      // what this Worker was deployed from: the web panel shows it next to each machine's version
+      worker: { version: this.env.NOOP_VERSION || undefined, rev: this.env.NOOP_REV || undefined },
+    };
+  }
 
   /** Sign-in check shared by /api/auth/verify and the OAuth sign-in page: the emailed code AND the authenticator's
    *  TOTP (mandatory; bound only from a machine with `noop 2fa setup`). A success is a new sign-in: the owners are told
@@ -289,6 +299,10 @@ export class Hub extends DurableObject<Env> {
     }
     return { email };
   }
+  /** Machines the owner switched the terminal on for (the machine reads it back from settings.json; see src/term.ts). */
+  termEnabled(): string[] { const t = this.get("term_enabled"); return Array.isArray(t?.hosts) ? t.hosts.filter((h: unknown) => typeof h === "string") : []; }
+  /** Machines switched off from the app in the last 10 minutes: until they read the setting (a sync away) they may not offer a shell again. */
+  termHeldOff(host: string, now = Date.now()): boolean { const t = this.get("term_off"); return Number(t?.[host]) > now; }
   /** The bound authenticator, or null (then nobody can sign in). */
   totp(): { secret: string; last?: number; bound?: number } | null { const t = this.get("totp"); return t?.secret ? t : null; }
   async newSession(email: string, ua: string) {
@@ -337,6 +351,9 @@ export class Hub extends DurableObject<Env> {
   // meters itself (requests, and the rows each query really read and wrote) and gets frugal well before the cap:
   // "lean" persists hot state rarely, "shed" refuses fleet chatter (heartbeats, journals, routine notices).
   mem = new Map<string, string>();
+  /** One-time tickets for remote terminals (cloud/src/term.ts): memory only. */
+  tickets = new Tickets();
+  get termSockets(): Sockets { return { byTag: (t) => this.ctx.getWebSockets(t), tagsOf: (w) => this.ctx.getTags(w as WebSocket) }; }
   /** Public IPs machines called from lately (memory only, never billed): an allow-list edit that would shut one out asks twice. */
   machineIps = new Map<string, number>();
   flushed = new Map<string, number>();
@@ -861,6 +878,7 @@ export class Hub extends DurableObject<Env> {
       this.sql.exec("DELETE FROM oauth_refresh");
       this.sql.exec("DELETE FROM oauth_codes");
       this.sql.exec("DELETE FROM auth_codes");
+      for (const w of this.ctx.getWebSockets("to")) { closePeers(this.termSockets, w, "session revoked"); try { w.close(1008, "session revoked"); } catch {} } // live shells go with the logins
       this.alert({ level: "warn", title: L("All logins revoked", "所有登录已撤销"), lead: L(`${n} login(s) (phones, browsers, MCP connectors) were signed out and need to log in again with an email code.`, `${n} 个登录（手机、浏览器、MCP 连接器）已被踢下线，需要重新用邮箱验证码登录。`),
         facts: [[L("By", "操作方"), req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机")]], advice: [] });
       return json({ ok: true, revoked: n });
@@ -897,6 +915,7 @@ export class Hub extends DurableObject<Env> {
       });
       return json({ ok: true, n: rows.length });
     }
+    if (p.startsWith("/api/term")) return this.term(p, m, req, url, who);
     if (p === "/api/stream") {
       if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
       const [client, server] = Object.values(new WebSocketPair());
@@ -1061,6 +1080,7 @@ export class Hub extends DurableObject<Env> {
     }
     if (p === "/api/settings" && m === "PUT") {
       const patch = await req.json();
+      if (patch && typeof patch === "object") delete (patch as Record<string, unknown>).terminal; // only /api/term/enable (with 2FA) switches a shell on
       this.toInbox({ type: "settings", patch });
       const view = this.get("settings") ?? { current: {} };
       const deep = (a: any, b: any): any => { const o = { ...a }; for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v; return o; };
@@ -1146,13 +1166,144 @@ export class Hub extends DurableObject<Env> {
     return json({ error: "not found" }, 404);
   }
 
-  webSocketMessage() { this.settle(1 / 20, "ws"); } // incoming frames bill as 1/20 of a request (pings are auto-answered)
+  /** The authenticator's code, asked again for anything that gives a shell (a terminal, or switching terminals on). Null = fine.
+   *  A stolen session must not be enough: without a bound authenticator there is no second factor to ask, so no shell either. */
+  async askTotp(req: Request, totp: unknown, what: string): Promise<Response | null> {
+    const tf = this.totp();
+    if (!tf) return json({ error: L("Bind two-factor authentication first (`noop 2fa setup` on a machine)", "请先绑定两步验证（在机器上运行 `noop 2fa setup`）"), code: "totp_required" }, 403);
+    const day = new Date().toISOString().slice(0, 10), fails = this.get("auth_fails"); // the sign-in's counter: both share one daily allowance
+    const failed = fails?.day === day ? Number(fails.n) || 0 : 0;
+    if (failed >= FAILS_PER_DAY) return json({ error: L("Too many failed verifications today, locked until 00:00 UTC", "今天验证失败次数太多，已锁定到 UTC 0 点"), code: "locked" }, 429);
+    // 403, not 401: a mistyped code must not look like an expired session (the app signs out on 401)
+    const code = typeof totp === "string" ? totp.replace(/\s/g, "") : "";
+    if (!/^\d{6}$/.test(code)) return json({ error: L("Enter a fresh 2FA code (each code works once)", "请输入新的两步验证码（每个验证码只能用一次）"), code: "totp" }, 403);
+    this.set("auth_fails", { day, n: failed + 1 }); // reserve the attempt before the await so parallel guesses all count
+    const step = await totpMatch(tf.secret, code, tf.last ?? -1);
+    if (step == null || (this.totp()?.last ?? -1) >= step) {
+      this.alert({ level: "warn", title: L("Wrong 2FA code for a terminal", "终端的两步验证码错误"), lead: L(`Someone signed in as the owner ${what} with a wrong 2FA code.`, `已登录的账号${what}，但两步验证码不对。`),
+        ...this.origin(req), advice: [L("If this was not you, a session token may be stolen: run `noop revoke-sessions` on your host.", "如果不是你本人：会话令牌可能被盗，请在主机上运行 `noop revoke-sessions`。")] });
+      return json({ error: L("The 2FA code is wrong (or already used)", "两步验证码不对（或已用过）"), code: "totp" }, 403);
+  }
+    const now = this.get("auth_fails"); // right code: give the reserved attempt back
+    if (now?.day === day) this.set("auth_fails", { day, n: Math.max(0, (Number(now.n) || 1) - 1) });
+    this.set("totp", { ...tf, last: step });
+    return null;
+  }
+  
+
+  /** Remote terminals (cloud/src/term.ts). A machine key may only offer its own shell; opening one needs an owner session. */
+  async term(p: string, m: string, req: Request, url: URL, who: "machine" | { session: string; scope: "owner" | "mcp" }): Promise<Response> {
+    const ws = req.headers.get("upgrade") === "websocket";
+    const hostName = (req.headers.get("x-noop-host") ?? "").trim();
+    if (p === "/api/term/host") { // a machine that allows terminals keeps one hibernating socket open, like /api/host/stream
+      if (who !== "machine") return json({ error: "forbidden" }, 403);
+      if (!ws) return json({ error: "websocket expected" }, 426);
+      if (!HOST_NAME.test(hostName)) return json({ error: "bad host name" }, 400);
+      if (this.termHeldOff(hostName)) return json({ error: "terminal switched off" }, 403); // the machine has not read the owner's off switch yet
+      // A live socket under this name is replaced (a machine reconnecting after a dead link), but the owner is told: the
+      // machine key is shared, so a rogue holder could register a real machine's name to receive its terminals.
+      const old = hostSockets(this.termSockets, hostName);
+      for (const o of old) try { o.close(1000, "replaced"); } catch {}
+      if (old.length) this.append({ from: "hub", kind: "notice", text: L(`${hostName} registered its terminal again while one was connected. If no machine restarted, another holder of the machine key may be posing as it.`, `${hostName} 的终端在已有连接时又注册了一次。如果没有机器重启过，可能是持有机器密钥的另一方在冒充它。`) });
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["termhost", `th:${hostName}`]);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (p === "/api/term/pipe") { // the machine's side of one session, dialled after it was told to open
+      if (who !== "machine") return json({ error: "forbidden" }, 403);
+      if (!ws) return json({ error: "websocket expected" }, 426);
+      const id = url.searchParams.get("id") ?? "";
+      if (!SESSION_ID.test(id)) return json({ error: "bad session" }, 400);
+      const peers = this.ctx.getWebSockets(sessionTag(id));
+      const owner = peers.find((w) => this.ctx.getTags(w).includes("to"));
+      // only the machine the owner picked may answer, and only once
+      if (!owner || owner.deserializeAttachment()?.host !== hostName || peers.some((w) => this.ctx.getTags(w).includes("tp"))) return json({ error: "no such session" }, 404);
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["tp", sessionTag(id)]);
+      try { owner.send(JSON.stringify({ type: "ready" })); } catch {}
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (who === "machine") return json({ error: "owner session required" }, 403);
+    if (p === "/api/term/hosts" && m === "GET") {
+      const names = new Set<string>();
+      for (const w of this.ctx.getWebSockets("termhost")) for (const t of this.ctx.getTags(w)) if (t.startsWith("th:")) names.add(t.slice(3));
+      return json({ hosts: [...names].sort(), enabled: this.termEnabled(), level: this.level() });
+    }
+    if (p === "/api/term/enable" && m === "POST") { // switch a machine's terminal on or off from the app (src/term.ts reads it back from settings)
+      const body = (await req.json().catch(() => null)) as { host?: unknown; enabled?: unknown; totp?: unknown } | null;
+      const host = String(body?.host ?? "");
+      if (!HOST_NAME.test(host) || typeof body?.enabled !== "boolean") return json({ error: "host and enabled required" }, 400);
+      if (body.enabled) { // turning a shell on asks for the authenticator like opening one does; turning it off never gets in the way
+        const bad = await this.askTotp(req, body.totp, L(`switched the terminal on for ${host}`, `想为 ${host} 开启终端`));
+        if (bad) return bad;
+      }
+      const list = new Set(this.termEnabled());
+      if (body.enabled) list.add(host); else list.delete(host);
+      this.set("term_enabled", { hosts: [...list].sort() });
+      const off: Record<string, number> = { ...(this.get("term_off") ?? {}) }; // off holds the machine out for a while; on lifts it
+      for (const [h, until] of Object.entries(off)) if (Number(until) <= Date.now()) delete off[h];
+      if (body.enabled) delete off[host]; else off[host] = Date.now() + 10 * 60_000;
+      this.set("term_off", off);
+      this.toInbox({ type: "terminal", host, enabled: body.enabled });
+      if (!body.enabled) { // off means off now: live shells and the machine's offer go, the machine stops offering at its next settings read
+        for (const w of hostSockets(this.termSockets, host)) try { w.close(1000, "terminal switched off"); } catch {}
+        for (const w of this.ctx.getWebSockets("to")) if (w.deserializeAttachment()?.host === host) { closePeers(this.termSockets, w, "terminal switched off"); try { w.close(1000, "terminal switched off"); } catch {} }
+      }
+      this.append({ from: "hub", kind: "notice", text: body.enabled ? L(`The terminal on ${host} was switched on from the app or web (2FA confirmed). If that was not you, run \`noop revoke-sessions\`.`, `${host} 的终端已从网页或 App 开启（已通过两步验证）。如果不是你本人，请运行 \`noop revoke-sessions\`。`) : L(`The terminal on ${host} was switched off.`, `${host} 的终端已关闭。`) });
+      return json({ ok: true, enabled: [...list].sort() });
+    }
+    if (p === "/api/term/ticket" && m === "POST") {
+      const body = (await req.json().catch(() => null)) as { host?: unknown; totp?: unknown; term?: unknown } | null;
+      const host = String(body?.host ?? "");
+      if (!HOST_NAME.test(host) || !hostSockets(this.termSockets, host).length) return json({ error: L("That machine has no terminal on (switch it on in Settings → Machines, or set [terminal] enabled = true there)", "这台机器没有开启终端（在 设置 → 机器 里开启，或在它的配置里写 [terminal] enabled = true）"), code: "host_offline" }, 404);
+      if (this.level() === "shed") return json({ error: L("Over today's free-plan budget; terminals are off until 00:00 UTC", "今日免费额度已用尽，终端暂停到 UTC 零点"), code: "shed" }, 503);
+      if (openSessions(this.termSockets) >= MAX_SESSIONS) return json({ error: L("Too many open terminals", "打开的终端太多了"), code: "busy" }, 429);
+      // a code given within the last TERM_GRACE_MS opens terminals for the same login without asking again; a new code is always accepted and renews it
+      const unlocked = unlockedFor(this.get("term_unlock"), who.session);
+      if (!unlocked || body?.totp) {
+        const bad = await this.askTotp(req, body?.totp, L(`asked for a terminal on ${host}`, `想在 ${host} 上打开终端`));
+        if (bad) return bad;
+        this.set("term_unlock", { session: who.session, until: Date.now() + TERM_GRACE_MS });
+      }
+      const until = Number(this.get("term_unlock")?.until) || 0;
+      return json({ ticket: this.tickets.issue(who.session, host, req.headers.get("user-agent") ?? "", Date.now(), typeof body?.term === "string" ? body.term : ""), unlocked_until: until });
+    }
+    if (p === "/api/term" && m === "GET") {
+      if (!ws) return json({ error: "websocket expected" }, 426);
+      const t = this.tickets.redeem(url.searchParams.get("ticket") ?? "", who.session);
+      if (!t) return json({ error: "bad ticket" }, 403);
+      const target = hostSockets(this.termSockets, t.host)[0];
+      if (!target) return json({ error: "host offline" }, 404);
+      if (openSessions(this.termSockets) >= MAX_SESSIONS) return json({ error: "busy" }, 429);
+      const id = randomHex(16), size = clampSize(url.searchParams.get("cols"), url.searchParams.get("rows"));
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["to", sessionTag(id)]);
+      server.serializeAttachment({ host: t.host });
+      try { target.send(JSON.stringify({ type: "open", id, ...size, ...(t.term ? { term: t.term } : {}) })); } catch { try { server.close(1011, "host offline"); } catch {} }
+      setTimeout(() => { // the machine never answered: free the slot instead of leaving a dead terminal
+        if (!this.ctx.getWebSockets(sessionTag(id)).some((w) => this.ctx.getTags(w).includes("tp"))) try { server.close(1011, "host did not answer"); } catch {}
+      }, 15_000);
+      this.append({ from: "hub", kind: "notice", text: L(`Terminal opened on ${t.host} from ${deviceOf(t.ua)}.`, `终端已在 ${t.host} 上打开（来自 ${deviceOf(t.ua)}）。`) });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    return json({ error: "not found" }, 404);
+  }
+
+  webSocketMessage(ws: WebSocket, data: string | ArrayBuffer) { // incoming frames bill as 1/20 of a request (pings are auto-answered)
+    this.settle(1 / 20, "ws");
+    if (data != null && this.ctx.getTags(ws).some((t) => t.startsWith("ts:"))) {
+      if (this.level() === "shed") { closePeers(this.termSockets, ws, "budget"); try { ws.close(1013, "over today's budget"); } catch {} return; } // established terminals stop too
+      if (!forward(this.termSockets, ws, data)) try { ws.close(1009, "bad frame"); } catch {}
+    }
+  }
   webSocketClose(ws: WebSocket) {
     try { ws.close(); } catch {}
     const tags = this.ctx.getTags(ws);
+    if (tags.some((t) => t.startsWith("ts:"))) closePeers(this.termSockets, ws);
     if (tags.includes("host")) { this.touchHost(); this.pushStatus(); }
     if (tags.includes("owner")) this.tellWatchers();
     this.settle(0, "ws");
   }
+  webSocketError(ws: WebSocket) { this.webSocketClose(ws); }
 }
 

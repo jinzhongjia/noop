@@ -1,0 +1,190 @@
+// Remote terminal, machine side: a fake Worker (Bun.serve) asks for a terminal and talks to a real pty shell.
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pickShell, shellEnv, startTermHost, superviseTerm, termEnabled } from "../src/term";
+
+type Ctl = { host?: any; pipe?: any; pipeAuth?: string | null; frames: (string | Uint8Array)[]; pipeClosed: boolean; hostAuth?: string | null };
+let server: ReturnType<typeof Bun.serve> | null = null, stop: (() => void) | null = null;
+afterEach(() => { stop?.(); stop = null; server?.stop(true); server = null; });
+
+function fakeWorker() {
+  const c: Ctl = { frames: [], pipeClosed: false };
+  server = Bun.serve({
+    port: 0,
+    fetch(req, s) {
+      const u = new URL(req.url);
+      if (u.pathname === "/api/term/host") { c.hostAuth = req.headers.get("authorization"); return s.upgrade(req, { data: { kind: "host", host: req.headers.get("x-noop-host") } }) ? undefined : new Response("no", { status: 400 }); }
+      if (u.pathname === "/api/term/pipe") { c.pipeAuth = req.headers.get("authorization"); return s.upgrade(req, { data: { kind: "pipe" } }) ? undefined : new Response("no", { status: 400 }); }
+      return new Response("nf", { status: 404 });
+    },
+    websocket: {
+      open(ws: any) { if (ws.data.kind === "host") c.host = ws; else c.pipe = ws; },
+      message(ws: any, m: any) { if (ws.data.kind === "pipe") c.frames.push(typeof m === "string" ? m : new Uint8Array(m)); },
+      close(ws: any) { if (ws.data.kind === "pipe") c.pipeClosed = true; },
+    },
+  });
+  return c;
+}
+const until = async (f: () => boolean, ms = 8000) => { const t = Date.now(); while (!f()) { if (Date.now() - t > ms) throw new Error("timeout"); await Bun.sleep(20); } };
+const text = (c: Ctl) => c.frames.filter((f): f is Uint8Array => typeof f !== "string").map((b) => new TextDecoder().decode(b)).join("");
+
+const cfgFor = (port: number, extra: Record<string, unknown> = {}) => ({ cloud: { url: `http://127.0.0.1:${port}` }, server: { token: "machine-key" }, terminal: { enabled: true, shell: "/bin/bash" }, ...extra });
+
+test("off unless the machine opts in", () => {
+  expect(startTermHost({ cloud: { url: "http://x" }, server: { token: "t" } }, "m")).toBeNull();
+  expect(startTermHost({ cloud: { url: "http://x" }, server: { token: "t" }, terminal: { enabled: false } }, "m")).toBeNull();
+  // the machine key must not travel in clear text beyond this machine
+  expect(startTermHost({ cloud: { url: "http://relay.example.com" }, server: { token: "t" }, terminal: { enabled: true } }, "m")).toBeNull();
+});
+
+test("the shell's environment carries no Noop credentials", () => {
+  const e = shellEnv({ PATH: "/bin", NOOP_TOKEN: "x", HUB_TOKEN: "y", HOME: "/h" });
+  expect(e).toMatchObject({ PATH: "/bin", HOME: "/h", TERM: "xterm-256color" });
+  expect(e.NOOP_TOKEN).toBeUndefined();
+  expect(e.HUB_TOKEN).toBeUndefined();
+  expect(pickShell({}, { SHELL: "/bin/fish" })).toBe("/bin/fish");
+  expect(pickShell({ terminal: { shell: "/bin/dash" } }, { SHELL: "/bin/fish" })).toBe("/bin/dash");
+});
+
+test.skipIf(process.platform === "win32")("open → a real shell in Home: input, output, resize, exit", async () => {
+  const c = fakeWorker();
+  stop = startTermHost(cfgFor(server!.port as number), "box-1");
+  await until(() => !!c.host);
+  expect(c.hostAuth).toBe("Bearer machine-key");
+  expect(c.host.data.host).toBe("box-1");
+  c.host.send(JSON.stringify({ type: "open", id: "ab".repeat(16), cols: 100, rows: 30 }));
+  await until(() => !!c.pipe);
+  expect(c.pipeAuth).toBe("Bearer machine-key");
+  c.pipe.send(new TextEncoder().encode("pwd; echo size=$(stty size); echo secret=${HUB_TOKEN:-none}\n"));
+  await until(() => text(c).includes("size=30 100"));
+  expect(text(c)).toContain(process.env.HOME!);
+  expect(text(c)).toContain("secret=none");
+  c.pipe.send(JSON.stringify({ type: "resize", cols: 120, rows: 40 }));
+  c.pipe.send(new TextEncoder().encode("echo size=$(stty size)\n"));
+  await until(() => text(c).includes("size=40 120"));
+  c.pipe.send(new TextEncoder().encode("exit 3\n"));
+  await until(() => c.frames.some((f) => typeof f === "string" && f.includes('"exit"')));
+  expect(c.frames.find((f) => typeof f === "string" && f.includes('"exit"'))).toContain('"code":3');
+});
+
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test.skipIf(process.platform === "win32")("a bad id is ignored; closing the pipe leaves the shell running and the same term id gets it back, repainted", async () => {
+  const c = fakeWorker();
+  stop = startTermHost(cfgFor(server!.port as number), "box-1");
+  await until(() => !!c.host);
+  c.host.send(JSON.stringify({ type: "open", id: "../../etc" })); // not a session id: no pipe is dialled
+  c.host.send(JSON.stringify({ type: "other" }));
+  await Bun.sleep(200);
+  expect(c.pipe).toBeUndefined();
+  const term = "ab".repeat(16);
+  c.host.send(JSON.stringify({ type: "open", id: "cd".repeat(16), term }));
+  await until(() => !!c.pipe);
+  c.pipe.send(new TextEncoder().encode("echo pid=$$\n"));
+  await until(() => /pid=\d+/.test(text(c)));
+  const pid = Number(text(c).match(/pid=(\d+)/)![1]);
+  c.pipe.close();
+  await until(() => c.pipeClosed);
+  await Bun.sleep(150);
+  expect(alive(pid)).toBe(true); // detached, not killed
+  c.frames.length = 0; c.pipe = undefined; c.pipeClosed = false;
+  c.host.send(JSON.stringify({ type: "open", id: "ef".repeat(16), term, cols: 100, rows: 30 }));
+  await until(() => !!c.pipe);
+  await until(() => text(c).includes(`pid=${pid}`)); // the old screen comes back
+  expect(c.frames.some((f) => typeof f === "string" && f.includes('"resumed"'))).toBe(true);
+  c.pipe.send(new TextEncoder().encode("echo again=$$ size=$(stty size)\n"));
+  await until(() => text(c).includes(`again=${pid} size=30 100`)); // same shell, resized
+  c.pipe.send(JSON.stringify({ type: "kill" }));
+  await until(() => !alive(pid));
+});
+
+test.skipIf(process.platform === "win32")("a shell nobody comes back to is let go after the detach time", async () => {
+  const c = fakeWorker();
+  stop = startTermHost(cfgFor(server!.port as number), "box-1", { detachMs: 200 });
+  await until(() => !!c.host);
+  c.host.send(JSON.stringify({ type: "open", id: "12".repeat(16) }));
+  await until(() => !!c.pipe);
+  c.pipe.send(new TextEncoder().encode("echo pid=$$\n"));
+  await until(() => /pid=\d+/.test(text(c)));
+  const pid = Number(text(c).match(/pid=(\d+)/)![1]);
+  c.pipe.close();
+  await until(() => !alive(pid));
+});
+
+test.skipIf(process.platform === "win32")("a session with no input for the idle time ends", async () => {
+  const c = fakeWorker();
+  stop = startTermHost(cfgFor(server!.port as number), "box-1", { idleMs: 300 });
+  await until(() => !!c.host);
+  c.host.send(JSON.stringify({ type: "open", id: "ef".repeat(16) }));
+  await until(() => !!c.pipe);
+  await until(() => c.pipeClosed);
+});
+
+test("the owner's switch in settings.json turns a machine's terminal on, and config.local.toml can veto it", () => {
+  const on = { terminal: { hosts: { "box-1": true } } };
+  expect(termEnabled(on, "box-1")).toBe(true);
+  expect(termEnabled(on, "box-2")).toBe(false); // only the named machine
+  expect(termEnabled(on)).toBe(false);
+  expect(termEnabled({ terminal: { enabled: true } }, "box-2")).toBe(true); // the machine's own opt-in still works
+  expect(termEnabled({ terminal: { veto: true, hosts: { "box-1": true } } }, "box-1")).toBe(false); // the machine's own `enabled = false` wins
+  expect(termEnabled({ terminal: { enabled: false, hosts: { "box-1": true } } }, "box-1")).toBe(true); // the shared default does not
+  expect(termEnabled({ terminal: { hosts: { "box-1": "yes" } } }, "box-1")).toBe(false);
+});
+
+test("superviseTerm starts and stops the offer as the setting changes, with no restart", () => {
+  let cfg: any = { terminal: {} };
+  const events: string[] = [];
+  const start = ((_c: unknown, h: string) => { events.push(`start ${h}`); return () => events.push("stop"); }) as typeof startTermHost;
+  const done = superviseTerm("box-1", { load: () => { if (!cfg) throw new Error("half-written"); return cfg; }, start, everyMs: 20, log: (s) => events.push(s) });
+  expect(events).toEqual([]);
+  cfg = { terminal: { hosts: { "box-1": true } } };
+  return until(() => events.length === 1).then(async () => {
+    expect(events).toEqual(["start box-1"]);
+    await Bun.sleep(80); // unchanged: nothing restarts
+    expect(events).toEqual(["start box-1"]);
+    cfg = { terminal: {} };
+    await until(() => events.length === 3);
+    expect(events[1]).toBe("stop");
+    cfg = null; // a config that can't be read keeps the current state
+    await Bun.sleep(60);
+    expect(events.length).toBe(3);
+    done();
+  });
+});
+
+test.skipIf(process.platform === "win32")("the last output before the shell exits still arrives, before the exit message", async () => {
+  const c = fakeWorker();
+  stop = startTermHost(cfgFor(server!.port as number), "box-1");
+  await until(() => !!c.host);
+  c.host.send(JSON.stringify({ type: "open", id: "34".repeat(16) }));
+  await until(() => !!c.pipe);
+  c.pipe.send(new TextEncoder().encode("echo last-words; exit 0\n"));
+  await until(() => c.frames.some((f) => typeof f === "string" && f.includes('"exit"')));
+  const exitAt = c.frames.findIndex((f) => typeof f === "string" && f.includes('"exit"'));
+  const before = c.frames.slice(0, exitAt).filter((f): f is Uint8Array => typeof f !== "string").map((b) => new TextDecoder().decode(b)).join("");
+  expect(before).toContain("last-words");
+});
+
+// EXPERIMENT (T-0086): with libghostty-vt (embedded wasm) the re-attach repaints from its screen snapshot, not the raw output ring.
+test.skipIf(process.platform === "win32" )("libghostty: a re-attach is repainted from the screen snapshot (exact screen, not a raw replay)", async () => {
+  const c = fakeWorker();
+  stop = startTermHost(cfgFor(server!.port as number), "box-1");
+  await until(() => !!c.host);
+  const term = "9a".repeat(16);
+  c.host.send(JSON.stringify({ type: "open", id: "9b".repeat(16), term, cols: 80, rows: 24 }));
+  await until(() => !!c.pipe);
+  // draw something, then clear it: a raw replay would repeat "OLDTEXT", the screen snapshot must not contain it
+  c.pipe.send(new TextEncoder().encode("printf 'OLDTEXT\\n'; printf '\\033[2J\\033[3J\\033[H'; printf '\\033[1;31mKEEP\\033[0m ok\\n'; echo pid=$$\n"));
+  // the real output only: the shell prompt's own OSC 3008 sequence also contains "pid=<n>" and appears before the command runs
+  await until(() => /KEEP\x1b\[0m ok\r\npid=\d+/.test(text(c)));
+  c.pipe.close();
+  await until(() => c.pipeClosed);
+  c.frames.length = 0; c.pipe = undefined; c.pipeClosed = false;
+  c.host.send(JSON.stringify({ type: "open", id: "9c".repeat(16), term, cols: 80, rows: 24 }));
+  await until(() => !!c.pipe);
+  await until(() => text(c).includes("KEEP"));
+  expect(text(c)).not.toContain("OLDTEXT");
+  c.pipe.send(JSON.stringify({ type: "kill" }));
+});
