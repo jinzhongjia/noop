@@ -1399,6 +1399,7 @@ describe("channel", () => {
     expect(asked.length).toBe(2);
     expect(asked[1]).toMatchObject({ host: "linux-box", totp: "123456", term: (asked[0] as { term: string }).term }); // the same shell is asked for again
     expect(app.shows("id:term-line")).toBe(false); // no shell, so no input line
+    expect(app.shows("id:term-font-larger")).toBe(false); // the font is set in Settings → Terminal, not on the page
     expect(app.shows("Reconnect")).toBe(true);
   });
 
