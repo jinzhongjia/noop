@@ -63,7 +63,7 @@ test.skipIf(process.platform === "win32")("open → a real shell in Home: input,
   await until(() => !!c.pipe);
   expect(c.pipeAuth).toBe("Bearer machine-key");
   c.pipe.send(new TextEncoder().encode("pwd; echo size=$(stty size); echo secret=${HUB_TOKEN:-none}\n"));
-  await until(() => text(c).includes("size=30 100"));
+  await until(() => text(c).includes("size=30 100") && text(c).includes("secret=none\r"));
   expect(text(c)).toContain(process.env.HOME!);
   expect(text(c)).toContain("secret=none");
   c.pipe.send(JSON.stringify({ type: "resize", cols: 120, rows: 40 }));
