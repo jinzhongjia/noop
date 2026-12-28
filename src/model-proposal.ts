@@ -51,11 +51,13 @@ export function proposeModelConfig(op: ProposalOp, host: string, cfg: Cfg = load
   const { patch } = built;
   const roles = Object.keys(patch).sort();
   const cards = list(P("decisions", "open")).map((p) => readDoc(p).meta);
-  const same = cards.find((m) => m.source === PROPOSAL_SOURCE && m.config_roles === roles.join(","));
+  // an open card is never rewritten under the owner's finger: what they see is what an A applies
+  const waiting = cards.find((m) => m.source === PROPOSAL_SOURCE && m.config_roles === roles.join(","));
+  if (waiting) return { ok: false, error: `${waiting.id} already asks the owner about this; wait for their answer instead of proposing again` };
   const day = now().slice(0, 10);
   const today = [...cards, ...list(P("decisions", "closed")).map((p) => readDoc(p).meta)].filter((m) => m.source === PROPOSAL_SOURCE && (m.created ?? "").startsWith(day));
-  if (!same && today.length >= PROPOSALS_PER_DAY) return { ok: false, error: `at most ${PROPOSALS_PER_DAY} config proposals a day` };
-  const id = same?.id ?? nextId("D", P("decisions"));
+  if (today.length >= PROPOSALS_PER_DAY) return { ok: false, error: `at most ${PROPOSALS_PER_DAY} config proposals a day` };
+  const id = nextId("D", P("decisions"));
   const reason = String(op.reason ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
   const lines = roles.map((r) => `- ${r}: ${fmt(roleChain(cfg, r as FallbackRole))}  ⇒  ${fmt(patch[r as FallbackRole]!)}`);
   const scope = L(
@@ -65,7 +67,7 @@ export function proposeModelConfig(op: ProposalOp, host: string, cfg: Cfg = load
     `${reason ? `${L("Reason", "理由")}: ${reason}\n` : ""}\n${lines.join("\n")}\n\n${L("Scope", "影响范围")}: ${scope}\n${L("Declining, ignoring or no answer in 24 h changes nothing.", "拒绝、忽略或 24 小时无回应都不会改动。")}\n`;
   const options = [L("A: apply this change", "A: 按此修改"), L("B: keep the current setup", "B: 保持现状")];
   writeDoc(P("decisions", "open", `${id}.md`), {
-    id, agent: "chat", host, created: same?.created ?? now(), source: PROPOSAL_SOURCE, question: L("Change fallback settings?", "修改 fallback 设置？"),
+    id, agent: "chat", host, created: now(), source: PROPOSAL_SOURCE, question: L("Change fallback settings?", "修改 fallback 设置？"),
     recommendation: "", options: options.join(" | "), config_roles: roles.join(","), config_patch: JSON.stringify(patch), expires: new Date(Date.now() + PROPOSAL_TTL_MS).toISOString(),
   }, body);
   journal(host, `⚙️ ${id} config proposal opened (${roles.join(",")}); nothing changed until the owner answers A`);
@@ -103,3 +105,6 @@ export function expireConfigCards(at = Date.now()): string[] {
   }
   return out;
 }
+
+/** True for an open or closed config proposal card: nobody but the owner may answer it. */
+export const isConfigCard = (id: string) => ["open", "closed"].some((d) => existsSync(P("decisions", d, `${id}.md`)) && readDoc(P("decisions", d, `${id}.md`)).meta.source === PROPOSAL_SOURCE);

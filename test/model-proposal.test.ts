@@ -30,9 +30,10 @@ test("a proposal opens a card and leaves settings.json untouched", async () => {
   expect(card.body).toContain("claude/"); // the before
   expect(card.body).toContain("claude is rate limited");
   expect(JSON.parse(card.meta.config_patch)).toEqual({ chat: steps });
-  // the same proposal again refreshes the card instead of stacking
+  // proposing the same thing again never rewrites the card the owner is looking at
   const again: any = proposeModelConfig({ role: "chat", steps: [steps[0]], reason: "again" }, "h1", cfg(), which);
-  expect(again.card).toBe(r.card);
+  expect(again.ok).toBe(false);
+  expect(JSON.parse(readDoc(P("decisions", "open", `${r.card}.md`)).meta.config_patch)).toEqual({ chat: steps });
   // declining or ignoring changes nothing
   ignoreDecision(r.card, "owner(app)");
   expect(await applyApprovedConfig(r.card, "h1")).toBe("not applied");
