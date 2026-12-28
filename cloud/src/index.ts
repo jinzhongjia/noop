@@ -82,6 +82,8 @@ const SESSION_IDLE_MS = 30 * 86_400_000;
 const TOTP_MISSING = () => L("2FA (authenticator app) is not bound yet, nobody can log in: run noop 2fa setup on your host first", "还没有绑定两步验证（验证器 App），任何人都无法登录：先在你的主机上运行 noop 2fa setup");
 
 const hex = (b: ArrayBuffer | Uint8Array) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+/** How long a terminal socket gets to answer "are you there?" before a new registration replaces it quietly. */
+const PROBE_MS = 4000;
 const sha256 = async (s: string) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
 function sameStr(a: string, b: string) { // constant-time for equal lengths
   if (a.length !== b.length) return false;
@@ -350,6 +352,11 @@ export class Hub extends DurableObject<Env> {
   mem = new Map<string, string>();
   /** One-time tickets for remote terminals (cloud/src/term.ts): memory only. */
   tickets = new Tickets();
+  /** Probes in flight: nonce → called with each socket that answered. Memory only; a probe lives for seconds. */
+  termProbes = new Map<string, (ws: WebSocket) => void>();
+  /** When each terminal-name alert last went out (memory only): a second copy or an impostor reconnects every few seconds, one chat notice per quarter hour is enough. */
+  termAlertAt = new Map<string, number>();
+  termAlertDue(key: string): boolean { const now = Date.now(); if (now - (this.termAlertAt.get(key) ?? 0) < 900_000) return false; this.termAlertAt.set(key, now); if (this.termAlertAt.size > 200) this.termAlertAt.clear(); return true; }
   get termSockets(): Sockets { return { byTag: (t) => this.ctx.getWebSockets(t), tagsOf: (w) => this.ctx.getTags(w as WebSocket) }; }
   /** Public IPs machines called from lately (memory only, never billed): an allow-list edit that would shut one out asks twice. */
   machineIps = new Map<string, number>();
@@ -1177,14 +1184,21 @@ export class Hub extends DurableObject<Env> {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       if (!ws) return json({ error: "websocket expected" }, 426);
       if (!HOST_NAME.test(hostName)) return json({ error: "bad host name" }, 400);
+      const ip = req.headers.get("cf-connecting-ip") ?? "";
       if (this.termHeldOff(hostName)) return json({ error: "terminal switched off" }, 403); // the machine has not read the owner's off switch yet
-      // A live socket under this name is replaced (a machine reconnecting after a dead link), but the owner is told: the
-      // machine key is shared, so a rogue holder could register a real machine's name to receive its terminals.
+      // A socket already under this name is replaced, but first asked whether it is still alive: after a restart, a sleep or a
+      // network change the old one is a leftover that never closed, and that is not worth an alert. One that answers is a real
+      // second client, and the owner is told, with where the new one came from.
       const old = hostSockets(this.termSockets, hostName);
+      const alive = old.length ? await this.probeTermSockets(old) : [];
       for (const o of old) try { o.close(1000, "replaced"); } catch {}
-      if (old.length) this.append({ from: "hub", kind: "notice", text: L(`${hostName} registered its terminal again while one was connected. If no machine restarted, another holder of the machine key may be posing as it.`, `${hostName} 的终端在已有连接时又注册了一次。如果没有机器重启过，可能是持有机器密钥的另一方在冒充它。`) });
+      if (alive.length && this.termAlertDue(`twice:${hostName}`)) {
+        const was = alive.map((w) => (w as unknown as WebSocket).deserializeAttachment?.() as { ip?: string } | null).map((a) => a?.ip).filter(Boolean).join(", ");
+        this.append({ from: "hub", kind: "notice", text: L(`${hostName} registered its terminal again while its earlier connection was still answering (new IP ${ip || "unknown"}${was ? `, earlier IP ${was}` : ""}). If no second copy of Noop is running on it, another holder of its machine key may be posing as it.`, `${hostName} 的终端在旧连接仍然响应时又注册了一次（新连接 IP ${ip || "未知"}${was ? `，旧连接 IP ${was}` : ""}）。如果这台机器上没有第二个 Noop 在运行，可能是持有它机器密钥的另一方在冒充。`) });
+      }
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server, ["termhost", `th:${hostName}`]);
+      server.serializeAttachment({ ip, at: Date.now() });
       return new Response(null, { status: 101, webSocket: client });
     }
     if (p === "/api/term/pipe") { // the machine's side of one session, dialled after it was told to open
@@ -1267,8 +1281,26 @@ export class Hub extends DurableObject<Env> {
     return json({ error: "not found" }, 404);
   }
 
+  /** Ask machine terminal sockets whether anyone is there; resolves to the ones that answered within `probeMs`. */
+  probeMs = PROBE_MS;
+  probeTermSockets(socks: WebSocket[]): Promise<WebSocket[]> {
+    return new Promise((resolve) => {
+      const nonce = randomHex(8), alive: WebSocket[] = [];
+      let waiting = 0;
+      const done = () => { clearTimeout(timer); this.termProbes.delete(nonce); resolve(alive); };
+      const timer = setTimeout(done, this.probeMs);
+      this.termProbes.set(nonce, (ws) => { alive.push(ws); if (alive.length >= waiting) done(); });
+      for (const w of socks) try { w.send(JSON.stringify({ type: "probe", n: nonce })); waiting++; } catch { /* dead */ }
+      if (!waiting) done();
+    });
+  }
+
   webSocketMessage(ws: WebSocket, data: string | ArrayBuffer) { // incoming frames bill as 1/20 of a request (pings are auto-answered)
     this.settle(1 / 20, "ws");
+    if (typeof data === "string" && data.length < 100 && data.includes("probe-ack") && this.ctx.getTags(ws).includes("termhost")) {
+      try { const d = JSON.parse(data) as { type?: unknown; n?: unknown }; if (d.type === "probe-ack") this.termProbes.get(String(d.n))?.(ws); } catch {}
+      return;
+    }
     if (data != null && this.ctx.getTags(ws).some((t) => t.startsWith("ts:"))) {
       if (this.level() === "shed") { closePeers(this.termSockets, ws, "budget"); try { ws.close(1013, "over today's budget"); } catch {} return; } // established terminals stop too
       if (!forward(this.termSockets, ws, data)) try { ws.close(1009, "bad frame"); } catch {}

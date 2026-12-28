@@ -302,6 +302,7 @@ export function startTermHost(cfg: Cfg, host: string, opts: { sock?: string; spa
     ws.onmessage = (m) => {
       pong = Date.now();
       let d: any; try { d = JSON.parse(String(m.data)); } catch { return; }
+      if (d?.type === "probe") { try { ws.send(JSON.stringify({ type: "probe-ack", n: d.n })); } catch {} return; } // the Worker asks whether this socket is alive before it lets another take our name
       if (d?.type !== "open" || live.size >= MAX_SESSIONS) return;
       let stop: () => void = () => {};
       stop = serveSession(env, d, () => live.delete(stop));

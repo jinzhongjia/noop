@@ -156,14 +156,52 @@ test("wrong codes count toward the sign-in's daily lockout and raise an alert", 
   expect(hub.get("auth_fails").n).toBe(20);
 });
 
-test("a machine that registers over a live socket is announced in the chat", async () => {
+const notices = (hub: any) => (hub.sql.exec("SELECT json FROM events").toArray() as any[]).map((r) => JSON.parse(r.json).text as string);
+/** What an up-to-date machine does: answer the Worker's probe. */
+const answerProbes = (ws: FakeSocket, hub: any) => { const send = ws.send.bind(ws); ws.send = (d: unknown) => { send(d); try { const p = JSON.parse(String(d)); if (p.type === "probe") queueMicrotask(() => hub.webSocketMessage(ws, JSON.stringify({ type: "probe-ack", n: p.n }))); } catch {} }; };
+
+test("a registration over a socket that still answers its probe is announced, with both IPs", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const r1 = await hub.handle(new Request("https://hub.test/api/term/host", { headers: { authorization: "Bearer machine-key", "x-noop-host": "box-1", upgrade: "websocket", "cf-connecting-ip": "1.1.1.1" } }));
+  expect(r1.headers.get("x-ws")).toBe("1");
+  const first = pairs.at(-1)!;
+  answerProbes(first, hub);
+  expect(notices(hub).some((t) => /registered its terminal again/.test(t))).toBe(false);
+  await hub.handle(new Request("https://hub.test/api/term/host", { headers: { authorization: "Bearer machine-key", "x-noop-host": "box-1", upgrade: "websocket", "cf-connecting-ip": "2.2.2.2" } }));
+  expect(first.closed?.reason).toBe("replaced");
+  const n = notices(hub).find((t) => /box-1/.test(t) && /(registered its terminal again|终端在旧连接仍然响应)/.test(t));
+  expect(n).toContain("2.2.2.2");
+  expect(n).toContain("1.1.1.1");
+});
+
+test("two live copies reconnecting over each other raise one alert, not one per reconnect", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const reg = async () => { await hub.handle(new Request("https://hub.test/api/term/host", { headers: { authorization: "Bearer machine-key", "x-noop-host": "box-1", upgrade: "websocket" } })); answerProbes(pairs.at(-1)!, hub); };
+  await reg();
+  for (let i = 0; i < 4; i++) await reg();
+  expect(notices(hub).filter((t) => /box-1/.test(t) && /终端在旧连接仍然响应|registered its terminal again/.test(t)).length).toBe(1);
+});
+
+test("a leftover socket that never answers is replaced without an alert", async () => {
   const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
   const first = await machineOnline(hub);
-  const events = () => (hub.sql.exec("SELECT json FROM events").toArray() as any[]).map((r) => JSON.parse(r.json).text as string);
-  expect(events().some((t) => /registered its terminal again/.test(t))).toBe(false);
-  await machineOnline(hub); // same name again
+  const t0 = Date.now();
+  hub.probeMs = 30; // a short probe window for the test
+  await machineOnline(hub);
   expect(first.closed?.reason).toBe("replaced");
-  expect(events().some((t) => /box-1/.test(t) && /(registered its terminal again|终端在已有连接时又注册)/.test(t))).toBe(true);
+  expect(first.sent.some((m: any) => String(m).includes('"probe"'))).toBe(true);
+  expect(notices(hub).some((t) => /box-1/.test(t) && /(registered its terminal again|终端在旧连接仍然响应)/.test(t))).toBe(false);
+  expect(Date.now() - t0).toBeLessThan(2000);
+});
+
+test("a socket whose send throws is dead at once", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const first = await machineOnline(hub);
+  first.send = () => { throw new Error("closed"); };
+  const t0 = Date.now();
+  await machineOnline(hub);
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(notices(hub).some((t) => /box-1/.test(t) && /(registered its terminal again|终端在旧连接仍然响应)/.test(t))).toBe(false);
 });
 
 test("after one good code the same login opens terminals without another for the grace period; another login or an expired grace asks again", async () => {
