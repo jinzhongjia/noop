@@ -20,7 +20,8 @@ export type WriteOp =
   | { tool: "set_task_channels"; id: string; channels: string[] }
   | { tool: "remember"; text: string; file: string }
   | { tool: "edit_memory"; file: string; match: string; text: string }
-  | { tool: "answer_decision"; id: string; answer: string };
+  | { tool: "answer_decision"; id: string; answer: string }
+  | { tool: "propose_model_config"; role?: string; steps?: { cli: string; model: string }[]; cli?: string; enabled?: boolean; reason?: string };
 
 export interface ToolStore {
   /** One data-repo file (path relative to the data root), or null. */
@@ -339,6 +340,13 @@ export const TOOLS: Tool[] = [
       match: str("Text copied from the entry, enough to pick exactly one line (find it with read_memory first)"),
       text: str("The whole corrected entry, replacing the old one. Omit to delete the entry") }, ["file", "match"]),
     description: "Correct or delete one existing memory entry, when the owner says it is wrong, outdated or should go. New facts go in remember." },
+  { name: "propose_model_config", title: "Propose a fallback / CLI change", annotations: RW, write: true, only: "brain",
+    inputSchema: { ...obj({
+      role: str("chat | execution | planner | judge (with steps)"),
+      steps: { type: "array", maxItems: 6, description: "The whole new chain for that role, in order", items: obj({ cli: str("claude | codex | agy | opencode | devin"), model: str("Model id, or empty for the CLI default") }, ["cli"]) },
+      cli: str("A CLI to turn on or off everywhere (with enabled)"), enabled: { type: "boolean", description: "true adds the CLI to every chain, false removes it" },
+      reason: str("Why, one or two sentences for the owner") }, ["reason"]), additionalProperties: false },
+    description: "Propose a change to a fallback chain, or to which CLIs are on. This ONLY opens a decision card with the before/after; nothing changes until the owner approves it on the card, and you can never answer that card yourself. Read get_model_config first." },
   { name: "answer_decision", title: "Answer a decision", annotations: RW, write: true,
     inputSchema: obj({ id: str("Decision id, e.g. D-0025"), answer: str("An option letter (A, B, …) or a free-text answer") }, ["id", "answer"]),
     description: "Answer a decision card (or change the answer the owner gave minutes ago), exactly like tapping an option in the Noop app. For a proposals card (P-…) the answer must start with the item numbers to do, all or none, then a colon and the owner's words: \"1,3: skip the rest\", \"2: not 1\"." },
@@ -424,8 +432,31 @@ export function writeOp(name: string, a: any, st: ToolStore): WriteOp | string {
     case "answer_decision": {
       const id = s(a.id), answer = s(a.answer);
       if (!DECISION_ID.test(id) || !answer) return "id (D-…) and answer required";
-      if (!st.read(`decisions/open/${id}.md`) && !st.read(`decisions/closed/${id}.md`)) return `decision ${id} not found`;
+      const card = st.read(`decisions/open/${id}.md`) ?? st.read(`decisions/closed/${id}.md`);
+      if (!card) return `decision ${id} not found`;
+      if (/^source: brain:propose-model-config$/m.test(card.text)) return `${id} changes settings: only the owner answers it, on the card itself`;
       return { tool: name, id, answer: answer.slice(0, 5000) };
+    }
+    case "propose_model_config": {
+      const allowed = ["role", "steps", "cli", "enabled", "reason"];
+      const extra = Object.keys(a).filter((k) => !allowed.includes(k));
+      if (extra.length) return `not allowed: ${extra.join(", ")} (only ${allowed.join(", ")})`;
+      if (!s(a.reason)) return "reason required";
+      const op: Extract<WriteOp, { tool: "propose_model_config" }> = { tool: name, reason: s(a.reason).slice(0, 300) };
+      if (a.role !== undefined) {
+        if (a.cli !== undefined || a.enabled !== undefined) return "give role+steps, or cli+enabled, not both";
+        op.role = s(a.role);
+        if (!Array.isArray(a.steps)) return "steps required with role";
+        op.steps = [];
+        for (const x of a.steps.slice(0, 7)) {
+          if (!x || typeof x !== "object" || Object.keys(x).some((k) => k !== "cli" && k !== "model")) return "each step takes only cli and model";
+          op.steps.push({ cli: s((x as any).cli), model: s((x as any).model) });
+        }
+      } else if (a.cli !== undefined) {
+        if (typeof a.enabled !== "boolean") return "enabled (true/false) required with cli";
+        op.cli = s(a.cli); op.enabled = a.enabled;
+      } else return "give role+steps, or cli+enabled";
+      return op;
     }
   }
   return `unknown tool: ${name}`;

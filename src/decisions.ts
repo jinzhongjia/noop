@@ -84,6 +84,7 @@ export async function judge(id: string, cfg: Cfg): Promise<Verdict | null> {
   if (cfg.judge?.enabled === false) return { verdict: "hold", reason: "judge disabled" };
   const { meta, body } = readDoc(P("decisions", "open", `${id}.md`));
   if (meta.kind === "menu") return { verdict: "hold", reason: "next-steps menu is always the owner's call" };
+  if (meta.config_patch) return { verdict: "hold", reason: "a settings change: only the owner approves it" };
   const shared = `You are the owner's JUDGE. You apply the owner's recorded taste and past rulings to questions raised by their AI agent fleet.
 Decide one of:
 - "decided": the owner has clearly answered this kind of question before (precedent or principle). Give the answer and cite where.
@@ -443,6 +444,7 @@ export async function routeDecision(id: string, cfg: Cfg, host: string) {
     journal(host, L(`👤 ${id} is a Slack/Discord reply card, the judge does not answer it (the judge thinks: ${v.answer ?? v.reason})`, `👤 ${id} 是 Slack/Discord 代答卡，judge 不代答（judge 认为：${v.answer ?? v.reason}）`));
     v = { verdict: "hold", reason: "reply card" };
   }
+  if (v && v.verdict !== "hold" && meta.config_patch) v = { verdict: "hold", reason: "settings change" }; // the judge never approves a change to the fleet's own settings
   if (v?.verdict === "decided" && v.answer) {
     closeDecision(id, v.answer, "judge", `Reason: ${v.reason} (cite: ${v.cite ?? "-"})`);
     journal(host, `⚖️ judge decided ${id}: ${v.answer} (${v.cite ?? v.reason})`);
