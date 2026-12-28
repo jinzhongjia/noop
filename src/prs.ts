@@ -201,7 +201,9 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
 
   const rounds = entries.map(({ raw: _, ...e }) => e).reverse().slice(0, 6);
   if (!latest) return { rounds, reportPaths: [...reportPaths], risks, unreviewedHead };
-  const { raw: _, ...entry } = latest;
+  // An owner override on the current head outranks later ordinary reviews of the same head
+  const ownerLatest = [...entries].reverse().find((e) => e.ownerOverride && e.matchesHead && e.verdict !== "note");
+  const { raw: _, ...entry } = ownerLatest ?? latest;
   return { entry, rounds, reportPaths: [...reportPaths], risks, unreviewedHead };
 }
 

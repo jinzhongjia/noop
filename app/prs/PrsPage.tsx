@@ -280,8 +280,19 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
 
   // Reset per-PR toggles and align merge method when switching PR
   let lastPrId = "";
+  let lastPrTarget = "";
   effect(() => {
     const pr = current();
+    // Drafts belong to the PR (and head) they were opened for: close every dialog when either changes,
+    // including the selection becoming empty, so a submit can never hit a different target.
+    const target = pr ? `${pr.id}@${pr.headSha}` : "";
+    if (target !== lastPrTarget) {
+      lastPrTarget = target;
+      mergeConfirmOpen.set(false);
+      editTitleOpen.set(false);
+      overrideOpen.set(false);
+      customOpen.set(false);
+    }
     if (!pr || pr.id === lastPrId) return;
     lastPrId = pr.id;
     descExpanded.set(false);

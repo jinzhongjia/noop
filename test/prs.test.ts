@@ -88,6 +88,18 @@ describe("ledger parsing & authoritative review status", () => {
     expect(parsed.risks.security).toContain("S1");
   });
 
+  test("a later ordinary review does not discard an owner override on the same head", () => {
+    const ledger = `# o/r#1
+## 2026-12-28 · T-1 · head abcdef1234 · ✅ Approve · round 2 (owner override)
+- Owner accepts.
+## 2026-12-28 · T-2 · head abcdef1234 · ❌ Request Changes · round 3
+- Important: something.
+`;
+    const parsed = parseReviewLedger(ledger, "abcdef1234567890");
+    expect(parsed.entry?.ownerOverride).toBe(true);
+    expect(parsed.entry?.verdict).toBe("approve");
+  });
+
   test("detects Public API changes from ledger or PR body unless explicitly cleared", () => {
     const ledger = `# longbridge/gpui-kit#5259
 ## 2026-12-28 · T-17566 · head e2aaa17d6b · 💡 comment · round 1
