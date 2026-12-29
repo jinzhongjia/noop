@@ -1064,13 +1064,13 @@ export function readAll(dir: string, tail = 12000, keep: string[] = [], loaded =
 /** The hub's daily journal files; agents may leave other notes in journal/ that sort after them by name. */
 export const JOURNAL_DAY = /^\d{4}-\d{2}-\d{2}\.md$/;
 /** Scheduler bookkeeping, about a third of the journal's lines and nothing an agent can act on: tasks parked, planned,
- *  requeued or handed between machines, routines queued or skipped, usage limits, daemon restarts. Matched by wording, not
- *  by emoji alone: ↩️ also marks a card the judge sent back or an agent withdrew, ↻ a rerun with the owner's follow-up. */
+ *  requeued or handed between machines, routines queued or skipped, usage limits, daemon restarts, chat reconnects (a wait
+ *  of 600 s is a rejected token, which someone must fix). Matched by wording, not by emoji alone: ↩️ also marks a card the judge sent back or an agent withdrew, ↻ a rerun with the owner's follow-up. */
 const JOURNAL_NOISE = new RegExp("^- [\\d:]+ `[^`]*` (?:" + [
   "🅿️ \\S+ parked until", "🧭 \\S+ planned:", "♻️ (?:requeued|dropped the stale claim)", "💾 ",
   "↩️ (?:took back|收回|dropped the queued copy|删除 \\S+ 的排队副本|\\S+?[:：] ?(?:dropped this run|本次运行的结果不采用))",
   "⏰ (?:routine `[^`]*`(?: skipped:| →|: \\S+ supersedes)|\\S+ (?:wait over|等待结束))",
-  "↻ \\S+ requeued \\(", "⏸ \\d", "🔄 daemon self-update", "🟢 daemon started", "\\S+ hit usage limit",
+  "↻ \\S+ requeued \\(", "⏸ \\d", "🔄 daemon self-update", "🟢 daemon started", "\\S+ hit usage limit", "⚠️ (?:Discord|Slack) connection .*reconnecting in (?!600s)",
 ].join("|") + ")", "u");
 export const recentJournal = (days = 2, tail = 3500) =>
   list(P("journal"), JOURNAL_DAY).slice(-days).map((p) => {
