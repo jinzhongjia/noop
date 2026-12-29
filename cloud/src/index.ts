@@ -9,7 +9,8 @@
 // Fleet API (primary host):
 //   POST /api/events (event)  · PUT /api/host/state {status, settings}  · GET /api/host/inbox?after=<seq>
 //   POST /api/host/revoke-sessions (HUB_TOKEN only)
-// Auth: HUB_TOKEN is the machine (fleet) credential. The owner logs in with an emailed one-time code:
+// Auth: HUB_TOKEN is the root machine credential; /api/host/join hands each joining machine its own `m_…` token instead
+// (machines.ts), valid only while the login that minted it is. The owner logs in with an emailed one-time code:
 //   POST /api/auth/start {email} → mail code · POST /api/auth/verify {email, code} → {session} · POST /api/auth/logout
 // Web Push (owner session): GET /api/push/vapid · POST /api/push/subscribe {subscription, device_label}
 //   · POST /api/push/unsubscribe {endpoint} · POST /api/push/test · POST /api/push/answer {ref, answer}
@@ -28,6 +29,7 @@ import { sendMail, type SmtpCfg } from "./smtp";
 import { loginCodeMail, mimeBody } from "./codemail";
 import { EmailMessage } from "cloudflare:email";
 
+import { MACHINE_TOKEN, initMachineSchema, machineWho, mintMachine, revokeMachinesOf, sweepMachines } from "./machines";
 import { GUEST_TOKEN, guestApi, guestJoin, guestWho, guestsAdmin, initGuestSchema } from "./guests";
 import { ACCOUNT_SECRET, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, freshTokens, oauthVar, pkceChallenge, randomToken, register, tokenRequest } from "./mcp-oauth";
@@ -213,6 +215,7 @@ export class Hub extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS mcp_oauth_pending (state TEXT PRIMARY KEY, name TEXT, verifier TEXT, created INTEGER);`);
     initFilesSchema(this.sql);
     initGuestSchema(this.sql);
+    initMachineSchema(this.sql);
     // scope: "owner" (app / browser) or "mcp" (an OAuth access token for a Claude / ChatGPT connector: /mcp only)
     try { this.sql.exec("ALTER TABLE sessions ADD COLUMN scope TEXT"); } catch { /* exists */ }
     try { Object.assign(this.usage, JSON.parse(String(raw.exec("SELECT v FROM kv WHERE k = 'usage'").toArray()[0]?.v ?? "{}"))); } catch { /* fresh */ }
@@ -603,6 +606,7 @@ export class Hub extends DurableObject<Env> {
     const t = this.credential(req, url);
     if (!t) return null;
     if (sameStr(t, this.env.HUB_TOKEN)) return "machine";
+    if (MACHINE_TOKEN.test(t)) return await machineWho(this.sql, t, (o) => this.originAlive(o)) ? "machine" : null;
     if (!/^[0-9a-f]{64}$/.test(t)) return null;
     const id = await sha256(t); // store only hashes of session ids
     const r = this.sql.exec("SELECT last_seen, email, ua, scope FROM sessions WHERE id = ?", id).toArray()[0];
@@ -617,6 +621,14 @@ export class Hub extends DurableObject<Env> {
     const scope = r.scope === "mcp" || (r.scope == null && String(r.ua ?? "").startsWith("mcp:")) ? "mcp" : "owner";
     return { session: id, scope };
   }
+
+  /** Is the session that minted a machine token still there, within the idle limit and on the allow-list? */
+  originAlive(id: string): boolean {
+    const r = this.sql.exec("SELECT last_seen, email FROM sessions WHERE id = ?", id).toArray()[0];
+    return !!r && this.ownerOk(r.email) && Date.now() - (r.last_seen as number) <= SESSION_IDLE_MS;
+  }
+  /** True for HUB_TOKEN itself: the root credential, which a machine token minted by /api/host/join is not. */
+  isRoot(req: Request, url: URL) { return sameStr(this.credential(req, url), this.env.HUB_TOKEN); }
 
   async auth(p: string, req: Request): Promise<Response> {
     if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
@@ -660,8 +672,12 @@ export class Hub extends DurableObject<Env> {
     if (p === "/api/auth/logout") {
       const w = await this.who(req, new URL(req.url));
       if (w && w !== "machine") {
+        // live /api/stream sockets are tagged "k:<credential hash>": close this login's and its machine tokens' sockets
+        const ids = [w.session, ...this.sql.exec("SELECT id FROM machine_tokens WHERE origin = ?", w.session).toArray().map((r) => r.id as string)];
+        for (const id of ids) for (const ws of this.ctx.getWebSockets("k:" + id.slice(0, 32))) try { ws.close(1008, "logged out"); } catch {}
         this.sql.exec("DELETE FROM sessions WHERE id = ?", w.session);
         this.sql.exec("DELETE FROM push_subs WHERE session = ?", w.session);
+        revokeMachinesOf(this.sql, w.session); // the machine credentials this login minted go with it
       }
       return json({ ok: true });
     }
@@ -823,6 +839,8 @@ export class Hub extends DurableObject<Env> {
     //   POST /api/host/2fa/confirm {totp} → binds the pending secret once a code from the app matches it
     if (p.startsWith("/api/host/2fa")) {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
+      // Re-binding 2FA replaces the owner's second factor: only the root key may do it, not a per-machine token.
+      if (p !== "/api/host/2fa" && !this.isRoot(req, url)) return json({ error: L("Binding 2FA needs the root machine key (HUB_TOKEN), not a joined machine's token", "绑定两步验证需要根机器密钥（HUB_TOKEN），加入的机器自己的凭据不行") }, 403);
       const host = req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机");
       if (p === "/api/host/2fa" && m === "GET") { // also what `noop security` can't see from config.toml: the live allow-list
         const t = this.totp(), allow = parseAllowList(this.env.HUB_ALLOW_IPS);
@@ -856,19 +874,25 @@ export class Hub extends DurableObject<Env> {
     if (p === "/api/host/join" && m === "POST") { // a new machine, approved by the owner's login, gets the machine key
       if (who === "machine") return json({ error: "forbidden" }, 403);
       const { host } = (await req.json().catch(() => ({}))) as { host?: string };
+      // Its own revocable credential, tied to this login: signing the login out (or revoking all) kills it. Never HUB_TOKEN.
+      const token = await mintMachine(this.sql, who.session, String(host ?? "?"));
       this.append({ from: "hub", kind: "notice", text: L(`New machine ${String(host ?? "?").slice(0, 60)} joined the team.`, `新机器 ${String(host ?? "?").slice(0, 60)} 已加入团队。`) });
-      return json({ token: this.env.HUB_TOKEN });
+      return json({ token });
     }
     if (p === "/api/host/revoke-sessions" && m === "POST") {
       await req.text().catch(() => ""); // drain body
       if (who !== "machine") return json({ error: "forbidden" }, 403);
+      // Root key only: a joined machine's token comes from a login, so a stolen login could join and then sign everyone out.
+      if (!this.isRoot(req, url)) return json({ error: L("Run revoke-sessions with the root key (HUB_TOKEN); a joined machine's token cannot", "revoke-sessions 需要用根密钥（HUB_TOKEN）运行，加入的机器自己的令牌不行") }, 403);
       const n = this.sql.exec("SELECT COUNT(*) AS n FROM sessions").one().n;
       this.sql.exec("DELETE FROM sessions");
       this.sql.exec("DELETE FROM push_subs");
+      sweepMachines(this.sql); // every machine token's login is gone now, so they all go
       // connectors too: a refresh token would otherwise mint a fresh session right back
       this.sql.exec("DELETE FROM oauth_refresh");
       this.sql.exec("DELETE FROM oauth_codes");
       this.sql.exec("DELETE FROM auth_codes");
+      for (const w of this.ctx.getWebSockets("owner")) try { w.close(1008, "session revoked"); } catch {} // live event streams too
       for (const w of this.ctx.getWebSockets("to")) { closePeers(this.termSockets, w, "session revoked"); try { w.close(1008, "session revoked"); } catch {} } // live shells go with the logins
       this.alert({ level: "warn", title: L("All logins revoked", "所有登录已撤销"), lead: L(`${n} login(s) (phones, browsers, MCP connectors) were signed out and need to log in again with an email code.`, `${n} 个登录（手机、浏览器、MCP 连接器）已被踢下线，需要重新用邮箱验证码登录。`),
         facts: [[L("By", "操作方"), req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机")]], advice: [] });
@@ -879,6 +903,7 @@ export class Hub extends DurableObject<Env> {
     //   POST /api/host/import {table, rows, reset} (reset empties the table first)
     if (p === "/api/host/export" && m === "GET") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
+      if (!this.isRoot(req, url)) return json({ error: L("This needs the root machine key (HUB_TOKEN), not a joined machine's token", "这个操作需要根机器密钥（HUB_TOKEN），加入的机器自己的令牌不行") }, 403);
       const t = url.searchParams.get("table");
       const names = this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string);
       if (!t) return json({ tables: Object.fromEntries(names.map((n) => [n, this.sql.exec(`SELECT COUNT(*) AS n FROM "${n}"`).one().n])) });
@@ -893,6 +918,7 @@ export class Hub extends DurableObject<Env> {
     }
     if (p === "/api/host/import" && m === "POST") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
+      if (!this.isRoot(req, url)) return json({ error: L("This needs the root machine key (HUB_TOKEN), not a joined machine's token", "这个操作需要根机器密钥（HUB_TOKEN），加入的机器自己的令牌不行") }, 403);
       const { table: t, rows, reset } = (await req.json()) as { table: string; rows: Record<string, unknown>[]; reset?: boolean };
       const known = new Set(this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string));
       if (!known.has(t)) return json({ error: "no such table" }, 404);
@@ -911,7 +937,8 @@ export class Hub extends DurableObject<Env> {
       if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
       const [client, server] = Object.values(new WebSocketPair());
       // ?v=2 clients take {"$status": …} frames, so they need not poll /api/status
-      this.ctx.acceptWebSocket(server, url.searchParams.get("v") === "2" ? ["owner", "v2"] : ["owner"]);
+      const kt = "k:" + (await sha256(this.credential(req, url) ?? "")).slice(0, 32); // lets logout close this login's sockets
+      this.ctx.acceptWebSocket(server, url.searchParams.get("v") === "2" ? ["owner", "v2", kt] : ["owner", kt]);
       this.tellWatchers();
       return new Response(null, { status: 101, webSocket: client });
     }

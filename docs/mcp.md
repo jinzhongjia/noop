@@ -61,8 +61,8 @@ Clients discover OAuth 2.1 from the 401 on `/mcp` (`/.well-known/oauth-protected
 page. You enter your email and the same login code the app uses (mail, or `noop login` on your machine when mail
 isn't set up). The page names the app and the site it returns to; close it if you didn't start it.
 
-The access token is an owner session, so revoking all sessions (`POST /api/host/revoke-sessions` with the machine
-key) cuts the connectors off too. Refresh tokens rotate on every use.
+The access token is an owner session, so revoking all sessions (`POST /api/host/revoke-sessions`, root key `HUB_TOKEN` only;
+a joined machine's token gets 403) cuts the connectors off too. Refresh tokens rotate on every use.
 
 Local clients can skip OAuth and send `Authorization: Bearer <session or HUB_TOKEN>`.
 

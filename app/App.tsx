@@ -4639,6 +4639,7 @@ const SETTINGS_TABS = () => [
   ["models", L("Models & fallback", "模型与回退"), "sliders"],
   ["slack", "Slack", "reply"],
   ["discord", "Discord", "chat"],
+  ["terminal", L("Terminal", "终端"), "terminal"],
   ["github", "GitHub", "github"],
   ["storage", L("Storage", "存储"), "photos"],
   ["version", L("Version", "版本"), "github"],
@@ -4650,11 +4651,11 @@ type SettingsTab = ReturnType<typeof SETTINGS_TABS>[number][0];
 /** Each section's icon tile color, as the system's Settings colors its sections. */
 const TAB_TILE: Record<SettingsTab | "general", TileColor> = {
   notify: "red", members: "purple", routines: "orange", parallel: "teal", commands: "gray", mcp: "indigo",
-  claude: "clay", models: "indigo", slack: "blue", discord: "indigo", github: "gray", storage: "pink", version: "green", rules: "brown", account: "blue", general: "blue",
+  claude: "clay", models: "indigo", slack: "blue", discord: "indigo", terminal: "gray", github: "gray", storage: "pink", version: "green", rules: "brown", account: "blue", general: "blue",
 };
 
 /** The sidebar's groups of sections (the account sits above them, as the connection card). */
-const SETTINGS_GROUPS: SettingsTab[][] = [["notify"], ["members", "routines", "parallel"], ["commands", "mcp", "claude", "models", "slack", "discord", "github"], ["storage", "version", "rules"]];
+const SETTINGS_GROUPS: SettingsTab[][] = [["notify"], ["members", "routines", "parallel"], ["commands", "mcp", "claude", "models", "slack", "discord", "github"], ["terminal", "storage", "version", "rules"]];
 
 /** Words that find a section in the settings search besides its name (what is on its page), in both languages. */
 const TAB_WORDS: Record<SettingsTab, string> = {
@@ -4669,6 +4670,7 @@ const TAB_WORDS: Record<SettingsTab, string> = {
   slack: "messages reply mentions dm token workspace 消息 回复 提及 私信 令牌 工作区",
   github: "pull requests pr repos repositories merge squash 仓库 合并 评审 项目",
   discord: "community server bot channels forum digest questions 社区 服务器 机器人 频道 论坛 汇总 问题",
+  terminal: "terminal font size family monospace shell 终端 字体 字号 大小",
   storage: "images media retention 图片 保留 媒体",
   version: "update upgrade machines code 更新 升级 代码",
   rules: "memory preferences decisions 记忆 偏好 决策",
@@ -4930,6 +4932,14 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
         <If when={on("mcp")}>
         <Group title={L("Keys", "密钥")} hint={SECRETS_HINT()}>
           <SecretRows settings={props.settings} />
+        </Group>
+        </If>
+        <If when={on("terminal")}>
+        <Group title={L("Remote terminal", "远程终端")} hint={TERM_HINT()}>
+          <TermFontChoices />
+        </Group>
+        <Group title={L("Font size", "字号")}>
+          <TermFontSize />
         </Group>
         </If>
         <If when={on("storage")}>
@@ -7053,7 +7063,8 @@ function PhoneSettings(props: { hub: Hub; push: Push; settings: Settings; onOpen
         })}
       </Section>
       <Section title={L("System", "系统")}>
-        {row("storage", true, () => view() ? L(`${mediaDaysOf(view())} days`, `${mediaDaysOf(view())} 天`) : undefined)}
+        {row("terminal", true, () => { loadTermPrefs(); return `${termFontSize()}`; })}
+        {row("storage", false, () => view() ? L(`${mediaDaysOf(view())} days`, `${mediaDaysOf(view())} 天`) : undefined)}
         {row("version", false)}
         {row("rules", false)}
       </Section>
@@ -7177,6 +7188,14 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
       </If>
       <If when={is("discord")}>
         <DiscordSettings settings={props.settings} Wrap={Section} />
+      </If>
+      <If when={is("terminal")}>
+        <Section title={L("Font", "字体")} hint={TERM_HINT()}>
+          <TermFontChoices />
+        </Section>
+        <Section title={L("Font size", "字号")}>
+          <TermFontSize />
+        </Section>
       </If>
       <If when={is("github")}>
         <GithubSettings hub={props.hub} settings={props.settings} Wrap={Section} />
@@ -7555,6 +7574,72 @@ function HelpSheet(props: { open: boolean; onClose: () => void }) {
 
 /** The pages of the stack: the channel, what the sidebar opens, and settings with the pages it pushes on phones. */
 const TERM_FONT_SIZE = "noop.term.fontSize", TERM_FONT_FAMILY = "noop.term.fontFamily";
+/**
+ * The terminal's font is a setting of the device that shows it (Settings → Terminal): the page reads these two signals, and the
+ * page itself has no font controls. Loaded once from this device's storage.
+ */
+const termFontSize = signal(13), termFontFamily = signal("");
+const TERM_SIZES = [9, 28] as const;
+let termPrefsLoaded = false;
+// a value picked before the first storage read finished wins over the stored one
+let termSizeTouched = false, termFamilyTouched = false;
+function loadTermPrefs() {
+  if (termPrefsLoaded) return;
+  termPrefsLoaded = true;
+  void Promise.all([Storage.getItem(TERM_FONT_SIZE), Storage.getItem(TERM_FONT_FAMILY)]).then(([sz, fam]) => {
+    const n = Number(sz);
+    if (!termSizeTouched && n >= TERM_SIZES[0] && n <= TERM_SIZES[1]) termFontSize.set(Math.round(n));
+    if (!termFamilyTouched && fam) termFontFamily.set(fam);
+  }).catch(() => {});
+}
+const setTermFontSize = (n: number) => { n = Math.max(TERM_SIZES[0], Math.min(TERM_SIZES[1], Math.round(n))); termSizeTouched = true; termFontSize.set(n); void Storage.setItem(TERM_FONT_SIZE, String(n)); };
+const setTermFontFamily = (v: string) => { termFamilyTouched = true; termFontFamily.set(v); void Storage.setItem(TERM_FONT_FAMILY, v); };
+const TERM_FONTS: [string, string][] = [["", ""], ["JetBrains Mono", "JetBrains Mono"], ["Fira Code", "Fira Code"], ["Cascadia Code", "Cascadia Code"], ["SF Mono", "SF Mono, Menlo"], ["Menlo", "Menlo"], ["Consolas", "Consolas"]];
+const TERM_HINT = () => L("Kept on this device only: set it on each client and in the browser you use. A font that is not installed here falls back to the system monospace.", "只保存在当前设备：每个客户端、每个浏览器各自设置。本机没装的字体会退回系统等宽字体。");
+
+/** Settings → Terminal: the font, from a few common ones or any name typed below. */
+function TermFontChoices() {
+  loadTermPrefs();
+  const custom = () => !TERM_FONTS.some((f) => f[1] === termFontFamily());
+  // what the user is typing: kept apart from the preset match, so passing through a preset name ("Menlo" on the way to "Menlo Regular") does not blank the field
+  const draft = signal<string | null>(null);
+  return (
+    <>
+      <Choices
+        label={L("Terminal font", "终端字体")}
+        choices={TERM_FONTS.map(([name, value]) => ({ id: value, label: name || L("System monospace", "系统等宽字体"), testID: `term-font-${(name || "default").replace(/\s+/g, "-").toLowerCase()}` }))}
+        selected={custom() ? null : termFontFamily()}
+        onPick={(v) => { draft.set(null); setTermFontFamily(v); }}
+      />
+      <View style={{ paddingHorizontal: 14, paddingVertical: 8 }}>
+        <Input
+          autoComplete="off" autoCorrect={false} autoCapitalize="none" testID="term-font-family"
+          accessibilityLabel={L("Other font", "其他字体")} placeholder={L("Other font name, e.g. Iosevka", "其他字体名，如 Iosevka")}
+          value={draft() ?? (custom() ? termFontFamily() : "")} onChange={({ value }) => { draft.set(value); setTermFontFamily(value); }}
+          style={{ fontFamily: termFontFamily().trim() || MONO, fontSize: 14, color: colors.text }}
+        />
+      </View>
+    </>
+  );
+}
+
+/** Settings → Terminal: the size, with a live sample in the chosen font. */
+function TermFontSize() {
+  loadTermPrefs();
+  return (
+    <View style={{ paddingHorizontal: 14, paddingVertical: 10, gap: 10 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        <Button testID="term-font-smaller" label="A−" variant="secondary" size="sm" accessibilityLabel={L("Smaller text", "字体变小")} disabled={termFontSize() <= TERM_SIZES[0]} onPress={() => setTermFontSize(termFontSize() - 1)} />
+        <Text testID="term-font-size" style={{ fontSize: 14, color: colors.text, minWidth: 32, textAlign: "center" }}>{termFontSize()}</Text>
+        <Button testID="term-font-larger" label="A+" variant="secondary" size="sm" accessibilityLabel={L("Larger text", "字体变大")} disabled={termFontSize() >= TERM_SIZES[1]} onPress={() => setTermFontSize(termFontSize() + 1)} />
+      </View>
+      <View style={{ backgroundColor: TERM_BG, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 8 }}>
+        <Text style={{ fontFamily: termFontFamily().trim() || MONO, fontSize: termFontSize(), lineHeight: Math.round(termFontSize() * 1.35), color: TERM_FG, numberOfLines: 2 }}>{"~ $ ls -la\ndrwxr-xr-x  noop  0Ol1 {}[]<>"}</Text>
+      </View>
+    </View>
+  );
+}
+
 /** The id of the shell this device last opened on a machine, kept so the page finds it again (the machine keeps shells running). */
 const termIds = new Map<string, string>();
 /** The machine's own shell keeps `noop.term.id.<machine>`; a task's shell has its own id, so opening one never replaces the other. */
@@ -7588,20 +7673,16 @@ function TerminalPage(props: { hub: Hub; host: string; task?: string; repo?: str
   cleanup(() => session.close()); // leaving the page only detaches: the shell keeps running on the machine
   const totp = signal("");
   const line = signal("");
-  // font: size and family, kept on this device
-  const fontSize = signal(13), fontFamily = signal("");
+  // font: Settings → Terminal, kept on this device
+  loadTermPrefs();
+  const fontSize = termFontSize, fontFamily = termFontFamily;
   let bounds = { width: 0, height: 0 };
   const cell = () => ({ w: fontSize() * 0.6, h: Math.round(fontSize() * 1.31) });
-  const fit = () => { if (bounds.width) session.resize(bounds.width / cell().w - 2, bounds.height / cell().h); };
+  const fit = () => { if (bounds.width) session.resize((bounds.width - 24) / cell().w, (bounds.height - 16) / cell().h); };
+  effect(() => { fontSize(); fontFamily(); untracked(fit); });
   const family = () => fontFamily().trim() || MONO;
-  void Promise.all([Storage.getItem(TERM_FONT_SIZE), Storage.getItem(TERM_FONT_FAMILY)]).then(([sz, fam]) => {
-    const n = Number(sz);
-    if (n >= 9 && n <= 28) fontSize.set(Math.round(n));
-    if (fam) fontFamily.set(fam);
-    fit();
-  }).catch(() => {});
-  const setSize = (n: number) => { n = Math.max(9, Math.min(28, n)); fontSize.set(n); void Storage.setItem(TERM_FONT_SIZE, String(n)); fit(); };
-  const setFamily = (v: string) => { fontFamily.set(v); void Storage.setItem(TERM_FONT_FAMILY, v); };
+  // Soft-keyboard devices (phones, small windows) send no key events: they get the key row and the line below. Desktops type into the screen itself.
+  const helper = () => !props.wide || platform.os === "ios" || platform.os === "android";
   const target = props.task ? { task: props.task, ...(props.repo ? { repo: props.repo } : {}) } : {};
   const start = () => { const c = untracked(totp).trim(); totp.set(""); void session.start(props.host, c, target); };
   // Opening the page goes straight to the shell (the Worker only asks for a code when the last one is older than its grace
@@ -7631,25 +7712,18 @@ function TerminalPage(props: { hub: Hub; host: string; task?: string; repo?: str
       <Text testID="term-where" style={{ fontSize: 13, color: colors.muted, fontFamily: MONO }}>
         {(tick(), [props.host, props.task ? L(`Task ${props.task}`, `任务 ${props.task}`) : "", session.dir, session.fellBack ? L("(not found or not allowed: opened in Home)", "（找不到或不在允许范围：已在 Home 打开）") : ""].filter(Boolean).join(" · "))}
       </Text>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-        <Button testID="term-font-smaller" label="A−" variant="secondary" size="sm" accessibilityLabel={L("Smaller text", "字体变小")} onPress={() => setSize(fontSize() - 1)} />
-        <Text style={{ fontSize: 13, color: colors.muted, minWidth: 28, textAlign: "center" }}>{fontSize()}</Text>
-        <Button testID="term-font-larger" label="A+" variant="secondary" size="sm" accessibilityLabel={L("Larger text", "字体变大")} onPress={() => setSize(fontSize() + 1)} />
-        <Input
-          autoComplete="off" autoCorrect={false} autoCapitalize="none" testID="term-font-family"
-          accessibilityLabel={L("Font family", "字体")} placeholder={L("Font (e.g. JetBrains Mono)", "字体（如 JetBrains Mono）")}
-          value={fontFamily()} onChange={({ value }) => setFamily(value)}
-          style={{ width: 200, fontFamily: MONO, fontSize: 13, color: colors.text }}
-        />
-        <If when={st() === "live"}>
-          <Button testID="term-kill" label={L("End shell", "结束 shell")} variant="secondary" size="sm" onPress={() => session.kill()} />
-        </If>
-      </View>
+      <If when={st() === "live"}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
+          <Indicator status="online" />
+          <Text style={{ flex: 1, fontSize: 13, color: colors.muted, numberOfLines: 1 }}>{props.host}</Text>
+          <Button testID="term-kill" label={L("End shell", "结束 shell")} variant="ghost" size="sm" onPress={() => session.kill()} />
+        </View>
+      </If>
       <View
         focusable captureKeys="all" testID="term-screen"
         onKeyDown={key}
         onLayout={({ bounds: b }) => { bounds = { width: b.size.width, height: b.size.height }; fit(); }}
-        style={{ flex: 1, backgroundColor: TERM_BG, borderRadius: 8, padding: 8, overflow: "hidden" }}
+        style={{ flex: 1, backgroundColor: TERM_BG, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 8, overflow: "hidden" }}
       >
         <Each of={(tick(), session.screen.visible())}>
           {(row) => (
@@ -7661,7 +7735,7 @@ function TerminalPage(props: { hub: Hub; host: string; task?: string; repo?: str
           )}
         </Each>
       </View>
-      <If when={st() === "live"}>
+      <If when={st() === "live" && helper()}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <Each of={quick}>{(q) => <Button label={q()[0]} variant="secondary" size="sm" onPress={() => session.input(session.screen.appCursor && /^\x1b\[[A-D]$/.test(q()[1]) ? q()[1].replace("[", "O") : q()[1])} />}</Each>
           <Input

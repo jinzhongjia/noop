@@ -21,7 +21,7 @@ function seedTemplates() {
   for (const d of STATE_DIRS) { mkdirSync(P(d), { recursive: true }); if (!readdirSync(P(d)).length) writeFileSync(P(d, ".gitkeep"), ""); }
 }
 
-/** Worker host: owner email login → POST /api/host/join → this machine's token. */
+/** Worker host: owner email login → POST /api/host/join → this machine's own revocable token (never the fleet-wide HUB_TOKEN). */
 async function joinViaLogin(url: string, host: string): Promise<string | null> {
   const post = async (path: string, body: unknown, auth?: string) => {
     const r = await fetch(url + path, { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(30_000),
@@ -37,9 +37,13 @@ async function joinViaLogin(url: string, host: string): Promise<string | null> {
   const v = await post("/api/auth/verify", { email, code, totp });
   if (!v.ok || !v.json?.session) { console.error(`verification failed (${v.status}): ${v.json?.error ?? ""}`); return null; }
   const j = await post("/api/host/join", { host }, v.json.session);
-  await post("/api/auth/logout", {}, v.json.session); // the session was only needed to mint the machine token
+  // No logout here: the machine token lives and dies with this login (logging it out kills the token; `noop revoke-sessions` is root-key only and sweeps all machine tokens).
   if (!j.ok || !j.json?.token) { console.error(`join failed (${j.status}): ${j.json?.error ?? ""}; or use: noop init ${url} --token <machine-token>`); return null; }
-  return String(j.json.token);
+  const token = String(j.json.token);
+  // An older Worker or CLI pairing can hand back a token that is already dead (e.g. its login was logged out): check it now.
+  const chk = await fetch(url + "/api/status", { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) }).catch(() => null);
+  if (!chk?.ok) { console.error(`the new machine token does not work (GET /api/status: ${chk ? `HTTP ${chk.status}` : "no response"}); upgrade the Worker and this CLI together, then run init again`); return null; }
+  return token;
 }
 
 /** `hub init [<hub-url>] [--token <machine-token>]` (the default): join an existing hub as a worker and mirror its data.
@@ -56,7 +60,13 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
   if (!opts.primary && !primaryHere) {
     const url = (opts.worker || joined || (prompt("your noop URL (e.g. https://noop.example.com; set up the first machine with --primary):") ?? "")).trim().replace(/\/$/, "");
     if (!url) { console.error("no noop URL: run init <noop-url>, or init --primary on the machine that hosts it"); process.exitCode = 1; return; }
-    const token = opts.token ?? (url === joined ? readHubToml().server?.token : undefined) ?? await joinViaLogin(url, me);
+    let token = opts.token ?? (url === joined ? readHubToml().server?.token : undefined);
+    // a saved token that the Worker now refuses (expired, revoked) must not skip the login: ask for a new one
+    if (token && !opts.token) {
+      const chk = await fetch(url + "/api/status", { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) }).catch(() => null);
+      if (chk?.status === 401) { console.error("the saved machine token was refused (revoked or expired); logging in again"); token = undefined; }
+    }
+    token ??= await joinViaLogin(url, me) ?? undefined;
     if (!token) { process.exitCode = 1; return; }
     writeHubToml({ cloud: { url }, server: { token } });
     // The first pull mirrors all of the data and can take minutes: show it moving instead of a silent terminal.

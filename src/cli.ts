@@ -1752,7 +1752,7 @@ const HELP = `Noop — your own AI team
   noop guest invite <label> · list · assign <G-id> <T-id> · results [--ack] · revoke <G-id>   (primary side)
   noop ui guide [Component…]  the interactive card components agents can add to a result or reply (docs/genui.md);
                               noop ui check <file|-> validates a card, noop ui preview <file|-> prints its Markdown fallback
-  noop revoke-sessions        security valve: sign out every phone, browser and MCP connector at once (machines keep working)
+  noop revoke-sessions        security valve: sign out every phone, browser, MCP connector and joined machine token at once (root key only; the root key keeps working)
 `;
 
 async function main() {
@@ -1922,7 +1922,7 @@ async function main() {
       process.exitCode = 1;
       return void console.log(L("Not confirmed, the binding did not take effect.", "没有确认，绑定未生效。"));
     }
-    case "revoke-sessions": { // a sign-in alert you didn't expect: everyone but the machines is out
+    case "revoke-sessions": { // a sign-in alert you didn't expect: everyone but the root key is out; run it with the root key, a joined machine's token gets 403
       const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
       if (!url) return void console.log(L("[cloud] url is not configured", "没有配置 [cloud] url"));
       const r = await fetch(`${url}/api/host/revoke-sessions`, { method: "POST", headers: { Authorization: `Bearer ${cfg.server?.token}`, "x-noop-host": host } }).catch((e) => e as Error);
