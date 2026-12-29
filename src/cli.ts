@@ -39,6 +39,7 @@ import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatB
 import { isWrite, runTool } from "../cloud/src/tools";
 import { startCloudBridge } from "./cloud";
 import { superviseTerm } from "./term";
+import { superviseScreen } from "./screen";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
 import { AGENT_CLIS, L, cliName, allowedClis, cliPolicy, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, knownWorkers, pausedTags, unrunnableReason, whyUnservable, runningRev, runningRelease, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
@@ -1424,6 +1425,7 @@ async function daemon(cfg: Cfg) {
   }));
   if (isPrimary(cfg, host)) startCloudBridge(cfg);
   superviseTerm(host, { load: loadConfig }); // remote terminal in Home: where config.local.toml or the owner (Settings → Machines) switched it on (src/term.ts)
+  superviseScreen(host, { load: loadConfig }); // WebRTC remote screen control via noop-screen sidecar (src/screen.ts)
   // optional Slack watch (Settings → Slack): one Socket Mode connection, no AI until a message concerns the owner (src/slack.ts)
   if (isPrimary(cfg, host)) superviseSlack(host, (fn) => locked(async () => { await _pull(); if (fn() !== null) await _commitPush(`[${host}] slack batch`); }));
   // optional Discord community watch (Settings → Discord): one Gateway connection, no AI until a watched channel speaks (src/discord.ts)

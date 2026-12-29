@@ -10,7 +10,7 @@ import { checkSlack, slackStatus } from "./slack";
 import { discordStatus } from "./discord";
 import { refreshAllQuotas } from "./quota";
 import { refreshModelCatalogs } from "./models";
-import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setTerminalHost, setMirror, settingsView, status, cancelTask, setHostAuth } from "./server";
+import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setTerminalHost, setScreenHost, setMirror, settingsView, status, cancelTask, setHostAuth } from "./server";
 import { dispatchPrAction, getPrSnapshot, onPrsChanged, ownerEditPrTitle, ownerMergePr, ownerOverridePr, refreshPrSnapshot, shouldAutoRefreshPrs } from "./prs";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -159,6 +159,9 @@ export function startCloudBridge(cfg: Cfg) {
       await checkSlack(loadConfig()).catch((e) => console.error(`slack check: ${e}`));
     } else if (it.type === "terminal" && typeof it.host === "string") { // Settings → Machines → Terminal, 2FA already checked by the Worker
       await setTerminalHost(it.host, it.enabled === true);
+      await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: settingsView() }) });
+    } else if (it.type === "screen" && typeof it.host === "string") { // Settings → Machines → Remote screen, 2FA already checked by the Worker
+      await setScreenHost(it.host, it.enabled === true);
       await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: settingsView() }) });
     } else if (it.type === "pr_refresh") {
       await refreshPrSnapshot(loadConfig(), { force: it.force === true }).catch((e) => console.error(`pr refresh: ${e}`));

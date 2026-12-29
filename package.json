@@ -11,7 +11,9 @@
     "tick": "bun src/cli.ts tick",
     "status": "bun src/cli.ts status",
     "check": "bunx tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "build:sidecar": "cargo build --release --manifest-path sidecar/noop-screen/Cargo.toml",
+    "test:sidecar": "cargo test --release --manifest-path sidecar/noop-screen/Cargo.toml"
   },
   "devDependencies": {
     "@types/bun": "latest",

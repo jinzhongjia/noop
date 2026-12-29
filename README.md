@@ -38,6 +38,42 @@ Open your Noop address on any device and sign in with a code sent to your email.
 
 Then just talk to it. When it needs you, you'll get a notification with the choices; answer right there.
 
+## Remote control
+
+Noop includes low-latency P2P WebRTC remote screen control (`sidecar/noop-screen`):
+
+- **Signaling only on the Worker**: `cloud/src/screen.ts` forwards only `rtc.offer`, `rtc.answer`, `rtc.ice`, and `rtc.close` JSON frames and issues short-lived STUN/TURN credentials. Media and keyboard/mouse input never pass through the Durable Object.
+- **P2P data plane**: one SendOnly low-latency H.264 video track (zero B-frames, NACK/TWCC, PLI/FIR keyframe recovery) plus two DataChannels: `motion` (`ordered: false, maxRetransmits: 0`, 13-byte little-endian binary frames) and `input` (`ordered: true`, JSON for keyboard, mouse buttons, wheel, clipboard, and quality).
+- **Rust sidecar (`sidecar/noop-screen`)**: built with `str0m` (Sans-IO, `aws-lc-rs`) + `tokio` (`tokio::select!`). Platform backends use ScreenCaptureKit + VideoToolbox + CGEvent (macOS), DXGI + MediaFoundation/NVENC + SendInput (Windows), and PipeWire/X11 + VA-API + uinput (Linux), with FFmpeg and built-in `--source mock` fallbacks.
+
+Build and test the sidecar:
+
+```sh
+mise run build:sidecar   # cargo build --release --manifest-path sidecar/noop-screen/Cargo.toml
+mise run test:sidecar    # unit + WebRTC P2P loopback tests with --source mock
+```
+
+Enable on a machine in `config.local.toml` (or via **Settings → Machines** with 2FA):
+
+```toml
+[screen]
+enabled = true
+# binary = "/path/to/noop-screen"   # optional; or set NOOP_SCREEN_BIN
+# source = "auto"                   # auto | native | ffmpeg | mock
+```
+
+Optional TURN credentials (Worker secrets in `cloud/`):
+
+- **Cloudflare Calls TURN**: `HUB_CF_TURN_TOKEN_ID`, `HUB_CF_TURN_API_TOKEN`
+- **coturn / TURN REST (HMAC-SHA1)**: `HUB_TURN_URLS`, `HUB_TURN_SECRET`
+- **Static fallback / STUN**: `HUB_TURN_USERNAME`, `HUB_TURN_CREDENTIAL`, `HUB_STUN_URLS`, `HUB_TURN_TTL`
+
+OS permissions required on the controlled host:
+
+- **macOS**: Screen Recording and Accessibility (System Settings → Privacy & Security).
+- **Windows**: interactive desktop session (Desktop Duplication).
+- **Linux**: X11/Wayland display session (and `/dev/uinput` write permission or `xdotool`/`ydotool` for input injection).
+
 ## Usage statistics
 
 Noop counts usage with the author's own [NsMetry](https://github.com/huacnlee/nsmetry) instance on Cloudflare (no cookies, no fingerprinting, no IP address kept):

@@ -24,6 +24,26 @@ run = "bunx tsc --noEmit"
 description = "Unit and integration tests"
 run = "bun test"
 
+[tasks."build:sidecar"]
+description = "Build the Rust WebRTC remote-control sidecar (dist/sidecar/noop-screen)"
+shell = "bash -c"
+run = '''
+set -euo pipefail
+cargo build --release --manifest-path sidecar/noop-screen/Cargo.toml
+mkdir -p dist/sidecar
+if [ -f sidecar/noop-screen/target/release/noop-screen.exe ]; then
+  cp sidecar/noop-screen/target/release/noop-screen.exe dist/sidecar/noop-screen.exe
+else
+  cp sidecar/noop-screen/target/release/noop-screen dist/sidecar/noop-screen
+  chmod 755 dist/sidecar/noop-screen
+fi
+ls -lh dist/sidecar/
+'''
+
+[tasks."test:sidecar"]
+description = "Run Rust sidecar unit and WebRTC loopback tests"
+run = "cargo test --release --manifest-path sidecar/noop-screen/Cargo.toml"
+
 [tasks."build:web"]
 description = "Build the web client the Worker serves (app/dist/web/noop)"
 shell = "bash -c"
@@ -46,6 +66,7 @@ mv "$TMP"/* "$OUT" && rmdir "$TMP"
 # what `nsh package` has no place for: the push service worker at the site's root (its scope is the whole app),
 # a stable icon URL for notifications, and the manifest's colors
 cp app/web/sw.js "$OUT/sw.js"
+cp app/web/screen.html "$OUT/screen.html"
 cp "$OUT"/icons/192.*.png "$OUT/icons/192.png"
 sed -i.bak 's/"background_color": "[^"]*"/"background_color": "#f7f7f4"/; s/"theme_color": "[^"]*"/"theme_color": "#f7f7f4"/' "$OUT/manifest.webmanifest"
 rm -f "$OUT/manifest.webmanifest.bak"

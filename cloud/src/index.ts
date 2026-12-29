@@ -45,6 +45,7 @@ import { CORS, Mcp } from "./mcp";
 import { L, setLang } from "./i18n";
 import { DailyReport, NSMETRY_URL, telemetryOn } from "./telemetry";
 import { cleanTarget, targetNote, HOST_NAME, MAX_SESSIONS, SESSION_ID, TERM_GRACE_MS, Tickets, unlockedFor, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
+import { MAX_SCREEN_SESSIONS, SCREEN_GRACE_MS, ScreenTickets, buildIceServers, clampScreenParams, closeScreenPeers, forwardScreen, openScreenSessions, screenHostSockets, screenSessionTag } from "./screen";
 import { ipAllowed, normalizeAllowList, parseAllowList } from "./ipallow";
 import { notificationFor, type NotifyRules } from "../../app/notify";
 
@@ -61,6 +62,14 @@ interface Env {
   HUB_ALLOW_IPS?: string;   // optional source-IP allow-list (IPs / CIDRs, comma or space separated); set → everyone else gets 403
   HUB_TELEMETRY?: string;   // "off": no daily usage report (telemetry.ts); from [telemetry] enabled
   HUB_DAILY_WRITE_BUDGET?: string; // optional deployment-specific SQLite row allowance for throttling
+  HUB_STUN_URLS?: string;   // optional STUN server URLs (comma/space separated)
+  HUB_TURN_URLS?: string;   // optional TURN server URLs (comma/space separated)
+  HUB_TURN_SECRET?: string; // optional coturn TURN REST shared secret (HMAC-SHA1)
+  HUB_TURN_USERNAME?: string;   // optional static TURN username fallback
+  HUB_TURN_CREDENTIAL?: string; // optional static TURN credential fallback
+  HUB_CF_TURN_TOKEN_ID?: string;  // optional Cloudflare Calls TURN key id
+  HUB_CF_TURN_API_TOKEN?: string; // optional Cloudflare Calls TURN API token
+  HUB_TURN_TTL?: string;    // optional TURN credential lifetime in seconds (default 3600)
   NOOP_VERSION?: string;    // optional release this Worker was deployed from (git describe); injected by `mise run deploy:worker`
   NOOP_REV?: string;        // optional git commit this Worker was deployed from
   NOOP_BUILD?: string;      // optional build date the Worker reports in usage statistics; "unknown" when unset
@@ -302,6 +311,10 @@ export class Hub extends DurableObject<Env> {
   termEnabled(): string[] { const t = this.get("term_enabled"); return Array.isArray(t?.hosts) ? t.hosts.filter((h: unknown) => typeof h === "string") : []; }
   /** Machines switched off from the app in the last 10 minutes: until they read the setting (a sync away) they may not offer a shell again. */
   termHeldOff(host: string, now = Date.now()): boolean { const t = this.get("term_off"); return Number(t?.[host]) > now; }
+  /** Machines the owner switched remote screen control on for (src/screen.ts reads it back from settings.json). */
+  screenEnabled(): string[] { const t = this.get("screen_enabled"); return Array.isArray(t?.hosts) ? t.hosts.filter((h: unknown) => typeof h === "string") : []; }
+  /** Machines whose remote screen was switched off in the last 10 minutes. */
+  screenHeldOff(host: string, now = Date.now()): boolean { const t = this.get("screen_off"); return Number(t?.[host]) > now; }
   /** The bound authenticator, or null (then nobody can sign in). */
   totp(): { secret: string; last?: number; bound?: number } | null { const t = this.get("totp"); return t?.secret ? t : null; }
   async newSession(email: string, ua: string) {
@@ -352,8 +365,11 @@ export class Hub extends DurableObject<Env> {
   mem = new Map<string, string>();
   /** One-time tickets for remote terminals (cloud/src/term.ts): memory only. */
   tickets = new Tickets();
+  /** One-time tickets for WebRTC remote screen signaling (cloud/src/screen.ts): memory only. */
+  screenTickets = new ScreenTickets();
   /** Probes in flight: nonce → called with each socket that answered. Memory only; a probe lives for seconds. */
   termProbes = new Map<string, (ws: WebSocket) => void>();
+  screenProbes = new Map<string, (ws: WebSocket) => void>();
   /** When each terminal-name alert last went out (memory only): a second copy or an impostor reconnects every few seconds, one chat notice per quarter hour is enough. */
   termAlertAt = new Map<string, number>();
   termAlertDue(key: string): boolean { const now = Date.now(); if (now - (this.termAlertAt.get(key) ?? 0) < 900_000) return false; this.termAlertAt.set(key, now); if (this.termAlertAt.size > 200) this.termAlertAt.clear(); return true; }
@@ -870,6 +886,7 @@ export class Hub extends DurableObject<Env> {
       this.sql.exec("DELETE FROM oauth_codes");
       this.sql.exec("DELETE FROM auth_codes");
       for (const w of this.ctx.getWebSockets("to")) { closePeers(this.termSockets, w, "session revoked"); try { w.close(1008, "session revoked"); } catch {} } // live shells go with the logins
+      for (const w of this.ctx.getWebSockets("so")) { closeScreenPeers(this.termSockets, w, "session revoked"); try { w.close(1008, "session revoked"); } catch {} } // live remote screen sessions go too
       this.alert({ level: "warn", title: L("All logins revoked", "所有登录已撤销"), lead: L(`${n} login(s) (phones, browsers, MCP connectors) were signed out and need to log in again with an email code.`, `${n} 个登录（手机、浏览器、MCP 连接器）已被踢下线，需要重新用邮箱验证码登录。`),
         facts: [[L("By", "操作方"), req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机")]], advice: [] });
       return json({ ok: true, revoked: n });
@@ -907,6 +924,7 @@ export class Hub extends DurableObject<Env> {
       return json({ ok: true, n: rows.length });
     }
     if (p.startsWith("/api/term")) return this.term(p, m, req, url, who);
+    if (p.startsWith("/api/screen")) return this.screen(p, m, req, url, who);
     if (p === "/api/stream") {
       if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
       const [client, server] = Object.values(new WebSocketPair());
@@ -1126,7 +1144,10 @@ export class Hub extends DurableObject<Env> {
     }
     if (p === "/api/settings" && m === "PUT") {
       const patch = await req.json();
-      if (patch && typeof patch === "object") delete (patch as Record<string, unknown>).terminal; // only /api/term/enable (with 2FA) switches a shell on
+      if (patch && typeof patch === "object") {
+        delete (patch as Record<string, unknown>).terminal; // only /api/term/enable (with 2FA) switches a shell on
+        delete (patch as Record<string, unknown>).screen;   // only /api/screen/enable (with 2FA) switches remote screen on
+      }
       this.toInbox({ type: "settings", patch });
       const view = this.get("settings") ?? { current: {} };
       const deep = (a: any, b: any): any => { const o = { ...a }; for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v; return o; };
@@ -1350,6 +1371,149 @@ export class Hub extends DurableObject<Env> {
     return json({ error: "not found" }, 404);
   }
 
+  /** Remote screen control WebRTC signaling (cloud/src/screen.ts). Strictly signaling-only: media and input travel P2P. */
+  async screen(p: string, m: string, req: Request, url: URL, who: "machine" | { session: string; scope: "owner" | "mcp" }): Promise<Response> {
+    const ws = req.headers.get("upgrade") === "websocket";
+    const hostName = (req.headers.get("x-noop-host") ?? "").trim();
+    if (p === "/api/screen/host") {
+      if (who !== "machine") return json({ error: "forbidden" }, 403);
+      if (!ws) return json({ error: "websocket expected" }, 426);
+      if (!HOST_NAME.test(hostName)) return json({ error: "bad host name" }, 400);
+      const ip = req.headers.get("cf-connecting-ip") ?? "";
+      if (this.screenHeldOff(hostName)) return json({ error: "remote screen switched off" }, 403);
+      const old = screenHostSockets(this.termSockets, hostName);
+      const alive = old.length ? await this.probeScreenSockets(old) : [];
+      for (const o of old) try { o.close(1000, "replaced"); } catch {}
+      if (alive.length && this.termAlertDue(`screen-twice:${hostName}`)) {
+        const was = alive.map((w) => (w as unknown as WebSocket).deserializeAttachment?.() as { ip?: string } | null).map((a) => a?.ip).filter(Boolean).join(", ");
+        this.append({ from: "hub", kind: "notice", text: L(`${hostName} registered its remote screen host again while an earlier connection was still answering (new IP ${ip || "unknown"}${was ? `, earlier IP ${was}` : ""}).`, `${hostName} 的远程控制主机在旧连接仍然响应时又注册了一次（新连接 IP ${ip || "未知"}${was ? `，旧连接 IP ${was}` : ""}）。`) });
+      }
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["screenhost", `sh:${hostName}`]);
+      server.serializeAttachment({ ip, at: Date.now() });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (p === "/api/screen/pipe") {
+      if (who !== "machine") return json({ error: "forbidden" }, 403);
+      if (!ws) return json({ error: "websocket expected" }, 426);
+      const id = url.searchParams.get("id") ?? "";
+      if (!SESSION_ID.test(id)) return json({ error: "bad session" }, 400);
+      const peers = this.ctx.getWebSockets(screenSessionTag(id));
+      const owner = peers.find((w) => this.ctx.getTags(w).includes("so"));
+      if (!owner || owner.deserializeAttachment()?.host !== hostName || peers.some((w) => this.ctx.getTags(w).includes("sp"))) {
+        return json({ error: "no such session" }, 404);
+      }
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["sp", screenSessionTag(id)]);
+      try { owner.send(JSON.stringify({ type: "ready" })); } catch {}
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    if (who === "machine") return json({ error: "owner session required" }, 403);
+    if (p === "/api/screen/hosts" && m === "GET") {
+      const names = new Set<string>();
+      for (const w of this.ctx.getWebSockets("screenhost")) {
+        for (const t of this.ctx.getTags(w)) if (t.startsWith("sh:")) names.add(t.slice(3));
+      }
+      return json({ hosts: [...names].sort(), enabled: this.screenEnabled(), level: this.level() });
+    }
+    if (p === "/api/screen/enable" && m === "POST") {
+      const body = (await req.json().catch(() => null)) as { host?: unknown; enabled?: unknown; totp?: unknown } | null;
+      const host = String(body?.host ?? "");
+      if (!HOST_NAME.test(host) || typeof body?.enabled !== "boolean") return json({ error: "host and enabled required" }, 400);
+      if (body.enabled) {
+        const bad = await this.askTotp(req, body.totp, L(`switched remote screen on for ${host}`, `想为 ${host} 开启远程控制`));
+        if (bad) return bad;
+      }
+      const list = new Set(this.screenEnabled());
+      if (body.enabled) list.add(host); else list.delete(host);
+      this.set("screen_enabled", { hosts: [...list].sort() });
+      const off: Record<string, number> = { ...(this.get("screen_off") ?? {}) };
+      for (const [h, until] of Object.entries(off)) if (Number(until) <= Date.now()) delete off[h];
+      if (body.enabled) delete off[host]; else off[host] = Date.now() + 10 * 60_000;
+      this.set("screen_off", off);
+      this.toInbox({ type: "screen", host, enabled: body.enabled });
+      if (!body.enabled) {
+        for (const w of screenHostSockets(this.termSockets, host)) try { w.close(1000, "remote screen switched off"); } catch {}
+        for (const w of this.ctx.getWebSockets("so")) {
+          if (w.deserializeAttachment()?.host === host) {
+            closeScreenPeers(this.termSockets, w, "remote screen switched off");
+            try { w.close(1000, "remote screen switched off"); } catch {}
+          }
+        }
+      }
+      this.append({ from: "hub", kind: "notice", text: body.enabled ? L(`Remote screen on ${host} was switched on (2FA confirmed).`, `${host} 的远程控制已开启（已通过两步验证）。`) : L(`Remote screen on ${host} was switched off.`, `${host} 的远程控制已关闭。`) });
+      return json({ ok: true, enabled: [...list].sort() });
+    }
+    if (p === "/api/screen/ticket" && m === "POST") {
+      const body = (await req.json().catch(() => null)) as { host?: unknown; totp?: unknown; fps?: unknown; bitrate_kbps?: unknown } | null;
+      const host = String(body?.host ?? "");
+      if (!HOST_NAME.test(host) || !screenHostSockets(this.termSockets, host).length) {
+        return json({ error: L("That machine does not have remote screen enabled", "这台机器没有开启远程控制（在 设置 → 机器 里开启，或在它的配置里写 [screen] enabled = true）"), code: "host_offline" }, 404);
+      }
+      if (this.level() === "shed") {
+        return json({ error: L("Over today's free-plan budget; remote screen is paused until 00:00 UTC", "今日免费额度已用尽，远程控制暂停到 UTC 零点"), code: "shed" }, 503);
+      }
+      if (openScreenSessions(this.termSockets) >= MAX_SCREEN_SESSIONS) {
+        return json({ error: L("Too many open remote screen sessions", "打开的远程控制会话太多了"), code: "busy" }, 429);
+      }
+      const unlocked = unlockedFor(this.get("screen_unlock"), who.session);
+      if (!unlocked || body?.totp) {
+        const bad = await this.askTotp(req, body?.totp, L(`asked for remote screen on ${host}`, `想远程控制 ${host}`));
+        if (bad) return bad;
+        this.set("screen_unlock", { session: who.session, until: Date.now() + SCREEN_GRACE_MS });
+      }
+      const params = clampScreenParams(body);
+      const iceServers = await buildIceServers(this.env, who.session);
+      const until = Number(this.get("screen_unlock")?.until) || 0;
+      const ticket = this.screenTickets.issue(who.session, host, req.headers.get("user-agent") ?? "", params, iceServers);
+      return json({ ticket, ice_servers: iceServers, fps: params.fps, bitrate_kbps: params.bitrate_kbps, unlocked_until: until });
+    }
+    if (p === "/api/screen" && m === "GET") {
+      if (!ws) return json({ error: "websocket expected" }, 426);
+      const t = this.screenTickets.redeem(url.searchParams.get("ticket") ?? "", who.session);
+      if (!t) return json({ error: "bad ticket" }, 403);
+      const target = screenHostSockets(this.termSockets, t.host)[0];
+      if (!target) return json({ error: "host offline" }, 404);
+      if (openScreenSessions(this.termSockets) >= MAX_SCREEN_SESSIONS) return json({ error: "busy" }, 429);
+      const id = randomHex(16);
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["so", screenSessionTag(id)]);
+      server.serializeAttachment({ host: t.host });
+      try {
+        target.send(JSON.stringify({
+          type: "open",
+          id,
+          ice_servers: t.iceServers,
+          fps: t.fps,
+          bitrate_kbps: t.bitrate_kbps,
+        }));
+      } catch {
+        try { server.close(1011, "host offline"); } catch {}
+      }
+      setTimeout(() => {
+        if (!this.ctx.getWebSockets(screenSessionTag(id)).some((w) => this.ctx.getTags(w).includes("sp"))) {
+          try { server.close(1011, "host did not answer"); } catch {}
+        }
+      }, 15_000);
+      this.append({ from: "hub", kind: "notice", text: L(`Remote screen session opened on ${t.host} from ${deviceOf(t.ua)}.`, `远程控制已在 ${t.host} 上打开（来自 ${deviceOf(t.ua)}）。`) });
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    return json({ error: "not found" }, 404);
+  }
+
+  /** Ask machine screen host sockets whether anyone is there; resolves to the ones that answered within `probeMs`. */
+  probeScreenSockets(socks: WebSocket[]): Promise<WebSocket[]> {
+    return new Promise((resolve) => {
+      const nonce = randomHex(8), alive: WebSocket[] = [];
+      let waiting = 0;
+      const done = () => { clearTimeout(timer); this.screenProbes.delete(nonce); resolve(alive); };
+      const timer = setTimeout(done, this.probeMs);
+      this.screenProbes.set(nonce, (ws) => { alive.push(ws); if (alive.length >= waiting) done(); });
+      for (const w of socks) try { w.send(JSON.stringify({ type: "probe", n: nonce })); waiting++; } catch { /* dead */ }
+      if (!waiting) done();
+    });
+  }
+
   /** Ask machine terminal sockets whether anyone is there; resolves to the ones that answered within `probeMs`. */
   probeMs = PROBE_MS;
   probeTermSockets(socks: WebSocket[]): Promise<WebSocket[]> {
@@ -1370,6 +1534,15 @@ export class Hub extends DurableObject<Env> {
       try { const d = JSON.parse(data) as { type?: unknown; n?: unknown }; if (d.type === "probe-ack") this.termProbes.get(String(d.n))?.(ws); } catch {}
       return;
     }
+    if (typeof data === "string" && data.length < 100 && data.includes("probe-ack") && this.ctx.getTags(ws).includes("screenhost")) {
+      try { const d = JSON.parse(data) as { type?: unknown; n?: unknown }; if (d.type === "probe-ack") this.screenProbes.get(String(d.n))?.(ws); } catch {}
+      return;
+    }
+    if (this.ctx.getTags(ws).some((t) => t.startsWith("ss:"))) {
+      if (this.level() === "shed") { closeScreenPeers(this.termSockets, ws, "budget"); try { ws.close(1013, "over today's budget"); } catch {} return; }
+      if (!forwardScreen(this.termSockets, ws, data)) try { ws.close(1009, "signaling only"); } catch {}
+      return;
+    }
     if (data != null && this.ctx.getTags(ws).some((t) => t.startsWith("ts:"))) {
       if (this.level() === "shed") { closePeers(this.termSockets, ws, "budget"); try { ws.close(1013, "over today's budget"); } catch {} return; } // established terminals stop too
       if (!forward(this.termSockets, ws, data)) try { ws.close(1009, "bad frame"); } catch {}
@@ -1379,6 +1552,7 @@ export class Hub extends DurableObject<Env> {
     try { ws.close(); } catch {}
     const tags = this.ctx.getTags(ws);
     if (tags.some((t) => t.startsWith("ts:"))) closePeers(this.termSockets, ws);
+    if (tags.some((t) => t.startsWith("ss:"))) closeScreenPeers(this.termSockets, ws);
     if (tags.includes("host")) { this.touchHost(); this.pushStatus(); }
     if (tags.includes("owner")) this.tellWatchers();
     this.settle(0, "ws");
