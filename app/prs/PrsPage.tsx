@@ -67,7 +67,7 @@ export type PrsHubBridge = {
   onOpenMediaDoc: (path: string, name: string) => void;
   onOpenDecision: (id: string) => void;
   onOpenGithubSettings?: () => void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, tone?: "success" | "danger") => void;
 };
 
 /** Clean display copy: strip markdown inline backticks and leading status emojis so the UI stays refined and editorial. */
@@ -354,7 +354,9 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
         ...(opts?.body !== undefined ? { body: opts.body } : {}),
       });
       if (!r.ok) {
-        feedback.set({ tone: "danger", text: String(r.data.error ?? L("Merge failed.", "合并失败。")) });
+        const err = String(r.data.error ?? L("Merge failed.", "合并失败。"));
+        feedback.set({ tone: "danger", text: err });
+        b.onToast?.(err, "danger");
       } else {
         mergeConfirmOpen.set(false);
         const msg = r.data.queued
@@ -431,7 +433,9 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
     try {
       const r = await b.api("POST", "/api/prs/override", { repo: pr.repo, number: pr.number, status, reason, dispatchFix });
       if (!r.ok) {
-        feedback.set({ tone: "danger", text: String(r.data.error ?? L("Update failed.", "改判失败。")) });
+        const err = String(r.data.error ?? L("Update failed.", "改判失败。"));
+        feedback.set({ tone: "danger", text: err });
+        b.onToast?.(err, "danger");
       } else {
         const msg = r.data.queued
           ? L("Updating review state…", "正在更新评审状态…")
