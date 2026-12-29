@@ -405,9 +405,12 @@ impl TurnClient {
     /// Process a TURN response; returns whether it matched one of our transactions.
     fn handle_response(&mut self, msg: &StunResponse, now: Instant) -> bool {
         let is_error = msg.msg_type == TURN_REFRESH_ERROR || msg.msg_type == TURN_CREATE_PERMISSION_ERROR;
-        // 401/438: server rotated the nonce; adopt the new one and retry right away.
+        // 401/438: server rotated the nonce; adopt it only when the response matches one of our
+        // pending transactions (a stray/late packet must not poison the credentials).
         let nonce_retry = is_error && matches!(msg.error_code, Some(401) | Some(438));
-        if nonce_retry {
+        let matches_pending = self.refresh_pending.as_ref().map(|p| p.tx_id == msg.tx_id).unwrap_or(false)
+            || self.perms.values().any(|e| e.pending.as_ref().map(|p| p.tx_id == msg.tx_id).unwrap_or(false));
+        if nonce_retry && matches_pending {
             if let Some(n) = &msg.nonce {
                 self.alloc.nonce = n.clone();
             }

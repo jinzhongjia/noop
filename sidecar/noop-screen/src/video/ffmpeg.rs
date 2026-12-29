@@ -463,8 +463,8 @@ impl FfmpegPipeline {
     pub fn force_keyframe(&self) {
         let last = self.shared.last_kf_ms.load(Ordering::Relaxed);
         let now = self.shared.base.elapsed().as_millis() as u64 + 1;
-        if last != 0 && now.saturating_sub(last) < MIN_RESTART.as_millis() as u64 {
-            return; // a keyframe went out moments ago
+        if last == 0 || now.saturating_sub(last) < MIN_RESTART.as_millis() as u64 {
+            return; // no picture yet (the first IDR is coming anyway) or one went out moments ago
         }
         self.shared.restart.notify_one();
     }

@@ -50,6 +50,8 @@ pub struct LinuxInputInjector {
     has_xdotool: bool,
     has_ydotool: bool,
     geometry: Mutex<Option<(u32, u32)>>,
+    /// When the last failed geometry query happened (retry no more often than every 5 s).
+    geometry_failed_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl LinuxInputInjector {
@@ -68,7 +70,7 @@ impl LinuxInputInjector {
         if !has_xdotool && !has_ydotool {
             tracing::warn!("neither xdotool nor ydotool found; remote input will be ignored");
         }
-        Self { has_xdotool, has_ydotool, geometry: Mutex::new(None) }
+        Self { has_xdotool, has_ydotool, geometry: Mutex::new(None), geometry_failed_at: Mutex::new(None) }
     }
 
     /// Desktop size in pixels, queried once and cached on success.
@@ -77,6 +79,14 @@ impl LinuxInputInjector {
         if let Some(v) = *g {
             return v;
         }
+        {
+            let failed = self.geometry_failed_at.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = *failed {
+                if t.elapsed() < std::time::Duration::from_secs(5) {
+                    return FALLBACK_GEOMETRY;
+                }
+            }
+        }
         match query_geometry(self.has_xdotool) {
             Some(v) => {
                 *g = Some(v);
@@ -84,6 +94,7 @@ impl LinuxInputInjector {
             }
             None => {
                 tracing::warn!("could not query desktop geometry; assuming 1920x1080");
+                *self.geometry_failed_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
                 FALLBACK_GEOMETRY
             }
         }
@@ -138,11 +149,11 @@ impl InputInjector for LinuxInputInjector {
             // X11 buttons: 4 up, 5 down, 6 left, 7 right.
             if ny > 0 {
                 let b = if dy > 0.0 { "5" } else { "4" };
-                Self::run("xdotool", &["click", "--repeat", &ny.to_string(), b]);
+                Self::run("xdotool", &["click", "--delay", "0", "--repeat", &ny.to_string(), b]);
             }
             if nx > 0 {
                 let b = if dx > 0.0 { "7" } else { "6" };
-                Self::run("xdotool", &["click", "--repeat", &nx.to_string(), b]);
+                Self::run("xdotool", &["click", "--delay", "0", "--repeat", &nx.to_string(), b]);
             }
         } else if self.has_ydotool && (nx > 0 || ny > 0) {
             // ydotool wheel: positive y scrolls up, positive x scrolls right.
