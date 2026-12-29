@@ -212,6 +212,7 @@ export class Hub extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS auth_codes (email TEXT PRIMARY KEY, hash TEXT, expires INTEGER, attempts INTEGER);
       CREATE TABLE IF NOT EXISTS auth_sends (email TEXT, ts INTEGER, sent INTEGER);
       CREATE TABLE IF NOT EXISTS dpop_jti (id TEXT PRIMARY KEY, at INTEGER);
+      CREATE INDEX IF NOT EXISTS dpop_jti_at ON dpop_jti (at);
       CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, email TEXT, created INTEGER, last_seen INTEGER, ua TEXT);
       CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, session TEXT, p256dh TEXT, auth TEXT, label TEXT, created INTEGER);
       CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, sealed TEXT, updated TEXT);
@@ -796,10 +797,20 @@ export class Hub extends DurableObject<Env> {
         const sealed = r.sealed as string, v = await unseal(this.keys(), aad(r.name as string), sealed);
         if (v === null) { n.remaining++; continue; } // unreadable with the current keys (a replaced KEK shows up here too)
         if (!isLegacySealed(sealed)) continue;
-        const next = await seal(this.keys(), aad(r.name as string), v);
-        this.sql.exec(`UPDATE ${table} SET sealed = ? WHERE name = ? AND sealed = ?`, next, r.name, sealed);
-        // a concurrent reseal or delete makes the update match nothing: count only a row that now carries our value
-        if (this.sql.exec(`SELECT 1 FROM ${table} WHERE name = ? AND sealed = ?`, r.name, next).toArray().length) n[table]++;
+        const name = r.name as string;
+        for (let attempt = 0, cur = sealed, val: string = v; ; attempt++) {
+          const next = await seal(this.keys(), aad(name), val);
+          this.sql.exec(`UPDATE ${table} SET sealed = ? WHERE name = ? AND sealed = ?`, next, name, cur);
+          if (this.sql.exec(`SELECT 1 FROM ${table} WHERE name = ? AND sealed = ?`, name, next).toArray().length) { n[table]++; break; }
+          // the conditional update missed (concurrent reseal, replace or delete): classify what the row holds now
+          const now = this.sql.exec(`SELECT sealed FROM ${table} WHERE name = ?`, name).toArray()[0]?.sealed as string | undefined;
+          if (now === undefined) break; // deleted
+          const nv = await unseal(this.keys(), aad(name), now);
+          if (nv === null) { n.remaining++; break; }
+          if (!isLegacySealed(now)) break; // someone else already resealed it
+          if (attempt >= 3) { n.remaining++; break; } // still racing: do not report a rotation-safe zero
+          cur = now; val = nv;
+        }
       }
     }
     return n;
@@ -1048,6 +1059,8 @@ export class Hub extends DurableObject<Env> {
       const known = new Set(this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string));
       if (!known.has(t)) return json({ error: "no such table" }, 404);
       if (!this.isRoot(req, url) && this.stepUpDenied(t)) return json({ error: L(`Table ${t} holds credentials or sign-in state: only the root machine key (HUB_TOKEN) can import into it`, `表 ${t} 里是凭据或登录状态：只有根机器密钥（HUB_TOKEN）能导入`), code: "root_only_table" }, 403);
+      const real = new Set(this.sql.exec(`PRAGMA table_info("${t}")`).toArray().map((c) => c.name as string)); // column names go into SQL: only the table's own
+      for (const r of rows) for (const c of Object.keys(r)) if (c !== "_rowid" && !(/^[A-Za-z_][A-Za-z0-9_]*$/.test(c) && real.has(c))) return json({ error: `no such column: ${c.slice(0, 40)}`, code: "bad_column" }, 400);
       this.ctx.storage.transactionSync(() => {
         if (reset) this.sql.exec(`DELETE FROM "${t}"`);
         for (const r of rows) {

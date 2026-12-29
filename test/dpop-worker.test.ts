@@ -296,9 +296,17 @@ test("step-up cannot export or import credential tables; root can", async () => 
   for (const x of ["kv", "sessions", "machine_tokens", "secrets", "mcp_oauth", "oauth_clients"]) {
     const r = await t.up(`/api/host/export?table=${x}`);
     expect([x, r.status, r.body.code]).toEqual([x, 403, "root_only_table"]);
-    const i = await t.up("/api/host/import", "POST", { table: x, rows: [{ k: "totp", v: "{}" }] });
-    expect([x, i.status]).toEqual([x, 403]);
   }
+  // an import grant first (a different, unused code), so the refusals below come from the table restriction, not from a missing code
+  expect((await t.up("/api/host/import", "POST", { table: "events", rows: [] }, await codeAt(n))).status).toBe(200);
+  for (const x of ["kv", "sessions", "machine_tokens", "secrets", "mcp_oauth", "oauth_clients"]) {
+    const i = await t.up("/api/host/import", "POST", { table: x, rows: [{ k: "totp", v: "{}" }] });
+    expect([x, i.status, i.body.code]).toEqual([x, 403, "root_only_table"]);
+  }
+  // column names go into SQL: a key that is not one of the table's columns is refused, nothing is copied
+  const inj = await t.up("/api/host/import", "POST", { table: "events", rows: [{ [`seq", "json") SELECT 9001, (SELECT v FROM kv WHERE k='totp') --`]: 1 }] });
+  expect([inj.status, inj.body.code]).toEqual([400, "bad_column"]);
+  expect((await t.up("/api/host/import", "POST", { table: "events", rows: [{ nope: 1 }] })).status).toBe(400);
   expect(t.hub.totp().secret).toBe(SECRET); // untouched
   expect((await t.up("/api/host/export?table=files")).status).toBe(200);
   expect((await t.raw("root-token", "/api/host/export?table=kv")).status).toBe(200);
