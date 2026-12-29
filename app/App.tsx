@@ -42,13 +42,13 @@ import {
   windowSize, token, openUrl, keyboardFrame, Keyboard, Picker, Clipboard, Notifications } from "nsh";
 import { Speech } from "nsh-extra";
 import fs from "fs/promises";
-import type { InputRef, InputStyle, JSX, ScrollRef, ViewRef, ViewStyle } from "nsh";
+import type { InputRef, InputStyle, JSX, ViewRef, ViewStyle } from "nsh";
 import type { SpeechSession } from "nsh-extra";
 import { Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewClasses, type TextViewCustomNode, type TextViewInline } from "nsh/base";
 // MenuButton through the namespace: runtimes before NSH's native iOS controls (longbridge/nsh#1736) lack the export, and
 // a missing named import would fail to link. Without it iOS keeps the drawn menu.
 import * as nshBase from "nsh/base";
-import { FileDialog, isAvailable as hasWindow, titleBar, currentWindow } from "nsh/desktop";
+import { isAvailable as hasWindow, titleBar, currentWindow } from "nsh/desktop";
 import { checkForPackage, checkForUpdate, downloadPackage, downloadUpdate, installAndRestart, restartToPackage, runningPackage } from "nsh/updater";
 // shellInfo through the namespace: runtimes older than it lack the export, and a missing named import would fail to link
 import * as nshUpdater from "nsh/updater";

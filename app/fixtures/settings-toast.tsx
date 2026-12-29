@@ -1,6 +1,6 @@
 import { mount, View } from "nsh";
-import { createSettingsToast, SettingsToast } from "../../src/settings/settings-toast";
-import { Button } from "../../src/ui";
+import { createSettingsToast, SettingsToast } from "../settings-toast";
+import { Button } from "../ui";
 
 function App() {
   const toast = createSettingsToast();
