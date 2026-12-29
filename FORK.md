@@ -62,6 +62,8 @@ Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/c
   (`src/setup.ts` `selfUpdate`), the medic repair (`src/medic.ts`), the fleet "update every machine" action, and the
   `allow_ips` / `/api/fleet/update` paths. Guest invites print commands to run after installing the daemon binary,
   not a piped installer.
+- Interactive cards in messages (Generative UI, [docs/genui.md](docs/genui.md)): agents write OpenUI Lang, parsed by
+  `@openuidev/lang-core` and drawn natively in the app; Slack, Discord and notifications get Markdown. `noop ui`.
 - The primary's local API listens on `127.0.0.1` by default and serves no web client.
 - **Noop registers no service.** `noop install`, `start`, `stop`, `restart`, `uninstall` and `noop guest install` /
   `uninstall` are gone, with the launchd / systemd / Task Scheduler definitions they wrote. The daemon is `noop run`

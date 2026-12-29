@@ -4432,3 +4432,34 @@ describe("resilience", () => {
 });
 
 
+
+describe("interactive cards in the chat (docs/genui.md)", () => {
+  const desk = { storage: STORAGE, width: 1200, height: 900, platform: "macos" as const };
+  const card = {
+    id: "ev-card-42", ts: ts(8), from: "dev@linux-box", kind: "notice", ref: "T-0005",
+    text: "选哪个数据库？\n\n```openui\nroot = Card(\"Database\", [Compare([{title: \"SQLite\", pros: [\"no server\"], recommended: true}, {title: \"Postgres\"}], \"Go with\")])\n```",
+  };
+
+  test("an agent's card draws natively; a press replies to its task with the card's mark, shown without it", async () => {
+    const posts: { text: string; reply_to?: string }[] = [];
+    const app = await open("./App.tsx", { ...desk, network: hub(posts, [card]) });
+    await app.waitFor("text:Go with SQLite");
+    expect(app.texts()).toContain("选哪个数据库？");
+    expect(app.texts().some((t) => t.includes("```openui") || t.includes("Compare("))).toBe(false);
+    await app.press("text:Go with SQLite");
+    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    expect(posts[0].text).toBe("Go with SQLite\n[ui:evcard42 · Database]");
+    expect(posts[0].reply_to).toBe("T-0005");
+    await app.waitFor("id:card-reply");
+    expect(app.texts().some((t) => t.includes("[ui:"))).toBe(false);
+    await app.waitFor("id:genui-answered");
+  });
+
+  test("a card answered earlier shows the answer and sends nothing more", async () => {
+    const posts: { text: string }[] = [];
+    const answer = { id: "o9", ts: ts(9), from: "owner", kind: "owner", ref: "T-0005", text: "Go with Postgres\n[ui:evcard42 · Database]" };
+    const app = await open("./App.tsx", { ...desk, network: hub(posts, [card, answer]) });
+    await app.waitFor("id:genui-answered");
+    expect(app.enabled("text:Go with SQLite")).toBe(false);
+  });
+});

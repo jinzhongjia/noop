@@ -67,6 +67,8 @@ import logoDark from "./logo-dark.png";
 import logoLight from "./logo-light.png";
 import { parseHubMarkdown, wideTables } from "./markdown";
 import { messageTags, taskTagId } from "./message-tags";
+import { cardId, cardReplies, hasUi, segments, stripMark, isCardReply } from "./genui";
+import { GenUi } from "./genui/view";
 import { type Channel, channelDigest, sortChannels } from "./channels";
 import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./read";
 import { keepMainWindow, setupTray, type TrayChat } from "./tray";
@@ -861,8 +863,48 @@ function Custom(props: { node: TextViewCustomNode; small: boolean }) {
   );
 }
 
+/** Where a message's cards send the owner's reply (none: the cards show but send nothing, as in a reply's preview). */
+type UiHost = { id: string; send?: (text: string) => Promise<unknown> | unknown; answers?: () => Map<string, string> };
+
+/** The owner's replies from cards in a list of events, by card id; computed once per list. */
+const cardAnswers = new WeakMap<readonly HubEvent[], Map<string, string>>();
+function answersOf(events: readonly HubEvent[]): Map<string, string> {
+  let m = cardAnswers.get(events);
+  if (!m) cardAnswers.set(events, (m = cardReplies(events as HubEvent[])));
+  return m;
+}
+
+/**
+ * Message Markdown with its Generative UI cards (```openui blocks, docs/genui.md) drawn natively between the text.
+ * Reports and texts without a card take the plain path.
+ */
+function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean; classes?: TextViewClasses; ui?: UiHost }) {
+  if (props.report || !hasUi(props.text)) return <RichText {...props} />;
+  const parts = () => segments(props.text);
+  return (
+    <View style={{ gap: 12 }}>
+      <Each of={parts()} key="index">
+        {(seg) => {
+          const s = seg();
+          if (s.kind === "md") return <RichText {...props} text={s.text.trim()} />;
+          const id = props.ui ? (s.index ? `${props.ui.id}-${s.index}` : props.ui.id) : `preview-${s.index}`;
+          return (
+            <GenUi
+              id={id}
+              program={s.program}
+              onSend={props.ui?.send}
+              answered={props.ui?.answers?.().get(cardId(id)) ?? null}
+              markdown={(t) => <RichText text={t} context={props.context} scale={props.scale} />}
+            />
+          );
+        }}
+      </Each>
+    </View>
+  );
+}
+
 /** Selectable message Markdown. `classes`: of its parts (`wideTables`). */
-function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean; classes?: TextViewClasses }) {
+function RichText(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean; classes?: TextViewClasses }) {
   const small = !!(props.muted || props.quiet);
   const k = () => props.scale ?? 1;
   const fontSize = () => (props.quiet ? 13 : props.muted ? size.small : size.text) * k();
@@ -2091,7 +2133,15 @@ function OwnerBubble(props: { hub: Hub; event: HubEvent; out?: Outgoing; onRetry
                   <Text testID={`answer-option-${ref}`} style={{ fontSize: size.small, lineHeight: 20, color: colors.muted, userSelect: "text" }}>{chosen()}</Text>
                 </If>
               </>
-            : <Rich text={e.text} />}
+            : <>
+                <Rich text={stripMark(e.text)} />
+                <If when={isCardReply(e.text)}>
+                  <View testID="card-reply" style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                    <Icon name="components" size={11} tint={colors.faint} />
+                    <Text style={{ fontSize: 11.5, color: colors.faint }}>{L("Sent from a card", "来自卡片")}</Text>
+                  </View>
+                </If>
+              </>}
         </View>
         </If>
       </View>
@@ -2115,8 +2165,15 @@ function Message(props: {
   onToggleRead?: () => void;
   /** In the main chat: a message about a task carries a light line naming the task and its state, pressed to open it. */
   taskRef?: boolean;
+  /** Sends the owner's reply from one of the message's cards (docs/genui.md); without it its cards send nothing. */
+  onCardReply?: (text: string, event: HubEvent) => Promise<unknown> | unknown;
 }) {
   const e = props.event;
+  const ui: UiHost | undefined = hasUi(e.text) && !isHub(e.from) ? {
+    id: e.id,
+    send: props.onCardReply ? (t) => props.onCardReply!(t, e) : undefined,
+    answers: () => answersOf(props.events?.() ?? props.hub.events()),
+  } : undefined;
   const selection = props.selection ?? new Map<string, Signal<Set<string>>>();
   const ask = isAsk(e);
   // an agent's message about a task can be replied to: the reply goes to that task
@@ -2132,7 +2189,7 @@ function Message(props: {
   };
   const body = (
     <View selectable style={{ gap: 10 }}>
-      <Rich text={ask ? e.text.replace(/\n*^(?:建议：|Recommended: ).*$/m, "").trimEnd() : e.text} muted={e.kind === "system" && isHub(e.from)} context={about()} />
+      <Rich text={ask ? e.text.replace(/\n*^(?:建议：|Recommended: ).*$/m, "").trimEnd() : e.text} muted={e.kind === "system" && isHub(e.from)} context={about()} ui={ask ? undefined : ui} />
       <If when={e.attachments?.length}>
         <MediaRow hub={props.hub} paths={e.attachments ?? []} gap={10} />
       </If>
@@ -2918,22 +2975,26 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   let said = 0;
   // images pasted or dropped on the box go with the message, as in the main chat
   const files = createAttachments();
-  async function say() {
-    const v = text().trim();
-    const sent = files.list();
+  async function say(card?: string) {
+    const v = card ?? text().trim();
+    const sent = card ? [] : files.list();
     if (!v && !sent.length) return;
     // reads as sent at once; only a failure brings the words back to the box, with the reason
     const id = `local:${++said}`;
     saying.update((l) => [...l, { id, ts: sentAt(untracked(conversation)), from: "owner", kind: "owner", ref: props.id, thread: true, text: v, ...(sent.length ? { attachments: sent.map((f) => f.preview) } : {}) }]);
-    text.set("");
-    note.set("");
-    files.note.set(null);
-    files.list.set([]);
+    if (!card) {
+      text.set("");
+      note.set("");
+      files.note.set(null);
+      files.list.set([]);
+    }
     // what the owner just said is at the end of the page: go there, as the main chat does
     setTimeout(() => page?.scrollToEnd({ animated: !reduceMotion() }), 40);
     try {
       await props.hub.send(v, props.id, sent, true);
     } catch (e) {
+      saying.update((l) => l.filter((x) => x.id !== id));
+      if (card) throw e; // the card says why and keeps what the owner entered
       text.update((now) => (now.trim() ? `${v}\n${now}` : v));
       files.list.update((now) => [...sent, ...now]);
       note.set(String((e as Error)?.message ?? e));
@@ -3030,7 +3091,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     if ("day" in row) return <Text style={{ alignSelf: "center", fontSize: 13, color: colors.faint, marginTop: 22, marginBottom: 8 }}>{dayLabel(row.day)}</Text>;
     const e = row.event;
     if (e.from === "owner") return <OwnerBubble hub={props.hub} event={e} />;
-    return <Message hub={props.hub} event={e} answered={settled} events={heard} target={() => null}
+    return <Message hub={props.hub} event={e} answered={settled} events={heard} target={() => null} onCardReply={(t) => say(t)}
       onAnswer={(ref, choice) => void props.hub.send(`${ref} ${choice}`, ref, [], true).catch((err) => note.set(String((err as Error)?.message ?? err)))}
       onReply={() => hint.set(L("Write your instructions in the box below.", "在下面的输入框继续说。"))} />;
   };
@@ -8680,6 +8741,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                           target={target}
                           onAnswer={answer}
                           onReply={reply}
+                          onCardReply={(t, ev) => send(t, ev.ref && /^T-\d{4,}$/.test(ev.ref) ? ev.ref : null)}
                           selection={proposalSelection}
                           taskRef
                           unread={() => reads.loaded() && !isRead(row.event, reads.state())}
