@@ -57,6 +57,17 @@ describe("demo in the app", () => {
     expect(app.storage()["hub.email"]).toBe("demo@noop.dev");
   });
 
+  for (const [platform, dark, light] of [["macos", "#ffffff0d", "#00000008"], ["linux", "#14181fff", "#f4f6f8ff"]] as const) {
+    test(`${platform}: a decision card ${platform === "macos" ? "is a wash over the see-through pane" : "keeps the theme's card color"}`, async () => {
+      const app = await open("../App.tsx", { platform, width: 1200, height: 800, network: {}, storage: { "hub.url": "http://demo", "hub.token": "demo", "hub.email": "demo@noop.dev" } });
+      await app.waitFor("id:ask-card-D-0041");
+      for (const [scheme, card] of [["dark", dark], ["light", light]] as const) {
+        await app.setColorScheme(scheme);
+        await app.waitUntil(() => app.viewStyle("id:ask-card-D-0041")?.backgroundColor === card);
+      }
+    });
+  }
+
   test("the visible Try the demo link opens the demo on every platform", async () => {
     const app = await open("./App.tsx", { network: {} });
     await app.waitFor("id:try-demo");

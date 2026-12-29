@@ -2174,11 +2174,12 @@ function Message(props: {
         </View>
         {ask ? (
           <View
+            testID={`ask-card-${e.ref}`}
             style={{
               marginTop: 6,
               borderRadius: radius.card,
-              // Windows' see-through pane is near the card's own color, so there the card is a wash over it
-              backgroundColor: platform.os === "windows" ? cardFill() : colors.surface,
+              // the see-through pane is near the card's own color (macOS, Windows), so there the card is a wash over it
+              backgroundColor: windowMaterial ? cardFill() : colors.surface,
               opacity: 1,
               overflow: "hidden",
               transitionProperty: "opacity",
