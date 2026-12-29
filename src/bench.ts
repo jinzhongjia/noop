@@ -2,8 +2,8 @@
 //
 // Until 2026-12-17 a task that required `bench` was exclusive for its whole run: 90 minutes of reading code and
 // building at ~9% CPU on a 24-core host, while every other Linux, Windows-VM and bench task queued behind it
-// (14 tasks queued, 1 running). Now a bench task runs beside ordinary tasks (still one bench task per host, so
-// measurements stay serial, T-13698), and wraps each measurement in `noop bench -- <cmd>`: for that command the other
+// (14 tasks queued, 1 running). Now a bench task runs beside ordinary tasks (one per host unless `[host] bench_tasks`
+// says more; measurements stay serial either way, T-13698), and wraps each measurement in `noop bench -- <cmd>`: for that command the other
 // agents' process trees on this host are paused (SIGSTOP) and the daemon starts nothing new; they resume (SIGCONT)
 // when it ends, at the lease deadline at the latest, or — if the measuring process dies — on the daemon's next tick.
 import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
