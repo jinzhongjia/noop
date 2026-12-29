@@ -216,6 +216,8 @@ brew services start noop      # 或用其他方式运行 noop run，见「后台
 noop init https://noop.nvimer.org --token <machine-token>
 ```
 
+> **Worker 和 CLI 必须一起升级。** 机器令牌绑定在换取它的那次登录上，登录一退出令牌就失效。旧版 CLI 在 `/api/host/join` 之后会立刻调用 `/api/auth/logout`，在新版 Worker 上拿到的就是一个已失效的令牌（`noop init` 会报“the new machine token does not work”）。解决办法：先升级 CLI，再运行 `noop init`。`noop revoke-sessions` 只有根密钥（HUB_TOKEN）能运行，会踢掉所有登录和所有机器令牌。
+
 之后同样用 `brew services start noop` 或其他方式运行 `noop run`。工作机不需要运行 `noop 2fa setup`（2FA 只在主机上绑定一次）。Windows 上用 `noop.exe` 执行同样的命令。
 
 ### 访客机器（guest）

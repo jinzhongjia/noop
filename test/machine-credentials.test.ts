@@ -58,15 +58,14 @@ test("logging the session out revokes the machine tokens it minted, and only tho
   expect(t.db.query("SELECT COUNT(*) AS n FROM machine_tokens").get()).toEqual({ n: 1 });
 });
 
-test("revoke-sessions kills every login and the machine tokens they minted, keeps the root key and the caller", async () => {
+test("revoke-sessions is root-only and kills every login and every machine token", async () => {
   const t = makeHub();
   const a = await join(t, await t.login(), "a"), b = await join(t, await t.login(), "b");
-  const r = await t.call(a, "/api/host/revoke-sessions", "POST", {});
-  expect(r.status).toBe(200);
-  expect((await t.call(b, "/api/status")).status).toBe(401);
-  expect((await t.call(a, "/api/status")).status).toBe(200); // the caller keeps its own lineage
+  expect((await t.call(a, "/api/host/revoke-sessions", "POST", {})).status).toBe(403); // a machine token cannot sign everyone out
+  expect((await t.call(b, "/api/status")).status).toBe(200);
   expect((await t.call("root-token", "/api/host/revoke-sessions", "POST", {})).status).toBe(200);
-  expect((await t.call(a, "/api/status")).status).toBe(401); // a root-key revoke takes everything
+  expect((await t.call(a, "/api/status")).status).toBe(401);
+  expect((await t.call(b, "/api/status")).status).toBe(401);
   expect((await t.call("root-token", "/api/status")).status).toBe(200);
 });
 
