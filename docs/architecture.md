@@ -54,7 +54,7 @@ On each tick a machine writes a heartbeat to `data/fleet/hosts/<host>.json` with
 
 ## Worker API
 
-Auth: the machine token (hosts) or an owner session from email login (clients). `?token=` is accepted only for WebSocket and media URLs.
+Auth: the machine token (hosts) or an owner session from email login (clients). A joined machine's token lives as long as the login session that minted it; it cannot export or import tables, revoke sessions or bind 2FA (root key `HUB_TOKEN` only), but still reads shared secret values for the daemon. `?token=` is accepted only for WebSocket and media URLs.
 
 | Route | Who | Purpose |
 |---|---|---|

@@ -69,6 +69,18 @@ test("revoke-sessions is root-only and kills every login and every machine token
   expect((await t.call("root-token", "/api/status")).status).toBe(200);
 });
 
+test("a joined machine's token cannot export, import, bind 2FA or revoke; root can; secrets values stay open to machines", async () => {
+  const t = makeHub();
+  const m = await join(t, await t.login(), "a");
+  const evil = { table: "kv", rows: [{ k: "totp", v: "{}" }] };
+  for (const [path, method, body] of [["/api/host/export?table=sessions", "GET"], ["/api/host/export", "GET"], ["/api/host/import", "POST", evil], ["/api/host/2fa/setup", "POST", {}], ["/api/host/2fa/confirm", "POST", { totp: "000000" }], ["/api/host/revoke-sessions", "POST", {}]] as const)
+    expect((await t.call(m, path, method, body)).status).toBe(403);
+  expect((await t.call(m, "/api/host/2fa")).status).toBe(200); // read-only status stays open
+  expect((await t.call(m, "/api/secrets/values")).status).toBe(200); // the daemon reads these on every machine
+  expect((await t.call("root-token", "/api/host/export")).status).toBe(200);
+  expect((await t.call("root-token", "/api/host/2fa/setup", "POST", {})).status).not.toBe(403);
+});
+
 test("a machine token dies when its login idles out, and a machine in use keeps the login alive", async () => {
   const t = makeHub();
   const s = await t.login();
@@ -88,8 +100,7 @@ test("a joined machine cannot mint more machines or re-bind 2FA; the root key ca
   const t = makeHub();
   const tok = await join(t, await t.login());
   expect((await t.call(tok, "/api/host/join", "POST", { host: "x" })).status).toBe(403);
-  // 2FA is not bound yet: first bind is open to any machine
-  expect((await t.call(tok, "/api/host/2fa/setup", "POST", {})).status).toBe(200);
+  expect((await t.call(tok, "/api/host/2fa/setup", "POST", {})).status).toBe(403); // root-only even before 2FA is bound
   t.hub.set("totp", { secret: "JBSWY3DPEHPK3PXP", bound: Date.now() });
   expect((await t.call(tok, "/api/host/2fa/setup", "POST", {})).status).toBe(403);
   expect((await t.call(tok, "/api/host/2fa/confirm", "POST", { totp: "000000" })).status).toBe(403);
