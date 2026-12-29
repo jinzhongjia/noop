@@ -30,7 +30,7 @@ import { loginCodeMail, mimeBody } from "./codemail";
 import { EmailMessage } from "cloudflare:email";
 
 import { MACHINE_TOKEN, initMachineSchema, machineCounts, machineJkt, machineWho, mintMachine, revokeMachinesOf, sweepMachines } from "./machines";
-import { DpopError, JtiCache, checkRequest, dpopMode, thumbprint, cleanJwk } from "./dpop";
+import { DpopError, JTI_TTL_MS, JtiCache, checkRequest, dpopMode, thumbprint, cleanJwk } from "./dpop";
 import { GUEST_TOKEN, guestApi, guestJoin, guestWho, guestsAdmin, initGuestSchema } from "./guests";
 import { ACCOUNT_SECRET, isLegacySealed, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, freshTokens, oauthVar, pkceChallenge, randomToken, register, tokenRequest } from "./mcp-oauth";
@@ -211,6 +211,7 @@ export class Hub extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS media (id TEXT, n INTEGER, type TEXT, data BLOB, PRIMARY KEY (id, n));
       CREATE TABLE IF NOT EXISTS auth_codes (email TEXT PRIMARY KEY, hash TEXT, expires INTEGER, attempts INTEGER);
       CREATE TABLE IF NOT EXISTS auth_sends (email TEXT, ts INTEGER, sent INTEGER);
+      CREATE TABLE IF NOT EXISTS dpop_jti (id TEXT PRIMARY KEY, at INTEGER);
       CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, email TEXT, created INTEGER, last_seen INTEGER, ua TEXT);
       CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, session TEXT, p256dh TEXT, auth TEXT, label TEXT, created INTEGER);
       CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, sealed TEXT, updated TEXT);
@@ -621,7 +622,11 @@ export class Hub extends DurableObject<Env> {
   mode() { return dpopMode(this.env.HUB_DPOP); }
   /** Unbound-token uses seen since this isolate started (HUB_DPOP=warn), for the 2fa status. */
   dpopWarnings = 0;
-  jtis = new JtiCache();
+  jtis = new JtiCache(JTI_TTL_MS, 5000, {
+    has: (id, since) => this.sql.exec("SELECT 1 FROM dpop_jti WHERE id = ? AND at > ?", id, since).toArray().length > 0,
+    put: (id, at) => { this.sql.exec("INSERT OR REPLACE INTO dpop_jti (id, at) VALUES (?, ?)", id, at); },
+    purge: (before) => { this.sql.exec("DELETE FROM dpop_jti WHERE at <= ?", before); },
+  });
   /** Refuses a machine token whose DPoP proof is missing or wrong. Bound tokens need a proof unless HUB_DPOP=off; plain
    *  tokens pass under off/warn (warn counts and logs them) and are refused under require. WebSocket upgrades are checked
    *  here too: machine clients send the header on the handshake (htm is GET). */
@@ -672,7 +677,7 @@ export class Hub extends DurableObject<Env> {
     return true;
   }
   /** Tables a step-up may not export or import: sign-in state, credentials, the 2FA seed (kv), sealed secrets, OAuth and guests. Only HUB_TOKEN reaches them. */
-  stepUpDenied(table: string) { return /^(kv|sessions|machine_tokens|secrets|mcp_oauth|mcp_oauth_pending|auth_codes|auth_sends|push_subs|guests|guest_codes|mcp_sessions|mcp_events)$|^oauth_/.test(table); }
+  stepUpDenied(table: string) { return /^(kv|sessions|machine_tokens|secrets|mcp_oauth|mcp_oauth_pending|auth_codes|auth_sends|push_subs|guests|guest_codes|mcp_sessions|mcp_events|dpop_jti)$|^oauth_/.test(table); }
   /** Failed step-up codes per machine token (10 an hour), kept apart from the sign-in counter: a compromised host must not be able to lock the owner out. */
   stepFailed(id: string, now: number, bump = 0): number {
     const all = (this.get("step_fails") ?? {}) as Record<string, { n: number; at: number }>;
@@ -783,20 +788,20 @@ export class Hub extends DurableObject<Env> {
     }
     return v;
   }
-  /** Re-seals every legacy value under the KEK. `remaining` counts values still HUB_TOKEN-keyed (or unreadable). Never logs values. */
+  /** Re-seals every legacy value under the KEK. `remaining` counts values that do not open with the current keys. Never logs values. */
   async rekey(): Promise<{ secrets: number; mcp_oauth: number; remaining: number }> {
     const n = { secrets: 0, mcp_oauth: 0, remaining: 0 };
     for (const [table, aad] of [["secrets", (name: string) => name], ["mcp_oauth", (name: string) => `mcp-oauth:${name}`]] as const) {
       for (const r of this.sql.exec(`SELECT name, sealed FROM ${table}`).toArray()) {
-        const sealed = r.sealed as string;
+        const sealed = r.sealed as string, v = await unseal(this.keys(), aad(r.name as string), sealed);
+        if (v === null) { n.remaining++; continue; } // unreadable with the current keys (a replaced KEK shows up here too)
         if (!isLegacySealed(sealed)) continue;
-        const v = await unseal(this.keys(), aad(r.name as string), sealed);
-        if (v === null) continue; // stays counted in `remaining`
-        this.sql.exec(`UPDATE ${table} SET sealed = ? WHERE name = ? AND sealed = ?`, await seal(this.keys(), aad(r.name as string), v), r.name, sealed);
-        n[table]++;
+        const next = await seal(this.keys(), aad(r.name as string), v);
+        this.sql.exec(`UPDATE ${table} SET sealed = ? WHERE name = ? AND sealed = ?`, next, r.name, sealed);
+        // a concurrent reseal or delete makes the update match nothing: count only a row that now carries our value
+        if (this.sql.exec(`SELECT 1 FROM ${table} WHERE name = ? AND sealed = ?`, r.name, next).toArray().length) n[table]++;
       }
     }
-    for (const t of ["secrets", "mcp_oauth"]) n.remaining += Number(this.sql.exec(`SELECT COUNT(*) AS n FROM ${t} WHERE sealed NOT LIKE 'k2.%'`).one().n);
     return n;
   }
   mcpOAuthNames(): string[] {

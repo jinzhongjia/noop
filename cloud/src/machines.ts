@@ -55,6 +55,7 @@ export async function machineWho(sql: SqlStorage, token: string, alive: (origin:
   const jkt = (r.jkt as string | null) ?? null;
   const deny = gate ? await gate(jkt) : null;
   if (deny) return { deny };
+  if (!alive(r.origin as string)) { sql.exec("DELETE FROM machine_tokens WHERE id = ?", id); return null; } // the origin session may have been revoked while the proof was verified
   const now = Date.now();
   if (now - (r.last_seen as number) > SEEN_EVERY) {
     sql.exec("UPDATE machine_tokens SET last_seen = ? WHERE id = ?", now, id);

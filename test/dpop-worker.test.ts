@@ -86,7 +86,9 @@ test("proofs fail on wrong method, URL, token, time, type, algorithm and a tampe
   expect(await code(mk({ typ: "JWT" }))).toBe("dpop_malformed");
   expect(await code(mk({ alg: "RS256" }))).toBe("dpop_alg");
   const good = await mk(), [h, b, s] = good.split(".");
-  expect(await code(Promise.resolve(`${h}.${b}.${s.slice(0, -2)}AA`))).toBe("dpop_signature");
+  const sigBytes = Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+  sigBytes[0] ^= 0xff; // always changes the signature
+  expect(await code(Promise.resolve(`${h}.${b}.${b64u(sigBytes)}`))).toBe("dpop_signature");
   const forged = b64u(enc.encode(JSON.stringify({ ...JSON.parse(atob(b.replace(/-/g, "+").replace(/_/g, "/"))), jti: "forged" })));
   expect(await code(Promise.resolve(`${h}.${forged}.${s}`))).toBe("dpop_signature"); // payload changed after signing
   expect(await code(Promise.resolve("a.b.c"))).toBe("dpop_malformed");
@@ -99,6 +101,22 @@ test("JtiCache refuses a repeat inside the window and forgets after it", () => {
   expect(c.take("k", "a", 500)).toBe(false);
   expect(c.take("k2", "a", 500)).toBe(true); // scoped by key
   expect(c.take("k", "a", 1501)).toBe(true);
+});
+
+test("JtiCache keeps live ids when full and refuses instead of clearing", () => {
+  const c = new JtiCache(1000, 2);
+  expect(c.take("k", "a", 0)).toBe(true);
+  expect(c.take("k", "b", 1)).toBe(true);
+  expect(c.take("k", "c", 2)).toBe(false); // full of live ids
+  expect(c.take("k", "a", 3)).toBe(false); // the replay is still caught
+  expect(c.take("k", "c", 1002)).toBe(true); // a's slot expired
+});
+
+test("JtiCache with a store survives a new instance (eviction)", () => {
+  const rows = new Map<string, number>();
+  const db = { has: (id: string, since: number) => rows.has(id) && rows.get(id)! > since, put: (id: string, at: number) => void rows.set(id, at), purge: (b: number) => { for (const [k, v] of rows) if (v <= b) rows.delete(k); } };
+  expect(new JtiCache(1000, 10, db).take("k", "a", 0)).toBe(true);
+  expect(new JtiCache(1000, 10, db).take("k", "a", 500)).toBe(false);
 });
 
 // ---- Worker: bound tokens
@@ -370,6 +388,15 @@ test("rekey without a KEK says so, and a value that no longer opens stays in rem
   expect((await t.raw("root-token", "/api/host/rekey", "POST", {})).body.code).toBe("kek_missing");
   t.hub.env.SECRETS_KEK = "kek";
   t.db.run("INSERT INTO secrets (name, sealed, updated) VALUES ('LOST', ?, 'x')", [await seal("old-hub-token", "LOST", "gone")]);
+  expect((await t.raw("root-token", "/api/host/rekey", "POST", {})).body).toEqual({ secrets: 0, mcp_oauth: 0, remaining: 1 });
+});
+
+test("rekey counts k2 values: readable ones add nothing, ones sealed under another KEK count as remaining", async () => {
+  const t = makeHub();
+  t.hub.env.SECRETS_KEK = "kek";
+  t.db.run("INSERT INTO secrets (name, sealed, updated) VALUES ('OK', ?, 'x')", [await seal({ token: "root-token", kek: "kek" }, "OK", "v")]);
+  expect((await t.raw("root-token", "/api/host/rekey", "POST", {})).body).toEqual({ secrets: 0, mcp_oauth: 0, remaining: 0 });
+  t.hub.env.SECRETS_KEK = "other-kek";
   expect((await t.raw("root-token", "/api/host/rekey", "POST", {})).body).toEqual({ secrets: 0, mcp_oauth: 0, remaining: 1 });
 });
 

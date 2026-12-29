@@ -13,7 +13,8 @@ export type DpopMode = "off" | "warn" | "require";
 export const dpopMode = (v?: string): DpopMode => { const m = (v ?? "").trim().toLowerCase(); return m === "off" || m === "require" ? m : "warn"; };
 
 export const IAT_SKEW_S = 60;
-export const JTI_TTL_MS = 120_000;
+// the iat check accepts a proof for 2*skew seconds plus the whole second the server clock is floored to
+export const JTI_TTL_MS = (2 * IAT_SKEW_S + 1) * 1000;
 const MAX_PROOF = 4096, MAX_JTI = 200;
 
 export type PubJwk = { kty: "EC"; crv: "P-256"; x: string; y: string };
@@ -87,17 +88,25 @@ export async function verifyProof(proof: string | null | undefined, e: Expect): 
   return { jkt, jti: body.jti, iat: body.iat };
 }
 
-/** Seen proof ids, memory only: a jti is remembered a little longer than the iat window, so a proof cannot be replayed
- *  while it is still acceptable. */
+/** Seen proof ids: a jti is remembered for the whole span its proof can pass the iat check, so it cannot be replayed
+ *  while it is still acceptable. Memory is the fast path; with a `db` the ids also survive eviction or hibernation of
+ *  the Durable Object. A full cache refuses new proofs rather than forgetting live ones. */
+export type JtiStore = { has(id: string, since: number): boolean; put(id: string, at: number): void; purge(before: number): void };
 export class JtiCache {
   private seen = new Map<string, number>();
-  constructor(private ttl = JTI_TTL_MS, private max = 5000) {}
-  /** False when this jti (scoped by key thumbprint) was already used. */
+  private purged = 0;
+  constructor(private ttl = JTI_TTL_MS, private max = 5000, private db?: JtiStore) {}
+  /** False when this jti (scoped by key thumbprint) was already used, or the cache is full of live ids. */
   take(jkt: string, jti: string, now = Date.now()): boolean {
-    if (this.seen.size > this.max / 2) for (const [k, at] of this.seen) if (now - at > this.ttl) this.seen.delete(k);
-    if (this.seen.size >= this.max) this.seen.clear(); // flood: starting over only lets a replay through inside the iat window, never beyond
+    if (this.seen.size > this.max / 2 || this.seen.size >= this.max) for (const [k, at] of this.seen) if (now - at > this.ttl) this.seen.delete(k);
     const id = `${jkt}.${jti}`, at = this.seen.get(id);
     if (at !== undefined && now - at <= this.ttl) return false;
+    if (this.seen.size >= this.max) return false; // still full of live ids: refuse, never drop a live replay record
+    if (this.db) {
+      if (now - this.purged > this.ttl) { this.db.purge(now - this.ttl); this.purged = now; }
+      if (this.db.has(id, now - this.ttl)) return false;
+      this.db.put(id, now);
+    }
     this.seen.set(id, now);
     return true;
   }
