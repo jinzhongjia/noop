@@ -284,6 +284,12 @@ fn spawn_ffmpeg(build: BuildArgs, variant: usize, shared: &Arc<Shared>) -> Resul
     };
     shared.applied_fps.store(fps, Ordering::Relaxed);
     shared.applied_bitrate_kbps.store(bitrate, Ordering::Relaxed);
+    // A reconfigure that landed between reading the target and publishing it saw the old applied values and sent
+    // no restart: look at the target again now and ask for another restart if it moved meanwhile.
+    let (now_fps, now_br) = (shared.fps.load(Ordering::Relaxed), shared.bitrate_kbps.load(Ordering::Relaxed));
+    if now_fps != fps || now_br.abs_diff(bitrate) as u64 * 100 >= 15 * bitrate.max(1) as u64 {
+        shared.restart.notify_one();
+    }
     if let Ok(mut t) = shared.stderr_tail.lock() {
         t.clear();
     }

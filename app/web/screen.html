@@ -117,6 +117,7 @@
 
   if (HOST) document.title = "Noop · " + HOST;
 
+  let attempt = 0; // bumped on every Connect and Disconnect so a stale ticket request cannot open a socket
   let pc = null, ws = null, motionDc = null, inputDc = null, statsTimer = null;
   let iceServers = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
   let lastBytes = 0, lastStatsAt = 0, lastX = 0, lastY = 0, sessionToken = "";
@@ -308,6 +309,7 @@
   });
   document.getElementById("btn-fs").addEventListener("click", () => document.fullscreenElement ? document.exitFullscreen() : stage.requestFullscreen?.());
   document.getElementById("btn-disc").addEventListener("click", () => {
+    attempt++;
     const s = ws; ws = null;
     if (s && s.readyState === 1) try { s.send(JSON.stringify({ type: "rtc.close", reason: "closed" })); } catch {}
     cleanup(); try { s?.close(1000, "closed"); } catch {}
@@ -334,10 +336,12 @@
     });
   }
   async function connect(totp) {
+    const gen = ++attempt;
     overlayEl.classList.add("hidden");
     setState("connecting");
     try {
       if (!sessionToken) sessionToken = await readSession();
+      if (gen !== attempt) return;
       if (!sessionToken || !HOST) { showConnect(!HOST ? "Missing ?host=<machine> query parameter." : "Sign in on Noop home page first.", false); return; }
       const [fps, bitrate_kbps] = qualityEl.value.split(":").map(Number);
       const ctl = new AbortController(), deadline = setTimeout(() => ctl.abort(), 15000);
@@ -346,6 +350,7 @@
         res = await fetch("/api/screen/ticket", { method: "POST", signal: ctl.signal, headers: { authorization: "Bearer " + sessionToken, "content-type": "application/json" }, body: JSON.stringify({ host: HOST, ...(totp ? { totp } : {}), fps, bitrate_kbps }) });
         data = await res.json().catch(() => ({}));
       } finally { clearTimeout(deadline); }
+      if (gen !== attempt) return;
       if (!res.ok) { showConnect(data.error || ("HTTP " + res.status), data.code === "totp"); return; }
       if (Array.isArray(data.ice_servers)) iceServers = data.ice_servers;
       const sock = new WebSocket((location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/api/screen?ticket=" + encodeURIComponent(data.ticket) + "&token=" + encodeURIComponent(sessionToken));
@@ -353,6 +358,7 @@
       sock.onmessage = (e) => { if (ws === sock && typeof e.data === "string") try { void handleSig(JSON.parse(e.data)); } catch {} };
       sock.onclose = () => { if (ws !== sock) return; ws = null; cleanup(); showConnect("Disconnected.", false); };
     } catch (err) {
+      if (gen !== attempt) return;
       showConnect(err && err.name === "AbortError" ? "The request timed out." : "Could not reach the server.");
     }
   }

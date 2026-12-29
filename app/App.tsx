@@ -3187,7 +3187,6 @@ function TerminalSwitch(props: { hub: Hub; host: string; onOpen: () => void }) {
       const r = await props.hub.api("POST", "/api/term/enable", { host: props.host, enabled, ...(code ? { totp: code } : {}) });
       if (!r.ok) { error.set(String(r.data.error ?? `HTTP ${r.status}`)); totp.set(""); return; } // each code works once: type a new one
       on.set(enabled); asking.set(false); totp.set("");
-      pollUntil = Date.now() + 60_000;
       if (!enabled) online.set(false);
     } finally { busy.set(false); }
   };
@@ -3256,6 +3255,7 @@ function ScreenSwitch(props: { hub: Hub; host: string; onOpen: () => void }) {
       const r = await props.hub.api("POST", "/api/screen/enable", { host: props.host, enabled, ...(code ? { totp: code } : {}) });
       if (!r.ok) { error.set(String(r.data.error ?? `HTTP ${r.status}`)); totp.set(""); return; }
       on.set(enabled); asking.set(false); totp.set("");
+      pollUntil = Date.now() + 60_000;
       if (!enabled) online.set(false);
     } finally { busy.set(false); }
   };

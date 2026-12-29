@@ -773,8 +773,9 @@ pub async fn run_server_session(
         }
     };
 
-    video_source.stop();
+    // Release held keys/buttons first: a slow native stop may be cut short by the daemon's SIGKILL.
     injector.release_all();
+    video_source.stop();
     for h in reader_handles {
         h.abort();
     }

@@ -189,6 +189,7 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
 
   let pc = null;
   let ws = null;
+  let attempt = 0; // bumped on every Connect and Disconnect so a stale ticket request cannot open a socket
   let motionDc = null;
   let inputDc = null;
   let iceServers = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
@@ -510,6 +511,7 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
   });
   document.getElementById("btn-disc").addEventListener("click", () => {
     toHost({ type: "rtc.close", reason: "user disconnected" });
+    attempt++;
     const s = ws;
     ws = null;
     cleanup();
@@ -546,10 +548,12 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
   }
 
   async function standaloneConnect(totp) {
+    const gen = ++attempt;
     overlayEl.classList.add("hidden");
     setState("connecting");
     try {
       if (!sessionToken) sessionToken = await readSessionFromIdb();
+      if (gen !== attempt) return;
       if (!sessionToken) { showConnect(L.noSession, false); return; }
       const [fps, bitrate_kbps] = qualityEl.value.split(":").map(Number);
       const ctl = new AbortController();
@@ -564,6 +568,7 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
         });
         data = await res.json().catch(() => ({}));
       } finally { clearTimeout(deadline); }
+      if (gen !== attempt) return;
       if (!res.ok) { showConnect(data.error || ("HTTP " + res.status), data.code === "totp"); return; }
       if (Array.isArray(data.ice_servers)) iceServers = data.ice_servers;
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -580,6 +585,7 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
         if (EMBEDDED) setState("disconnected"); else showConnect(L.disconnected, false);
       };
     } catch (err) {
+      if (gen !== attempt) return;
       showConnect(err && err.name === "AbortError" ? L.timedOut : L.netError);
     }
   }

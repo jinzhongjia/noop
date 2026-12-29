@@ -46,10 +46,13 @@ fn xdotool_button(b: MouseButton) -> &'static str {
     }
 }
 
+const GEOMETRY_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct LinuxInputInjector {
     has_xdotool: bool,
     has_ydotool: bool,
-    geometry: Mutex<Option<(u32, u32)>>,
+    /// Last successful query and when it was made; refreshed after `GEOMETRY_TTL` so a resolution change is picked up.
+    geometry: Mutex<Option<((u32, u32), std::time::Instant)>>,
     /// When the last failed geometry query happened (retry no more often than every 5 s).
     geometry_failed_at: Mutex<Option<std::time::Instant>>,
 }
@@ -73,11 +76,13 @@ impl LinuxInputInjector {
         Self { has_xdotool, has_ydotool, geometry: Mutex::new(None), geometry_failed_at: Mutex::new(None) }
     }
 
-    /// Desktop size in pixels, queried once and cached on success.
+    /// Desktop size in pixels, cached for `GEOMETRY_TTL` after a successful query.
     fn geometry(&self) -> (u32, u32) {
         let mut g = self.geometry.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(v) = *g {
-            return v;
+        if let Some((v, at)) = *g {
+            if at.elapsed() < GEOMETRY_TTL {
+                return v;
+            }
         }
         {
             let failed = self.geometry_failed_at.lock().unwrap_or_else(|e| e.into_inner());
@@ -89,7 +94,7 @@ impl LinuxInputInjector {
         }
         match query_geometry(self.has_xdotool) {
             Some(v) => {
-                *g = Some(v);
+                *g = Some((v, std::time::Instant::now()));
                 v
             }
             None => {
