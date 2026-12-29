@@ -38,6 +38,7 @@ import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
 import { startCloudBridge } from "./cloud";
+import { type HubOpts, dpopRefusal, hubFetch, rootAuth, takeTotpFlag, tokenState } from "./hub";
 import { superviseTerm } from "./term";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
@@ -1674,7 +1675,7 @@ async function status(cfg: Cfg, brief = false) {
   if (!hub) row("server", warn("local only") + C.dim("  not connected to a hub: noop init <url>"));
   else {
     // one request per `noop status`, run by a person: today's Cloudflare usage against the free plan (cloud/src/budget.ts)
-    const r = await fetch(`${hub}/api/usage`, { headers: { Authorization: `Bearer ${cfg.server?.token}` }, signal: AbortSignal.timeout(5000) }).catch((e) => e as Error);
+    const r = await hubFetch(cfg, `${hub}/api/usage`, { signal: AbortSignal.timeout(5000) }).catch((e) => e as Error);
     const u = r instanceof Error || !r.ok ? null : await r.json().catch(() => null) as any;
     row("server", `${r instanceof Error ? bad("unreachable") : r.ok ? ok("connected") : warn(`HTTP ${r.status}`)}  ${hub}`);
     if (!(r instanceof Error)) {
@@ -1748,8 +1749,8 @@ export function cardAge(meta: Record<string, string>, nowMs = Date.now()): strin
 const HELP = `Noop — your own AI team
 
   noop --version              print the version, commit and build time (also: noop version)
-  noop init [<hub-url>] [--token <machine-token>]   join your hub (owner email login, or a machine token); asks for the URL if not given
-  noop init --primary [<worker-url> --token <token>]   the primary machine: seed ~/.noop/data, or join a Worker that is already deployed
+  noop init [<hub-url>] [--token <machine-token>]   join your hub (owner email login; --token is the older way and stores a secret on disk); asks for the URL if not given
+  noop init --primary [<worker-url>]   the primary machine: seed ~/.noop/data, or log in to a Worker that is already deployed (no HUB_TOKEN on disk)
   noop run                    run the daemon in the foreground (Ctrl-C or SIGTERM stops once running tasks finish);
                               to keep it running, start it with your package's service (e.g. brew services start noop)
   noop status                 is noop healthy here: heartbeat, server, Cloudflare usage, machines, accounts
@@ -1898,39 +1899,45 @@ async function main() {
       return;
     case "login": { // show the pending sign-in code (used when email isn't configured)
       const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
-      const r = url ? await fetch(`${url}/api/host/login-code`, { headers: { Authorization: `Bearer ${cfg.server?.token}` } }).catch(() => null) : null;
+      const r = url ? await hubFetch(cfg, `${url}/api/host/login-code`).catch(() => null) : null;
       if (!r?.ok) return void console.log(L("No pending code: enter your email in the app, press Send code, then run noop login", "没有待使用的验证码：先在 app 里输入邮箱，点「发送验证码」，再运行 noop login"));
       const c = (await r.json()) as { email: string; code: string; expires: number };
       return void console.log(L(`\n  Code for ${c.email}: ${c.code}  (valid for ${Math.max(1, Math.round((c.expires - Date.now()) / 60000))} minutes)\n`, `\n  ${c.email} 的验证码：${c.code}  （${Math.max(1, Math.round((c.expires - Date.now()) / 60000))} 分钟内有效）\n`));
     }
     case "security": {
       const { securityReport, formatReport } = await import("./security");
-      const items = await securityReport(cfg, host, isPrimary(cfg, host));
+      const items = await securityReport(cfg, host, isPrimary(cfg, host), { totp: takeTotpFlag(rest).totp ?? process.env.NOOP_TOTP });
       console.log(rest.includes("--json") ? JSON.stringify({ host, items }, null, 2) : formatReport(host, items));
       if (items.some((i) => i.level === "bad")) process.exitCode = 1;
       return;
     }
-    case "2fa": { // the mandatory second factor; bound from a machine only (the machine key is the root of trust)
+    case "2fa": { // the mandatory second factor. First binding needs the root key (HUB_TOKEN, via the environment); changing it later can use this machine's login + the current authenticator code
       const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
       if (!url) return void console.log(L("[cloud] url is not configured", "没有配置 [cloud] url"));
-      const call = (path: string, body?: unknown) => fetch(`${url}${path}`, { method: body === undefined ? "GET" : "POST",
-        headers: { Authorization: `Bearer ${cfg.server?.token}`, "x-noop-host": host, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-      if (rest[0] === "status" || !rest[0]) {
+      const { totp: flagTotp, args: rest2 } = takeTotpFlag(rest);
+      let auth: HubOpts | null | undefined; // resolved lazily: a read-only `2fa status` needs no step-up
+      const call = async (path: string, body?: unknown, stepUp = false) => {
+        if (stepUp && auth === undefined) auth = await rootAuth(cfg, flagTotp, async () => ((await (await hubFetch(cfg, `${url}/api/host/2fa`)).json().catch(() => ({}))) as { bound?: boolean }).bound === true);
+        if (stepUp && !auth) throw new Error("no-root");
+        return hubFetch(cfg, `${url}${path}`, { method: body === undefined ? "GET" : "POST", headers: { "x-noop-host": host, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }, stepUp ? auth! : {});
+      };
+      try {
+      if (rest2[0] === "status" || !rest2[0]) {
         const r = await call("/api/host/2fa");
         if (!r.ok) { process.exitCode = 1; const body = await r.text(); return void console.log(L(`Query failed: HTTP ${r.status} ${body}`, `查询失败：HTTP ${r.status} ${body}`)); }
         const d = (await r.json()) as { bound: boolean; since: number | null };
         return void console.log(d.bound ? L(`✓ 2FA is bound (${new Date(d.since ?? 0).toLocaleString()})`, `✓ 两步验证已绑定（${new Date(d.since ?? 0).toLocaleString()}）`) : L("✗ 2FA is not bound: nobody can log in. Run noop 2fa setup", "✗ 还没有绑定两步验证：任何人都无法登录。运行 noop 2fa setup"));
       }
-      if (rest[0] === "confirm") { // the second half of setup when it can't prompt (no terminal)
-        const c = await call("/api/host/2fa/confirm", { totp: String(rest[1] ?? "").trim() });
+      if (rest2[0] === "confirm") { // the second half of setup when it can't prompt (no terminal)
+        const c = await call("/api/host/2fa/confirm", { totp: String(rest2[1] ?? "").trim() }, true);
         const d = (await c.json().catch(() => ({}))) as { error?: string; replaced?: boolean };
         if (!c.ok) { process.exitCode = 1; return void console.log(`✗ ${d.error ?? `HTTP ${c.status}`}`); }
         return void console.log(d.replaced ? L("✓ Re-bound, the old authenticator no longer works.", "✓ 已换绑，旧的验证器已失效。") : L("✓ 2FA is on: logging in now needs the email code and the authenticator number.", "✓ 两步验证已开启：以后登录需要邮箱验证码 + 验证器上的数字。"));
       }
-      if (rest[0] !== "setup") return void console.log(L("usage: noop 2fa setup | noop 2fa confirm <6 digits> | noop 2fa status", "usage: noop 2fa setup | noop 2fa confirm <6 位数字> | noop 2fa status"));
+      if (rest2[0] !== "setup") return void console.log(L("usage: noop 2fa setup | noop 2fa confirm <6 digits> | noop 2fa status   (add --totp <code> when this machine has no root key)", "usage: noop 2fa setup | noop 2fa confirm <6 位数字> | noop 2fa status   （本机没有根密钥时加 --totp <验证码>）"));
       const st = (await (await call("/api/host/2fa")).json().catch(() => ({}))) as { bound?: boolean };
       if (st.bound) console.log(L("⚠ Already bound: confirming makes the old authenticator stop working at once.", "⚠ 已经绑定过：确认后旧的验证器立即失效。"));
-      const r = await call("/api/host/2fa/setup", {});
+      const r = await call("/api/host/2fa/setup", {}, true);
       if (!r.ok) { process.exitCode = 1; const body = await r.text(); return void console.log(L(`Failed: HTTP ${r.status} ${body}`, `失败：HTTP ${r.status} ${body}`)); }
       const { secret, uri } = (await r.json()) as { secret: string; uri: string };
       console.log(L("\nScan the QR code with an authenticator app (Google Authenticator / 1Password / Authy …):\n", "\n用验证器 App（Google Authenticator / 1Password / Authy …）扫描二维码：\n"));
@@ -1942,19 +1949,23 @@ async function main() {
       for (let i = 0; i < 3; i++) {
         const code = (prompt(L("Enter the 6 digits from the authenticator app to confirm:", "输入验证器 App 上的 6 位数字确认：")) ?? "").trim();
         if (!code) break;
-        const c = await call("/api/host/2fa/confirm", { totp: code });
+        const c = await call("/api/host/2fa/confirm", { totp: code }, true);
         const d = (await c.json().catch(() => ({}))) as { ok?: boolean; error?: string; replaced?: boolean };
         if (c.ok) return void console.log(d.replaced ? L("✓ Re-bound, the old authenticator no longer works.", "✓ 已换绑，旧的验证器已失效。") : L("✓ 2FA is on: logging in now needs the email code and the authenticator number.", "✓ 两步验证已开启：以后登录需要邮箱验证码 + 验证器上的数字。"));
         console.log(`✗ ${d.error ?? `HTTP ${c.status}`}`);
       }
       process.exitCode = 1;
       return void console.log(L("Not confirmed, the binding did not take effect.", "没有确认，绑定未生效。"));
+      } catch (e) { if ((e as Error).message === "no-root") { process.exitCode = 1; return; } throw e; }
     }
-    case "revoke-sessions": { // a sign-in alert you didn't expect: everyone but the root key is out; run it with the root key, a joined machine's token gets 403
+    case "revoke-sessions": { // a sign-in alert you didn't expect: everyone but the root key is out. Root key (HUB_TOKEN in the environment) or this machine's login + an authenticator code
       const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
       if (!url) return void console.log(L("[cloud] url is not configured", "没有配置 [cloud] url"));
-      const r = await fetch(`${url}/api/host/revoke-sessions`, { method: "POST", headers: { Authorization: `Bearer ${cfg.server?.token}`, "x-noop-host": host } }).catch((e) => e as Error);
-      if (r instanceof Error || !r.ok) { process.exitCode = 1; const why = r instanceof Error ? r.message : `HTTP ${r.status} ${await r.text()}`; return void console.log(L(`Revoke failed: ${why}`, `撤销失败：${why}`)); }
+      const { totp: flagTotp } = takeTotpFlag(rest);
+      const auth = await rootAuth(cfg, flagTotp, async () => true);
+      if (!auth) { process.exitCode = 1; return; }
+      const r = await hubFetch(cfg, `${url}/api/host/revoke-sessions`, { method: "POST", headers: { "x-noop-host": host } }, auth).catch((e) => e as Error);
+      if (r instanceof Error || !r.ok) { process.exitCode = 1; const why = r instanceof Error ? r.message : (await dpopRefusal(r)) ?? `HTTP ${r.status} ${await r.text()}`; return void console.log(L(`Revoke failed: ${why}`, `撤销失败：${why}`)); }
       const { revoked } = (await r.json()) as { revoked: number };
       return void console.log(L(`✓ Revoked ${revoked} login(s) (phones, browsers, MCP connectors). Log in again with an email code.\n  If you suspect the mailbox is compromised, change its password first, then consider rotating the machine key.`, `✓ 已撤销 ${revoked} 个登录（手机、浏览器、MCP 连接器）。需要重新用邮箱验证码登录。\n  如果怀疑邮箱被盗，先改邮箱密码，再考虑轮换机器密钥。`));
     }

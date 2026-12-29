@@ -29,7 +29,7 @@ describe("shared secrets", () => {
     _resetSecretCache();
     const cfg = { cloud: { url: "https://hub.example" }, server: { token: "tok" } } as any;
     const seen: string[] = [];
-    const ok = (async (u: string, init: any) => { seen.push(`${u} ${init.headers.Authorization}`); return Response.json({ values: { K: "v" } }); }) as any;
+    const ok = (async (u: string, init: any) => { seen.push(`${u} ${init.headers.get("authorization")}`); return Response.json({ values: { K: "v" } }); }) as any;
     expect(await sharedSecrets(cfg, ok)).toEqual({ K: "v" });
     expect(seen).toEqual(["https://hub.example/api/secrets/values Bearer tok"]);
     _resetSecretCache();

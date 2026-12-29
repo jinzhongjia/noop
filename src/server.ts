@@ -13,6 +13,7 @@
 //   GET  /api/files/list?prefix=  · GET /api/files/read?path=   → read-only rules & memory (same shape as the Worker)
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { hubFetch } from "./hub";
 import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
@@ -171,7 +172,7 @@ export async function uploadMedia(path: string, cfg: Cfg): Promise<string | null
   const fd = new FormData();
   fd.append("file", Bun.file(path), basename(path));
   try {
-    const r = await fetch(`${url.replace(/\/$/, "")}/api/media`, { method: "POST", body: fd, headers: { Authorization: `Bearer ${cfg.server?.token}` } });
+    const r = await hubFetch(cfg, `${url.replace(/\/$/, "")}/api/media`, { method: "POST", body: fd });
     if (!r.ok) { console.error(`uploadMedia ${url}: HTTP ${r.status}`); return null; }
     return ((await r.json()) as any).url;
   } catch (e) {
@@ -185,8 +186,8 @@ export async function forwardEvent(e: Omit<Event, "id" | "ts">, cfg: Cfg) {
   const url = cfg.server?.url;
   if (!url) return false;
   try {
-    const r = await fetch(`${url.replace(/\/$/, "")}/api/events`, {
-      method: "POST", body: JSON.stringify(e), headers: { Authorization: `Bearer ${cfg.server?.token}`, "Content-Type": "application/json" },
+    const r = await hubFetch(cfg, `${url.replace(/\/$/, "")}/api/events`, {
+      method: "POST", body: JSON.stringify(e), headers: { "Content-Type": "application/json" },
     });
     if (!r.ok) { console.error(`forwardEvent ${url}: HTTP ${r.status}`); return false; }
     return true;
