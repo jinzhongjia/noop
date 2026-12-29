@@ -724,22 +724,24 @@ function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heav
  *  exclusive and the host is busy, the host starts nothing and drains; a lower-ranked exclusive task never holds the
  *  queue, it waits behind the others like any task.
  *  A task that requires `bench` is NOT exclusive any more (T-15718): it held the host for its whole run while it mostly
- *  read code and built, and every Linux/Windows-VM task queued behind it. Bench tasks run one at a time per host
- *  (`benchRunning`, so measurements never overlap, T-13698) beside ordinary tasks, and isolate each measurement with
- *  `noop bench -- <cmd>` (src/bench.ts), which pauses the other agents for that command only. */
+ *  read code and built, and every Linux/Windows-VM task queued behind it. Bench tasks run beside ordinary tasks
+ *  (`benchSlots` allows more than one), and isolate each measurement with `noop bench -- <cmd>` (src/bench.ts),
+ *  which pauses the other agents for that command only, so measurements never overlap (T-13698). */
 export const isExclusive = (meta: Record<string, string>): boolean => meta.weight === "exclusive";
 
-/** A measurement task: needs the quiet `bench` host and runs one at a time there. */
+/** A measurement task: needs the quiet `bench` host. */
 export const isBench = (meta: Record<string, string>): boolean => reqList(meta.requires).includes("bench");
 
-/** The bench task currently running on this host, if any: no second one starts beside it. */
-export function benchRunning(host: string, ids?: Set<string>): string | null {
-  for (const p of list(P("tasks", "active"), /^T-.*\.md$/)) {
-    const m = readDoc(p).meta;
-    if (m.claimed_by === host && isBench(m) && (!ids || ids.has(m.id))) return m.id;
-  }
-  return null;
-}
+/** The bench tasks currently running on this host. */
+export const benchTasks = (host: string, ids?: Set<string>): string[] =>
+  list(P("tasks", "active"), /^T-.*\.md$/).map((p) => readDoc(p).meta)
+    .filter((m) => m.claimed_by === host && isBench(m) && (!ids || ids.has(m.id))).map((m) => m.id);
+export const benchRunning = (host: string, ids?: Set<string>): string | null => benchTasks(host, ids)[0] ?? null;
+
+/** How many bench tasks may run side by side here: `[host] bench_tasks` in config.local.toml, one unless the machine says
+ *  otherwise. Measurements stay serial whatever the number: `noop bench` has one lease per host and pauses every other
+ *  agent, another bench task included. */
+export const benchSlots = (cfg: Cfg): number => Math.max(1, Math.floor(Number(cfg.host?.bench_tasks) || 1));
 
 /** The exclusive task currently running on this host, if any (the tick loop starts nothing else while it runs). */
 export function exclusiveRunning(host: string, ids?: Set<string>): string | null {

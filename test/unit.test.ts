@@ -1195,8 +1195,8 @@ test("isExclusive/isBench: only weight exclusive holds a whole host; a bench tas
   expect(isBench({ requires: "os:linux,benchmark" })).toBe(false);
 });
 
-test("pickTask: a bench task runs beside other work, but never beside another bench task (T-15718)", async () => {
-  const { pickTask, benchRunning, writeDoc, P, hostName } = await import("../src/core");
+test("pickTask: a bench task runs beside other work, but beside another bench task only where the machine allows it (T-15718)", async () => {
+  const { pickTask, benchRunning, benchSlots, benchTasks, writeDoc, P, hostName } = await import("../src/core");
   const cfg = { clis: { default: ["claude", "codex"] }, host: { caps: ["bench"] } } as any;
   const at = new Date(Date.now() - 3600_000).toISOString();
   writeDoc(P("tasks", "inbox", "T-9051.md"), { id: "T-9051", title: "measure", agent: "lead", requires: "bench", priority: "urgent", planned: at, created: at }, "x");
@@ -1217,7 +1217,13 @@ test("pickTask: a bench task runs beside other work, but never beside another be
     expect(benchRunning(me)).toBe("T-9053");
     expect(benchRunning(me, new Set(["T-1"]))).toBeNull();
     expect(benchRunning("another-host")).toBeNull();
-  } finally { rmSync(P("tasks", "active", "T-9053.md"), { force: true }); }
+    writeDoc(P("tasks", "active", "T-9054.md"), { id: "T-9054", title: "measure too", agent: "lead", requires: "os:macos,bench", claimed_by: me }, "z");
+    expect(benchTasks(me)).toEqual(["T-9053", "T-9054"]);
+    expect(benchTasks(me, new Set(["T-9054"]))).toEqual(["T-9054"]);
+  } finally { for (const id of ["T-9053", "T-9054"]) rmSync(P("tasks", "active", `${id}.md`), { force: true }); }
+  expect(benchSlots({} as any)).toBe(1);
+  expect(benchSlots({ host: { bench_tasks: 2 } } as any)).toBe(2);
+  for (const n of [0, -1, "many", null]) expect(benchSlots({ host: { bench_tasks: n } } as any)).toBe(1);
 });
 
 test("bench lease: pauses other agents' trees, never the measuring agent's ancestors (T-15718)", async () => {
