@@ -16,7 +16,7 @@ import { chmodSync, existsSync, mkdirSync, statSync, unlinkSync } from "node:fs"
 import { dirname, join } from "node:path";
 import { GhosttyScreen } from "./ghostty";
 import { HOME_DIR } from "./core";
-import { OscParser, type OscEvent } from "./term-osc";
+import { OscParser, cleanText, type OscEvent } from "./term-osc";
 
 export const HOLDER_PROTOCOL = 1;
 export const DETACH_MS = 12 * 3600_000;
@@ -149,7 +149,7 @@ export function handleOsc(t: Pick<Term, "id" | "conn" | "oscState" | "lastNoteAt
     if (t.conn != null) continue; // somebody is looking at it
     if (t.lastNoteAt && now - t.lastNoteAt < o.cooldownMs) continue;
     let sent = false;
-    try { sent = o.notice({ tid: t.id, text, app, state }) !== false; } catch {}
+    try { sent = o.notice({ tid: t.id, text: cleanText(text), app, state }) !== false; } catch {}
     if (!sent) continue; // nobody to tell (the daemon is restarting): keep the cooldown and the state for the next sequence
     t.lastNoteAt = now;
     if (e.kind === "state") t.oscState = e.state;
@@ -325,7 +325,7 @@ export async function termHolderMain(args: string[]): Promise<void> {
   const i = args.indexOf("--sock");
   const sock = i >= 0 ? args[i + 1] : undefined;
   const j = args.indexOf("--detach-ms"), k = args.indexOf("--osc-cooldown-ms");
-  const h = await startHolder({ sock, detachMs: j >= 0 ? Number(args[j + 1]) || undefined : undefined, oscCooldownMs: k >= 0 ? Number(args[k + 1]) || undefined : undefined, onExit: () => setTimeout(() => process.exit(0), 50) });
+  const h = await startHolder({ sock, detachMs: j >= 0 ? Number(args[j + 1]) || undefined : undefined, oscCooldownMs: k >= 0 ? (Number.isFinite(Number(args[k + 1])) && Number(args[k + 1]) >= 0 ? Number(args[k + 1]) : undefined) : undefined, onExit: () => setTimeout(() => process.exit(0), 50) });
   if (!h) process.exit(0); // another holder owns the socket
   for (const s of ["SIGTERM", "SIGINT"] as const) process.on(s, () => h!.stop());
   process.on("SIGHUP", () => {}); // our own session: a hang-up of whatever started us is not a reason to end the shells

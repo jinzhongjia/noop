@@ -129,12 +129,12 @@ export class HolderLink {
   }
 
   /** Connect to the holder, starting one (detached) when none is listening. */
-  connect(spawn = true): Promise<void> {
+  connect(spawn = true, check = spawn): Promise<void> {
     if (this.sock) return Promise.resolve();
     return this.connecting ??= (async () => {
       try {
         if (Buffer.byteLength(this.path) > 100) throw new Error("the terminal holder socket path is too long for a Unix socket: " + this.path);
-        try { await this.dial(spawn); return; } catch (e) { if (BAD_HOLDER.test(String((e as Error).message))) throw e; } // else nothing listens (yet)
+        try { await this.dial(check); return; } catch (e) { if (BAD_HOLDER.test(String((e as Error).message))) throw e; } // else nothing listens (yet)
         if (!spawn) throw new Error("no terminal holder is listening");
         this.spawnHolder(this.path, this.detachMs, this.oscCooldownMs);
         let last: unknown;
@@ -225,7 +225,7 @@ function defaultSpawnHolder(path: string, detachMs?: number, oscCooldownMs?: num
   // the holder never needs Noop's credentials (its shells get an explicit environment), only where its data lives
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v != null && (!/^(NOOP_|HUB_)/.test(k) || ["NOOP_HOME", "HUB_DATA", "HUB_SYNC"].includes(k))) env[k] = v;
-  const proc = Bun.spawn(selfCommand("term-holder", "--sock", path, ...(detachMs ? ["--detach-ms", String(detachMs)] : []), ...(oscCooldownMs ? ["--osc-cooldown-ms", String(oscCooldownMs)] : [])), { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true, env, windowsHide: true });
+  const proc = Bun.spawn(selfCommand("term-holder", "--sock", path, ...(detachMs ? ["--detach-ms", String(detachMs)] : []), ...(oscCooldownMs !== undefined ? ["--osc-cooldown-ms", String(oscCooldownMs)] : [])), { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true, env, windowsHide: true });
   proc.unref();
 }
 
@@ -357,6 +357,8 @@ export function startTermHost(cfg: Cfg, host: string, opts: { sock?: string; spa
     ws.onclose = () => { clearInterval(ping); if (!stopped) { setTimeout(connect, backoff); backoff = Math.min(backoff * 2, 5 * 60_000); } };
     ws.onerror = () => {};
   };
+  // a holder that outlived the previous daemon keeps its shells: reconnect now so their reminders reach us before any terminal opens
+  if (existsSync(link.path)) void link.connect(false, true).catch(() => {});
   connect();
   console.log(`terminal: offered to the owner via ${termBase(cfg)} (shell ${env.shell}, cwd ${env.cwd})`);
   const halt = () => { stopped = true; current?.close(); for (const s of [...live]) s(); };
