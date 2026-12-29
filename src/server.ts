@@ -28,6 +28,7 @@ import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
 import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
+import { serverNow } from "./sync";
 import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { DISCORD_PERMISSIONS, discordRules, discordStatus } from "./discord";
 import { type McpServer, mcpProblem, mcpServers } from "../app/mcp-servers";
@@ -425,6 +426,12 @@ export function fallbacksPatch(v: unknown): Record<string, FallbackStep[] | null
   return out;
 }
 
+/** Stamp the accounts this save switches back on, so every machine forgets the limit each hit before (accounts.ts, dropOldLimits). */
+export function stampSwitchedOn(cur: unknown, patch: Record<string, any>, now = serverNow()): Record<string, any> {
+  const was = (cur ?? {}) as Record<string, any>;
+  return Object.fromEntries(Object.entries(patch).map(([n, p]) => [n, p.enabled === true && was[n]?.enabled === false ? { ...p, on_at: now.toISOString() } : p]));
+}
+
 export async function saveSettings(patch: Record<string, unknown>) {
   const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
   const deep = (a: any, b: any): any => {
@@ -447,7 +454,7 @@ export async function saveSettings(patch: Record<string, unknown>) {
   }
   if ("slack" in clean) clean.slack = slackRules(clean.slack);
   if ("discord" in clean) clean.discord = discordRules(clean.discord); // rules only; the bot token is a shared key
-  if ("claude_accounts" in clean) clean.claude_accounts = accountPrefsPatch(clean.claude_accounts);
+  if ("claude_accounts" in clean) clean.claude_accounts = stampSwitchedOn(cur.claude_accounts, accountPrefsPatch(clean.claude_accounts));
   if ("fallbacks" in clean) {
     const fb = fallbacksPatch(clean.fallbacks);
     if (Object.keys(fb).length) clean.fallbacks = fb; else delete clean.fallbacks;
