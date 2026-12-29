@@ -672,6 +672,9 @@ export class Hub extends DurableObject<Env> {
     if (p === "/api/auth/logout") {
       const w = await this.who(req, new URL(req.url));
       if (w && w !== "machine") {
+        // live /api/stream sockets are tagged "k:<credential hash>": close this login's and its machine tokens' sockets
+        const ids = [w.session, ...this.sql.exec("SELECT id FROM machine_tokens WHERE origin = ?", w.session).toArray().map((r) => r.id as string)];
+        for (const id of ids) for (const ws of this.ctx.getWebSockets("k:" + id.slice(0, 32))) try { ws.close(1008, "logged out"); } catch {}
         this.sql.exec("DELETE FROM sessions WHERE id = ?", w.session);
         this.sql.exec("DELETE FROM push_subs WHERE session = ?", w.session);
         revokeMachinesOf(this.sql, w.session); // the machine credentials this login minted go with it
@@ -889,6 +892,7 @@ export class Hub extends DurableObject<Env> {
       this.sql.exec("DELETE FROM oauth_refresh");
       this.sql.exec("DELETE FROM oauth_codes");
       this.sql.exec("DELETE FROM auth_codes");
+      for (const w of this.ctx.getWebSockets("owner")) try { w.close(1008, "session revoked"); } catch {} // live event streams too
       for (const w of this.ctx.getWebSockets("to")) { closePeers(this.termSockets, w, "session revoked"); try { w.close(1008, "session revoked"); } catch {} } // live shells go with the logins
       this.alert({ level: "warn", title: L("All logins revoked", "所有登录已撤销"), lead: L(`${n} login(s) (phones, browsers, MCP connectors) were signed out and need to log in again with an email code.`, `${n} 个登录（手机、浏览器、MCP 连接器）已被踢下线，需要重新用邮箱验证码登录。`),
         facts: [[L("By", "操作方"), req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机")]], advice: [] });
@@ -933,7 +937,8 @@ export class Hub extends DurableObject<Env> {
       if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
       const [client, server] = Object.values(new WebSocketPair());
       // ?v=2 clients take {"$status": …} frames, so they need not poll /api/status
-      this.ctx.acceptWebSocket(server, url.searchParams.get("v") === "2" ? ["owner", "v2"] : ["owner"]);
+      const kt = "k:" + (await sha256(this.credential(req, url) ?? "")).slice(0, 32); // lets logout close this login's sockets
+      this.ctx.acceptWebSocket(server, url.searchParams.get("v") === "2" ? ["owner", "v2", kt] : ["owner", kt]);
       this.tellWatchers();
       return new Response(null, { status: 101, webSocket: client });
     }

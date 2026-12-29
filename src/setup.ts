@@ -60,7 +60,13 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
   if (!opts.primary && !primaryHere) {
     const url = (opts.worker || joined || (prompt("your noop URL (e.g. https://noop.example.com; set up the first machine with --primary):") ?? "")).trim().replace(/\/$/, "");
     if (!url) { console.error("no noop URL: run init <noop-url>, or init --primary on the machine that hosts it"); process.exitCode = 1; return; }
-    const token = opts.token ?? (url === joined ? readHubToml().server?.token : undefined) ?? await joinViaLogin(url, me);
+    let token = opts.token ?? (url === joined ? readHubToml().server?.token : undefined);
+    // a saved token that the Worker now refuses (expired, revoked) must not skip the login: ask for a new one
+    if (token && !opts.token) {
+      const chk = await fetch(url + "/api/status", { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) }).catch(() => null);
+      if (chk?.status === 401) { console.error("the saved machine token was refused (revoked or expired); logging in again"); token = undefined; }
+    }
+    token ??= await joinViaLogin(url, me) ?? undefined;
     if (!token) { process.exitCode = 1; return; }
     writeHubToml({ cloud: { url }, server: { token } });
     // The first pull mirrors all of the data and can take minutes: show it moving instead of a silent terminal.
