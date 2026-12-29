@@ -22,15 +22,23 @@ export const workspaceRoot = (cfg: Cfg, home = homedir()): string =>
 export const workspaceName = (repo: string, id: string): string => `${basename(expand(repo))}-${id}`;
 
 /** The main checkout a task's `repo` means on this machine. Agents and routines often name it "owner/name" rather than
- *  by path; that is looked up by origin URL in `[resources].work_dirs`, directly inside or one folder down. */
+ *  by path; that is looked up by origin URL in `[resources].work_dirs`, directly inside or one folder down. A bare
+ *  "name" (the planner writes `repo: datum`) is the one main checkout in a folder of that name there; two are ambiguous. */
 export function localCheckout(repo: string, cfg: Cfg): string {
   const path = expand(repo);
-  if (existsSync(path) || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return path;
+  const bare = /^[\w.-]+$/.test(repo);
+  if (!bare && (existsSync(path) || !/^[\w.-]+\/[\w.-]+$/.test(repo))) return path; // a bare name never means the daemon's cwd
   const isMain = (d: string) => { try { return lstatSync(join(d, ".git")).isDirectory(); } catch { return false; } }; // a linked worktree has a .git file
   const children = (d: string) => { try { return readdirSync(d).map((n) => join(d, n)); } catch { return []; } };
   const top = (cfg.resources?.work_dirs ?? ["~/work"]).flatMap((d: string) => children(expand(d)));
   const name = basename(repo).toLowerCase();
-  return [...top, ...top.filter((d: string) => !isMain(d)).flatMap(children)].filter(isMain)
+  const nested = top.filter((d: string) => !isMain(d)).flatMap(children);
+  if (bare) { // only an unambiguous folder: directly inside first, then one folder down
+    const named = (ds: string[]) => ds.filter((d) => isMain(d) && basename(d).toLowerCase() === name);
+    const direct = named(top), down = named(nested);
+    return direct.length === 1 ? direct[0] : !direct.length && down.length === 1 ? down[0] : path;
+  }
+  return [...top, ...nested].filter(isMain)
     // a side clone (nsh-0.6) may share the origin: the folder named after the repo goes first
     .sort((a, b) => Number(basename(b).toLowerCase() === name) - Number(basename(a).toLowerCase() === name))
     .find((d) => Bun.spawnSync(["git", "-C", d, "remote", "get-url", "origin"], { stdout: "pipe", stderr: "ignore" }).stdout.toString().trim()

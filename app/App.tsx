@@ -43,7 +43,7 @@ import { Speech } from "nsh-extra";
 import fs from "fs/promises";
 import type { InputRef, InputStyle, JSX, ScrollRef, ViewStyle } from "nsh";
 import type { SpeechSession } from "nsh-extra";
-import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewCustomNode, type TextViewInline } from "nsh/base";
+import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewClasses, type TextViewCustomNode, type TextViewInline } from "nsh/base";
 // MenuButton through the namespace: runtimes before NSH's native iOS controls (longbridge/nsh#1736) lack the export, and
 // a missing named import would fail to link. Without it iOS keeps the drawn menu.
 import * as nshBase from "nsh/base";
@@ -65,7 +65,7 @@ import { badgeCount } from "./badge";
 import { attachmentName, docTitle, isDoc, isImage, recentDocs } from "./files";
 import logoDark from "./logo-dark.png";
 import logoLight from "./logo-light.png";
-import { parseHubMarkdown } from "./markdown";
+import { parseHubMarkdown, wideTables } from "./markdown";
 import { messageTags, taskTagId } from "./message-tags";
 import { type Channel, channelDigest, sortChannels } from "./channels";
 import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./read";
@@ -74,6 +74,8 @@ import { setupAppMenu, type MenuChat } from "./app-menu";
 import { createTimelineWindow } from "./timeline";
 import { ShellUpdate } from "./shell-update";
 import { CHECK_EVERY_MS, createUpdates, shellLine, type ShellInfo, type ShellUpdateState, type UpdateState } from "./update";
+import { PrsPage } from "./prs/PrsPage";
+import { prCounts, type PrSnapshot } from "./prs";
 import {
   alpha,
   colors,
@@ -83,9 +85,12 @@ import {
   Icon,
   type IconName,
   isDark,
+  paneGlassEdge,
   radius,
   scrollbarTheme,
+  selectedGlass,
   Spinner,
+  toastGlassSurface,
   tints,
   Tooltip,
   Badge,
@@ -127,8 +132,11 @@ import {
   SettingsGroup,
   cardEdge,
   SettingsItem,
+  SettingsRow,
+  SettingsNavPill,
   SettingsChoices,
   SettingsTile,
+  sidebarBevel,
   type TileColor,
   NumberField,
   CodeField,
@@ -239,6 +247,8 @@ import {
 } from "./hub";
 import { notificationFor, type NotifyRules } from "./notify";
 import { type McpServer, mcpServers, mcpProblem, mcpVars, formatPairs, parsePairs, splitCommand, joinCommand } from "./mcp-servers";
+import { TermSession, termColor, TERM_BG, TERM_FG, type TermSocket } from "./term-client";
+import { keyToBytes } from "./term-keys";
 import { DEMO_CODE, DEMO_EMAIL, DEMO_TOKEN, DEMO_TOTP, DEMO_URL, hubFetch, isDemo, openSocket, type Socket } from "./demo";
 // Email sign-in code length (cloud/src/index.ts CODE_LEN): letters and digits, case-insensitive.
 const CODE_LEN = 8;
@@ -335,6 +345,7 @@ const STALE_AFTER = 60_000;
 function createHub(cfg: Config) {
   const events = signal<HubEvent[]>([]);
   const status = signal<Status | null>(null);
+  const prs = signal<PrSnapshot>({ items: [], repos: [], updatedAt: "", ops: [] });
   const conn = signal<Conn>("connecting");
   const blockedIp = signal("");
   const loaded = signal(false);
@@ -376,6 +387,56 @@ function createHub(cfg: Config) {
     }
   }
 
+  // Every write to `prs` (pushed frame, refresh reply, newer GET) bumps this; a GET that finished after a later write is stale.
+  let prsEpoch = 0;
+  async function loadPrs() {
+    const mine = ++prsEpoch;
+    try {
+      const r = await hubFetch(`${cfg.url}/api/prs`, { headers });
+      if (r.ok) {
+        const snap = (await r.json()) as PrSnapshot;
+        if (mine === prsEpoch) prs.set(snap);
+      } else if (r.status === 404) {
+        prs.update((p) => ({
+          ...p,
+          refreshing: false,
+          error: L(
+            "This hub doesn't support Pull Requests yet. Deploy the updated Worker & restart the primary host.",
+            "当前连接的服务端尚未支持 Pull Requests 接口，请部署新版云端 Worker 并更新主机服务。",
+          ),
+        }));
+      }
+    } catch {
+      /* network retry handles offline */
+    }
+  }
+
+  async function refreshPrs(force = false) {
+    prs.update((p) => ({ ...p, refreshing: true, error: undefined }));
+    try {
+      const r = await hubFetch(`${cfg.url}/api/prs/refresh`, { method: "POST", headers, body: JSON.stringify({ force }) });
+      if (r.ok) {
+        const data = (await r.json()) as PrSnapshot & { queued?: boolean };
+        if (Array.isArray(data.items)) { prsEpoch++; prs.set(data); }
+        else if (!data.queued) await loadPrs();
+      } else if (r.status === 404) {
+        prs.update((p) => ({
+          ...p,
+          refreshing: false,
+          error: L(
+            "This hub doesn't support Pull Requests yet. Deploy the updated Worker & restart the primary host.",
+            "当前连接的服务端尚未支持 Pull Requests 接口，请部署新版云端 Worker 并更新主机服务。",
+          ),
+        }));
+      } else {
+        const body = (await r.json().catch(() => ({}))) as { error?: string };
+        prs.update((p) => ({ ...p, refreshing: false, error: body.error || `HTTP ${r.status}` }));
+      }
+    } catch (e) {
+      prs.update((p) => ({ ...p, refreshing: false, error: e instanceof Error ? e.message : String(e) }));
+    }
+  }
+
   function stream() {
     if (disposed || untracked(conn) === "unauthorized") return;
     const ws = openSocket(wsUrl(cfg.url, cfg.token));
@@ -385,13 +446,15 @@ function createHub(cfg: Config) {
       lastFrame = Date.now();
       conn.set("live");
       loadStatus(); // whatever changed while disconnected; from here on the hub pushes it
+      loadPrs();
     };
     ws.onmessage = (m: { data: unknown }) => {
       if (ws === socket) lastFrame = Date.now();
       if (m.data === "pong") return;
       try {
-        const d = JSON.parse(String(m.data)) as HubEvent & { $status?: Status };
+        const d = JSON.parse(String(m.data)) as HubEvent & { $status?: Status; $prs?: PrSnapshot };
         if (d.$status) status.set(d.$status);
+        else if (d.$prs) { prsEpoch++; prs.set(d.$prs); }
         else events.update((evs) => merge(evs, [d]));
       } catch {
         /* not JSON */
@@ -484,6 +547,7 @@ function createHub(cfg: Config) {
 
   loadFeed().then(stream);
   loadStatus();
+  loadPrs();
   const pinger = setInterval(heartbeat, PING_EVERY);
   // back from the background (or a sleeping laptop): fetch what was missed and check the socket right away
   effect(() => {
@@ -506,7 +570,7 @@ function createHub(cfg: Config) {
     clearTimeout(retry);
     socket?.close();
   };
-  return { events, status, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
+  return { events, status, prs, loadPrs, refreshPrs, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
 }
 type Hub = ReturnType<typeof createHub>;
 
@@ -797,8 +861,8 @@ function Custom(props: { node: TextViewCustomNode; small: boolean }) {
   );
 }
 
-/** Selectable message Markdown. */
-function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean }) {
+/** Selectable message Markdown. `classes`: of its parts (`wideTables`). */
+function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean; classes?: TextViewClasses }) {
   const small = !!(props.muted || props.quiet);
   const k = () => props.scale ?? 1;
   const fontSize = () => (props.quiet ? 13 : props.muted ? size.small : size.text) * k();
@@ -813,6 +877,7 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
       <TextView
         document={doc()}
         selectable
+        classes={props.classes}
         onLinkPress={({ url }) => {
           const task = taskTagId(url);
           if (task) taskLink(task);
@@ -1417,6 +1482,10 @@ function DocAttachment(props: { src: string; name: string; testID?: string }) {
 const releaseKeyboard = () => { if (platform.os === "macos") Keyboard.dismiss(); };
 
 const DOC_SCALES = [0.875, 1, 1.125, 1.25, 1.4];
+/** The reader's text column, its side padding included. */
+const DOC_COLUMN = 760;
+/** The most a wide table reaches past the text on each side, so on a very wide window it still belongs to the text. */
+const DOC_TABLE_ROOM = 200;
 /** The narrowest reader that also lists recent reports: a 220pt list plus room for the text. */
 const DOC_LIST_MIN_PANE = 600;
 /** The reader's report list is folded away to give the text the whole pane; kept for the session. */
@@ -1440,6 +1509,7 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
   // left on macOS, caption buttons on the right on Windows and Linux): keep the buttons clear of them
   const edge = () => hasWindow && props.mode === "dialog" && !!props.expanded;
   const step = signal(1);
+  const padding = () => (props.wide ? 28 : 20);
   // looked up once per report, so a re-render never fetches again by itself
   const cell = computed(() => { const src = props.doc.src; return untracked(() => docBody(src)); });
   const body = () => cell()();
@@ -1451,6 +1521,8 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
     const t = setTimeout(() => shown.set(src), 16);
     cleanup(() => clearTimeout(t));
   });
+  // only a report with a table takes the classes: TextView lays a very long list out in full when it has any
+  const tables = () => (/\||<table/i.test(body().text ?? "") ? wideTables(DOC_COLUMN, padding(), DOC_TABLE_ROOM) : undefined);
   const ready = () => shown() === props.doc.src && body().text !== null;
   const btn = (p: { id: string; icon: IconName; label: string; on?: boolean; disabled?: boolean; pop?: boolean; onPress: () => void }) => (
     <IconButton testID={p.id} icon={p.icon} label={p.label} size="sm" selected={p.on} disabled={p.disabled} pop={p.pop} onPress={p.onPress} />
@@ -1522,8 +1594,8 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
           </View>
         </Scroll>
       </If>
-      <Scroll style={{ flex: 1 }} onTouchStartCapture={releaseKeyboard}>
-        <View selectable style={{ width: "100%", maxWidth: 760, alignSelf: "center", gap: 12, paddingHorizontal: props.wide ? 28 : 20, paddingTop: 28, paddingBottom: 48 }}>
+      <Scroll class="@container" style={{ flex: 1 }} onTouchStartCapture={releaseKeyboard}>
+        <View selectable style={{ width: "100%", maxWidth: DOC_COLUMN, alignSelf: "center", gap: 12, paddingHorizontal: padding(), paddingTop: 28, paddingBottom: 48 }}>
           <If when={ready()} else={
             <View style={{ gap: 10, alignItems: "flex-start" }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1535,7 +1607,7 @@ function DocPane(props: { doc: DocRef; wide: boolean; mode?: "dialog" | "page"; 
               </If>
             </View>
           }>
-            <Rich text={body().text ?? ""} scale={DOC_SCALES[step()]} report />
+            <Rich text={body().text ?? ""} scale={DOC_SCALES[step()]} report classes={tables()} />
           </If>
         </View>
       </Scroll>
@@ -2771,7 +2843,7 @@ function createAttachments() {
   return { list, note, attach, unattach, attachUris, attachText, paste };
 }
 
-function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (folded: Folded | null) => void; onActions?: (acts: TaskActs | null) => void }) {
+function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (folded: Folded | null) => void; onActions?: (acts: TaskActs | null) => void; onTerminal?: (host: string, task: string) => void }) {
   // a task past the status snapshot's newest few is read on its own
   const older = signal<(TaskInfo & { decisions?: string[]; events?: HubEvent[] }) | null>(null);
   const missing = signal(false);
@@ -2783,6 +2855,10 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   void props.hub.api("GET", `/api/tasks/get?id=${encodeURIComponent(props.id)}`).then((r) => {
     if (r.ok) older.set(r.data as TaskInfo); else missing.set(true);
   });
+  // "Open terminal": only when the machine the task runs on offers a remote terminal right now
+  const termHosts = signal<string[]>([]);
+  void props.hub.api("GET", "/api/term/hosts").then((r) => { if (r.ok) termHosts.set(((r.data as { hosts?: string[] }).hosts ?? [])); }).catch(() => {});
+  const canTerm = () => !!props.onTerminal && !!t()?.host && termHosts().includes(t()!.host!);
   const cancellable = () => ["active", "inbox", "nohost", "waiting", "parked", "blocked", "proposed"].includes(t()?.state ?? "");
   const cancelling = signal(false);
   async function cancel() {
@@ -2907,6 +2983,11 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
           </Text>
           </View>
         </PageHeader>
+        <If when={canTerm()}>
+          <View style={{ flexDirection: "row", marginTop: 10 }}>
+            <Button testID="task-open-terminal" label={L(`Open terminal on ${t()!.host}`, `在 ${t()!.host} 打开终端`)} variant="secondary" size="sm" onPress={() => props.onTerminal!(t()!.host!, props.id)} />
+          </View>
+        </If>
         <If when={t()!.state === "active" ? activityLine(t()!.activity) : null}>
           {(a) => (
             <Text testID="task-activity" style={{ marginTop: 10, fontSize: 13.5, lineHeight: 19, color: a().quiet ? colors.warn : colors.muted }}>{a().text}</Text>
@@ -2960,6 +3041,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
       each={list()}
       keyExtractor={(row) => row.key}
       alignment="bottom"
+      fadingEdgeLength={{ start: 16, end: 20 }}
       maintainVisibleContentPosition={{ autoscrollToBottomThreshold: AT_TASK_END }}
       estimatedItemSize={120}
       ref={(r) => { page = r; }}
@@ -3078,7 +3160,74 @@ const accountTitle = (a: { cli: string; name: string; label?: string }) => a.lab
 
 const ago = (iso?: string) => { const s = since(iso); return s === L("just now", "刚刚") || !s ? s : L(`${s} ago`, `${s}前`); };
 
-function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (id: string) => void }) {
+/**
+ * Settings → Machines → one machine: switch its remote terminal on or off. Turning it on asks for a fresh 2FA code (the Worker
+ * checks it, cloud/src/index.ts) and the machine picks the change up from its settings within about a minute; turning it off
+ * needs nothing. A machine that was set to offer a terminal in its own config.local.toml shows as on and can only be changed there.
+ */
+function TerminalSwitch(props: { hub: Hub; host: string; onOpen: () => void }) {
+  const on = signal(false), online = signal(false), asking = signal(false), busy = signal(false), loaded = signal(false);
+  const totp = signal(""), error = signal("");
+  const load = async () => {
+    const r = await props.hub.api("GET", "/api/term/hosts").catch(() => null);
+    if (!r?.ok) return;
+    const d = r.data as { hosts?: string[]; enabled?: string[] };
+    on.set((d.enabled ?? []).includes(props.host)); online.set((d.hosts ?? []).includes(props.host)); loaded.set(true);
+  };
+  void load();
+  // while the machine has not taken the change yet, look again every few seconds
+  const poll = setInterval(() => { if (untracked(on) !== untracked(online)) void load(); }, 5000);
+  cleanup(() => clearInterval(poll));
+  const set = async (enabled: boolean, code = "") => {
+    busy.set(true); error.set("");
+    try {
+      const r = await props.hub.api("POST", "/api/term/enable", { host: props.host, enabled, ...(code ? { totp: code } : {}) });
+      if (!r.ok) { error.set(String(r.data.error ?? `HTTP ${r.status}`)); totp.set(""); return; } // each code works once: type a new one
+      on.set(enabled); asking.set(false); totp.set("");
+      if (!enabled) online.set(false);
+    } finally { busy.set(false); }
+  };
+  const toggle = (next: boolean) => { if (next) { asking.set(true); error.set(""); } else { asking.set(false); void set(false); } };
+  const config = () => online() && !on(); // on from the machine's own config: nothing to switch here
+  return (
+    <If when={loaded()}>
+      <View style={{ gap: 8, marginTop: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <Text style={{ fontSize: 14, color: colors.muted }}>{L("Remote terminal", "远程终端")}</Text>
+          <If when={!config()}>
+            <Switch testID={`term-enabled-${props.host}`} label={L("Remote terminal", "远程终端")} checked={on() || asking()} disabled={busy()} onChange={toggle} />
+          </If>
+          <If when={config()}>
+            <Text testID={`term-config-${props.host}`} style={{ fontSize: 13, color: colors.faint }}>{L("On in this machine's config.local.toml", "已在这台机器的 config.local.toml 开启")}</Text>
+          </If>
+          <If when={online()}>
+            <Button testID={`terminal-${props.host}`} label={L("Open terminal", "打开终端")} variant="secondary" onPress={props.onOpen} />
+          </If>
+          <If when={on() && !online()}>
+            <Text testID={`term-waiting-${props.host}`} style={{ fontSize: 13, color: colors.faint }}>{L("Waiting for the machine to pick it up (about a minute)", "等这台机器读到设置（约一分钟）")}</Text>
+          </If>
+        </View>
+        <If when={asking()}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <Input
+              autoComplete="off" autoCorrect={false} testID="term-enable-totp" keyboardType="number-pad" maxLength={6}
+              accessibilityLabel={L("2FA code", "两步验证码")} placeholder={L("2FA code", "两步验证码")}
+              value={totp()} onChange={({ value }) => totp.set(value)} onSubmit={() => { void set(true, untracked(totp).trim()); }}
+              style={{ width: 140, fontFamily: MONO, fontSize: 15, color: colors.text }}
+            />
+            <Button testID="term-enable-confirm" label={L("Turn on", "开启")} variant="primary" disabled={busy()} onPress={() => { void set(true, untracked(totp).trim()); }} />
+            <Button testID="term-enable-cancel" label={L("Cancel", "取消")} variant="secondary" onPress={() => { asking.set(false); error.set(""); totp.set(""); }} />
+          </View>
+        </If>
+        <If when={error()}>
+          <Text testID="term-enable-error" style={{ fontSize: 13, color: colors.muted }}>{error()}</Text>
+        </If>
+      </View>
+    </If>
+  );
+}
+
+function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (id: string) => void; onTerminal: () => void }) {
   const h = () => props.hub.status()?.hosts.find((x) => x.host === props.host);
   const clisWithAccounts = () => [...new Set((h()?.accounts ?? []).map((a) => a.cli))];
   // The owner pins how this machine signs in; "auto" fails over between subscription and API key by itself.
@@ -3132,6 +3281,7 @@ function MachineDetail(props: { hub: Hub; host: string; wide: boolean; onTask: (
             <If when={h()!.rev}>
               <RevLink host={h()!} />
             </If>
+            <TerminalSwitch hub={props.hub} host={props.host} onOpen={props.onTerminal} />
             <If when={h()!.lan}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <Text style={{ fontSize: 14, color: colors.muted }}>{L("LAN IP", "局域网 IP")}</Text>
@@ -3302,6 +3452,8 @@ function Sidebar(props: {
   onMachine: (host: string) => void;
   onSettings: () => void;
   onRules: () => void;
+  prs: () => boolean;
+  onPrs: () => void;
   tasks: () => boolean;
   onTasks: () => void;
   reports: () => boolean;
@@ -3324,6 +3476,7 @@ function Sidebar(props: {
   const showArchived = signal(false);
   const archivedChannels = () => props.channels.list().filter((c) => c.status === "archived" && c.slug !== props.channel());
   const s = () => props.hub.status();
+  const prStats = computed(() => prCounts(props.hub.prs().items));
   // the hub closes a decision on its next tick: one the channel already shows answered leaves the list now
   // 排队 starts open and 最近 collapsed; the heading toggles each (owner, T-0987; 排队 open by default, T-1097).
   const queuedOpen = signal(true);
@@ -3400,6 +3553,17 @@ function Sidebar(props: {
               </If>
               <If when={props.unread()}>
                 <Count testID="channel-unread" accessibilityLabel={L(`${props.unread()} unread`, `${props.unread()} 条未读`)} value={props.unread()} />
+              </If>
+            </SidebarRow>
+            <SidebarRow onPress={props.onPrs} selected={props.prs()} title="Pull Requests">
+              <Icon name="git-pr" size={17} tint={props.prs() ? colors.text : prStats().ready ? colors.up : colors.muted} />
+              <Text testID="sidebar-prs" style={{ ...rowText(), color: props.prs() ? colors.text : colors.muted }}>Pull Requests</Text>
+              <If when={prStats().ready > 0} else={
+                <If when={prStats().conflicts > 0}>
+                  <Badge label={String(prStats().conflicts)} variant="warn" size="sm" pill />
+                </If>
+              }>
+                <Badge testID="sidebar-prs-ready" label={String(prStats().ready)} variant="success" solid size="sm" pill />
               </If>
             </SidebarRow>
             <SidebarRow onPress={props.onReports} selected={props.reports()} title={L("Reports", "报告")}>
@@ -4414,6 +4578,7 @@ const SETTINGS_TABS = () => [
   ["models", L("Models & fallback", "模型与回退"), "sliders"],
   ["slack", "Slack", "reply"],
   ["discord", "Discord", "chat"],
+  ["github", "GitHub", "github"],
   ["storage", L("Storage", "存储"), "photos"],
   ["version", L("Version", "版本"), "github"],
   ["rules", L("Rules & memory", "规则与记忆"), "scroll"],
@@ -4424,11 +4589,11 @@ type SettingsTab = ReturnType<typeof SETTINGS_TABS>[number][0];
 /** Each section's icon tile color, as the system's Settings colors its sections. */
 const TAB_TILE: Record<SettingsTab | "general", TileColor> = {
   notify: "red", members: "purple", routines: "orange", parallel: "teal", commands: "gray", mcp: "indigo",
-  claude: "clay", models: "indigo", slack: "blue", discord: "indigo", storage: "pink", version: "green", rules: "brown", account: "blue", general: "blue",
+  claude: "clay", models: "indigo", slack: "blue", discord: "indigo", github: "gray", storage: "pink", version: "green", rules: "brown", account: "blue", general: "blue",
 };
 
 /** The sidebar's groups of sections (the account sits above them, as the connection card). */
-const SETTINGS_GROUPS: SettingsTab[][] = [["notify"], ["members", "routines", "parallel"], ["commands", "mcp", "claude", "models", "slack", "discord"], ["storage", "version", "rules"]];
+const SETTINGS_GROUPS: SettingsTab[][] = [["notify"], ["members", "routines", "parallel"], ["commands", "mcp", "claude", "models", "slack", "discord", "github"], ["storage", "version", "rules"]];
 
 /** Words that find a section in the settings search besides its name (what is on its page), in both languages. */
 const TAB_WORDS: Record<SettingsTab, string> = {
@@ -4441,6 +4606,7 @@ const TAB_WORDS: Record<SettingsTab, string> = {
   claude: "token api key subscription account codex opencode devin antigravity agy 令牌 订阅 账号",
   models: "fallback chain order model chat brain planner judge execution claude codex agy antigravity opencode devin 回退 顺序 模型 聊天助手 执行 规划 裁判",
   slack: "messages reply mentions dm token workspace 消息 回复 提及 私信 令牌 工作区",
+  github: "pull requests pr repos repositories merge squash 仓库 合并 评审 项目",
   discord: "community server bot channels forum digest questions 社区 服务器 机器人 频道 论坛 汇总 问题",
   storage: "images media retention 图片 保留 媒体",
   version: "update upgrade machines code 更新 升级 代码",
@@ -4697,6 +4863,9 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
         <If when={on("discord")}>
           <DiscordSettings settings={props.settings} Wrap={Group} />
         </If>
+        <If when={on("github")}>
+          <GithubSettings hub={props.hub} settings={props.settings} Wrap={Group} />
+        </If>
         <If when={on("mcp")}>
         <Group title={L("Keys", "密钥")} hint={SECRETS_HINT()}>
           <SecretRows settings={props.settings} />
@@ -4799,7 +4968,7 @@ function Section(props: { title?: string; hint?: string; testID?: string; glass?
 /** A row of a section, at least 48 pt tall: a label (and a line under it), then a value, a control or a chevron. */
 /** The code a machine runs: the short commit, a link to it on GitHub. */
 function RevLink(props: { host: HostInfo }) {
-  const short = () => (props.host.rev ?? "").slice(0, 7);
+  const short = () => [props.host.release, (props.host.rev ?? "").slice(0, 7)].filter(Boolean).join(" · ");
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       <Text style={{ fontSize: 14, color: colors.muted }}>{L("Version", "版本")}</Text>
@@ -5932,6 +6101,11 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
   const timer = setInterval(() => clock.set(Date.now()), 5000);
   cleanup(() => clearInterval(timer));
   const request = () => props.hub.status()?.update?.at;
+  // the Worker's release and commit as "v1.4.6 · abc1234"; either alone when only one was injected at deploy
+  const workerLine = () => {
+    const w = props.hub.status()?.worker;
+    return [w?.version, w?.rev?.slice(0, 7)].filter(Boolean).join(" · ") || undefined;
+  };
   const toneColor = (t: UpdateLine["tone"]) => (t === "ok" ? colors.up : t === "bad" ? colors.danger : colors.muted);
   // This app's own code: the release it was built for, or the OTA package it runs (nsh/updater).
   const ota = runningPackage();
@@ -5971,6 +6145,7 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
       <If when={shell}>
         <SetRow label={L("App shell", "外壳")} value={shell?.tone === "ok" ? shellText : undefined} detail={shell?.tone === "bad" ? shellText : undefined} tone={shell?.tone === "bad" ? "danger" : undefined} testID="version-shell" below={<ShellUpdate state={shellUpdate()} onUpdate={() => void (promptForUpdate ? askForUpdate(false) : updates.installShell())} />} />
       </If>
+      <SetRow label={L("Cloud Worker", "云端 Worker")} value={workerLine() ?? L("Unknown", "未知")} testID="version-worker" />
       <Each of={hosts()} key={(h) => h.host}>
         {(h) => {
           const line = () => updateLine(h(), request(), clock());
@@ -5978,7 +6153,7 @@ function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
             <SetRow
               label={h().host}
               badge={h().primary ? <PrimaryBadge host={h().host} /> : undefined}
-              value={h().rev?.slice(0, 7) ?? L("Unknown", "未知")}
+              value={h().release ?? h().rev?.slice(0, 7) ?? L("Unknown", "未知")}
               chevron={!!props.onMachine}
               onPress={props.onMachine ? () => props.onMachine!(h().host) : undefined}
               testID={`version-${h().host}`}
@@ -6297,6 +6472,95 @@ const discordError = (code?: string) =>
   : code === "intents" ? L("Turn on Message Content Intent on the Bot page (step 2).", "请在 Bot 页开启 Message Content Intent（第 2 步）。")
   : code ?? "";
 const DISCORD_LIMITS = [0, 10, 20, 50];
+function GithubSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title: string; hint?: string; children: JSX.Element }) => JSX.Element }) {
+  const { view, save } = props.settings;
+  const draft = signal("");
+  const currentRepos = () => {
+    const cur = (view()?.current as Record<string, unknown> | undefined)?.github as { repos?: string[] } | undefined;
+    const eff = view()?.effective?.github;
+    const list = Array.isArray(cur?.repos) ? cur!.repos : Array.isArray(eff?.repos) ? eff!.repos : [];
+    return [...new Set(list.map((x) => String(x).trim()).filter(Boolean))];
+  };
+  const mergeMethod = (): "squash" | "merge" | "rebase" => {
+    const cur = (view()?.current as Record<string, unknown> | undefined)?.github as { default_merge_method?: string } | undefined;
+    const eff = view()?.effective?.github?.default_merge_method;
+    const m = cur?.default_merge_method ?? eff ?? "squash";
+    return m === "merge" || m === "rebase" ? m : "squash";
+  };
+  const syncedRepos = () => props.hub.prs().repos ?? [];
+  const addRepo = async () => {
+    const raw = untracked(draft).trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+    const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/.exec(raw);
+    if (!m) return;
+    const slug = m[1];
+    draft.set("");
+    const next = currentRepos().includes(slug) ? currentRepos() : [...currentRepos(), slug];
+    await save({ github: { repos: next } }); // the refresh must reach the daemon after the settings patch
+    void props.hub.refreshPrs(true);
+  };
+  const removeRepo = async (slug: string) => {
+    const next = currentRepos().filter((x) => x !== slug);
+    await save({ github: { repos: next } });
+    void props.hub.refreshPrs(true);
+  };
+  const Wrap = props.Wrap;
+  return (
+    <View style={{ gap: 22 }}>
+      <Wrap
+        title={L("Repositories", "关联仓库")}
+        hint={L("Noop automatically tracks core repositories from memory/projects.md and your own PRs. Add extra owner/repo entries here.", "Noop 会自动识别 memory/projects.md 中的核心仓库及你的个人 PR；也可在此额外指定要跟踪的仓库。")}
+      >
+        <SettingsItem first style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <TextField
+              testID="github-repo-input"
+              value={draft()}
+              onChange={draft.set}
+              onSubmit={addRepo}
+              placeholder="owner/repo"
+            />
+          </View>
+          <Button testID="github-repo-add" size="sm" variant="secondary" label={L("Add", "添加")} disabled={!draft().trim()} onPress={addRepo} />
+        </SettingsItem>
+        <Each of={currentRepos()} key={(r) => r}>
+          {(r) => (
+            <SettingsItem style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Text style={{ fontSize: 13, fontFamily: MONO, color: colors.text }}>{r()}</Text>
+              <IconButton icon="close" size="sm" label={L(`Remove ${r()}`, `移除 ${r()}`)} onPress={() => removeRepo(r())} />
+            </SettingsItem>
+          )}
+        </Each>
+        <If when={syncedRepos().length > 0}>
+          <SettingsItem style={{ gap: 6 }}>
+            <Text style={{ fontSize: 12, color: colors.muted }}>{L("Currently synced", "当前已同步")}</Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <Each of={syncedRepos()} key={(r) => r}>
+                {(r) => <Badge label={r()} size="sm" pill />}
+              </Each>
+            </View>
+          </SettingsItem>
+        </If>
+      </Wrap>
+
+      <Wrap title={L("Pull Requests", "合并偏好")} hint={L("Default merge method used when merging approved PRs from Noop.", "在 Noop 中直接合并已通过 PR 时的默认合并方式。")}>
+        <SettingsItem first style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+          <Text style={{ fontSize: 13.5, color: colors.text }}>{L("Default merge method", "默认合并方式")}</Text>
+          <Segmented<"squash" | "merge" | "rebase">
+            accessibilityLabel={L("Default merge method", "默认合并方式")}
+            value={mergeMethod()}
+            onChange={(m) => save({ github: { default_merge_method: m } })}
+            options={[
+              { value: "squash", label: "Squash" },
+              { value: "merge", label: "Merge" },
+              { value: "rebase", label: "Rebase" },
+            ]}
+          />
+        </SettingsItem>
+      </Wrap>
+    </View>
+  );
+}
+
 const DISCORD_PORTAL = "https://discord.com/developers/applications";
 
 /** Settings → Discord: connect a bot of your own in four steps, pick the channels Noop watches, and the reply rules.
@@ -6638,7 +6902,7 @@ function Grouped(props: { testID?: string; settings?: Settings; children: JSX.El
     <View style={{ flex: 1, backgroundColor: platform.os === "ios" ? (isDark() ? "#1c1c1e" : "#f2f2f2") : colors.background }}>
       <If when={props.settings}><SaveNote settings={props.settings!} /></If>
       <Scroll testID={props.testID} style={{ flex: 1 }}>
-        <View style={{ width: "100%", maxWidth: 640, alignSelf: "center", gap: 24, paddingTop: 16, paddingBottom: Math.max(32, safeArea().bottom + 16) }}>{props.children}</View>
+        <View style={{ width: "100%", maxWidth: 880, alignSelf: "center", gap: 24, paddingTop: 16, paddingBottom: Math.max(32, safeArea().bottom + 16) }}>{props.children}</View>
       </Scroll>
     </View>
   );
@@ -6722,6 +6986,10 @@ function PhoneSettings(props: { hub: Hub; push: Push; settings: Settings; onOpen
         {row("models", false)}
         {row("slack", false, () => slackShort(eff()?.slack))}
         {row("discord", false, () => discordShort(eff()?.discord))}
+        {row("github", false, () => {
+          const n = eff()?.github?.repos?.length ?? props.hub.prs().repos?.length ?? 0;
+          return n ? String(n) : undefined;
+        })}
       </Section>
       <Section title={L("System", "系统")}>
         {row("storage", true, () => view() ? L(`${mediaDaysOf(view())} days`, `${mediaDaysOf(view())} 天`) : undefined)}
@@ -6848,6 +7116,9 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
       </If>
       <If when={is("discord")}>
         <DiscordSettings settings={props.settings} Wrap={Section} />
+      </If>
+      <If when={is("github")}>
+        <GithubSettings hub={props.hub} settings={props.settings} Wrap={Section} />
       </If>
       <If when={is("storage")}>
         <Section title={L("Image retention", "图片保留")} hint={MEDIA_HINT()}>
@@ -7166,6 +7437,7 @@ const SHORTCUTS = (): [string, string][] => [
   ["Esc", L("Cancel reply / leave the message box / close", "取消回复 / 离开输入框 / 关闭")],
   [keymap.label("shift+escape"), L("Maximize / restore report reader", "放大 / 还原阅读栏")],
   [keymap.label("mod+,"), L("Team settings", "团队设置")],
+  [keymap.label("mod+shift+p"), "Pull Requests"],
   [keymap.label("mod+b"), L("Show / hide sidebar", "显示 / 隐藏侧栏")],
   [keymap.label("mod+shift+l"), L("Toggle light / dark", "切换浅色 / 深色")],
   ["?", L("All keyboard shortcuts", "快捷键一览")],
@@ -7221,8 +7493,130 @@ function HelpSheet(props: { open: boolean; onClose: () => void }) {
 // ---------------------------------------------------------------- chat
 
 /** The pages of the stack: the channel, what the sidebar opens, and settings with the pages it pushes on phones. */
+const TERM_FONT_SIZE = "noop.term.fontSize", TERM_FONT_FAMILY = "noop.term.fontFamily";
+/** The id of the shell this device last opened on a machine, kept so the page finds it again (the machine keeps shells running). */
+const termIds = new Map<string, string>();
+/** The machine's own shell keeps `noop.term.id.<machine>`; a task's shell has its own id, so opening one never replaces the other. */
+const termKey = (host: string, task = "") => `noop.term.id.${host}${task ? `.${task}` : ""}`;
+function termIdFor(host: string, task = ""): () => Promise<string> {
+  const key = termKey(host, task);
+  return async () => {
+    let id = termIds.get(key) ?? (await Storage.getItem(key)) ?? "";
+    if (!/^[0-9a-f]{32}$/.test(id)) id = Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join(""); // a name for the owner's own shell, not a secret: the Worker only lets the owner's login ask for it
+    termIds.set(key, id);
+    void Storage.setItem(key, id);
+    return id;
+  };
+}
+
+/**
+ * A shell in the machine's Home folder (cloud/src/term.ts, src/term.ts). The Worker asks for a fresh 2FA code each time; the
+ * keys go to the shell as typed (`captureKeys="all"`), and a phone, which has no key events for its soft keyboard, types
+ * into the line below and sends it with Return.
+ */
+function TerminalPage(props: { hub: Hub; host: string; task?: string; repo?: string; wide: boolean }) {
+  const tick = signal(0);
+  const st = () => (tick(), session.state);
+  const session = new TermSession({
+    api: (m, p, b) => props.hub.api(m, p, b),
+    wsBase: props.hub.cfg.url, token: props.hub.cfg.token,
+    open: (u) => openSocket(u) as unknown as TermSocket,
+    changed: () => tick.update((n) => n + 1),
+    term: termIdFor(props.host, props.task),
+  });
+  cleanup(() => session.close()); // leaving the page only detaches: the shell keeps running on the machine
+  const totp = signal("");
+  const line = signal("");
+  // font: size and family, kept on this device
+  const fontSize = signal(13), fontFamily = signal("");
+  let bounds = { width: 0, height: 0 };
+  const cell = () => ({ w: fontSize() * 0.6, h: Math.round(fontSize() * 1.31) });
+  const fit = () => { if (bounds.width) session.resize(bounds.width / cell().w - 2, bounds.height / cell().h); };
+  const family = () => fontFamily().trim() || MONO;
+  void Promise.all([Storage.getItem(TERM_FONT_SIZE), Storage.getItem(TERM_FONT_FAMILY)]).then(([sz, fam]) => {
+    const n = Number(sz);
+    if (n >= 9 && n <= 28) fontSize.set(Math.round(n));
+    if (fam) fontFamily.set(fam);
+    fit();
+  }).catch(() => {});
+  const setSize = (n: number) => { n = Math.max(9, Math.min(28, n)); fontSize.set(n); void Storage.setItem(TERM_FONT_SIZE, String(n)); fit(); };
+  const setFamily = (v: string) => { fontFamily.set(v); void Storage.setItem(TERM_FONT_FAMILY, v); };
+  const target = props.task ? { task: props.task, ...(props.repo ? { repo: props.repo } : {}) } : {};
+  const start = () => { const c = untracked(totp).trim(); totp.set(""); void session.start(props.host, c, target); };
+  // Opening the page goes straight to the shell (the Worker only asks for a code when the last one is older than its grace
+  // period; then the field below appears). A shell still running from last time comes back with its screen.
+  void session.start(props.host, "", target);
+  const key = (e: { key: string; modifiers: { control: boolean; alt: boolean; shift: boolean; platform: boolean } }) => {
+    const b = keyToBytes({ key: e.key, ctrl: e.modifiers.control, alt: e.modifiers.alt, shift: e.modifiers.shift, meta: e.modifiers.platform }, session.screen.appCursor);
+    if (b != null) session.input(b);
+  };
+  const quick: [string, string][] = [["Esc", "\x1b"], ["Tab", "\t"], ["^C", "\x03"], ["^D", "\x04"], ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["←", "\x1b[D"], ["→", "\x1b[C"]];
+  return (
+    <View style={{ flex: 1, gap: 8, padding: props.wide ? 16 : 8 }}>
+      <If when={st() === "closed" || st() === "idle"}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <Input
+            autoComplete="off" autoCorrect={false} testID="term-totp" keyboardType="number-pad" maxLength={6}
+            accessibilityLabel={L("2FA code", "两步验证码")} placeholder={L("2FA code", "两步验证码")}
+            value={totp()} onChange={({ value }) => totp.set(value)} onSubmit={start}
+            style={{ width: 140, fontFamily: MONO, fontSize: 15, color: colors.text }}
+          />
+          <Button testID="term-open" label={st() === "closed" && session.error ? L("Reconnect", "重新连接") : L("Open terminal", "打开终端")} variant="primary" onPress={start} />
+          <If when={(tick(), session.error)}>
+            <Text style={{ fontSize: 13, color: colors.muted, flexShrink: 1 }}>{session.error}</Text>
+          </If>
+        </View>
+      </If>
+      <Text testID="term-where" style={{ fontSize: 13, color: colors.muted, fontFamily: MONO }}>
+        {(tick(), [props.host, props.task ? L(`Task ${props.task}`, `任务 ${props.task}`) : "", session.dir, session.fellBack ? L("(not found or not allowed: opened in Home)", "（找不到或不在允许范围：已在 Home 打开）") : ""].filter(Boolean).join(" · "))}
+      </Text>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <Button testID="term-font-smaller" label="A−" variant="secondary" size="sm" accessibilityLabel={L("Smaller text", "字体变小")} onPress={() => setSize(fontSize() - 1)} />
+        <Text style={{ fontSize: 13, color: colors.muted, minWidth: 28, textAlign: "center" }}>{fontSize()}</Text>
+        <Button testID="term-font-larger" label="A+" variant="secondary" size="sm" accessibilityLabel={L("Larger text", "字体变大")} onPress={() => setSize(fontSize() + 1)} />
+        <Input
+          autoComplete="off" autoCorrect={false} autoCapitalize="none" testID="term-font-family"
+          accessibilityLabel={L("Font family", "字体")} placeholder={L("Font (e.g. JetBrains Mono)", "字体（如 JetBrains Mono）")}
+          value={fontFamily()} onChange={({ value }) => setFamily(value)}
+          style={{ width: 200, fontFamily: MONO, fontSize: 13, color: colors.text }}
+        />
+        <If when={st() === "live"}>
+          <Button testID="term-kill" label={L("End shell", "结束 shell")} variant="secondary" size="sm" onPress={() => session.kill()} />
+        </If>
+      </View>
+      <View
+        focusable captureKeys="all" testID="term-screen"
+        onKeyDown={key}
+        onLayout={({ bounds: b }) => { bounds = { width: b.size.width, height: b.size.height }; fit(); }}
+        style={{ flex: 1, backgroundColor: TERM_BG, borderRadius: 8, padding: 8, overflow: "hidden" }}
+      >
+        <Each of={(tick(), session.screen.visible())}>
+          {(row) => (
+            <Text style={{ fontFamily: family(), fontSize: fontSize(), lineHeight: cell().h, color: TERM_FG, numberOfLines: 1 }}>
+              {row().length ? row().map((r) => (
+                <Text style={{ color: termColor(r.inverse ? (r.bg ?? 0) : r.fg) ?? (r.inverse ? TERM_BG : TERM_FG), backgroundColor: termColor(r.inverse ? (r.fg ?? 7) : r.bg) ?? (r.inverse ? TERM_FG : undefined), fontWeight: r.bold ? "700" : "400", opacity: r.dim ? 0.6 : 1, textDecorationLine: r.underline ? "underline" : "none" }}>{r.text}</Text>
+              )) : " "}
+            </Text>
+          )}
+        </Each>
+      </View>
+      <If when={st() === "live"}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <Each of={quick}>{(q) => <Button label={q()[0]} variant="secondary" size="sm" onPress={() => session.input(session.screen.appCursor && /^\x1b\[[A-D]$/.test(q()[1]) ? q()[1].replace("[", "O") : q()[1])} />}</Each>
+          <Input
+            autoComplete="off" autoCorrect={false} autoCapitalize="none" testID="term-line"
+            accessibilityLabel={L("Type here and press Return", "在此输入，回车发送")} placeholder={L("Type here, Return sends", "在此输入，回车发送")}
+            value={line()} onChange={({ value }) => line.set(value)} onSubmit={() => { session.input(untracked(line) + "\r"); line.set(""); }}
+            style={{ flex: 1, minWidth: 160, fontFamily: MONO, fontSize: 14, color: colors.text }}
+          />
+        </View>
+      </If>
+    </View>
+  );
+}
 type Route =
   | { name: "channel" }
+  | { name: "terminal"; host: string; task?: string; repo?: string }
   | { name: "team" }
   | { name: "task"; id: string }
   | { name: "host"; host: string }
@@ -7232,6 +7626,7 @@ type Route =
   | { name: "routine"; routine: string }
   | { name: "rules" }
   | { name: "tasks" }
+  | { name: "prs" }
   | { name: "reports" }
   | { name: "doc"; path: string };
 const CHANNEL: Route = { name: "channel" };
@@ -7327,7 +7722,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   /** A task: from a machine's page it goes on top (back returns to the machine), else in place. */
   const openTask = (id: string) => {
     const t = untracked(top);
-    if (t.name === "host" || t.name === "tasks" || t.name === "reports" || (t.name === "channel" && untracked(scope))) { drawer.set(false); nav.push({ name: "task", id }); }
+    if (t.name === "host" || t.name === "tasks" || t.name === "prs" || t.name === "reports" || (t.name === "channel" && untracked(scope))) { drawer.set(false); nav.push({ name: "task", id }); }
     else show({ name: "task", id });
   };
   taskLink = openTask;
@@ -8062,31 +8457,41 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   });
   keymap.bind("mod+,", openTeam, { when: "always" });
   keymap.bind("mod+b", () => setSidebarOpen(!untracked(sidebarOpen)), { when: "always" });
+  keymap.bind("mod+shift+p", () => show({ name: "prs" }), { when: "always" });
   keymap.bind("mod+shift+l", toggleTheme, { when: "always" });
-  keymap.bind(
-    {
-      "/": () => composer?.focus(),
-      "shift+/": () => help.set(!untracked(help)),
-      j: () => step(1),
-      k: () => step(-1),
-      r: () => target() && reply(target()!),
-      g: jumpToEnd,
-      "shift+g": jumpToEnd,
-      ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [String(i + 1), () => choose(i)])),
-    },
-    { when: "notEditing" },
-  );
+  // Not on the terminal page: there every key is the shell's (typing `clear` with a decision waiting hit R, which replied
+  // to it and left the page for the chat).
+  effect(() => {
+    if (top().name === "terminal") return;
+    cleanup(keymap.bind(
+      {
+        "/": () => composer?.focus(),
+        "shift+/": () => help.set(!untracked(help)),
+        j: () => step(1),
+        k: () => step(-1),
+        r: () => target() && reply(target()!),
+        g: jumpToEnd,
+        "shift+g": jumpToEnd,
+        ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [String(i + 1), () => choose(i)])),
+      },
+      { when: "notEditing" },
+    ));
+  });
   // The same moves with Alt work while typing, so the cursor never has to leave the composer.
-  keymap.bind(
-    {
-      "alt+j": () => step(1),
-      "alt+k": () => step(-1),
-      "alt+r": () => target() && reply(target()!),
-      "alt+g": jumpToEnd,
-      ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`alt+${i + 1}`, () => choose(i)])),
-    },
-    { when: "always" },
-  );
+  // (not on the terminal page, where Alt+letter is the shell's: readline's Alt+B, Alt+F, Alt+R…)
+  effect(() => {
+    if (top().name === "terminal") return;
+    cleanup(keymap.bind(
+      {
+        "alt+j": () => step(1),
+        "alt+k": () => step(-1),
+        "alt+r": () => target() && reply(target()!),
+        "alt+g": jumpToEnd,
+        ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`alt+${i + 1}`, () => choose(i)])),
+      },
+      { when: "always" },
+    ));
+  });
   // Escape is NSH's: it closes the newest menu, alert or dialog, else leaves the focused field, else goes back a page. A
   // binding takes the key from all of them, so it exists only while there is something NSH does not do by itself. The command
   // list has its own. Touch devices with a hardware keyboard do not leave a field or a page by themselves.
@@ -8118,6 +8523,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       onMachine={openHost}
       onSettings={openTeam}
       onRules={() => openRules()}
+      prs={() => top().name === "prs"}
+      onPrs={() => show({ name: "prs" })}
       tasks={() => top().name === "tasks"}
       onTasks={() => show({ name: "tasks" })}
       reports={() => top().name === "reports"}
@@ -8152,6 +8559,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
             <List
               testID="timeline"
               each={timeline()}
+              fadingEdgeLength={{ start: 16, end: 20 }}
               viewabilityConfig={{ minimumViewTime: 300 }}
               onViewableItemsChange={({ viewableItems }) => {
                 firstVisibleRow = viewableItems.reduce((m, t) => Math.min(m, t.index ?? Infinity), Infinity);
@@ -8586,8 +8994,10 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "team": return wide() ? L("Team settings", "团队设置") : L("Settings", "设置");
       case "task": return L(`Task ${r.id}`, `任务 ${r.id}`);
       case "tasks": return L("All tasks", "全部任务");
+      case "prs": return "Pull Requests";
       case "reports": return L("Reports", "报告");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
+      case "terminal": return r.task ? L(`Terminal ${r.host} · ${r.task}`, `终端 ${r.host} · ${r.task}`) : L(`Terminal ${r.host}`, `终端 ${r.host}`);
       case "notify": return L("Notifications", "通知");
       case "settings": return phoneSectionTitle(r.section);
       case "member": return displayName(r.id);
@@ -8655,7 +9065,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       <If when={wide() && !sidebarOpen()}>
         <IconButton icon="sidebar" size={macHead() ? "sm" : undefined} label={L("Show sidebar", "显示侧栏")} shortcut={keymap.label("mod+b")} onPress={() => setSidebarOpen(true)} />
       </If>
-      <If when={below(p.route)}>
+      <If when={wide() && p.route.name === "prs" ? undefined : below(p.route)}>
         {(b) => (
           <View
             role="button"
@@ -8687,10 +9097,30 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   const content = (r: Route) => {
     switch (r.name) {
       case "channel": return channelPage();
-      case "task": return <TaskDetail hub={hub} id={r.id} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} />;
+      case "task": return <TaskDetail hub={hub} id={r.id} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} onTerminal={(host, task) => nav.push({ name: "terminal", host, task })} />;
       case "tasks": return <TaskHistory hub={hub} wide={wide()} onTask={openTask} />;
+      case "prs": return (
+        <PrsPage
+          wide={wide()}
+          bridge={{
+            prs: hub.prs,
+            api: hub.api,
+            onRefresh: hub.refreshPrs,
+            onOpenTask: openTask,
+            onOpenDocFile: (path) => nav.push({ name: "doc", path }),
+            onOpenMediaDoc: (path, name) => reading.set({ src: mediaUrl(hub.cfg.url, hub.cfg.token, path), name, at: readerAt() }),
+            onOpenDecision: (id) => { nav.popToRoot(); pick(id); },
+            onOpenGithubSettings: () => {
+              if (wide()) { settings.tab.set("github"); show({ name: "team" }); }
+              else nav.push({ name: "settings", section: "github" });
+            },
+            onToast: settings.toast.show,
+          }}
+        />
+      );
       case "reports": return <ReportsPage docs={allReports()} wide={wide()} width={chatRoom()} onOpen={(d) => reading.set({ src: d.src, name: d.name, at: readerAt() })} />;
-      case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} onTask={openTask} />;
+      case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} onTask={openTask} onTerminal={() => nav.push({ name: "terminal", host: r.host })} />;
+      case "terminal": return <TerminalPage hub={hub} host={r.host} task={r.task} repo={r.repo} wide={wide()} />;
       case "team":
         return (
           <If

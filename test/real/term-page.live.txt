@@ -1,0 +1,19 @@
+import { describe, expect, open, test } from "nsh/test";
+// REAL end-to-end (not for CI): a real Worker on localhost, a real machine host with a pty, the app's own WebSocket.
+const CFG = JSON.parse(process.env.NSH_TERM_CFG ?? "{}");
+describe("terminal page, real network", () => {
+  test("opens a real shell and shows its output", async () => {
+    const cfg = { session: "__SESSION__" };
+    const app = await open("./App.tsx", { storage: { "hub.url": "http://localhost:8799", "hub.token": cfg.session, "hub.channelsOpen": "1" }, width: 1200, height: 800, platform: "macos", network: "live" });
+    await app.waitFor("text:e2e-host");
+    await app.press("text:e2e-host");
+    await app.press("id:terminal-e2e-host");
+    const code = "__CODE__";
+    await app.type("id:term-totp", code);
+    await app.press("id:term-open");
+    await app.waitFor("id:term-line");
+    await app.type("id:term-line", "echo REAL$((6*7))\n");
+    await app.waitFor("text:REAL42");
+    expect(app.shows("REAL42")).toBe(true);
+  });
+});

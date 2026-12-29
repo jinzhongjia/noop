@@ -8,10 +8,13 @@ import { HOME_DIR } from "./core";
 const STATE = () => join(HOME_DIR, "simulator.json"); // on disk, so a restarted daemon and `noop status` know the last answer
 const EVERY_MS = 10 * 60_000;
 
-/** Why this machine's iOS simulators are unusable, "" when they answered the last probe or were never probed. */
-export function simulatorFault(): string {
-  try { return String(JSON.parse(readFileSync(STATE(), "utf8")).fault ?? ""); } catch { return ""; }
+function state(): { fault?: string; /** When they stopped answering (this machine's clock). */ since?: string } {
+  try { return JSON.parse(readFileSync(STATE(), "utf8")) ?? {}; } catch { return {}; }
 }
+/** Why this machine's iOS simulators are unusable, "" when they answered the last probe or were never probed. */
+export const simulatorFault = (): string => String(state().fault ?? "");
+/** When the current fault began, across changes of its reason; undefined without a fault or when that was not recorded. */
+export const simulatorFaultSince = (): string | undefined => (simulatorFault() ? state().since : undefined);
 
 /** Asks simctl once and records the answer. Resolves by `timeoutMs` even when the command hangs. True when the state flipped. */
 export async function probeSimulator(cmd = ["xcrun", "simctl", "list", "devices"], timeoutMs = 60_000): Promise<boolean> {
@@ -27,7 +30,7 @@ export async function probeSimulator(cmd = ["xcrun", "simctl", "list", "devices"
   const was = simulatorFault();
   if (fault !== was) {
     mkdirSync(HOME_DIR, { recursive: true });
-    writeFileSync(STATE(), JSON.stringify({ fault }));
+    writeFileSync(STATE(), JSON.stringify({ fault, since: !fault ? undefined : was ? simulatorFaultSince() : new Date().toISOString() }));
   }
   return !fault !== !was;
 }

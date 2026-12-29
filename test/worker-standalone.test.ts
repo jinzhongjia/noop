@@ -105,3 +105,16 @@ test("removed fleet endpoints are gone and NOOP_BUILD may be unset", async () =>
   expect((await hub.handle(new Request("https://hub.test/api/host/allow-ips", { method: "POST", headers, body: "{}" }))).status).toBe(404);
   expect((hub as unknown as { report: { io: { build: () => string } } }).report.io.build()).toBe("unknown");
 });
+
+test("/api/status reports the release and commit the Worker was deployed from, and omits them when unset", async () => {
+  const headers = { authorization: "Bearer tok" };
+  const { hub } = makeHub({ NOOP_VERSION: "v1.4.6-3-gabc1234", NOOP_REV: "abc1234def5678" });
+  const res = await hub.handle(new Request("https://hub.test/api/status", { headers }));
+  expect(res.status).toBe(200);
+  expect((await res.json() as { worker: unknown }).worker).toEqual({ version: "v1.4.6-3-gabc1234", rev: "abc1234def5678" });
+
+  const { hub: bare } = makeHub();
+  const plain = await (await bare.handle(new Request("https://hub.test/api/status", { headers }))).json() as { worker: Record<string, unknown> };
+  expect(plain.worker.version).toBeUndefined();
+  expect(plain.worker.rev).toBeUndefined();
+});

@@ -223,18 +223,25 @@ test("metrics say which code produced them, and when that code is behind or dirt
 // must normalize both sides the same way decisions.ts does, or lower-case "a" reads as a rejection.
 test("owner accepted recommendation counts lower-case answers and option labels", () => {
   const agent = "chief-of-staff";
-  const closed = (id: string, recommendation: string, answer: string) =>
+  const closed = (id: string, recommendation: string, answer: string, options = "") =>
     writeDoc(P("decisions", "closed", `${id}.md`), {
       id, task: `T-${id}`, agent, kind: "menu", created: at(30), answered: at(5),
-      answered_by: "owner(chat)", recommendation, answer,
+      answered_by: "owner(chat)", recommendation, answer, options,
     }, "q");
   closed("D-0001", "A", "a");
   closed("D-0002", "A", "B");
   closed("D-0003", "1", "1");
   closed("D-0004", "A", "superseded (refreshed)");
+  // multi-select answers that include the recommended option count as accepted (D-0021 "1,2,3", D-0024 "全部")
+  closed("D-0006", "A", "1,2,3", "A: engine | B: edges | C: walkthrough | D: OMS");
+  closed("D-0007", "1", "全部", "1. attribution | 2. verify");
+  closed("D-0008", "A", "1，2  但是注意从最新提交创建分支", "A: engine | B: issues");
+  // an unreadable option label ("A（推荐）：…") keeps its slot: "B" is still an override of recommendation A, "A" accepts it
+  closed("D-0009", "A", "B", "A（推荐）：Fix it first | B：Merge as is | C：Close");
+  closed("D-0010", "A", "A", "A（推荐）：Fix it first | B：Merge as is | C：Close");
   writeDoc(P("decisions", "closed", "D-0005.md"), {
     id: "D-0005", task: "T-0005", agent, kind: "menu", answered: at(5), answered_by: "system", recommendation: "A", answer: "A",
   }, "q");
   const m = M.computeMetrics(7);
-  expect(m.decisions.owner_accepted_recommendation).toEqual({ [agent]: 2 });
+  expect(m.decisions.owner_accepted_recommendation).toEqual({ [agent]: 6 });
 });

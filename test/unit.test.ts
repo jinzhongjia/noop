@@ -61,7 +61,7 @@ test("capability matching", () => {
 test("external signature links the Noop name to its site", () => {
   const cfg = { owner: { github: "huacnlee" } } as Cfg;
   expect(signature("lead", "host", cfg)).toBe(
-    "🤖 [Noop](https://huacnlee.github.io/noop) (lead) · AI agent acting for @huacnlee",
+    "🤖 [Noop](https://github.com/jinzhongjia/noop) (lead) · AI agent acting for @huacnlee",
   );
 });
 
@@ -534,6 +534,26 @@ test("a run stopped by its work limit uses a distinct checkpoint marker", async 
     rmSync(dir, { recursive: true, force: true });
   }
 }, 5_000);
+
+test("time the host slept does not count against the work limit", async () => {
+  const dir = mkdtempSync(`${tmpdir()}/noop-slept-`);
+  const block = '```json\n{"status":"done","summary":"finished after the wake"}\n```';
+  // finishes after its 4 s limit: only a deadline that moved out by the sleep lets it
+  const script = `setTimeout(() => console.log(${JSON.stringify(block)}), 5000)`;
+  const cfg = { clis: { fake: { command: [process.execPath, "-e", script] }, timeout_minutes: 4 / 60 } } as unknown as Cfg;
+  const clock = Date.now;
+  let slept = 0;
+  Date.now = () => clock() + slept;
+  try {
+    const run = runAgent("fake", "prompt", dir, cfg, `${dir}/run.log`);
+    await Bun.sleep(200);
+    slept = 60 * 60_000; // the lid closes for an hour
+    expect(parseResult(await run)).toMatchObject({ status: "done", summary: "finished after the wake" });
+  } finally {
+    Date.now = clock;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);
 
 test("a work-limit run hands off to a checkpoint-only run end to end", async () => {
   const dir = mkdtempSync(`${tmpdir()}/noop-checkpoint-e2e-`);
@@ -1074,11 +1094,14 @@ test("policies keep autonomy.md, the alphabetically first file, when the folder 
   const dir = mkdtempSync(join(tmpdir(), "noop-policies-"));
   try {
     writeFileSync(join(dir, "autonomy.md"), "MUST ASK\n" + "A".repeat(4000));
-    for (const f of ["experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), f + "\n" + "x".repeat(4000));
+    for (const f of ["experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), f + "\n" + "x".repeat(6000));
     const out = readAll(dir, POLICY_BUDGET, POLICY_KEEP);
     expect(out).toContain("### autonomy.md\nMUST ASK"); // was the file cut away whole at 12000 (T-16282)
-    expect(out).toContain("cut to the last"); // 20k: something else is cut, and named
+    expect(out).toContain("cut to the last"); // 28k: something else is cut, and named
     expect(out).not.toContain("not shown: autonomy.md");
+    // five files of 4.5k, the 22.5k the hub had on 2026-12-28: all of it fits (T-17529)
+    for (const f of ["autonomy.md", "experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), "y".repeat(4500));
+    expect(readAll(dir, POLICY_BUDGET, POLICY_KEEP)).not.toContain("cut to the last");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -1092,6 +1115,21 @@ test("memory prompts keep principles.md last, so it is the last kept file cut", 
     const out = readAll(dir, MEMORY_BUDGET, MEMORY_KEEP);
     expect(out).toContain("LAST RULE"); // at 12000 focus.md and owner.md left principles.md ~1000 characters (T-16282)
     expect(out.endsWith("LAST RULE")).toBe(true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("memory prompts keep the owner's standing instructions (work-style.md) whole next to the kept files", async () => {
+  const { readAll, MEMORY_BUDGET, MEMORY_KEEP } = await import("../src/core");
+  const dir = mkdtempSync(join(tmpdir(), "noop-memory-style-"));
+  try {
+    // sizes of the hub on 2026-12-28 (T-17529)
+    for (const [f, n] of [["focus.md", 3000], ["owner.md", 1600], ["principles.md", 8000], ["taste.md", 15300], ["release-cadence.md", 12300]] as const)
+      writeFileSync(join(dir, f), "x".repeat(n));
+    writeFileSync(join(dir, "work-style.md"), "FIRST INSTRUCTION\n" + "w".repeat(13200) + "\nNEWEST INSTRUCTION");
+    const out = readAll(dir, MEMORY_BUDGET, MEMORY_KEEP);
+    expect(out).toContain("### work-style.md\nFIRST INSTRUCTION");
+    expect(out).toContain("NEWEST INSTRUCTION");
+    expect(out).toContain("not shown: release-cadence.md");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

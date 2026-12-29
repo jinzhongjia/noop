@@ -5,7 +5,7 @@ import { type Cfg, CODE, P, list, loadConfig, readDoc, hostCaps, knownHostCaps, 
 import { COMPILED } from "./self";
 import { REV } from "./version";
 import { judgeAccuracy, proposalPicks, routinesAwaitingApproval } from "./autonomy";
-import { choice } from "./decisions";
+import { answerAccepts } from "./decisions";
 
 // Which code produced these numbers. Twice now a host reported a healthy fleet while the daemon was still running a
 // checkout pinned 20+ commits back by local edits, so every fix merged upstream was inert there and every figure below
@@ -108,7 +108,7 @@ export function computeMetrics(days = 7, { persist = true } = {}) {
   const byWho = (re: RegExp) => decisions.filter((m) => re.test(m.answered_by ?? "")).length;
   // owner answering the same agent's questions with the recommended option → candidate for auto-approval
   const rubberStamp: Record<string, number> = {};
-  for (const m of decisions) if (/^owner/.test(m.answered_by) && m.recommendation && m.answer && choice(m.answer) === choice(m.recommendation))
+  for (const m of decisions) if (/^owner/.test(m.answered_by) && m.recommendation && m.answer && answerAccepts(m.options, m.recommendation, m.answer))
     rubberStamp[m.agent] = (rubberStamp[m.agent] ?? 0) + 1;
   const agents = Object.fromEntries(Object.entries(per).map(([k, v]) => {
     const n = v.done + v.failed + v.blocked;

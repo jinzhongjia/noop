@@ -2,8 +2,10 @@ import { beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DATA, HOME_DIR, P, list, readDoc } from "../src/core";
-import { FILE_BUDGET, buildRules, maybeCompactMemory } from "../src/rules";
+import { DATA, HOME_DIR, P, list, loadConfig, readAll, readDoc } from "../src/core";
+import { FILE_BUDGET, buildRules, loadedRules, maybeCompactMemory } from "../src/rules";
+import { buildPrompt } from "../src/runner";
+import { memoryLine } from "../src/brain";
 
 const hub = (files: Record<string, string>) => {
   const d = mkdtempSync(join(tmpdir(), "rules-"));
@@ -95,4 +97,55 @@ test("a compaction still waiting for approval is retired once every file fits ag
 
 test("nothing is queued while every file fits", () => {
   expect(maybeCompactMemory("test", buildRules(hub({ "memory/principles.md": "short" })))).toBeNull();
+});
+
+test("rules.md counts as loaded only when the run's CLAUDE.md imports it", () => {
+  const d = hub({ "rules.md": "RULES BODY", "with/CLAUDE.md": "# mine\n\n@../rules.md", "without/CLAUDE.md": "# see rules.md", "empty/x": "" });
+  const file = join(d, "rules.md");
+  expect(loadedRules(join(d, "with"), file)).toBe("RULES BODY");
+  expect(loadedRules(join(d, "without"), file)).toBe("");
+  expect(loadedRules(join(d, "empty"), file)).toBe(""); // an isolated account folder has no CLAUDE.md
+  expect(loadedRules(join(d, "with"), join(d, "gone.md"))).toBe("");
+  // Claude does not follow these, so the prompt has to carry the rules
+  for (const line of ["@..\\\\rules.md", "@/no such/rules.md", "```\n@../rules.md\n```", "see @../rules.md later"]) {
+    writeFileSync(join(d, "without", "CLAUDE.md"), `# mine\n${line}\n`);
+    expect(loadedRules(join(d, "without"), file)).toBe("");
+  }
+  writeFileSync(join(d, "without", "CLAUDE.md"), "```\ncode\n```\n@../rules.md\r\n");
+  expect(loadedRules(join(d, "without"), file)).toBe("RULES BODY");
+});
+
+test("a file already loaded whole is named, a changed or missing one is still inlined", () => {
+  const d = hub({ "autonomy.md": "MUST ASK", "review.md": "review rules", "verification.md": "new wording" });
+  const loaded = "MUST ASK\n\nreview rules\n\nold wording";
+  const out = readAll(d, 5000, ["autonomy.md"], loaded);
+  expect(out).toContain("already in your user instructions");
+  expect(out.split("\n")[0]).toContain("review.md");
+  expect(out).not.toContain("review rules");
+  expect(out).toContain("### verification.md\nnew wording"); // rules.md is older than the hub: the prompt has the current text
+  expect(out).toContain("### autonomy.md\nMUST ASK"); // the must-ask list stays in every prompt
+  expect(readAll(d, 5000, ["autonomy.md"])).toContain("### review.md\nreview rules"); // Codex and the judge: as before
+});
+
+test("the task prompt drops what the run loads by itself", () => {
+  for (const x of ["policies", "memory", "agents"]) mkdirSync(P(x), { recursive: true });
+  writeFileSync(P("policies", "zz-once.md"), "POLICY-ONCE");
+  writeFileSync(P("memory", "principles.md"), "PRINCIPLE-ONCE");
+  const prompt = (rules?: string) => buildPrompt({ id: "T-1", title: "x", agent: "lead" }, "b", loadConfig(), "", undefined, undefined, rules);
+  try {
+    expect(prompt()).toContain("POLICY-ONCE");
+    expect(prompt()).toContain("PRINCIPLE-ONCE");
+    const once = prompt(buildRules().body);
+    expect(once).not.toContain("POLICY-ONCE");
+    expect(once).not.toContain("PRINCIPLE-ONCE");
+    expect(once).toContain("zz-once.md");
+  } finally { for (const f of [P("policies", "zz-once.md"), P("memory", "principles.md")]) rmSync(f, { force: true }); }
+});
+
+test("a remembered line carries the owner's date once", () => {
+  expect(memoryLine("Tabs stay left.", "2026-12-27")).toBe("- Tabs stay left. _(owner, 2026-12-27, via chat)_\n");
+  expect(memoryLine("- Tabs stay left. (owner, 2026-12-27, via chat, T-1)", "2026-12-27")).toBe("- Tabs stay left. (owner, 2026-12-27, via chat, T-1)\n");
+  expect(memoryLine("标签靠左（老板 2026-12-27，nsh#1）", "2026-12-27")).toBe("- 标签靠左（老板 2026-12-27，nsh#1）\n");
+  expect(memoryLine("Tabs stay left. (owner, 2026-12-27, via chat (T-1))", "2026-12-27")).not.toContain("_(owner");
+  expect(memoryLine("Replaces the rule of (owner, 2026-11-01)", "2026-12-27")).toContain("_(owner, 2026-12-27, via chat)_");
 });

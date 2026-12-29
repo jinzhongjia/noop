@@ -91,6 +91,8 @@ export type HostInfo = {
   /** The code the machine runs: its git commit, and that commit on GitHub. */
   rev?: string;
   rev_url?: string;
+  /** The release it runs ("v1.4.6"); older daemons only send `rev`. */
+  release?: string;
   /** Its progress on the owner's latest "update every machine". */
   update?: { at: string; ts: string; state: string; detail?: string; from?: string };
 };
@@ -168,6 +170,8 @@ export type Status = {
   recent?: TaskInfo[];
   decisions: { id: string; kind: string; question?: string; held: boolean; task?: string }[];
   hosts: HostInfo[];
+  /** The Cloudflare Worker's own build: release (git describe) and commit; absent fields mean it was deployed without them. */
+  worker?: { version?: string; rev?: string };
   /** The owner's latest "update every machine" request. */
   update?: { at: string };
 };
@@ -526,6 +530,8 @@ export type SettingsView = {
     slack?: SlackView;
     /** The primary's Discord community watch (src/discord.ts); absent on an older primary. */
     discord?: DiscordView;
+    /** Monitored GitHub repositories & default PR merge method (src/prs.ts). */
+    github?: { repos: string[]; default_merge_method: "squash" | "merge" | "rebase" };
   };
   options: { clis: string[][]; autonomy: string[] };
 };

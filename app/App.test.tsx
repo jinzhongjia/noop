@@ -1376,6 +1376,95 @@ describe("channel", () => {
     expect(app.shows("Update all machines")).toBe(false);
   });
 
+  test("a machine opens the terminal page, which asks for a 2FA code and shows why a ticket was refused", async () => {
+    const asked: unknown[] = [];
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: {
+        ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 },
+        [`GET ${URL}/api/term/hosts`]: { body: { hosts: ["linux-box"], enabled: ["linux-box"], level: "ok" } },
+        [`POST ${URL}/api/term/ticket`]: (r: { body?: string | null }) => { asked.push(JSON.parse(r.body!)); return { status: 404, body: { error: "That machine has no terminal on", code: "host_offline" } }; },
+      },
+    });
+    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await app.press("id:terminal-linux-box");
+    await app.waitFor("That machine has no terminal on"); // opening the page asks for the shell at once, with no code and the shell's saved id
+    expect(asked.length).toBe(1);
+    expect((asked[0] as { host: string }).host).toBe("linux-box");
+    expect(/^[0-9a-f]{32}$/.test((asked[0] as { term: string }).term)).toBe(true);
+    expect((asked[0] as { totp?: string }).totp).toBeUndefined();
+    await app.type("id:term-totp", "123456");
+    await app.press("id:term-open");
+    await app.waitFor("id:term-open");
+    expect(asked.length).toBe(2);
+    expect(asked[1]).toMatchObject({ host: "linux-box", totp: "123456", term: (asked[0] as { term: string }).term }); // the same shell is asked for again
+    expect(app.shows("id:term-line")).toBe(false); // no shell, so no input line
+    expect(app.shows("Reconnect")).toBe(true);
+  });
+
+  test("a task page opens a terminal in the task's workspace on its machine, with its own shell id, and only when that machine offers one", async () => {
+    const asked: Record<string, unknown>[] = [];
+    const task = { id: "T-0005", title: "修复登录页", agent: "dev", host: "linux-box", state: "active", created: ts(1), request: "请修复登录页" };
+    const run = async (hosts: string[]) => {
+      const app = await open("./App.tsx", {
+        storage: STORAGE, width: 1200, height: 800, platform: "macos",
+        network: {
+          ...hub([]), [`GET ${URL}/api/tasks/get?*`]: { body: task },
+          [`GET ${URL}/api/term/hosts`]: { body: { hosts, enabled: hosts, level: "ok" } },
+          [`POST ${URL}/api/term/ticket`]: (r: { body?: string | null }) => { asked.push(JSON.parse(r.body!)); return { status: 404, body: { error: "That machine has no terminal on", code: "host_offline" } }; },
+        },
+      });
+      await app.press("text:T-0005 >> nth=0");
+      await app.waitFor("id:task-head");
+      return app;
+    };
+    const none = await run([]);
+    expect(none.shows("id:task-open-terminal")).toBe(false);
+    const app = await run(["linux-box"]);
+    await app.waitFor("id:task-open-terminal");
+    await app.press("id:task-open-terminal");
+    await app.waitFor("That machine has no terminal on");
+    expect(asked.length).toBe(1);
+    expect(asked[0]).toMatchObject({ host: "linux-box", task: "T-0005" });
+    expect(/^[0-9a-f]{32}$/.test(String(asked[0].term))).toBe(true);
+    expect(app.shows("text:linux-box · Task T-0005")).toBe(true); // the page says which machine and task
+  });
+
+  test("a machine's terminal is switched on with a 2FA code and off without one", async () => {
+    const posts: unknown[] = [];
+    let enabled: string[] = [];
+    const app = await open("./App.tsx", {
+      storage: STORAGE, width: 1200, height: 800, platform: "macos",
+      network: {
+        ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 },
+        [`GET ${URL}/api/term/hosts`]: () => ({ body: { hosts: [], enabled, level: "ok" } }),
+        [`POST ${URL}/api/term/enable`]: (r: { body?: string | null }) => {
+          const b = JSON.parse(r.body!); posts.push(b);
+          if (b.enabled && b.totp !== "123456") return { status: 403, body: { error: "The 2FA code is wrong (or already used)", code: "totp" } };
+          enabled = b.enabled ? [b.host] : [];
+          return { body: { ok: true, enabled } };
+        },
+      },
+    });
+    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await app.waitFor("id:term-enabled-linux-box");
+    expect(app.shows("id:terminal-linux-box")).toBe(false); // no shell on offer yet
+    await app.press("id:term-enabled-linux-box");
+    await app.waitFor("id:term-enable-totp");
+    expect(posts).toEqual([]); // asking for the code comes first
+    await app.type("id:term-enable-totp", "000000");
+    await app.press("id:term-enable-confirm");
+    await app.waitFor("The 2FA code is wrong (or already used)");
+    await app.type("id:term-enable-totp", "123456");
+    await app.press("id:term-enable-confirm");
+    await app.waitFor("id:term-waiting-linux-box"); // saved; the machine has not taken it yet
+    expect(posts).toEqual([{ host: "linux-box", enabled: true, totp: "000000" }, { host: "linux-box", enabled: true, totp: "123456" }]);
+    await app.press("id:term-enabled-linux-box");
+    await app.waitUntil(() => posts.length === 3);
+    expect(posts[2]).toEqual({ host: "linux-box", enabled: false }); // off asks for no code
+    expect(app.shows("id:term-waiting-linux-box")).toBe(false);
+  });
+
   test("pinning an account shows the pin at once and holds the other Use until the machine takes it", async () => {
     const pins: unknown[] = [];
     const withAccounts = (mode: string) => ({ ...status, hosts: [{ ...status.hosts[0], accounts: [
@@ -1801,6 +1890,53 @@ describe("images", () => {
     await app.waitFor("id:doc-reopen");
     await app.press("id:doc-reopen");
     await app.waitFor("id:reports");
+  });
+
+  test("a table too wide for a report's text reaches past it as far as it needs, others keep the text's width", async () => {
+    const row = (cells: string[]) => `| ${cells.join(" | ")} |`;
+    // a first column named for the table, then `n` narrow ones
+    const table = (name: string, n: number, last = "ms") => [
+      row([name, ...Array.from({ length: n }, () => "Search ms")]), row(Array.from({ length: n + 1 }, () => "---")), row(["GPUI", ...Array.from({ length: n - 1 }, () => "12.4"), last]),
+    ].join("\n");
+    const prose = "A long note that wraps in its own cell and never asks for more room. ".repeat(6);
+    const body = `# Benchmarks\n\nIntro\n\n${table("small", 1)}\n\n${table("note", 1, prose)}\n\n${table("wide", 7, "end")}\n\n${table("wider", 8)}\n\n${table("widest", 20)}\n\n- Item\n\n${table("nested", 20).replace(/^/gm, "  ")}\n\n<details>\n<summary>More</summary>\n\nOpened\n\n</details>`;
+    const report = { id: "r1", ts: ts(8), from: "lead@mac", kind: "notice", text: "报告", attachments: ["/media/1762650000000-bench.md"] };
+    const app = await open("./App.tsx", { ...desk, width: 1500, network: { ...hub([], [report]), [`GET ${URL}/media/*`]: { body } } });
+    await app.waitFor("id:doc-attachment");
+    await app.press("id:sidebar-reports");
+    await app.waitUntil(() => app.shows("text:Benchmarks"));
+    const text = app.layout("text:Intro")!.x;
+    const cell = 13; // a cell's padding and the table's border
+    const left = (name: string) => Math.round(app.layout(`text:${name}`)!.x - cell - text);
+    await app.waitUntil(() => left("widest") < 0);
+    // starts at the text's edge while the room on the right is enough
+    expect(left("small")).toBe(0);
+    expect(left("note")).toBe(0);
+    expect(left("wide")).toBe(0);
+    // more columns than that take the room on the left too, up to its most
+    expect(left("wider")).toBeLessThan(0);
+    expect(left("wider")).toBeGreaterThan(-200);
+    expect(left("widest")).toBe(-200);
+    // the note wraps inside the text's 704 points; the wide table's last column shows past them
+    const note = app.layout("text:/never asks for more room/")!;
+    expect(Math.round(note.x + note.width + cell - text)).toBe(704);
+    expect(app.layout("text:end")!.x - text).toBeGreaterThan(704);
+    // a table in a list stays in it
+    expect(left("nested")).toBe(Math.round(app.layout("text:Item")!.x - text));
+    // a narrower window takes the room back, and an opened disclosure stays open through it
+    await app.press("text:/More/");
+    await app.waitFor("text:Opened");
+    await app.setViewport(1060, 900);
+    await app.waitUntil(() => Math.round(app.layout("text:widest")!.x - cell - app.layout("text:Intro")!.x) === 0);
+    expect(app.shows("text:Opened")).toBe(true);
+    // the dialog's 880 points leave 60 a side
+    await app.setViewport(1500, 900);
+    await app.press("label:Channel");
+    await app.press("id:doc-attachment");
+    await app.waitFor("id:doc-dialog");
+    await app.waitUntil(() => app.shows("text:Intro"));
+    expect(Math.round(app.layout("text:widest")!.x - cell - app.layout("text:Intro")!.x)).toBe(-60);
+    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/reports-wide-table.png`);
   });
 
   test("the Reports page says so when there are none", async () => {

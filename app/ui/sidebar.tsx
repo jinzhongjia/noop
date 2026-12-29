@@ -2,6 +2,7 @@
 import type { JSX } from "nsh";
 import { signal, View } from "nsh";
 import { ContextMenu } from "nsh/base";
+import { selectedGlass } from "./glass";
 import { MenuPanel, menuBox, menuEnter, seeThroughFill } from "./menu";
 import { alpha, colors } from "./theme";
 import { corner, duration, fill, press, size } from "./tokens";
@@ -19,7 +20,7 @@ export function SidebarRow(props: { onPress?: () => void; selected?: boolean; ti
       role={props.onPress ? "button" : undefined}
       accessibilityLabel={props.title}
       tooltip={props.title && !props.onPress ? <Tooltip label={props.title} placement="right" /> : undefined}
-      hoverStyle={props.onPress && !props.selected ? { backgroundColor: alpha(colors.text, fill.ghostHover * seeThroughFill) } : undefined}
+      hoverStyle={props.onPress && !props.selected ? { backgroundColor: colors.glassHover } : undefined}
       activeStyle={props.onPress ? { transform: [{ scale: press.row }] } : undefined}
       style={{
         minHeight: size.row,
@@ -31,9 +32,10 @@ export function SidebarRow(props: { onPress?: () => void; selected?: boolean; ti
         alignItems: "center",
         gap: 10,
         paddingHorizontal: 10,
-        borderRadius: corner.item,
+        borderRadius: corner.item + 1,
         borderCurve: "continuous",
-        backgroundColor: props.selected ? alpha(colors.text, fill.selected * seeThroughFill) : menuOpen() ? alpha(colors.text, fill.menuOpen * seeThroughFill) : "transparent",
+        backgroundColor: menuOpen() ? alpha(colors.text, fill.menuOpen * seeThroughFill) : "transparent",
+        ...(props.selected ? selectedGlass() : {}),
         transitionProperty: "background-color, transform",
         transitionDuration: duration.settle,
         transitionTimingFunction: "ease-out",

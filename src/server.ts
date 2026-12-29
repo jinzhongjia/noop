@@ -31,6 +31,18 @@ import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
 import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { DISCORD_PERMISSIONS, discordRules, discordStatus } from "./discord";
 import { type McpServer, mcpProblem, mcpServers } from "../app/mcp-servers";
+import {
+  configuredPrRepos,
+  defaultMergeMethodOf,
+  dispatchPrAction,
+  getPrSnapshot,
+  githubSettingsPatch,
+  onPrsChanged,
+  ownerEditPrTitle,
+  ownerMergePr,
+  ownerOverridePr,
+  refreshPrSnapshot,
+} from "./prs";
 
 export type Event = {
   id: string; ts: string; from: string; kind: "notice" | "decision" | "menu" | "proposals" | "login" | "owner" | "system";
@@ -55,6 +67,13 @@ const sockets = new Set<Sock>();
 const STATUS_PUSH_MS = 5_000;
 let statusPushed = "";
 let statusTimer: ReturnType<typeof setInterval> | null = null;
+function pushPrs() {
+  const watching = [...sockets].filter((ws) => ws.data?.status);
+  if (!watching.length) return;
+  const s = JSON.stringify({ $prs: getPrSnapshot() });
+  for (const ws of watching) try { ws.send(s); } catch {}
+}
+onPrsChanged(() => pushPrs());
 function pushStatus(force = false) {
   const watching = [...sockets].filter((ws) => ws.data?.status);
   if (!watching.length) {
@@ -266,7 +285,7 @@ export function status() {
 }
 
 // ---------------------------------------------------------------- settings (UI-adjustable, shared via data repo)
-const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "discord", "claude_accounts", "fallbacks"]; // claude_accounts: { <account>: { label, priority, enabled } }; fallbacks: { chat, execution, planner, judge }; whitelisted top-level keys
+const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "discord", "claude_accounts", "fallbacks", "github"]; // claude_accounts: { <account>: { label, priority, enabled } }; fallbacks: { chat, execution, planner, judge }; github: repos & default_merge_method; whitelisted top-level keys
 
 /** What an agent is for, from its profile's first line: "# Name (中文名) — what it does". */
 /** Chinese titles and one-liners for the built-in roles (a profile's own Chinese "(标题)" and text still win where present). */
@@ -359,6 +378,7 @@ export function settingsView() {
       discord: { ...discordStatus(), rules: discordRules(cfg.discord ?? {}, true), permissions: DISCORD_PERMISSIONS },
       hosts: hosts.map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
       tag_glossary: TAG_GLOSSARY,
+      github: { repos: configuredPrRepos(cfg), default_merge_method: defaultMergeMethodOf(cfg) },
     },
     options: { clis: cliOptions, autonomy: ["onboarding", "assisted", "autonomous"] },
   };
@@ -428,6 +448,7 @@ export async function saveSettings(patch: Record<string, unknown>) {
     const fb = fallbacksPatch(clean.fallbacks);
     if (Object.keys(fb).length) clean.fallbacks = fb; else delete clean.fallbacks;
   }
+  if ("github" in clean) clean.github = githubSettingsPatch(clean.github);
   if ("mcp_servers" in clean) {
     // the whole list replaces the saved one. The app checks each entry first; here an entry that still fails
     // (a literal secret above all: the data repo syncs through the cloud) is left out rather than failing the save,
@@ -444,6 +465,19 @@ export async function saveSettings(patch: Record<string, unknown>) {
   writeFileSync(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
   await settingsHook?.(JSON.stringify(clean));
   return settingsView();
+}
+
+/** The owner switched a machine's terminal on or off in the app (the Worker has already asked for 2FA). It is kept in settings.json
+ *  (`terminal.hosts`), which every machine reads, and only for that machine's name; src/term.ts follows it. */
+export async function setTerminalHost(host: string, enabled: boolean) {
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(host)) return;
+  const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
+  const hosts: Record<string, boolean> = { ...(cur.terminal?.hosts ?? {}) };
+  if (enabled) hosts[host] = true; else delete hosts[host];
+  const next = { ...cur, terminal: { ...(cur.terminal ?? {}), hosts } };
+  if (!Object.keys(hosts).length) { delete next.terminal.hosts; if (!Object.keys(next.terminal).length) delete next.terminal; }
+  writeFileSync(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
+  await settingsHook?.(`terminal ${host} ${enabled ? "on" : "off"}`);
 }
 
 const ID = /^\s*([DLP]-[A-Z]?\d{4})\b[\s:：,，\-]*([\s\S]*)$/;
@@ -638,6 +672,34 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
       }
       if (url.pathname === "/api/feed") return json({ events: feed(url.searchParams.get("since") ?? undefined) });
       if (url.pathname === "/api/status") return json(status());
+      if (url.pathname === "/api/prs" && req.method === "GET") return json(getPrSnapshot());
+      if (url.pathname === "/api/prs/refresh" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as { force?: boolean };
+        return json(await refreshPrSnapshot(loadConfig(), { force: b.force === true }));
+      }
+      if (url.pathname === "/api/prs/merge" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as any;
+        const r = await ownerMergePr(loadConfig(), b, { onNotice: (text) => { appendEvent({ from: "hub", kind: "notice", text }); pushStatus(true); } });
+        return r.ok ? json(r) : json(r, 400);
+      }
+      if (url.pathname === "/api/prs/title" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as any;
+        const r = await ownerEditPrTitle(loadConfig(), b);
+        if (r.ok) pushStatus(true);
+        return r.ok ? json(r) : json(r, 400);
+      }
+      if (url.pathname === "/api/prs/override" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as any;
+        const r = await ownerOverridePr(loadConfig(), b);
+        if (r.ok) pushStatus(true);
+        return r.ok ? json(r) : json(r, 400);
+      }
+      if (url.pathname === "/api/prs/action" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as any;
+        const r = await dispatchPrAction(loadConfig(), b);
+        if (r.ok) pushStatus(true);
+        return r.ok ? json(r) : json(r, 400);
+      }
       if (url.pathname === "/api/files/list" && req.method === "GET") {
         const files = listDataFiles(url.searchParams.get("prefix") ?? "");
         return files ? json({ files }) : json({ error: "prefix not readable" }, 403);
@@ -752,6 +814,7 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         sockets.add(ws);
         if (!ws.data?.status) return;
         pushStatus(true); // the dashboard as of now (even unchanged), then on every change while this client watches
+        if (getPrSnapshot().updatedAt) try { ws.send(JSON.stringify({ $prs: getPrSnapshot() })); } catch {}
         statusTimer ??= setInterval(pushStatus, STATUS_PUSH_MS);
       },
       close(ws) { sockets.delete(ws); pushStatus(); }, // the last watcher leaving also stops the timer

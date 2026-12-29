@@ -60,6 +60,20 @@ test("a repo given as owner/name resolves to the local main checkout with that o
   expect(localCheckout(side, cfg)).toBe(side); // a path is used as is
 });
 
+test("a bare repo name resolves to the one main checkout in a folder of that name", async () => {
+  const home = tmp("noop-ws-");
+  const work = join(home, "work"), other = join(home, "src");
+  const cfg = { resources: { work_dirs: [work, other], workspace_dir: join(home, ".noop", "work") } };
+  const datum = await repoIn(join(work, "Datum"));
+  await $`git -C ${datum} worktree add -q --detach ${join(other, "datum")}`.quiet(); // same name, but a linked worktree
+  const nested = await repoIn(join(work, "org", "api"));
+  await repoIn(join(work, "a", "web"));
+  await repoIn(join(work, "b", "web"));
+  expect(localCheckout("datum", cfg)).toBe(datum); // case-insensitive, not the linked worktree
+  expect(localCheckout("api", cfg)).toBe(nested); // one folder down
+  for (const r of ["web", "missing"]) expect(existsSync(localCheckout(r, cfg))).toBe(false); // ambiguous or unknown: the caller journals it
+});
+
 test("an owner/name without a local checkout is journaled and runs in an empty folder", async () => {
   const home = tmp("noop-ws-");
   const cfg = { resources: { work_dirs: [join(home, "work")], workspace_dir: join(home, ".noop", "work") } };
