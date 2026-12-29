@@ -29,7 +29,7 @@ import { sendMail, type SmtpCfg } from "./smtp";
 import { loginCodeMail, mimeBody } from "./codemail";
 import { EmailMessage } from "cloudflare:email";
 
-import { MACHINE_TOKEN, initMachineSchema, machineWho, mintMachine, revokeMachinesOf, sweepMachines } from "./machines";
+import { MACHINE_TOKEN, claimTermHost, initMachineSchema, machineWho, mintMachine, revokeMachinesOf, sweepMachines } from "./machines";
 import { GUEST_TOKEN, guestApi, guestJoin, guestWho, guestsAdmin, initGuestSchema } from "./guests";
 import { ACCOUNT_SECRET, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, freshTokens, oauthVar, pkceChallenge, randomToken, register, tokenRequest } from "./mcp-oauth";
@@ -1282,6 +1282,14 @@ export class Hub extends DurableObject<Env> {
       if (!HOST_NAME.test(hostName)) return json({ error: "bad host name" }, 400);
       const ip = req.headers.get("cf-connecting-ip") ?? "";
       if (this.termHeldOff(hostName)) return json({ error: "terminal switched off" }, 403); // the machine has not read the owner's off switch yet
+      // Which key may offer this name: a per-machine token claims the first name it registers and keeps it; a name claimed by
+      // one token is closed to every other key, the root key included (machines.ts).
+      const cred = this.credential(req, url);
+      const claim = claimTermHost(this.sql, MACHINE_TOKEN.test(cred) ? await sha256(cred) : null, hostName);
+      if (claim !== "ok") {
+        if (this.termAlertDue(`refused:${hostName}`)) this.append({ from: "hub", kind: "notice", text: L(`A key tried to register the terminal name ${hostName} but ${claim === "name_taken" ? "another machine key owns that name" : "it is bound to a different name"} (IP ${ip || "unknown"}). Refused.`, `有密钥想注册终端名 ${hostName}，但${claim === "name_taken" ? "该名字已属于另一台机器的密钥" : "它已绑定了别的名字"}（IP ${ip || "未知"}），已拒绝。`) });
+        return json({ error: "terminal name belongs to another machine key" }, 403);
+      }
       // A socket already under this name is replaced, but first asked whether it is still alive: after a restart, a sleep or a
       // network change the old one is a leftover that never closed, and that is not worth an alert. One that answers is a real
       // second client, and the owner is told, with where the new one came from.

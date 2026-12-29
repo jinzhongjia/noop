@@ -1,6 +1,6 @@
 // Real check of terminal re-registration hardening against a Worker on workerd (see README.md for starting it).
 //   bun run test/real/term-reregister-e2e.ts [http://localhost:8799]
-// Covers: probe + quiet replace of a silent socket, alert with both IPs for an answering socket.
+// Covers: probe + quiet replace of a silent socket, alert with both IPs for an answering socket, per-machine token name binding.
 import { hotp, b32decode, stepAt } from "../../cloud/src/totp";
 
 const BASE = process.argv[2] ?? "http://localhost:8799", WS = BASE.replace("http", "ws"), TOKEN = "testtoken123456789012345678901234", EMAIL = "owner@example.com";
@@ -74,6 +74,35 @@ const hC = `first-${run}`;
 const c1 = await termHost(hC, TOKEN, { answer: true }) as any;
 check("first registration: no alert", !(await notices()).some((x) => x.includes(hC)));
 
-for (const s of [a2, b2, c1]) try { s?.ws?.close(); } catch {}
+// 4. per-machine tokens: claim, other token refused, root refused, same token may reconnect
+const mint = async (host: string) => (await call("/api/host/join", "POST", { host }, session)).data.token as string;
+const nameM = `bound-${run}`;
+const tokX = await mint(`mx-${run}`), tokY = await mint(`my-${run}`);
+check("machine tokens minted (m_ prefix)", /^m_/.test(tokX) && /^m_/.test(tokY));
+const x1 = await termHost(nameM, tokX, { answer: true }) as any;
+check("token X claims the name", !("refused" in x1));
+const y1 = await termHost(nameM, tokY, { answer: true });
+check("token Y refused for X's name", "refused" in y1);
+const root1 = await termHost(nameM, TOKEN, { answer: true });
+check("root key refused for X's name", "refused" in root1);
+const nr = (await notices()).filter((x) => x.includes(nameM) && /Refused|已拒绝/.test(x));
+check("owner notified of the refusal with IP, once (second refusal inside the quarter-hour throttle)", nr.length === 1 && /IP \S+/.test(nr[0]), nr[0]);
+const x1b = x1;
+const x2 = await termHost(nameM, tokX, { answer: true }) as any;
+check("token X may reconnect to its own name", !("refused" in x2));
+check("X's old socket replaced", (await gone(x1b)) >= 0);
+const x3 = await termHost(`other-${run}`, tokX, { answer: true });
+check("token X cannot take a second name", "refused" in x3);
+const stillListed = await hostsOf();
+check("bound host listed, refused names not listed", stillListed.includes(nameM) && !stillListed.includes(`other-${run}`), JSON.stringify(stillListed));
+
+// 5. join again replaces the old token and its claim
+const tokX2 = await mint(`mx-${run}`);
+const old = await termHost(nameM, tokX, { answer: true });
+check("old token of a re-joined machine no longer authenticates", "refused" in old);
+const nx = await termHost(nameM, tokX2, { answer: true });
+check("re-joined machine's new token can claim the name again", !("refused" in nx));
+
+for (const s of [a2, b2, c1, x2, nx]) try { s?.ws?.close(); } catch {}
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

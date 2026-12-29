@@ -204,6 +204,24 @@ test("a socket whose send throws is dead at once", async () => {
   expect(notices(hub).some((t) => /box-1/.test(t) && /(registered its terminal again|终端在旧连接仍然响应)/.test(t))).toBe(false);
 });
 
+test("a machine token claims the first terminal name it registers; no other key can take that name or change its own", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const session = await ownerSession(hub);
+  const join = async (host: string) => ((await (await hub.handle(req("/api/host/join", { token: session, body: { host } }))).json()) as any).token as string;
+  const a = await join("box-1"), b = await join("box-2");
+  const reg = (token: string, host: string) => hub.handle(req("/api/term/host", { token, host, ws: true }));
+  expect((await reg(a, "box-1")).headers.get("x-ws")).toBe("1");
+  expect((await reg(b, "box-1")).status).toBe(403); // another machine's key
+  expect((await reg("machine-key", "box-1")).status).toBe(403); // not even the root key
+  expect((await reg(a, "box-2")).status).toBe(403); // a token cannot hop to another name
+  expect((await reg(b, "box-2")).headers.get("x-ws")).toBe("1");
+  expect(notices(hub).some((t) => /box-1/.test(t) && /(Refused|已拒绝)/.test(t))).toBe(true);
+  const a2 = await join("box-1"); // joining again replaces the machine's token and frees its name
+  expect((await reg(a, "box-1")).status).toBe(401);
+  hub.probeMs = 30;
+  expect((await reg(a2, "box-1")).headers.get("x-ws")).toBe("1");
+});
+
 test("after one good code the same login opens terminals without another for the grace period; another login or an expired grace asks again", async () => {
   const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
   const session = await ownerSession(hub), other = await ownerSession(hub);
