@@ -216,7 +216,26 @@ pub fn build_idr_frame(width: u32, height: u32, frame_idx: u64, idr_pic_id: u32)
     out
 }
 
+/// Build a non-IDR P access unit in which every macroblock is skipped (valid for the SPS/PPS above).
+pub fn build_p_skip_frame(width: u32, height: u32, frame_num: u32) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.write_ue(0); // first_mb_in_slice
+    bw.write_ue(5); // slice_type = P (all slices P)
+    bw.write_ue(0); // pic_parameter_set_id
+    bw.write_bits(frame_num & 0xF, 4); // frame_num (log2_max_frame_num = 4)
+    bw.write_bit(0); // num_ref_idx_active_override_flag
+    bw.write_bit(0); // ref_pic_list_modification_flag_l0
+    bw.write_bit(0); // adaptive_ref_pic_marking_mode_flag (nal_ref_idc != 0)
+    bw.write_se(0); // slice_qp_delta
+    bw.write_ue((width / 16) * (height / 16)); // mb_skip_run covers the whole picture
+    let rbsp = bw.finish_rbsp();
+    let mut out = Vec::with_capacity(rbsp.len() + 5);
+    wrap_nalu(0x41, &rbsp, &mut out); // nal_ref_idc=2, nal_unit_type=1
+    out
+}
+
 pub struct MockVideoSource {
+    on_demand: bool,
     width: u32,
     height: u32,
     fps: Arc<AtomicU32>,
@@ -233,6 +252,7 @@ impl MockVideoSource {
         let w = (width.max(16) / 16) * 16;
         let h = (height.max(16) / 16) * 16;
         Self {
+            on_demand: false,
             width: w,
             height: h,
             fps: Arc::new(AtomicU32::new(30)),
@@ -242,6 +262,13 @@ impl MockVideoSource {
             running: Arc::new(AtomicBool::new(false)),
             task: None,
         }
+    }
+
+    /// Keyframes only at start and after `force_keyframe()` (other frames are skipped P pictures).
+    pub fn new_on_demand(width: u32, height: u32) -> Self {
+        let mut s = Self::new(width, height);
+        s.on_demand = true;
+        s
     }
 
     pub fn keyframe_count(&self) -> u64 {
@@ -276,25 +303,35 @@ impl VideoSource for MockVideoSource {
         let force_ref = self.force_kf.clone();
         let kf_count = self.keyframes_emitted.clone();
         let running = self.running.clone();
+        let on_demand = self.on_demand;
 
         self.task = Some(tokio::spawn(async move {
             let start = Instant::now();
             let mut idx = 0u64;
             let mut idr_id = 0u32;
+            let mut p_num = 0u32;
             while running.load(Ordering::Relaxed) {
                 let target_fps = fps_ref.load(Ordering::Relaxed).clamp(5, 120);
-                let _forced = force_ref.swap(false, Ordering::Relaxed);
-                // Every frame emitted by the pure-Rust I_PCM mock is a valid self-contained IDR access unit
-                // so any decoder joining or requesting PLI recovers immediately.
-                let data = build_idr_frame(w, h, idx, idr_id);
-                idr_id = idr_id.wrapping_add(1);
-                kf_count.fetch_add(1, Ordering::Relaxed);
+                let forced = force_ref.swap(false, Ordering::Relaxed);
+                // Default: every frame is a self-contained I_PCM IDR so any decoder recovers immediately.
+                // On-demand: IDR only for the first frame / after a keyframe request, skipped P frames otherwise.
+                let is_key = !on_demand || forced || idx == 0;
+                let data = if is_key {
+                    p_num = 0;
+                    let d = build_idr_frame(w, h, idx, idr_id);
+                    idr_id = idr_id.wrapping_add(1);
+                    kf_count.fetch_add(1, Ordering::Relaxed);
+                    d
+                } else {
+                    p_num = (p_num + 1) & 0xF;
+                    build_p_skip_frame(w, h, p_num)
+                };
                 idx += 1;
 
                 let frame = EncodedFrame {
                     data,
                     timestamp_us: start.elapsed().as_micros() as u64,
-                    is_keyframe: true,
+                    is_keyframe: is_key,
                     width: w,
                     height: h,
                 };
@@ -317,7 +354,9 @@ impl VideoSource for MockVideoSource {
     fn reconfigure(&self, fps: u32, bitrate_kbps: u32) {
         self.fps.store(fps.clamp(5, 120), Ordering::Relaxed);
         self.bitrate_kbps.store(bitrate_kbps.clamp(250, 30_000), Ordering::Relaxed);
-        self.force_kf.store(true, Ordering::Relaxed);
+        if !self.on_demand {
+            self.force_kf.store(true, Ordering::Relaxed);
+        }
     }
 
     fn stop(&mut self) {

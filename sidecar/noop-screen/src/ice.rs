@@ -16,9 +16,12 @@ pub const STUN_BINDING_RESPONSE: u16 = 0x0101;
 pub const TURN_ALLOCATE_REQUEST: u16 = 0x0003;
 pub const TURN_ALLOCATE_RESPONSE: u16 = 0x0103;
 pub const TURN_ALLOCATE_ERROR: u16 = 0x0113;
-#[allow(dead_code)]
 pub const TURN_REFRESH_REQUEST: u16 = 0x0004;
+pub const TURN_REFRESH_RESPONSE: u16 = 0x0104;
+pub const TURN_REFRESH_ERROR: u16 = 0x0114;
 pub const TURN_CREATE_PERMISSION_REQUEST: u16 = 0x0008;
+pub const TURN_CREATE_PERMISSION_RESPONSE: u16 = 0x0108;
+pub const TURN_CREATE_PERMISSION_ERROR: u16 = 0x0118;
 pub const TURN_SEND_INDICATION: u16 = 0x0016;
 pub const TURN_DATA_INDICATION: u16 = 0x0017;
 
@@ -239,6 +242,7 @@ pub struct StunResponse {
     pub realm: Option<String>,
     pub nonce: Option<String>,
     pub error_code: Option<u16>,
+    pub lifetime: Option<u32>,
     pub data: Option<Vec<u8>>,
 }
 
@@ -282,6 +286,9 @@ pub fn parse_stun_message(buf: &[u8]) -> Option<StunResponse> {
             ATTR_REALM => resp.realm = std::str::from_utf8(val).ok().map(String::from),
             ATTR_NONCE => resp.nonce = std::str::from_utf8(val).ok().map(String::from),
             ATTR_DATA => resp.data = Some(val.to_vec()),
+            ATTR_LIFETIME if val.len() >= 4 => {
+                resp.lifetime = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
+            }
             ATTR_ERROR_CODE if val.len() >= 4 => {
                 let class = (val[2] & 0x07) as u16;
                 let number = val[3] as u16;
@@ -361,6 +368,50 @@ pub fn build_turn_allocate_auth(
     buf
 }
 
+/// Authenticated TURN Refresh request (`lifetime_secs == 0` releases the allocation).
+pub fn build_turn_refresh(
+    tx_id: [u8; 12],
+    username: &str,
+    realm: &str,
+    nonce: &str,
+    password: &str,
+    lifetime_secs: u32,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(128);
+    buf.extend_from_slice(&TURN_REFRESH_REQUEST.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    buf.extend_from_slice(&tx_id);
+    push_attr(&mut buf, ATTR_LIFETIME, &lifetime_secs.to_be_bytes());
+    push_attr(&mut buf, ATTR_USERNAME, username.as_bytes());
+    push_attr(&mut buf, ATTR_REALM, realm.as_bytes());
+    push_attr(&mut buf, ATTR_NONCE, nonce.as_bytes());
+    let key = turn_long_term_key(username, realm, password);
+    append_message_integrity(&mut buf, &key);
+    buf
+}
+
+/// Test helper: build a minimal TURN server response (optionally with LIFETIME, ERROR-CODE, NONCE).
+#[cfg(test)]
+pub fn build_test_response(msg_type: u16, tx_id: [u8; 12], lifetime: Option<u32>, error: Option<u16>, nonce: Option<&str>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&msg_type.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    buf.extend_from_slice(&tx_id);
+    if let Some(l) = lifetime {
+        push_attr(&mut buf, ATTR_LIFETIME, &l.to_be_bytes());
+    }
+    if let Some(code) = error {
+        push_attr(&mut buf, ATTR_ERROR_CODE, &[0, 0, (code / 100) as u8, (code % 100) as u8]);
+    }
+    if let Some(n) = nonce {
+        push_attr(&mut buf, ATTR_NONCE, n.as_bytes());
+    }
+    finalize_stun_len(&mut buf);
+    buf
+}
+
 pub fn build_turn_create_permission(
     tx_id: [u8; 12],
     peer: SocketAddr,
@@ -406,6 +457,8 @@ pub struct TurnAllocation {
     pub realm: String,
     pub nonce: String,
     pub password: String,
+    /// Allocation lifetime granted by the server (seconds).
+    pub lifetime_secs: u32,
 }
 
 #[cfg(test)]
@@ -444,6 +497,17 @@ mod tests {
         assert_eq!(parsed.msg_type, TURN_SEND_INDICATION);
         assert_eq!(parsed.peer_addr, Some(peer));
         assert_eq!(parsed.data.as_deref(), Some(payload.as_slice()));
+    }
+
+    #[test]
+    fn turn_refresh_roundtrip_and_lifetime_parse() {
+        let tx = [5u8; 12];
+        let pkt = build_turn_refresh(tx, "u", "realm", "nonce", "pw", 600);
+        let parsed = parse_stun_message(&pkt).unwrap();
+        assert_eq!(parsed.msg_type, TURN_REFRESH_REQUEST);
+        assert_eq!(parsed.lifetime, Some(600));
+        let resp = build_test_response(TURN_REFRESH_RESPONSE, tx, Some(300), None, None);
+        assert_eq!(parse_stun_message(&resp).unwrap().lifetime, Some(300));
     }
 
     #[test]

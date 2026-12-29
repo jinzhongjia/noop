@@ -71,7 +71,8 @@ impl InputInjector for MacOsInputInjector {
             MouseButton::Left => 0,
             MouseButton::Middle => 1,
             MouseButton::Right => 2,
-            MouseButton::Back | MouseButton::Forward => 1,
+            MouseButton::Back => 3,
+            MouseButton::Forward => 4,
         };
         let (has_pos, px, py) = match (x, y) {
             (Some(px), Some(py)) => (1, px, py),

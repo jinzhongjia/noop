@@ -3187,6 +3187,7 @@ function TerminalSwitch(props: { hub: Hub; host: string; onOpen: () => void }) {
       const r = await props.hub.api("POST", "/api/term/enable", { host: props.host, enabled, ...(code ? { totp: code } : {}) });
       if (!r.ok) { error.set(String(r.data.error ?? `HTTP ${r.status}`)); totp.set(""); return; } // each code works once: type a new one
       on.set(enabled); asking.set(false); totp.set("");
+      pollUntil = Date.now() + 60_000;
       if (!enabled) online.set(false);
     } finally { busy.set(false); }
   };
@@ -3243,8 +3244,11 @@ function ScreenSwitch(props: { hub: Hub; host: string; onOpen: () => void }) {
     const d = r.data as { hosts?: string[]; enabled?: string[] };
     on.set((d.enabled ?? []).includes(props.host)); online.set((d.hosts ?? []).includes(props.host)); loaded.set(true);
   };
+  // Poll only inside a bounded window (page open or a toggle just made): a host enabled by its own config is
+  // legitimately online && !on forever and must not cost a Worker request every few seconds.
+  let pollUntil = Date.now() + 60_000;
   void load();
-  const poll = setInterval(() => { if (untracked(on) !== untracked(online)) void load(); }, 5000);
+  const poll = setInterval(() => { if (Date.now() < pollUntil && untracked(on) !== untracked(online)) void load(); }, 5000);
   cleanup(() => clearInterval(poll));
   const set = async (enabled: boolean, code = "") => {
     busy.set(true); error.set("");

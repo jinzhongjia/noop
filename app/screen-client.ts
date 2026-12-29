@@ -45,6 +45,9 @@ export class ScreenSession {
   private ws: ScreenSocket | null = null;
   private peer: ScreenPeerBridge | null = null;
   private closing = false;
+  /** Bumped by every start() and by close(); an async step of an older attempt compares it and gives up. */
+  private gen = 0;
+  private gotOffer = false;
   private timers: ReturnType<typeof setTimeout>[] = [];
   private ping: ReturnType<typeof setInterval> | undefined;
   private pendingOffer: string | null = null;
@@ -85,6 +88,8 @@ export class ScreenSession {
   async start(host: string, totp = "", opts: { fps?: number; bitrateKbps?: number } = {}): Promise<boolean> {
     if (this.state === "connecting" || this.state === "connected") return false;
     this.closing = false;
+    const gen = ++this.gen;
+    this.gotOffer = false;
     const prev = this.ws;
     this.ws = null;
     try { prev?.close(1000, "replaced"); } catch {}
@@ -110,7 +115,7 @@ export class ScreenSession {
       }),
     ]);
     clearTimeout(timer);
-    if (this.closing) return false;
+    if (this.closing || gen !== this.gen) return false;
     const ticket = r.data.ticket;
     if (!r.ok || typeof ticket !== "string") {
       this.set("closed", String(r.data.error ?? `HTTP ${r.status}`), String(r.data.code ?? ""));
@@ -125,7 +130,7 @@ export class ScreenSession {
     const ws = (this.ws = this.o.open(url));
 
     this.timers.push(setTimeout(() => {
-      if (this.state === "connecting" && !this.pendingOffer && !this.peer) {
+      if (gen === this.gen && this.state === "connecting" && !this.gotOffer) {
         this.fail("The machine did not answer");
       }
     }, READY_MS));
@@ -139,6 +144,7 @@ export class ScreenSession {
         return;
       }
       if (d?.type === "rtc.offer" && typeof d.sdp === "string") {
+        this.gotOffer = true;
         if (this.peer) this.peer.handleOffer(d.sdp);
         else this.pendingOffer = d.sdp;
         return;
@@ -219,6 +225,7 @@ export class ScreenSession {
 
   close() {
     this.closing = true;
+    this.gen++;
     if (this.ws && this.ws.readyState === 1) {
       try { this.ws.send(JSON.stringify({ type: "rtc.close", reason: "closed" })); } catch {}
     }

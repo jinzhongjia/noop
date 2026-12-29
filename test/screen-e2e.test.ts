@@ -117,11 +117,11 @@ test.skipIf(!existsSync(SIDECAR_BIN))("full E2E WebRTC remote control: signaling
   const origSpawn = (await import("../src/screen")).spawnSidecar;
 
   stopHost = startScreenHost(
-    { cloud: { url: baseUrl }, server: { token: "machine-key" }, screen: { enabled: true, source: "mock" } },
+    { cloud: { url: baseUrl }, server: { token: "machine-key" }, screen: { enabled: true, source: "mock-ondemand" } },
     "box-1",
     {
       bin: SIDECAR_BIN,
-      source: "mock",
+      source: "mock-ondemand",
       spawn: (opts) => {
         const handle = origSpawn({
           ...opts,
@@ -156,6 +156,7 @@ test.skipIf(!existsSync(SIDECAR_BIN))("full E2E WebRTC remote control: signaling
 
   let videoFrames = 0;
   let keyframes = 0;
+  let keyframesAtRequest = -1;
   let videoBytes = 0;
   let motionOpen = false;
   let inputOpen = false;
@@ -222,6 +223,7 @@ test.skipIf(!existsSync(SIDECAR_BIN))("full E2E WebRTC remote control: signaling
       }
       if (videoFrames >= 2 && !sentKeyframeReq) {
         sentKeyframeReq = true;
+        keyframesAtRequest = keyframes;
         session.requestKeyframe();
       }
     }
@@ -240,9 +242,9 @@ test.skipIf(!existsSync(SIDECAR_BIN))("full E2E WebRTC remote control: signaling
   expect(await session.start("box-1", "", { fps: 30, bitrateKbps: 2000 })).toBe(true);
 
   await waitUntil(
-    () => videoFrames >= 4 && keyframes >= 2 && motionOpen && inputOpen && gotPong,
+    () => videoFrames >= 4 && keyframesAtRequest >= 0 && keyframes > keyframesAtRequest && motionOpen && inputOpen && gotPong,
     15_000,
-    `video+dc loopback (frames=${videoFrames}, kf=${keyframes}, motion=${motionOpen}, input=${inputOpen}, pong=${gotPong})`,
+    `video+dc loopback (frames=${videoFrames}, kf=${keyframes}, kfAtReq=${keyframesAtRequest}, motion=${motionOpen}, input=${inputOpen}, pong=${gotPong})`,
   );
 
   expect(videoBytes).toBeGreaterThan(1000);

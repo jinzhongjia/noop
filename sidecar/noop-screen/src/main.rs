@@ -102,8 +102,14 @@ async fn main() {
         }
     };
 
-    let use_mock_input = source_mode == SourceMode::Mock;
-    let video_source = create_video_source(source_mode);
+    let use_mock_input = matches!(source_mode, SourceMode::Mock | SourceMode::MockOnDemand);
+    let video_source = match create_video_source(source_mode) {
+        Ok(v) => v,
+        Err(e) => {
+            emit(&StdoutEvt::Error { message: e });
+            std::process::exit(1);
+        }
+    };
     let injector = create_input_injector(use_mock_input);
 
     if let Err(e) = run_server_session(

@@ -45,6 +45,10 @@ impl VideoSource for WindowsVideoSource {
         self.fallback.dimensions()
     }
 
+    fn failure(&self) -> Option<String> {
+        self.fallback.failure()
+    }
+
     fn name(&self) -> &'static str {
         "windows-dxgi-mf-fallback"
     }

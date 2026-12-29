@@ -31,6 +31,8 @@ pub enum SourceMode {
     Native,
     Ffmpeg,
     Mock,
+    /// Mock whose keyframes only appear at start or when requested (for keyframe-request tests).
+    MockOnDemand,
 }
 
 impl SourceMode {
@@ -39,6 +41,7 @@ impl SourceMode {
             "native" => Self::Native,
             "ffmpeg" => Self::Ffmpeg,
             "mock" => Self::Mock,
+            "mock-ondemand" => Self::MockOnDemand,
             _ => Self::Auto,
         }
     }
@@ -65,42 +68,63 @@ pub trait VideoSource: Send + Sync {
     #[allow(dead_code)]
     fn dimensions(&self) -> (u32, u32);
 
+    /// Why capture ended on its own (encoder crash, ...). The frame channel closing is the signal;
+    /// this supplies the reason. `None` while healthy.
+    fn failure(&self) -> Option<String> {
+        None
+    }
+
     fn name(&self) -> &'static str;
 }
 
 /// Instantiate the best available `VideoSource` for the current platform and mode.
-pub fn create_video_source(mode: SourceMode) -> Box<dyn VideoSource> {
+///
+/// Mock video is only ever returned for the explicit mock modes; when no real capture backend
+/// works the caller gets an error instead of synthetic video.
+pub fn create_video_source(mode: SourceMode) -> Result<Box<dyn VideoSource>, String> {
     match mode {
-        SourceMode::Mock => Box::new(mock::MockVideoSource::new(160, 128)),
-        SourceMode::Ffmpeg => Box::new(ffmpeg::FfmpegVideoSource::new()),
+        SourceMode::Mock => Ok(Box::new(mock::MockVideoSource::new(160, 128))),
+        SourceMode::MockOnDemand => Ok(Box::new(mock::MockVideoSource::new_on_demand(160, 128))),
+        SourceMode::Ffmpeg => {
+            #[cfg(target_os = "linux")]
+            if let Some(reason) = linux::unsupported_reason() {
+                return Err(reason);
+            }
+            if !ffmpeg::ffmpeg_available() {
+                return Err("ffmpeg not found in PATH".into());
+            }
+            Ok(Box::new(ffmpeg::FfmpegVideoSource::new()))
+        }
         SourceMode::Native | SourceMode::Auto => {
+            #[cfg(target_os = "linux")]
+            if let Some(reason) = linux::unsupported_reason() {
+                return Err(reason);
+            }
             #[cfg(target_os = "macos")]
             {
                 if let Some(src) = macos::MacOsVideoSource::try_new() {
-                    return Box::new(src);
+                    return Ok(Box::new(src));
                 }
             }
             #[cfg(target_os = "windows")]
             {
                 if let Some(src) = windows::WindowsVideoSource::try_new() {
-                    return Box::new(src);
+                    return Ok(Box::new(src));
                 }
             }
             #[cfg(target_os = "linux")]
             {
                 if let Some(src) = linux::LinuxVideoSource::try_new() {
-                    return Box::new(src);
+                    return Ok(Box::new(src));
                 }
             }
             if mode == SourceMode::Native {
-                tracing::warn!("native VideoSource unavailable; falling back to mock");
-                Box::new(mock::MockVideoSource::new(160, 128))
+                Err("native screen capture is unavailable (check platform support, Screen Recording permission, ffmpeg)".into())
             } else if ffmpeg::ffmpeg_available() {
                 tracing::info!("native VideoSource unavailable; using ffmpeg fallback");
-                Box::new(ffmpeg::FfmpegVideoSource::new())
+                Ok(Box::new(ffmpeg::FfmpegVideoSource::new()))
             } else {
-                tracing::warn!("neither native capture nor ffmpeg available; using mock source");
-                Box::new(mock::MockVideoSource::new(160, 128))
+                Err("no screen capture backend available: native capture unavailable and ffmpeg not found in PATH (use --source mock for synthetic video)".into())
             }
         }
     }

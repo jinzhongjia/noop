@@ -184,3 +184,28 @@ test("machine key cannot request screen ticket or list screen hosts", async () =
   expect((await hub.handle(req("/api/screen/ticket", { token: "machine-key", body: { host: "box-1" } }))).status).toBe(403);
   expect((await hub.handle(req("/api/screen/hosts", { token: "machine-key" }))).status).toBe(403);
 });
+
+test("a host registration that finishes probing after the off switch is refused", async () => {
+  const { hub, socks } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  hub.probeMs = 40;
+  const session = await hub.newSession("owner@example.com", "Mozilla/5.0 Safari");
+  await machineOnline(hub);
+  const pending = hub.handle(req("/api/screen/host", { token: "machine-key", host: "box-1", ws: true }));
+  const off = await hub.handle(req("/api/screen/enable", { token: session, body: { host: "box-1", enabled: false } }));
+  expect(off.status).toBe(200);
+  expect((await pending).status).toBe(403);
+  expect(socks.filter((s) => s.tags.includes("sh:box-1") && s.ws.readyState === 1)).toHaveLength(0);
+});
+
+test("each owner session keeps its own remote screen unlock", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const a = await hub.newSession("owner@example.com", "Mozilla/5.0 Safari");
+  const b = await hub.newSession("owner@example.com", "Mozilla/5.0 Firefox");
+  await machineOnline(hub);
+  const ticket = (token: string, totp?: string) => hub.handle(req("/api/screen/ticket", { token, body: { host: "box-1", ...(totp ? { totp } : {}) } }));
+  expect((await ticket(a, await freshCode(hub))).status).toBe(200);
+  expect((await ticket(a)).status).toBe(200);
+  expect((await ticket(b)).status).toBe(403);
+  expect((await ticket(b, await freshCode(hub))).status).toBe(200);
+  expect((await ticket(a)).status).toBe(200);
+});

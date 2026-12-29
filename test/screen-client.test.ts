@@ -135,3 +135,62 @@ test("daemon NDJSON parser handles chunk boundaries and envIceServers builds TUR
   });
   expect(merged.length).toBe(2);
 });
+
+test("mergeIceServers lets NOOP_STUN_URLS override the Worker's STUN defaults but keeps its TURN", () => {
+  const worker = [
+    { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] },
+    { urls: ["turn:t.example:3478"], username: "u", credential: "c" },
+  ];
+  expect(mergeIceServers(worker, { NOOP_STUN_URLS: "stun:custom.internal:3478" })).toEqual([
+    { urls: ["stun:custom.internal:3478"] },
+    worker[1],
+  ]);
+  expect(mergeIceServers(worker, {})).toEqual(worker);
+});
+
+function fakeSocket() {
+  const ws: ScreenSocket & { sent: string[] } = {
+    sent: [], readyState: 1, onopen: null, onmessage: null, onclose: null,
+    send(d) { ws.sent.push(d); }, close() { ws.readyState = 3; },
+  };
+  return ws;
+}
+
+test("ScreenSession ignores a ticket that resolves after close() and a newer start()", async () => {
+  const opened: string[] = [];
+  const resolvers: ((v: { ok: boolean; status: number; data: Record<string, unknown> }) => void)[] = [];
+  const session = new ScreenSession({
+    api: () => new Promise((res) => resolvers.push(res)),
+    wsBase: "https://hub.example", token: "s", changed: () => {},
+    open: (url) => { opened.push(url); return fakeSocket(); },
+  });
+  const a = session.start("box-1");
+  session.close();
+  const b = session.start("box-1");
+  resolvers[1]({ ok: true, status: 200, data: { ticket: "B" } });
+  resolvers[0]({ ok: true, status: 200, data: { ticket: "A" } });
+  expect(await a).toBe(false);
+  expect(await b).toBe(true);
+  expect(opened).toEqual(["wss://hub.example/api/screen?ticket=B&token=s"]);
+});
+
+test("ScreenSession gives up when no offer arrives even with a peer bridge attached", async () => {
+  const realSet = globalThis.setTimeout;
+  const fns: (() => void)[] = [];
+  (globalThis as any).setTimeout = (fn: () => void, ms?: number) => { if (ms === 16_000) { fns.push(fn); return 0; } return realSet(fn, ms); };
+  try {
+    const peer: ScreenPeerBridge = { setIceServers() {}, handleOffer() {}, handleIce() {}, setQuality() {}, sendClipboard() {}, requestKeyframe() {}, close() {} };
+    const session = new ScreenSession({
+      api: async () => ({ ok: true, status: 200, data: { ticket: "T" } }),
+      wsBase: "https://hub.example", token: "s", changed: () => {}, open: () => fakeSocket(),
+    });
+    session.attachPeer(peer);
+    await session.start("box-1");
+    expect(fns).toHaveLength(1);
+    fns[0]();
+    expect(session.state).toBe("closed");
+    expect(session.error).toBe("The machine did not answer");
+  } finally {
+    globalThis.setTimeout = realSet;
+  }
+});

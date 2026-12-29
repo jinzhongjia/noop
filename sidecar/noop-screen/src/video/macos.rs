@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -39,6 +40,9 @@ unsafe impl Sync for SendHandle {}
 
 struct CallbackCtx {
     tx: mpsc::Sender<EncodedFrame>,
+    /// Set after a dropped frame: dependent (non-key) frames are useless, so hold them back until the
+    /// next IDR (the encoder's max keyframe interval is 2 s; PLI/FIR requests shorten that).
+    wait_key: AtomicBool,
 }
 
 extern "C" fn on_encoded_frame(
@@ -54,6 +58,9 @@ extern "C" fn on_encoded_frame(
         return;
     }
     let cb_ctx = unsafe { &*(ctx as *const CallbackCtx) };
+    if cb_ctx.wait_key.load(Ordering::Relaxed) && is_keyframe == 0 {
+        return;
+    }
     let bytes = unsafe { slice::from_raw_parts(data, len) }.to_vec();
     let frame = EncodedFrame {
         data: bytes,
@@ -62,7 +69,14 @@ extern "C" fn on_encoded_frame(
         width,
         height,
     };
-    let _ = cb_ctx.tx.try_send(frame);
+    match cb_ctx.tx.try_send(frame) {
+        Ok(()) => {
+            if is_keyframe != 0 {
+                cb_ctx.wait_key.store(false, Ordering::Relaxed);
+            }
+        }
+        Err(_) => cb_ctx.wait_key.store(true, Ordering::Relaxed),
+    }
 }
 
 pub struct MacOsVideoSource {
@@ -99,7 +113,7 @@ impl VideoSource for MacOsVideoSource {
         tx: mpsc::Sender<EncodedFrame>,
     ) -> Result<(), String> {
         self.stop();
-        let boxed = Box::new(CallbackCtx { tx });
+        let boxed = Box::new(CallbackCtx { tx, wait_key: AtomicBool::new(false) });
         let ctx_ptr = Box::into_raw(boxed);
         let mut w = 0u32;
         let mut h = 0u32;

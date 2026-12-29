@@ -1383,6 +1383,8 @@ export class Hub extends DurableObject<Env> {
       if (this.screenHeldOff(hostName)) return json({ error: "remote screen switched off" }, 403);
       const old = screenHostSockets(this.termSockets, hostName);
       const alive = old.length ? await this.probeScreenSockets(old) : [];
+      // The off switch may have been flipped while we were probing; its handler only closed the sockets it knew about.
+      if (this.screenHeldOff(hostName)) return json({ error: "remote screen switched off" }, 403);
       for (const o of old) try { o.close(1000, "replaced"); } catch {}
       if (alive.length && this.termAlertDue(`screen-twice:${hostName}`)) {
         const was = alive.map((w) => (w as unknown as WebSocket).deserializeAttachment?.() as { ip?: string } | null).map((a) => a?.ip).filter(Boolean).join(", ");
@@ -1456,15 +1458,18 @@ export class Hub extends DurableObject<Env> {
       if (openScreenSessions(this.termSockets) >= MAX_SCREEN_SESSIONS) {
         return json({ error: L("Too many open remote screen sessions", "打开的远程控制会话太多了"), code: "busy" }, 429);
       }
-      const unlocked = unlockedFor(this.get("screen_unlock"), who.session);
-      if (!unlocked || body?.totp) {
+      // One unlock record per owner session, so another browser's ticket never overwrites this one's grace period.
+      const unlocks: Record<string, number> = {};
+      for (const [s, u] of Object.entries((this.get("screen_unlock") ?? {}) as Record<string, unknown>)) if (Number(u) > Date.now()) unlocks[s] = Number(u);
+      if (!(unlocks[who.session] > Date.now()) || body?.totp) {
         const bad = await this.askTotp(req, body?.totp, L(`asked for remote screen on ${host}`, `想远程控制 ${host}`));
         if (bad) return bad;
-        this.set("screen_unlock", { session: who.session, until: Date.now() + SCREEN_GRACE_MS });
+        unlocks[who.session] = Date.now() + SCREEN_GRACE_MS;
+        this.set("screen_unlock", unlocks);
       }
       const params = clampScreenParams(body);
       const iceServers = await buildIceServers(this.env, who.session);
-      const until = Number(this.get("screen_unlock")?.until) || 0;
+      const until = unlocks[who.session] || 0;
       const ticket = this.screenTickets.issue(who.session, host, req.headers.get("user-agent") ?? "", params, iceServers);
       return json({ ticket, ice_servers: iceServers, fps: params.fps, bitrate_kbps: params.bitrate_kbps, unlocked_until: until });
     }

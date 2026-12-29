@@ -94,12 +94,15 @@ export function mergeIceServers(workerServers: unknown, env: Record<string, stri
   if (!list.length) {
     return fallback.length ? fallback : [{ urls: DEFAULT_STUN_URLS }];
   }
+  const isStun = (s: IceServer) => (Array.isArray(s.urls) ? s.urls : [s.urls]).every((u) => /^stuns?:/i.test(String(u)));
+  const stun = parseUrls(env.NOOP_STUN_URLS).filter((u) => /^stuns?:/i.test(u));
   if (!hasTurn(list)) {
     for (const s of fallback) {
       if (hasTurn([s])) list.push(s);
     }
   }
-  return list;
+  // An explicit daemon-side STUN list overrides the Worker's default STUN entries (TURN entries are kept).
+  return stun.length ? [{ urls: stun }, ...list.filter((s) => !isStun(s))] : list;
 }
 
 export type SidecarEvent =

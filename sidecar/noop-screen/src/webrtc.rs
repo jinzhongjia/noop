@@ -16,10 +16,11 @@ use tokio::sync::mpsc;
 
 use crate::ice::{
     build_stun_binding_request, build_turn_allocate_auth, build_turn_allocate_unauth,
-    build_turn_create_permission, build_turn_send_indication, discover_local_ipv4,
-    extract_stun_endpoints, extract_turn_endpoints, is_stun_packet, parse_stun_message,
-    TurnAllocation, STUN_BINDING_RESPONSE, TURN_ALLOCATE_ERROR, TURN_ALLOCATE_RESPONSE,
-    TURN_DATA_INDICATION,
+    build_turn_create_permission, build_turn_refresh, build_turn_send_indication,
+    discover_local_ipv4, extract_stun_endpoints, extract_turn_endpoints, is_stun_packet,
+    parse_stun_message, StunResponse, TurnAllocation, STUN_BINDING_RESPONSE, TURN_ALLOCATE_ERROR,
+    TURN_ALLOCATE_RESPONSE, TURN_CREATE_PERMISSION_ERROR, TURN_CREATE_PERMISSION_RESPONSE,
+    TURN_DATA_INDICATION, TURN_REFRESH_ERROR, TURN_REFRESH_RESPONSE,
 };
 use crate::input::InputInjector;
 use crate::protocol::{
@@ -27,6 +28,9 @@ use crate::protocol::{
     MOTION_TYPE_ABS, MOTION_TYPE_REL,
 };
 use crate::video::{contains_idr, EncodedFrame, VideoSource};
+
+/// Total time budget for TURN allocation attempts across all endpoints of one socket.
+const TURN_ALLOCATE_BUDGET: Duration = Duration::from_secs(6);
 
 struct BoundSocket {
     sock: Arc<UdpSocket>,
@@ -71,14 +75,27 @@ async fn bind_sockets(ice_servers: &[IceServer]) -> Result<(Vec<BoundSocket>, Ve
                 }
             }
             let turn_eps = extract_turn_endpoints(ice_servers);
-            for ep in turn_eps.into_iter().take(1) {
-                if let Some(alloc) = allocate_turn(&sock, ep.addr, &ep.username, &ep.credential).await {
+            // Try every configured endpoint until one allocates, within a bounded startup budget.
+            let turn_deadline = tokio::time::Instant::now() + TURN_ALLOCATE_BUDGET;
+            for ep in turn_eps {
+                let attempt = tokio::time::timeout_at(
+                    turn_deadline,
+                    allocate_turn(&sock, ep.addr, &ep.username, &ep.credential),
+                )
+                .await;
+                let Ok(alloc) = attempt else {
+                    tracing::warn!("TURN allocation budget exhausted");
+                    break;
+                };
+                if let Some(alloc) = alloc {
                     if let Ok(cand) = Candidate::relayed(alloc.relayed_addr, local_addr, Protocol::Udp) {
                         tracing::info!(relayed = %alloc.relayed_addr, "gathered TURN relay candidate");
                         candidates.push(cand);
                         turn_alloc = Some(alloc);
                         break;
                     }
+                } else {
+                    tracing::warn!(server = %ep.addr, "TURN allocation failed; trying next endpoint");
                 }
             }
         }
@@ -182,6 +199,7 @@ async fn allocate_turn(
                             realm,
                             nonce,
                             password: password.to_string(),
+                            lifetime_secs: resp.lifetime.unwrap_or(600),
                         });
                     }
                 }
@@ -197,7 +215,13 @@ struct UdpRxPacket {
     data: Vec<u8>,
 }
 
-fn spawn_udp_readers(sockets: &[BoundSocket]) -> (mpsc::Receiver<UdpRxPacket>, Vec<tokio::task::JoinHandle<()>>) {
+enum UdpEvent {
+    Packet(UdpRxPacket),
+    /// Non-data STUN message from a TURN server (responses to Refresh / CreatePermission).
+    TurnResponse { local_addr: SocketAddr, msg: StunResponse },
+}
+
+fn spawn_udp_readers(sockets: &[BoundSocket]) -> (mpsc::Receiver<UdpEvent>, Vec<tokio::task::JoinHandle<()>>) {
     let (tx, rx) = mpsc::channel(512);
     let mut handles = Vec::new();
     for bs in sockets {
@@ -217,14 +241,16 @@ fn spawn_udp_readers(sockets: &[BoundSocket]) -> (mpsc::Receiver<UdpRxPacket>, V
                                 if let Some(msg) = parse_stun_message(slice) {
                                     if msg.msg_type == TURN_DATA_INDICATION {
                                         if let (Some(peer), Some(data)) = (msg.peer_addr, msg.data) {
-                                            let _ = tx.send(UdpRxPacket { local_addr: relayed, from: peer, data }).await;
+                                            let _ = tx.send(UdpEvent::Packet(UdpRxPacket { local_addr: relayed, from: peer, data })).await;
                                         }
+                                    } else {
+                                        let _ = tx.send(UdpEvent::TurnResponse { local_addr, msg }).await;
                                     }
                                 }
                                 continue;
                             }
                         }
-                        if tx.send(UdpRxPacket { local_addr, from, data: slice.to_vec() }).await.is_err() {
+                        if tx.send(UdpEvent::Packet(UdpRxPacket { local_addr, from, data: slice.to_vec() })).await.is_err() {
                             break;
                         }
                     }
@@ -264,19 +290,163 @@ async fn send_packet(
     }
 }
 
-async fn ensure_turn_permission(sockets: &[BoundSocket], peer_addr: SocketAddr) {
-    for bs in sockets {
-        if let Some(ref turn) = bs.turn {
-            let pkt = build_turn_create_permission(
-                random_tx_id(),
-                peer_addr,
-                &turn.username,
-                &turn.realm,
-                &turn.nonce,
-                &turn.password,
-            );
-            let _ = bs.sock.send_to(&pkt, turn.server_addr).await;
+/// TURN permission lifetime is 300 s (RFC 8656 section 9); renew well before expiry.
+const TURN_PERM_LIFETIME: Duration = Duration::from_secs(300);
+const TURN_PERM_RENEW_AFTER: Duration = Duration::from_secs(240);
+/// Initial retransmission timeout for TURN transactions (doubles each attempt).
+const TURN_RTO: Duration = Duration::from_millis(500);
+const TURN_MAX_ATTEMPTS: u32 = 5;
+const TURN_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+struct PendingTx {
+    tx_id: [u8; 12],
+    sent: Instant,
+    attempts: u32,
+}
+
+enum TxAction {
+    None,
+    SendNew([u8; 12]),
+    Resend([u8; 12]),
+    GaveUp,
+}
+
+/// Decide what to do for a (possibly pending) transaction that is due at `due_at`.
+fn next_tx_action(pending: &mut Option<PendingTx>, due_at: Instant, now: Instant) -> TxAction {
+    match pending {
+        None if now >= due_at => {
+            let tx_id = random_tx_id();
+            *pending = Some(PendingTx { tx_id, sent: now, attempts: 1 });
+            TxAction::SendNew(tx_id)
         }
+        Some(p) if now.duration_since(p.sent) >= TURN_RTO * (1u32 << (p.attempts - 1).min(4)) => {
+            if p.attempts >= TURN_MAX_ATTEMPTS {
+                *pending = None;
+                TxAction::GaveUp
+            } else {
+                p.attempts += 1;
+                p.sent = now;
+                TxAction::Resend(p.tx_id)
+            }
+        }
+        _ => TxAction::None,
+    }
+}
+
+struct PermEntry {
+    renew_at: Instant,
+    pending: Option<PendingTx>,
+    /// Permission is usable until this instant; set only after a success response.
+    granted_until: Option<Instant>,
+}
+
+/// Per-socket TURN client state: allocation refresh and per-peer permission lifecycle.
+struct TurnClient {
+    sock: Arc<UdpSocket>,
+    local_addr: SocketAddr,
+    alloc: TurnAllocation,
+    refresh_at: Instant,
+    refresh_pending: Option<PendingTx>,
+    perms: HashMap<SocketAddr, PermEntry>,
+}
+
+impl TurnClient {
+    fn new(sock: Arc<UdpSocket>, local_addr: SocketAddr, alloc: TurnAllocation, now: Instant) -> Self {
+        let refresh_at = now + Duration::from_secs((alloc.lifetime_secs / 2).max(1) as u64);
+        Self { sock, local_addr, alloc, refresh_at, refresh_pending: None, perms: HashMap::new() }
+    }
+
+    /// Register a peer address that needs a permission (idempotent).
+    fn add_peer(&mut self, peer: SocketAddr, now: Instant) {
+        self.perms.entry(peer).or_insert(PermEntry { renew_at: now, pending: None, granted_until: None });
+    }
+
+    #[cfg(test)]
+    fn is_granted(&self, peer: SocketAddr, now: Instant) -> bool {
+        self.perms.get(&peer).and_then(|p| p.granted_until).map(|t| t > now).unwrap_or(false)
+    }
+
+    async fn send_refresh(&self, tx_id: [u8; 12]) {
+        let a = &self.alloc;
+        let pkt = build_turn_refresh(tx_id, &a.username, &a.realm, &a.nonce, &a.password, 600);
+        let _ = self.sock.send_to(&pkt, a.server_addr).await;
+    }
+
+    async fn send_permission(&self, tx_id: [u8; 12], peer: SocketAddr) {
+        let a = &self.alloc;
+        let pkt = build_turn_create_permission(tx_id, peer, &a.username, &a.realm, &a.nonce, &a.password);
+        let _ = self.sock.send_to(&pkt, a.server_addr).await;
+    }
+
+    /// Drive timers: allocation refresh, permission (re)creation, retransmission.
+    async fn tick(&mut self, now: Instant) {
+        match next_tx_action(&mut self.refresh_pending, self.refresh_at, now) {
+            TxAction::SendNew(id) | TxAction::Resend(id) => self.send_refresh(id).await,
+            TxAction::GaveUp => {
+                tracing::warn!("TURN refresh unanswered; will retry");
+                self.refresh_at = now + TURN_RETRY_BACKOFF;
+            }
+            TxAction::None => {}
+        }
+        let peers: Vec<SocketAddr> = self.perms.keys().copied().collect();
+        for peer in peers {
+            let Some(entry) = self.perms.get_mut(&peer) else { continue };
+            match next_tx_action(&mut entry.pending, entry.renew_at, now) {
+                TxAction::SendNew(id) | TxAction::Resend(id) => self.send_permission(id, peer).await,
+                TxAction::GaveUp => {
+                    tracing::warn!(%peer, "TURN CreatePermission unanswered; will retry");
+                    entry.renew_at = now + TURN_RETRY_BACKOFF;
+                }
+                TxAction::None => {}
+            }
+        }
+    }
+
+    /// Process a TURN response; returns whether it matched one of our transactions.
+    fn handle_response(&mut self, msg: &StunResponse, now: Instant) -> bool {
+        let is_error = msg.msg_type == TURN_REFRESH_ERROR || msg.msg_type == TURN_CREATE_PERMISSION_ERROR;
+        // 401/438: server rotated the nonce; adopt the new one and retry right away.
+        let nonce_retry = is_error && matches!(msg.error_code, Some(401) | Some(438));
+        if nonce_retry {
+            if let Some(n) = &msg.nonce {
+                self.alloc.nonce = n.clone();
+            }
+            if let Some(r) = &msg.realm {
+                self.alloc.realm = r.clone();
+            }
+        }
+
+        if self.refresh_pending.as_ref().map(|p| p.tx_id == msg.tx_id).unwrap_or(false) {
+            self.refresh_pending = None;
+            if msg.msg_type == TURN_REFRESH_RESPONSE {
+                let life = msg.lifetime.unwrap_or(self.alloc.lifetime_secs);
+                if life == 0 {
+                    tracing::warn!("TURN allocation released by server");
+                } else {
+                    self.alloc.lifetime_secs = life;
+                    self.refresh_at = now + Duration::from_secs((life / 2).max(1) as u64);
+                }
+            } else {
+                tracing::warn!(code = ?msg.error_code, "TURN refresh rejected");
+                self.refresh_at = if nonce_retry { now } else { now + TURN_RETRY_BACKOFF };
+            }
+            return true;
+        }
+
+        for (peer, entry) in self.perms.iter_mut() {
+            if entry.pending.as_ref().map(|p| p.tx_id == msg.tx_id).unwrap_or(false) {
+                entry.pending = None;
+                if msg.msg_type == TURN_CREATE_PERMISSION_RESPONSE {
+                    entry.granted_until = Some(now + TURN_PERM_LIFETIME);
+                    entry.renew_at = now + TURN_PERM_RENEW_AFTER;
+                } else {
+                    tracing::warn!(%peer, code = ?msg.error_code, "TURN CreatePermission rejected");
+                    entry.renew_at = if nonce_retry { now } else { now + TURN_RETRY_BACKOFF };
+                }
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -310,6 +480,14 @@ pub async fn run_server_session(
 ) -> Result<(), String> {
     let (sockets, candidates) = bind_sockets(&ice_servers).await?;
     let (mut udp_rx, reader_handles) = spawn_udp_readers(&sockets);
+    let mut turns: Vec<TurnClient> = sockets
+        .iter()
+        .filter_map(|bs| {
+            bs.turn.as_ref().map(|t| TurnClient::new(bs.sock.clone(), bs.local_addr, t.clone(), Instant::now()))
+        })
+        .collect();
+    let mut turn_tick = tokio::time::interval(Duration::from_millis(250));
+    turn_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let now = Instant::now();
     let mut rtc = Rtc::builder()
@@ -349,6 +527,9 @@ pub async fn run_server_session(
     }
 
     let (video_tx, mut video_rx) = mpsc::channel::<EncodedFrame>(8);
+    // The session keeps no sender after the source starts, so the source ending (encoder crash,
+    // capture failure) closes the channel and is noticed below.
+    let mut video_tx = Some(video_tx);
     let mut video_started = false;
     let mut current_fps = fps.clamp(5, 120);
     let mut current_bitrate = bitrate_kbps.clamp(250, 30_000);
@@ -363,7 +544,6 @@ pub async fn run_server_session(
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut next_timeout = Instant::now() + Duration::from_millis(20);
-    let mut turn_perms_sent: HashMap<SocketAddr, bool> = HashMap::new();
     let media_epoch = Instant::now();
 
     let result = loop {
@@ -382,8 +562,8 @@ pub async fn run_server_session(
                     Event::IceConnectionStateChange(state) => {
                         let mapped = match state {
                             IceConnectionState::Connected | IceConnectionState::Completed => {
-                                if !video_started {
-                                    if let Err(e) = video_source.start(current_fps, current_bitrate, video_tx.clone()) {
+                                if let (false, Some(vtx)) = (video_started, video_tx.take()) {
+                                    if let Err(e) = video_source.start(current_fps, current_bitrate, vtx) {
                                         emit_fn(StdoutEvt::Error { message: e.clone() });
                                         should_stop = true;
                                     } else {
@@ -408,7 +588,11 @@ pub async fn run_server_session(
                     }
                     Event::ChannelClose(cid) => {
                         if motion_cid == Some(cid) { motion_cid = None; }
-                        if input_cid == Some(cid) { input_cid = None; }
+                        if input_cid == Some(cid) {
+                            input_cid = None;
+                            // Peer can no longer send key/button releases: don't leave inputs held.
+                            injector.release_all();
+                        }
                     }
                     Event::ChannelData(data) => {
                         if Some(data.id) == motion_cid && data.binary {
@@ -493,18 +677,35 @@ pub async fn run_server_session(
             _ = tokio::time::sleep(sleep_dur) => {
                 let _ = rtc.handle_input(Input::Timeout(Instant::now()));
             }
-            Some(pkt) = udp_rx.recv() => {
-                if let Ok(contents) = pkt.data.as_slice().try_into() {
-                    let recv = Receive {
-                        proto: Protocol::Udp,
-                        source: pkt.from,
-                        destination: pkt.local_addr,
-                        contents,
-                    };
-                    let _ = rtc.handle_input(Input::Receive(Instant::now(), recv));
+            Some(ev) = udp_rx.recv() => match ev {
+                UdpEvent::Packet(pkt) => {
+                    if let Ok(contents) = pkt.data.as_slice().try_into() {
+                        let recv = Receive {
+                            proto: Protocol::Udp,
+                            source: pkt.from,
+                            destination: pkt.local_addr,
+                            contents,
+                        };
+                        let _ = rtc.handle_input(Input::Receive(Instant::now(), recv));
+                    }
+                }
+                UdpEvent::TurnResponse { local_addr, msg } => {
+                    if let Some(c) = turns.iter_mut().find(|c| c.local_addr == local_addr) {
+                        c.handle_response(&msg, Instant::now());
+                    }
+                }
+            },
+            _ = turn_tick.tick(), if !turns.is_empty() => {
+                let now = Instant::now();
+                for c in turns.iter_mut() {
+                    c.tick(now).await;
                 }
             }
-            Some(frame) = video_rx.recv() => {
+            frame_opt = video_rx.recv(), if video_started => {
+                let Some(frame) = frame_opt else {
+                    let reason = video_source.failure().unwrap_or_else(|| "video source stopped".into());
+                    break Err(format!("screen capture ended: {reason}"));
+                };
                 if h264_pt.is_none() {
                     h264_pt = find_h264_pt(&mut rtc, video_mid);
                 }
@@ -538,9 +739,10 @@ pub async fn run_server_session(
                     Some(StdinCmd::Ice { candidate, .. }) => {
                         if let Ok(cand) = Candidate::from_sdp_string(&candidate) {
                             let addr = cand.addr();
-                            if !turn_perms_sent.contains_key(&addr) {
-                                turn_perms_sent.insert(addr, true);
-                                ensure_turn_permission(&sockets, addr).await;
+                            let now = Instant::now();
+                            for c in turns.iter_mut() {
+                                c.add_peer(addr, now);
+                                c.tick(now).await;
                             }
                             rtc.add_remote_candidate(cand);
                         }
@@ -569,6 +771,7 @@ pub async fn run_server_session(
     };
 
     video_source.stop();
+    injector.release_all();
     for h in reader_handles {
         h.abort();
     }
@@ -665,7 +868,7 @@ pub async fn run_probe_client(
             _ = tokio::time::sleep(sleep_dur) => {
                 let _ = rtc.handle_input(Input::Timeout(Instant::now()));
             }
-            Some(pkt) = udp_rx.recv() => {
+            Some(UdpEvent::Packet(pkt)) = udp_rx.recv() => {
                 if let Ok(contents) = pkt.data.as_slice().try_into() {
                     let recv = Receive {
                         proto: Protocol::Udp,
@@ -747,6 +950,108 @@ mod tests {
     use crate::protocol::{KeyAction, MouseButton};
     use crate::video::mock::MockVideoSource;
 
+    fn test_alloc(server: SocketAddr, lifetime: u32) -> TurnAllocation {
+        TurnAllocation {
+            server_addr: server,
+            relayed_addr: "203.0.113.9:50000".parse().unwrap(),
+            username: "u".into(),
+            realm: "r".into(),
+            nonce: "n1".into(),
+            password: "p".into(),
+            lifetime_secs: lifetime,
+        }
+    }
+
+    /// Drive a client against a fake TURN server; `serve` maps (request, attempt_no) -> optional reply.
+    async fn drive(
+        client: &mut TurnClient,
+        server: &UdpSocket,
+        until: impl Fn(&TurnClient) -> bool,
+        mut serve: impl FnMut(&StunResponse, usize) -> Option<Vec<u8>>,
+    ) -> usize {
+        let mut seen = 0usize;
+        let mut buf = [0u8; 2048];
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut client_buf = [0u8; 2048];
+        while !until(client) {
+            assert!(Instant::now() < deadline, "TURN client did not converge");
+            client.tick(Instant::now()).await;
+            if let Ok(Ok((n, from))) = tokio::time::timeout(Duration::from_millis(30), server.recv_from(&mut buf)).await {
+                if let Some(req) = parse_stun_message(&buf[..n]) {
+                    seen += 1;
+                    if let Some(reply) = serve(&req, seen) {
+                        server.send_to(&reply, from).await.unwrap();
+                    }
+                }
+            }
+            if let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_millis(5), client.sock.recv_from(&mut client_buf)).await {
+                if let Some(msg) = parse_stun_message(&client_buf[..n]) {
+                    client.handle_response(&msg, Instant::now());
+                }
+            }
+        }
+        seen
+    }
+
+    async fn turn_pair() -> (UdpSocket, TurnClient) {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let csock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local = csock.local_addr().unwrap();
+        let client = TurnClient::new(csock, local, test_alloc(server.local_addr().unwrap(), 600), Instant::now());
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn turn_permission_retransmits_and_is_granted_only_after_success() {
+        use crate::ice::{build_test_response, TURN_CREATE_PERMISSION_REQUEST};
+        let (server, mut client) = turn_pair().await;
+        let peer: SocketAddr = "198.51.100.7:40000".parse().unwrap();
+        client.add_peer(peer, Instant::now());
+        // Drop the first request (lost datagram); answer the retransmission.
+        let seen = drive(&mut client, &server, |c| c.is_granted(peer, Instant::now()), |req, n| {
+            assert_eq!(req.msg_type, TURN_CREATE_PERMISSION_REQUEST);
+            assert_eq!(req.peer_addr, Some(peer));
+            (n >= 2).then(|| build_test_response(TURN_CREATE_PERMISSION_RESPONSE, req.tx_id, None, None, None))
+        })
+        .await;
+        assert!(seen >= 2, "request must be retransmitted after loss");
+        // Renewal is scheduled ~4 minutes out, not immediately.
+        let entry = client.perms.get(&peer).unwrap();
+        assert!(entry.renew_at > Instant::now() + Duration::from_secs(200));
+    }
+
+    #[tokio::test]
+    async fn turn_stale_nonce_is_adopted_and_permission_retried() {
+        use crate::ice::build_test_response;
+        let (server, mut client) = turn_pair().await;
+        let peer: SocketAddr = "198.51.100.8:40001".parse().unwrap();
+        client.add_peer(peer, Instant::now());
+        drive(&mut client, &server, |c| c.is_granted(peer, Instant::now()), |req, n| {
+            Some(if n == 1 {
+                build_test_response(TURN_CREATE_PERMISSION_ERROR, req.tx_id, None, Some(438), Some("n2"))
+            } else {
+                build_test_response(TURN_CREATE_PERMISSION_RESPONSE, req.tx_id, None, None, None)
+            })
+        })
+        .await;
+        assert_eq!(client.alloc.nonce, "n2");
+    }
+
+    #[tokio::test]
+    async fn turn_allocation_refresh_uses_granted_lifetime() {
+        use crate::ice::{build_test_response, TURN_REFRESH_REQUEST};
+        let (server, mut client) = turn_pair().await;
+        client.refresh_at = Instant::now(); // due now
+        drive(&mut client, &server, |c| c.refresh_at > Instant::now() + Duration::from_secs(10), |req, _| {
+            assert_eq!(req.msg_type, TURN_REFRESH_REQUEST);
+            Some(build_test_response(TURN_REFRESH_RESPONSE, req.tx_id, Some(120), None, None))
+        })
+        .await;
+        assert_eq!(client.alloc.lifetime_secs, 120);
+        let until = client.refresh_at.duration_since(Instant::now());
+        assert!(until > Duration::from_secs(50) && until <= Duration::from_secs(60), "{until:?}");
+    }
+
     #[tokio::test]
     async fn full_webrtc_loopback_video_motion_input_and_pli() {
         let (srv_cmd_tx, mut srv_cmd_rx) = mpsc::channel::<StdinCmd>(32);
@@ -756,7 +1061,8 @@ mod tests {
 
         let injector = MockInputInjector::new();
         let injector_check = injector.clone();
-        let source = MockVideoSource::new(160, 128);
+        // Keyframes only at start and on request, so a 2nd keyframe proves the PLI reached the source.
+        let source = MockVideoSource::new_on_demand(160, 128);
 
         let srv_task = tokio::spawn(async move {
             run_server_session(
@@ -782,6 +1088,7 @@ mod tests {
         let mut got_pong = false;
         let mut sent_controls = false;
         let mut sent_pli = false;
+        let mut kf_before_request = 0u64;
 
         let mut timeout = std::pin::pin!(tokio::time::sleep(Duration::from_secs(12)));
 
@@ -838,11 +1145,12 @@ mod tests {
                                 payload: serde_json::json!({"type":"ping","id":"p1","ts_ms":1}),
                             }).await;
                         }
-                        if vf >= 2 && !sent_pli {
+                        if vf >= 3 && !sent_pli {
                             sent_pli = true;
+                            kf_before_request = kf;
                             let _ = cli_cmd_tx.send(StdinCmd::RequestKeyframe).await;
                         }
-                        if vf >= 4 && kf >= 2 && got_pong {
+                        if sent_pli && vf >= 4 && kf >= 2 && got_pong {
                             break;
                         }
                     }
@@ -851,6 +1159,8 @@ mod tests {
                 },
             }
         }
+
+        assert_eq!(kf_before_request, 1, "only the initial IDR may exist before the keyframe request");
 
         // Wait briefly for all queued input events to hit MockInputInjector.
         tokio::time::sleep(Duration::from_millis(100)).await;

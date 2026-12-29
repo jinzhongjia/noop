@@ -230,6 +230,7 @@
     }, 1000);
   }
   function cleanup() {
+    releaseAll();
     clearInterval(statsTimer); statsTimer = null;
     try { motionDc?.close(); } catch {} try { inputDc?.close(); } catch {} try { pc?.close(); } catch {}
     motionDc = null; inputDc = null; pc = null; video.srcObject = null;
@@ -247,13 +248,55 @@
       cleanup(); setState("disconnected", msg.reason || "Closed");
     }
   }
+  // Inputs forwarded as pressed but not yet released. Flushed on blur, tab hide and teardown so the host never keeps a stuck key or button.
+  const heldKeys = new Map();
+  const heldButtons = new Map();
+  function releaseButtons(pointerId) {
+    for (const [k, h] of Array.from(heldButtons)) {
+      if (pointerId !== undefined && h.pointerId !== pointerId) continue;
+      heldButtons.delete(k);
+      sendInput({ type: "mouse_button", action: "up", button: h.button, x: h.x, y: h.y });
+    }
+  }
+  function releaseKeys() {
+    for (const [code, h] of Array.from(heldKeys)) {
+      heldKeys.delete(code);
+      sendInput({ type: "key", action: "up", code, key: h.key, modifiers: h.modifiers });
+    }
+  }
+  function releaseAll() { releaseButtons(); releaseKeys(); }
+  window.addEventListener("blur", releaseAll);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAll(); });
   const BTN = ["left", "middle", "right", "back", "forward"];
-  video.addEventListener("pointermove", (e) => { const p = mapPoint(e.clientX, e.clientY); sendMotion(1, p.x, p.y, e.movementX || p.x - lastX, e.movementY || p.y - lastY); lastX = p.x; lastY = p.y; });
-  video.addEventListener("pointerdown", (e) => { stage.focus(); const p = mapPoint(e.clientX, e.clientY); sendInput({ type: "mouse_button", action: "down", button: BTN[e.button] || "left", x: p.x, y: p.y }); e.preventDefault(); });
-  video.addEventListener("pointerup", (e) => { const p = mapPoint(e.clientX, e.clientY); sendInput({ type: "mouse_button", action: "up", button: BTN[e.button] || "left", x: p.x, y: p.y }); e.preventDefault(); });
+  video.addEventListener("pointermove", (e) => {
+    const p = mapPoint(e.clientX, e.clientY);
+    for (const h of heldButtons.values()) if (h.pointerId === e.pointerId) { h.x = p.x; h.y = p.y; }
+    sendMotion(1, p.x, p.y, e.movementX || p.x - lastX, e.movementY || p.y - lastY); lastX = p.x; lastY = p.y;
+  });
+  video.addEventListener("pointerdown", (e) => {
+    stage.focus();
+    const p = mapPoint(e.clientX, e.clientY), button = BTN[e.button] || "left";
+    try { video.setPointerCapture(e.pointerId); } catch {}
+    heldButtons.set(e.pointerId + ":" + e.button, { pointerId: e.pointerId, button, x: p.x, y: p.y });
+    sendInput({ type: "mouse_button", action: "down", button, x: p.x, y: p.y });
+    e.preventDefault();
+  });
+  video.addEventListener("pointerup", (e) => {
+    const k = e.pointerId + ":" + e.button, h = heldButtons.get(k);
+    if (h) { const p = mapPoint(e.clientX, e.clientY); heldButtons.delete(k); sendInput({ type: "mouse_button", action: "up", button: h.button, x: p.x, y: p.y }); }
+    e.preventDefault();
+  });
+  video.addEventListener("pointercancel", (e) => releaseButtons(e.pointerId));
+  video.addEventListener("lostpointercapture", (e) => releaseButtons(e.pointerId));
   video.addEventListener("contextmenu", (e) => e.preventDefault());
   video.addEventListener("wheel", (e) => { const p = mapPoint(e.clientX, e.clientY); sendInput({ type: "wheel", dx: e.deltaX, dy: e.deltaY, x: p.x, y: p.y }); e.preventDefault(); }, { passive: false });
-  const key = (action, e) => { if (document.activeElement === ovTotpEl) return; sendInput({ type: "key", action, code: e.code, key: e.key, modifiers: { ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey } }); };
+  const key = (action, e) => {
+    if (action === "up" && heldKeys.has(e.code)) heldKeys.delete(e.code);
+    else if (document.activeElement === ovTotpEl) return;
+    else if (action === "down") heldKeys.set(e.code, { key: e.key, modifiers: { ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey } });
+    sendInput({ type: "key", action, code: e.code, key: e.key, modifiers: { ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey } });
+    if (action === "down" && (e.key === "Tab" || e.key === "Backspace" || e.key === " " || e.key.startsWith("Arrow"))) e.preventDefault();
+  };
   window.addEventListener("keydown", (e) => key("down", e));
   window.addEventListener("keyup", (e) => key("up", e));
   qualityEl.addEventListener("change", () => { const [fps, bitrate_kbps] = qualityEl.value.split(":").map(Number); sendInput({ type: "quality", fps, bitrate_kbps }); });
@@ -264,11 +307,25 @@
     if (t) { sendInput({ type: "clipboard", text: t }); toast("Clipboard synced"); }
   });
   document.getElementById("btn-fs").addEventListener("click", () => document.fullscreenElement ? document.exitFullscreen() : stage.requestFullscreen?.());
-  document.getElementById("btn-disc").addEventListener("click", () => { sendSig({ type: "rtc.close", reason: "closed" }); cleanup(); ws?.close(); setState("disconnected"); });
+  document.getElementById("btn-disc").addEventListener("click", () => {
+    const s = ws; ws = null;
+    if (s && s.readyState === 1) try { s.send(JSON.stringify({ type: "rtc.close", reason: "closed" })); } catch {}
+    cleanup(); try { s?.close(1000, "closed"); } catch {}
+    showConnect("Disconnected.", false);
+  });
+  // The Connect form is the only way back in: show it after every failure, close and disconnect.
+  function showConnect(msg, askTotp) {
+    ovMsgEl.textContent = msg || "";
+    if (askTotp !== undefined) ovTotpEl.style.display = askTotp ? "block" : "none";
+    overlayEl.classList.remove("hidden");
+    setState("disconnected");
+  }
   function readSession() {
     return new Promise((resolve) => {
       try {
         const r = indexedDB.open("noop", 1);
+        // Same schema as app/host.js: if this page creates the database first, the home page must still find its kv store.
+        r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains("kv")) r.result.createObjectStore("kv"); };
         r.onerror = () => resolve("");
         r.onsuccess = () => {
           try { const g = r.result.transaction("kv", "readonly").objectStore("kv").get("session"); g.onsuccess = () => resolve(typeof g.result === "string" ? g.result : ""); g.onerror = () => resolve(""); } catch { resolve(""); }
@@ -279,23 +336,25 @@
   async function connect(totp) {
     overlayEl.classList.add("hidden");
     setState("connecting");
-    if (!sessionToken) sessionToken = await readSession();
-    if (!sessionToken || !HOST) {
-      ovMsgEl.textContent = !HOST ? "Missing ?host=<machine> query parameter." : "Sign in on Noop home page first.";
-      ovTotpEl.style.display = "none"; overlayEl.classList.remove("hidden"); setState("disconnected"); return;
+    try {
+      if (!sessionToken) sessionToken = await readSession();
+      if (!sessionToken || !HOST) { showConnect(!HOST ? "Missing ?host=<machine> query parameter." : "Sign in on Noop home page first.", false); return; }
+      const [fps, bitrate_kbps] = qualityEl.value.split(":").map(Number);
+      const ctl = new AbortController(), deadline = setTimeout(() => ctl.abort(), 15000);
+      let res, data;
+      try {
+        res = await fetch("/api/screen/ticket", { method: "POST", signal: ctl.signal, headers: { authorization: "Bearer " + sessionToken, "content-type": "application/json" }, body: JSON.stringify({ host: HOST, ...(totp ? { totp } : {}), fps, bitrate_kbps }) });
+        data = await res.json().catch(() => ({}));
+      } finally { clearTimeout(deadline); }
+      if (!res.ok) { showConnect(data.error || ("HTTP " + res.status), data.code === "totp"); return; }
+      if (Array.isArray(data.ice_servers)) iceServers = data.ice_servers;
+      const sock = new WebSocket((location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/api/screen?ticket=" + encodeURIComponent(data.ticket) + "&token=" + encodeURIComponent(sessionToken));
+      ws = sock;
+      sock.onmessage = (e) => { if (ws === sock && typeof e.data === "string") try { void handleSig(JSON.parse(e.data)); } catch {} };
+      sock.onclose = () => { if (ws !== sock) return; ws = null; cleanup(); showConnect("Disconnected.", false); };
+    } catch (err) {
+      showConnect(err && err.name === "AbortError" ? "The request timed out." : "Could not reach the server.");
     }
-    const [fps, bitrate_kbps] = qualityEl.value.split(":").map(Number);
-    const res = await fetch("/api/screen/ticket", { method: "POST", headers: { authorization: "Bearer " + sessionToken, "content-type": "application/json" }, body: JSON.stringify({ host: HOST, ...(totp ? { totp } : {}), fps, bitrate_kbps }) });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      ovMsgEl.textContent = data.error || ("HTTP " + res.status);
-      ovTotpEl.style.display = data.code === "totp" ? "block" : "none";
-      overlayEl.classList.remove("hidden"); setState("disconnected"); return;
-    }
-    if (Array.isArray(data.ice_servers)) iceServers = data.ice_servers;
-    ws = new WebSocket((location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/api/screen?ticket=" + encodeURIComponent(data.ticket) + "&token=" + encodeURIComponent(sessionToken));
-    ws.onmessage = (e) => { if (typeof e.data === "string") try { void handleSig(JSON.parse(e.data)); } catch {} };
-    ws.onclose = () => { cleanup(); setState("disconnected"); };
   }
   document.getElementById("auth-form").addEventListener("submit", (e) => { e.preventDefault(); void connect(ovTotpEl.value.trim()); });
   void connect("");

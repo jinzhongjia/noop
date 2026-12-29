@@ -30,6 +30,8 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
         noSession: "未找到登录会话，请先在 Noop 首页登录。",
         clipSent: "已发送剪贴板",
         clipPrompt: "粘贴要发送到远端电脑的文本：",
+        timedOut: "请求超时。",
+        netError: "无法连接服务器。",
       }
     : {
         title: "Noop Remote Screen",
@@ -47,6 +49,8 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
         noSession: "No active session found. Sign in from the Noop home page first.",
         clipSent: "Clipboard synced",
         clipPrompt: "Text to send to the remote clipboard:",
+        timedOut: "The request timed out.",
+        netError: "Could not reach the server.",
       };
 
   const cfgJson = JSON.stringify({ embedded, host, labels });
@@ -351,6 +355,7 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
   }
 
   function cleanup() {
+    releaseAll();
     clearInterval(statsTimer);
     statsTimer = null;
     try { motionDc?.close(); } catch {}
@@ -413,8 +418,28 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
 
   // Pointer & mouse capture
   const BTN = ["left", "middle", "right", "back", "forward"];
+  // Inputs forwarded as pressed but not yet released. Flushed on blur, tab hide and teardown so the host never keeps a stuck key or button.
+  const heldKeys = new Map();
+  const heldButtons = new Map();
+  function releaseButtons(pointerId) {
+    for (const [k, h] of Array.from(heldButtons)) {
+      if (pointerId !== undefined && h.pointerId !== pointerId) continue;
+      heldButtons.delete(k);
+      sendInput({ type: "mouse_button", action: "up", button: h.button, x: h.x, y: h.y });
+    }
+  }
+  function releaseKeys() {
+    for (const [code, h] of Array.from(heldKeys)) {
+      heldKeys.delete(code);
+      sendInput({ type: "key", action: "up", code, key: h.key, modifiers: h.modifiers });
+    }
+  }
+  function releaseAll() { releaseButtons(); releaseKeys(); }
+  window.addEventListener("blur", releaseAll);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) releaseAll(); });
   video.addEventListener("pointermove", (ev) => {
     const pt = mapPoint(ev.clientX, ev.clientY);
+    for (const h of heldButtons.values()) if (h.pointerId === ev.pointerId) { h.x = pt.x; h.y = pt.y; }
     const dx = ev.movementX || (pt.x - lastX);
     const dy = ev.movementY || (pt.y - lastY);
     lastX = pt.x; lastY = pt.y;
@@ -423,14 +448,24 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
   video.addEventListener("pointerdown", (ev) => {
     stage.focus();
     const pt = mapPoint(ev.clientX, ev.clientY);
-    sendInput({ type: "mouse_button", action: "down", button: BTN[ev.button] || "left", x: pt.x, y: pt.y });
+    const button = BTN[ev.button] || "left";
+    try { video.setPointerCapture(ev.pointerId); } catch {}
+    heldButtons.set(ev.pointerId + ":" + ev.button, { pointerId: ev.pointerId, button, x: pt.x, y: pt.y });
+    sendInput({ type: "mouse_button", action: "down", button, x: pt.x, y: pt.y });
     ev.preventDefault();
   });
   video.addEventListener("pointerup", (ev) => {
-    const pt = mapPoint(ev.clientX, ev.clientY);
-    sendInput({ type: "mouse_button", action: "up", button: BTN[ev.button] || "left", x: pt.x, y: pt.y });
+    const k = ev.pointerId + ":" + ev.button;
+    const h = heldButtons.get(k);
+    if (h) {
+      const pt = mapPoint(ev.clientX, ev.clientY);
+      heldButtons.delete(k);
+      sendInput({ type: "mouse_button", action: "up", button: h.button, x: pt.x, y: pt.y });
+    }
     ev.preventDefault();
   });
+  video.addEventListener("pointercancel", (ev) => releaseButtons(ev.pointerId));
+  video.addEventListener("lostpointercapture", (ev) => releaseButtons(ev.pointerId));
   video.addEventListener("contextmenu", (ev) => ev.preventDefault());
   video.addEventListener("wheel", (ev) => {
     const pt = mapPoint(ev.clientX, ev.clientY);
@@ -440,7 +475,9 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
 
   // Keyboard capture
   const sendKey = (action, ev) => {
-    if (document.activeElement === ovTotpEl) return;
+    if (action === "up" && heldKeys.has(ev.code)) heldKeys.delete(ev.code);
+    else if (document.activeElement === ovTotpEl) return;
+    else if (action === "down") heldKeys.set(ev.code, { key: ev.key, modifiers: { ctrl: ev.ctrlKey, alt: ev.altKey, shift: ev.shiftKey, meta: ev.metaKey } });
     sendInput({
       type: "key",
       action,
@@ -473,9 +510,11 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
   });
   document.getElementById("btn-disc").addEventListener("click", () => {
     toHost({ type: "rtc.close", reason: "user disconnected" });
+    const s = ws;
+    ws = null;
     cleanup();
-    try { ws?.close(1000, "closed"); } catch {}
-    setState("disconnected");
+    try { s?.close(1000, "closed"); } catch {}
+    if (EMBEDDED) setState("disconnected"); else showConnect(L.disconnected, false);
   });
 
   // Standalone browser mode: read session token from IndexedDB("noop")/"kv" (same as app/host.js)
@@ -483,6 +522,8 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
     return new Promise((resolve) => {
       try {
         const req = indexedDB.open("noop", 1);
+        // Same schema as app/host.js: if this page creates the database first, the home page must still find its kv store.
+        req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains("kv")) req.result.createObjectStore("kv"); };
         req.onerror = () => resolve("");
         req.onsuccess = () => {
           try {
@@ -496,42 +537,51 @@ export function buildScreenHtml(opts: ScreenHtmlOptions = {}): string {
     });
   }
 
+  // The Connect form is the only way back in: show it after every failure, close and disconnect.
+  function showConnect(msg, askTotp) {
+    ovMsgEl.textContent = msg || "";
+    if (askTotp !== undefined) ovTotpEl.style.display = askTotp ? "block" : "none";
+    overlayEl.classList.remove("hidden");
+    setState("disconnected");
+  }
+
   async function standaloneConnect(totp) {
     overlayEl.classList.add("hidden");
     setState("connecting");
-    if (!sessionToken) sessionToken = await readSessionFromIdb();
-    if (!sessionToken) {
-      ovMsgEl.textContent = L.noSession;
-      ovTotpEl.style.display = "none";
-      overlayEl.classList.remove("hidden");
-      setState("disconnected");
-      return;
+    try {
+      if (!sessionToken) sessionToken = await readSessionFromIdb();
+      if (!sessionToken) { showConnect(L.noSession, false); return; }
+      const [fps, bitrate_kbps] = qualityEl.value.split(":").map(Number);
+      const ctl = new AbortController();
+      const deadline = setTimeout(() => ctl.abort(), 15000);
+      let res, data;
+      try {
+        res = await fetch("/api/screen/ticket", {
+          method: "POST",
+          signal: ctl.signal,
+          headers: { authorization: "Bearer " + sessionToken, "content-type": "application/json" },
+          body: JSON.stringify({ host: HOST, ...(totp ? { totp } : {}), fps, bitrate_kbps }),
+        });
+        data = await res.json().catch(() => ({}));
+      } finally { clearTimeout(deadline); }
+      if (!res.ok) { showConnect(data.error || ("HTTP " + res.status), data.code === "totp"); return; }
+      if (Array.isArray(data.ice_servers)) iceServers = data.ice_servers;
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const sock = new WebSocket(proto + "//" + location.host + "/api/screen?ticket=" + encodeURIComponent(data.ticket) + "&token=" + encodeURIComponent(sessionToken));
+      ws = sock;
+      sock.onmessage = (ev) => {
+        if (ws !== sock || typeof ev.data !== "string") return;
+        try { void handleSignal(JSON.parse(ev.data)); } catch {}
+      };
+      sock.onclose = () => {
+        if (ws !== sock) return;
+        ws = null;
+        cleanup();
+        if (EMBEDDED) setState("disconnected"); else showConnect(L.disconnected, false);
+      };
+    } catch (err) {
+      showConnect(err && err.name === "AbortError" ? L.timedOut : L.netError);
     }
-    const [fps, bitrate_kbps] = qualityEl.value.split(":").map(Number);
-    const res = await fetch("/api/screen/ticket", {
-      method: "POST",
-      headers: { authorization: "Bearer " + sessionToken, "content-type": "application/json" },
-      body: JSON.stringify({ host: HOST, ...(totp ? { totp } : {}), fps, bitrate_kbps }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      ovMsgEl.textContent = data.error || ("HTTP " + res.status);
-      ovTotpEl.style.display = data.code === "totp" ? "block" : "none";
-      overlayEl.classList.remove("hidden");
-      setState("disconnected");
-      return;
-    }
-    if (Array.isArray(data.ice_servers)) iceServers = data.ice_servers;
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(proto + "//" + location.host + "/api/screen?ticket=" + encodeURIComponent(data.ticket) + "&token=" + encodeURIComponent(sessionToken));
-    ws.onmessage = (ev) => {
-      if (typeof ev.data !== "string") return;
-      try { void handleSignal(JSON.parse(ev.data)); } catch {}
-    };
-    ws.onclose = () => {
-      cleanup();
-      setState("disconnected");
-    };
   }
 
   document.getElementById("auth-form").addEventListener("submit", (ev) => {
