@@ -538,9 +538,11 @@ test("a run stopped by its work limit uses a distinct checkpoint marker", async 
 test("time the host slept does not count against the work limit", async () => {
   const dir = mkdtempSync(`${tmpdir()}/noop-slept-`);
   const block = '```json\n{"status":"done","summary":"finished after the wake"}\n```';
-  // finishes after its 4 s limit: only a deadline that moved out by the sleep lets it
-  const script = `setTimeout(() => console.log(${JSON.stringify(block)}), 5000)`;
-  const cfg = { clis: { fake: { command: [process.execPath, "-e", script] }, timeout_minutes: 4 / 60 } } as unknown as Cfg;
+  // finishes just after its 8 s limit: only a deadline that moved out by the sleep (to 16 s) lets it. The finish is a
+  // point in time, not a delay from the child's start: on a loaded host Bun can take seconds to start the child, and a
+  // delay counted from there ran into the moved deadline too (a06d703 was refused for that)
+  const script = `setTimeout(() => console.log(${JSON.stringify(block)}), Math.max(0, ${Date.now() + 9000} - Date.now()))`;
+  const cfg = { clis: { fake: { command: [process.execPath, "-e", script] }, timeout_minutes: 8 / 60 } } as unknown as Cfg;
   const clock = Date.now;
   let slept = 0;
   Date.now = () => clock() + slept;
@@ -553,7 +555,7 @@ test("time the host slept does not count against the work limit", async () => {
     Date.now = clock;
     rmSync(dir, { recursive: true, force: true });
   }
-}, 20_000);
+}, 40_000);
 
 test("a work-limit run hands off to a checkpoint-only run end to end", async () => {
   const dir = mkdtempSync(`${tmpdir()}/noop-checkpoint-e2e-`);
