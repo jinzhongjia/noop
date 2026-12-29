@@ -806,6 +806,10 @@ export class Hub extends DurableObject<Env> {
           const now = this.sql.exec(`SELECT sealed FROM ${table} WHERE name = ?`, name).toArray()[0]?.sealed as string | undefined;
           if (now === undefined) break; // deleted
           const nv = await unseal(this.keys(), aad(name), now);
+          // the decrypt awaited (the input gate is open): the row may have changed again, so classify what it holds now
+          const again = this.sql.exec(`SELECT sealed FROM ${table} WHERE name = ?`, name).toArray()[0]?.sealed as string | undefined;
+          if (again === undefined) break; // deleted meanwhile
+          if (again !== now) { if (attempt >= 3) { n.remaining++; break; } cur = again; const v2 = await unseal(this.keys(), aad(name), again); if (v2 === null) { n.remaining++; break; } if (!isLegacySealed(again)) break; val = v2; continue; }
           if (nv === null) { n.remaining++; break; }
           if (!isLegacySealed(now)) break; // someone else already resealed it
           if (attempt >= 3) { n.remaining++; break; } // still racing: do not report a rotation-safe zero
