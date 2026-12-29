@@ -7,16 +7,17 @@
  * (`fill.press`), keyboard focus a ring (`focusRing`; a text field's focus only strengthens its edge, `fieldFocus`),
  * disabled half strength with no hover or press.
  */
-import type { JSX, ViewStyle } from "nsh";
+import type { InputRef, JSX, ViewStyle } from "nsh";
 import { signal, Text, View } from "nsh";
 import { Input as BaseInput, NumberInput as BaseNumberInput, OtpInput, type OtpInputRef, Switch as BaseSwitch } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import { alpha, colors, fieldFocus, focusRing, motion, tints } from "./theme";
+import { hasLiquidGlass, liquidGlassButton } from "./glass";
+import { alpha, colors, fieldFocus, focusRing, isDark, motion, tints } from "./theme";
 import { controlFont, controlMetrics, corner, duration, edge, fill, font, leading, press as give, size, space, touch } from "./tokens";
 import { follow, Spinner } from "./index";
 import { Tooltip } from "./tooltip";
 
-export type ButtonVariant = "primary" | "secondary" | "outline" | "ghost" | "danger";
+export type ButtonVariant = "primary" | "secondary" | "outline" | "ghost" | "danger" | "tinted" | "success";
 export type ButtonSize = "sm" | "md";
 
 /** The text color at `a`: the quiet fills of controls. */
@@ -47,6 +48,10 @@ export function Button(props: {
   grow?: boolean;
   /** An outline button's color: the label and edge take the accent (the main action) or danger (a destructive one). */
   tone?: "accent" | "danger";
+  /** Capsule shape (Nex action pills). */
+  pill?: boolean;
+  /** Native Apple Liquid Glass interactive capsule surface (PR decision bar, floating actions). */
+  glass?: boolean;
   onPress: () => void;
   testID?: string;
   accessibilityLabel?: string;
@@ -56,48 +61,64 @@ export function Button(props: {
   const over = signal(false);
   const idle = () => props.disabled || props.loading;
   const toned = () => (props.tone === "danger" ? colors.danger : props.tone === "accent" ? colors.accent : null);
+  const hasBorder = () => !props.glass && !props.checked && variant() === "outline";
   const fg = () => {
     if (props.checked) return colors.text;
     if (toned()) return toned()!;
     switch (variant()) {
       case "primary":
         return colors.onAccent;
+      case "success":
+        return colors.prApprovedFg;
+      case "tinted":
+        return colors.accent;
       case "danger":
         return colors.danger;
       case "ghost":
         // A ghost button's label comes up to full strength under the pointer, as its fill comes in.
-        return over() && !idle() ? colors.text : colors.muted;
+        return props.glass || (over() && !idle()) ? colors.text : colors.muted;
       default:
         return colors.text;
     }
   };
   const look = (): ViewStyle => {
-    // the picked option: a light tint of its check's blue and a blue edge, so it reads as chosen (a grey wash read as
-    // a pressed or disabled button)
-    if (props.checked) return { backgroundColor: alpha(colors.info, 0.08), borderColor: alpha(colors.info, 0.35) };
+    if (props.glass && !props.checked) return liquidGlassButton(variant(), !!idle());
+    // the picked option: a clean borderless blue tonal wash + check mark
+    if (props.checked) return { backgroundColor: alpha(colors.info, isDark() ? 0.16 : 0.09), borderWidth: 0, borderColor: "transparent" };
     switch (variant()) {
       case "primary":
-        return { backgroundColor: colors.accentFill, borderColor: "transparent" };
-      // flat, as every control: the field's fill and a hairline edge (a drop under a button reads as a smudge on the
-      // see-through surfaces it sits on)
+        return { backgroundColor: colors.accentFill, borderWidth: 0, borderColor: "transparent" };
+      case "success":
+        return { backgroundColor: colors.prApproved, borderWidth: 0, borderColor: "transparent" };
+      case "tinted":
+        return { backgroundColor: colors.buttonTinted, borderWidth: 0, borderColor: "transparent" };
+      // borderless Nex tonal surface: reads cleanly on both white backgrounds and soft-tinted decision cards
       case "secondary":
-        return { backgroundColor: colors.field, borderColor: alpha(colors.text, edge.rest) };
+        return { backgroundColor: alpha(colors.text, isDark() ? 0.085 : 0.055), borderWidth: 0, borderColor: "transparent" };
       case "outline":
-        return { backgroundColor: "transparent", borderColor: toned() ? alpha(toned()!, 0.45) : alpha(colors.text, edge.rest) };
+        return { backgroundColor: "transparent", borderWidth: 1, borderColor: toned() ? alpha(toned()!, 0.45) : alpha(colors.text, edge.rest) };
       case "ghost":
-        return { backgroundColor: "transparent", borderColor: "transparent" };
+        return { backgroundColor: "transparent", borderWidth: 0, borderColor: "transparent" };
       case "danger":
-        return { backgroundColor: tints.danger, borderColor: "transparent" };
+        return { backgroundColor: tints.danger, borderWidth: 0, borderColor: "transparent" };
     }
   };
   const hover = (): ViewStyle | undefined => {
     if (idle() || props.checked) return undefined;
+    if (props.glass) {
+      if (hasLiquidGlass) return undefined;
+      return variant() === "primary" || variant() === "success" ? { opacity: 0.92 } : { backgroundColor: isDark() ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.96)" };
+    }
     switch (variant()) {
       case "primary":
-        return { opacity: 0.88 };
+      case "success":
+        return { opacity: 0.90 };
+      case "tinted":
+        return { backgroundColor: colors.buttonTintedHover };
       case "danger":
         return { backgroundColor: alpha(colors.danger, 0.16) };
       case "secondary":
+        return { backgroundColor: alpha(colors.text, isDark() ? 0.13 : 0.09) };
       case "outline":
         return toned() ? { backgroundColor: alpha(toned()!, 0.08), borderColor: alpha(toned()!, 0.7) } : { ...wash(fill.ghostHover / 2), borderColor: alpha(colors.text, edge.hover) };
       default:
@@ -106,12 +127,20 @@ export function Button(props: {
   };
   const press = (): ViewStyle | undefined => {
     if (idle() || props.checked) return undefined;
+    if (props.glass) {
+      if (hasLiquidGlass) return {};
+      return variant() === "primary" || variant() === "success" ? { opacity: 0.82 } : { opacity: 0.88 };
+    }
     switch (variant()) {
       case "primary":
-        return { opacity: 0.78 };
+      case "success":
+        return { opacity: 0.80 };
+      case "tinted":
+        return { opacity: 0.84 };
       case "danger":
         return { backgroundColor: alpha(colors.danger, 0.22) };
       case "secondary":
+        return { backgroundColor: alpha(colors.text, isDark() ? 0.17 : 0.12) };
       case "outline":
         return toned() ? { backgroundColor: alpha(toned()!, 0.14), borderColor: alpha(toned()!, 0.7), boxShadow: "none" } : { ...wash(fill.ghostPress / 2), borderColor: alpha(colors.text, edge.hover), boxShadow: "none" };
       default:
@@ -129,24 +158,23 @@ export function Button(props: {
       onMouseLeave={() => over.set(false)}
       hoverStyle={hover()}
       activeStyle={idle() || props.checked ? undefined : { ...press(), transform: [{ scale: give.control }] }}
-      // a primary button's fill is the ring's own tone, so its focus shows as the halo
-      focusStyle={focusRing(0, variant() === "primary" && !props.checked)}
+      // borderless buttons (and a primary one, whose fill is the ring's own tone) have no edge to recolor: the halo takes the ring color
+      focusStyle={focusRing(0, !hasBorder())}
       style={{
         minHeight: m().height,
         maxWidth: "100%",
-        flexShrink: 1,
+        flexShrink: props.pill || props.glass ? 0 : 1,
         flexGrow: props.grow ? 1 : 0,
         flexDirection: "row",
-        // top-aligned, so a label that wraps (an option's sentence) keeps its first line beside the icon; the padding
-        // centres a single line in the size's height
-        alignItems: "flex-start",
+        // top-aligned when a note wraps; optically centered for single-line pills & controls
+        alignItems: props.note ? "flex-start" : "center",
         justifyContent: props.grow ? "center" : "flex-start",
         gap: m().gap,
-        paddingHorizontal: m().padX,
-        paddingVertical: (m().height - m().line) / 2 - 1,
-        borderRadius: corner.control,
-        borderCurve: "continuous",
-        borderWidth: 1,
+        paddingHorizontal: props.pill || props.glass ? m().padX + 2 : m().padX,
+        paddingVertical: (m().height - m().line) / 2 - (hasBorder() ? 1 : 0),
+        borderRadius: props.pill || props.glass ? m().height / 2 : corner.control,
+        borderCurve: props.pill || props.glass ? "circular" : "continuous",
+        borderWidth: hasBorder() ? 1 : 0,
         opacity: props.disabled && !props.checked ? DISABLED : 1,
         cursor: "default",
         transitionProperty: "background-color, border-color, box-shadow, opacity, transform",
@@ -156,16 +184,16 @@ export function Button(props: {
       }}
     >
       <If when={props.kbd}>
-        <Kbd keys={props.kbd!} inverted={variant() === "primary" && !props.checked} />
+        <Kbd keys={props.kbd!} inverted={(variant() === "primary" || variant() === "success") && !props.checked} />
       </If>
       <If when={props.loading}>
-        <View style={{ marginTop: (m().line - m().icon) / 2 + 1 }}><Spinner size={m().icon - 2} tint={fg()} /></View>
+        <View style={{ marginTop: props.note ? (m().line - m().icon) / 2 + 1 : 0 }}><Spinner size={m().icon - 2} tint={fg()} /></View>
       </If>
       <If when={!props.loading && !props.checked && props.icon}>
-        <View style={{ marginTop: (m().line - m().icon) / 2 }}><Icon name={props.icon!} size={m().icon} tint={fg()} /></View>
+        <View style={{ marginTop: props.note ? (m().line - m().icon) / 2 : 0 }}><Icon name={props.icon!} size={m().icon} tint={fg()} /></View>
       </If>
-      <View style={{ flexShrink: 1, minWidth: 0, gap: 2 }}>
-        <Text style={{ textAlign: props.grow ? "center" : "left", fontSize: m().font, lineHeight: m().line, fontWeight: "500", color: fg() }}>{props.label}</Text>
+      <View style={{ flexShrink: props.pill ? 0 : 1, minWidth: 0, gap: 2 }}>
+        <Text style={{ textAlign: props.grow ? "center" : "left", fontSize: m().font, lineHeight: m().line, fontWeight: "500", color: fg(), numberOfLines: props.pill ? 1 : undefined }}>{props.label}</Text>
         <If when={props.note}>
           <Text style={{ fontSize: font.sm, lineHeight: leading.sm, color: variant() === "primary" && !props.checked ? alpha(colors.onAccent, 0.7) : colors.faint }}>{props.note}</Text>
         </If>
@@ -289,17 +317,33 @@ function Glyph(props: { name: IconName; size: number; tint: string; pop: boolean
   );
 }
 
-export type BadgeVariant = "neutral" | "accent" | "info" | "up" | "warn" | "danger";
+export type BadgeVariant = "neutral" | "accent" | "info" | "up" | "warn" | "danger" | "success";
 
-/** A short tag: a tone's tint behind its color. Most badges stay neutral; `up` is a working state set against a stopped one. */
-export function Badge(props: { label: string; variant?: BadgeVariant; size?: "sm" }) {
+/** A short tag: a tone's tint behind its color, or `solid` for high-contrast scannable status pills (Approved / Request Changes). */
+export function Badge(props: { label: string; variant?: BadgeVariant; size?: "sm"; solid?: boolean; pill?: boolean; icon?: IconName; testID?: string }) {
   const sm = () => props.size === "sm";
   const v = () => props.variant ?? "neutral";
-  const fg = () => (v() === "neutral" ? colors.muted : v() === "accent" ? colors.text : colors[v() as "info" | "up" | "warn" | "danger"]);
-  const bg = () => (v() === "neutral" ? alpha(colors.text, fill.rest) : tints[v() as "accent" | "info" | "up" | "warn" | "danger"]);
+  const fg = () => {
+    if (props.solid) {
+      if (v() === "success") return colors.prApprovedFg;
+      if (v() === "danger") return colors.prRcFg;
+      if (v() === "accent" || v() === "info") return colors.onAccent;
+    }
+    return v() === "neutral" ? colors.muted : v() === "accent" ? colors.text : v() === "success" || v() === "up" ? colors.up : colors[v() as "info" | "warn" | "danger"];
+  };
+  const bg = () => {
+    if (props.solid) {
+      if (v() === "success") return colors.prApproved;
+      if (v() === "danger") return colors.prRc;
+      if (v() === "accent" || v() === "info") return colors.accentFill;
+    }
+    return v() === "neutral" ? alpha(colors.text, fill.rest) : v() === "success" || v() === "up" ? tints.up : tints[v() as "accent" | "info" | "warn" | "danger"];
+  };
+  const h = () => (sm() ? 18 : 22);
   return (
-    <View style={{ height: sm() ? 16 : 20, paddingHorizontal: sm() ? 5 : space.sm, justifyContent: "center", borderRadius: corner.badge, borderCurve: "continuous", backgroundColor: bg() }}>
-      <Text style={{ fontSize: sm() ? 11 : font.badge, lineHeight: sm() ? 14 : leading.badge, fontWeight: "500", color: fg() }}>{props.label}</Text>
+    <View testID={props.testID} style={{ height: h(), paddingHorizontal: props.pill ? (sm() ? 7 : 9) : (sm() ? 5 : space.sm), flexDirection: "row", alignItems: "center", gap: 4, borderRadius: props.pill ? h() / 2 : corner.badge, borderCurve: props.pill ? "circular" : "continuous", backgroundColor: bg(), flexShrink: 0 }}>
+      <If when={props.icon}><Icon name={props.icon!} size={sm() ? 11 : 12} tint={fg()} /></If>
+      <Text style={{ fontSize: sm() ? 11 : font.badge, lineHeight: sm() ? 14 : leading.badge, fontWeight: props.solid ? "600" : "500", color: fg() }}>{props.label}</Text>
     </View>
   );
 }
@@ -368,17 +412,17 @@ export function Kbd(props: { keys: string; inverted?: boolean }) {
   return (
     <View
       style={{
-        minWidth: 20,
-        height: 20,
+        minWidth: 18,
+        height: 18,
         paddingHorizontal: 5,
         alignItems: "center",
         justifyContent: "center",
-        borderRadius: corner.key,
+        borderRadius: 5,
         borderCurve: "continuous",
-        backgroundColor: props.inverted ? alpha(colors.onAccent, 0.18) : alpha(colors.text, fill.rest),
+        backgroundColor: props.inverted ? alpha(colors.onAccent, 0.22) : alpha(colors.text, fill.rest),
       }}
     >
-      <Text style={{ fontSize: font.key, lineHeight: leading.key, fontWeight: "500", color: props.inverted ? colors.onAccent : colors.muted, fontVariant: ["tabular-nums"] }}>{props.keys}</Text>
+      <Text style={{ fontSize: 11, lineHeight: 14, fontWeight: "600", color: props.inverted ? colors.onAccent : colors.muted, fontVariant: ["tabular-nums"] }}>{props.keys}</Text>
     </View>
   );
 }
@@ -409,8 +453,9 @@ const SWITCH_SLOP = touch ? 9 : 8;
  * layout (a leading margin), so it moves to the trailing end in place. 32 × 18 with a pointer, 44 × 26 on a touch screen.
  */
 export function Switch(props: { checked: boolean; onChange: (checked: boolean) => void; label?: string; disabled?: boolean; testID?: string }) {
-  const [width, height, inset] = touch ? [44, 26, 2] : [32, 18, 2];
+  const [width, height, inset] = touch ? [44, 26, 2] : [36, 20, 2];
   const knob = height - 2 * inset;
+  const travel = width - 2 * inset - knob;
   const t = follow(() => (props.checked ? 1 : 0), motion.move);
   return (
     <BaseSwitch
@@ -419,8 +464,8 @@ export function Switch(props: { checked: boolean; onChange: (checked: boolean) =
       disabled={props.disabled}
       onChange={({ checked }) => props.onChange(checked)}
       accessibilityLabel={props.label}
-      hoverStyle={{ opacity: 0.88 }}
-      activeStyle={{ opacity: 0.75 }}
+      hoverStyle={{ opacity: 0.90 }}
+      activeStyle={{ opacity: 0.80 }}
       disabledStyle={{ opacity: DISABLED }}
       // The ring lies around the track, inside the room to press; a switch has no edge to tint, so the halo is the ring.
       focusStyle={focusRing(-SWITCH_SLOP, true)}
@@ -430,16 +475,20 @@ export function Switch(props: { checked: boolean; onChange: (checked: boolean) =
         height,
         padding: inset,
         borderRadius: height / 2,
+        borderCurve: "circular",
         backgroundColor: t.interpolate({ inputRange: [0, 1], outputRange: [colors.track, colors.switchOn] }),
       }}
       thumbStyle={{
         width: knob,
         height: knob,
         borderRadius: knob / 2,
+        borderCurve: "circular",
         backgroundColor: colors.knob,
-        boxShadow: "0 1px 2px rgba(0,0,0,0.18)",
-        // The checked position comes from layout: a leading margin puts the knob at the trailing end.
-        marginLeft: props.checked ? width - 2 * inset - knob : 0,
+        boxShadow: "0 1px 2px rgba(0,0,0,0.28), 0 0 1px rgba(0,0,0,0.18)",
+        transform: [{ translateX: props.checked ? travel : 0 }],
+        transitionProperty: "transform",
+        transitionDuration: 160,
+        transitionTimingFunction: "spring(700, 38)",
       }}
     />
   );
@@ -514,27 +563,34 @@ export function SearchField(props: {
   loading?: boolean;
   /** Show the Return hint (the query differs from what was searched). */
   hint?: boolean;
+  /** Capsule search field style (Nex settings sidebar). */
+  pill?: boolean;
+  /** Focus the input when mounted (e.g. toggling PR search open). */
+  autoFocus?: boolean;
+  /** Ref to the inner input for programmatic focus. */
+  inputRef?: (r: InputRef) => void;
   testID?: string;
   /** Layout only. */
   style?: ViewStyle;
 }): JSX.Element {
   const over = signal(false);
+  const pill = () => !!props.pill;
   return (
     <View
-      hoverStyle={{ borderColor: alpha(colors.text, 0.28) }}
+      hoverStyle={{ borderColor: pill() ? colors.glassRim : alpha(colors.text, 0.28) }}
       focusWithinStyle={fieldFocus()}
       style={{
-        minHeight: size.field,
+        minHeight: pill() && !touch ? 28 : size.field,
         flexDirection: "row",
         alignItems: "center",
-        gap: space.md,
-        paddingLeft: space.lg,
+        gap: pill() ? 6 : space.md,
+        paddingLeft: pill() ? 10 : space.lg,
         paddingRight: space.sm,
-        borderRadius: corner.field,
-        borderCurve: "continuous",
-        borderWidth: 1,
-        borderColor: colors.fieldBorder,
-        backgroundColor: colors.field,
+        borderRadius: pill() ? 999 : corner.field,
+        borderCurve: pill() ? "circular" : "continuous",
+        borderWidth: pill() ? 0.5 : 1,
+        borderColor: pill() ? colors.glassRim : colors.fieldBorder,
+        backgroundColor: pill() ? alpha(colors.text, 0.055) : colors.field,
         transitionProperty: "border-color",
         transitionDuration: duration.quick,
         ...props.style,
@@ -542,7 +598,9 @@ export function SearchField(props: {
     >
       <Icon name="search" size={touch ? 18 : 15} tint={colors.faint} />
       <BaseInput
+        ref={props.inputRef}
         testID={props.testID}
+        autoFocus={props.autoFocus}
         value={props.value}
         placeholder={props.placeholder}
         accessibilityLabel={props.placeholder}
@@ -601,14 +659,54 @@ export function NumberField(props: {
   testID?: string;
   accessibilityLabel?: string;
 }) {
-  const h = size.field;
+  const h = touch ? size.field : 26;
+  const steps = "hover:bg-foreground/8 active:bg-foreground/14 disabled:opacity-35";
+  if (!touch) {
+    // Nex-style compact stepper: crisp 76×26 field with stacked micro steppers on the right
+    return (
+      <BaseNumberInput
+        testID={props.testID}
+        accessibilityLabel={props.accessibilityLabel}
+        value={props.value}
+        min={props.min}
+        max={props.max}
+        step={props.step}
+        controlsRight
+        disabled={props.disabled}
+        onChange={({ value }) => value != null && props.onChange(value)}
+        hoverStyle={{ borderColor: alpha(colors.text, edge.hover) }}
+        focusStyle={fieldFocus()}
+        style={{
+          flexDirection: "row",
+          alignItems: "stretch",
+          width: 76,
+          height: h,
+          overflow: "hidden",
+          borderRadius: 6,
+          borderCurve: "continuous",
+          borderWidth: 0.5,
+          borderColor: alpha(colors.text, edge.rest),
+          backgroundColor: colors.field,
+          opacity: props.disabled ? DISABLED : 1,
+          transitionProperty: "border-color",
+          transitionDuration: duration.quick,
+        }}
+        inputStyle={{ flex: 1, paddingHorizontal: 8, textAlign: "right", fontSize: 13, color: colors.text, fontVariant: ["tabular-nums"] }}
+        controlsStyle={{ width: 18, height: "100%", borderLeftWidth: 0.5, borderLeftColor: alpha(colors.text, fill.rest) }}
+        incrementButtonClass={steps}
+        decrementButtonClass={steps}
+        incrementButtonStyle={{ flex: 1, alignItems: "center", justifyContent: "center" }}
+        decrementButtonStyle={{ flex: 1, alignItems: "center", justifyContent: "center", borderTopWidth: 0.5, borderTopColor: alpha(colors.text, fill.rest) }}
+        incrementButton={<View testID={props.testID && `${props.testID}-inc`}><Icon name="chevron-up" size={9} tint={colors.muted} /></View>}
+        decrementButton={<View testID={props.testID && `${props.testID}-dec`}><Icon name="chevron-down" size={9} tint={colors.muted} /></View>}
+      />
+    );
+  }
   const stepStyle = (left: boolean): ViewStyle => ({
-    width: touch ? 44 : 30, alignItems: "center", justifyContent: "center",
-    // the dividers only part the segments: a fainter hairline than the frame around them
+    width: 44, alignItems: "center", justifyContent: "center",
     [left ? "borderRightWidth" : "borderLeftWidth"]: 1, borderColor: alpha(colors.text, fill.rest),
     transitionProperty: "background-color", transitionDuration: duration.quick,
   });
-  const steps = "hover:bg-foreground/8 active:bg-foreground/14 disabled:opacity-35";
   return (
     <BaseNumberInput
       testID={props.testID}

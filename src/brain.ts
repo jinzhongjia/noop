@@ -14,7 +14,7 @@ import { sharedSecrets } from "./secrets";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, knownWorkers, matches, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, knownWorkers, matches, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
 import { runOneShot } from "./runner";
 import { DevinProcessModel } from "./chat-devin";
 import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
@@ -24,7 +24,7 @@ import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecis
 /** What the daemon does for each write; injected so tests (and the cloud) can stand in. */
 export type Acts = { [K in WriteOp["tool"]]?: (op: Extract<WriteOp, { tool: K }>) => Promise<Record<string, unknown>> };
 
-export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts: string; [k: string]: any }[]; root?: string; github?: ToolStore["github"] }): ToolStore {
+export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts: string; [k: string]: any }[]; root?: string; github?: ToolStore["github"]; models?: ToolStore["models"] }): ToolStore {
   const root = o.root ?? DATA;
   const row = (abs: string): FileRow => ({ path: relative(root, abs).replaceAll("\\", "/"), text: readFileSync(abs, "utf8"), updated: statSync(abs).mtime.toISOString() });
   const walk = (dir: string): string[] => {
@@ -39,6 +39,7 @@ export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts:
     events: (after, limit) => o.feed().map((ev, i) => ({ seq: i + 1, ev: ev as Ev })).filter((r) => r.seq > after).slice(0, limit),
     lastSeq: () => o.feed().length,
     github: o.github,
+    models: o.models,
     act: async (op) => {
       const fn = o.acts[op.tool] as ((op: WriteOp) => Promise<Record<string, unknown>>) | undefined;
       if (!fn) throw new Error(`${op.tool} is not available here`);
@@ -536,7 +537,7 @@ You act through tools. Each turn, answer with exactly ONE JSON object and nothin
 How to decide:
 - Chit-chat, thanks, a quick question you can answer from the context below: just reply (no calls).
 - A status question (${L(`"how is X going", "what is running", "what state is PR #N in"`, `"X 怎么样了", "现在在跑什么", "#N 什么状态了"`)}): answer from the context if it is there; otherwise call read tools with
-  reply "" — you get their results next turn and answer then. A PR or issue: always github_status (plus search_journal
+  reply "" — you get their results next turn and answer then. Models or fallback order: get_model_config. A PR or issue: always github_status (plus search_journal
   for the fleet's part) before answering; never create a task just to look up a state you can read yourself.
   Answer with the state itself (merged/open, waiting on whom, what blocks it). Never talk about your own lookup:
   no ${L(`"Noop has no record of …", "all I know is …", "I sent someone to check"`, `"Noop 里没有…的记录", "我只知道…", "已派人去查"`)}. If the tools really return nothing, say so in one sentence.
@@ -555,6 +556,7 @@ How to decide:
   you cannot tell, do not remember; say what you took it as, so the owner can correct you.
 - A memory is wrong, outdated or should go (${L(`"delete that one", "that is wrong"`, `"删掉那条", "记错了"`)}): find it with read_memory (query), then edit_memory; only when the
   owner asks. Without text it deletes the entry.
+- Changing a fallback chain or turning a CLI on/off: read get_model_config, then propose_model_config. It only opens a card; tell the owner to approve it there. Never claim the setting changed.
 - Answering or changing the answer to a decision card: answer_decision. Stop/drop a task only when clearly asked: cancel_task.
   Priority / who does it / which machine: set_priority / reassign_task (host when the owner names a machine; text in the task does not move it). A task in the wrong channel (${L(`"this does not belong here"`, `"这个不该在这个频道"`)}): set_task_channels.
 - Merging, releases, deploys, settings, money, messages to people: you cannot; create_task and the agent asks the owner
@@ -595,6 +597,25 @@ export function localStamp(at = new Date()) {
 }
 
 /** The context block: what the brain sees before deciding (open work, decisions, relevant memory, the channel). */
+/** The read-only view behind get_model_config. Whitelist: only `cli/model` of each fallback step and, per cooling
+ *  CLI/model, the minutes left. No account names, identities, error text, tokens or settings.json content. */
+export function modelConfigView(cfg: Cfg, cooling: { cli: string; model?: string; until?: string }[] = []): Record<string, unknown> {
+  const safeCli = (c: unknown) => (typeof c === "string" && AGENT_CLIS.includes(c) ? c : "?");
+  const safeModel = (m: unknown) => (typeof m === "string" && /^[\w.:/@+-]{1,80}$/.test(m) ? m : "?");
+  const fb = effectiveFallbacks(cfg) as Record<string, { cli: string; model: string }[]>;
+  const roles: Record<string, string[]> = {};
+  for (const role of ["chat", "execution", "planner", "judge"]) roles[role] = (fb[role] ?? []).slice(0, 6).map((s) => `${safeCli(s.cli)}/${s.model ? safeModel(s.model) : "default"}`);
+  const cool = cooling.slice(0, 12).flatMap((c) => {
+    const min = c.until ? Math.ceil((Date.parse(c.until) - Date.now()) / 60_000) : NaN;
+    return min > 0 ? [{ target: `${safeCli(c.cli)}${c.model ? "/" + safeModel(c.model) : ""}`, minutes_left: min }] : [];
+  });
+  return {
+    fallbacks: roles,
+    note: "Each stage tries its steps in order; quota/rate-limit/overload/login failures cool a CLI or model down and the next step runs. Execution covers tasks, routines, PR review and reports.",
+    cooling: cool,
+  };
+}
+
 export function context(st: ToolStore, m: BrainIn): string {
   const open = listTasks(st, "open", "", 40);
   const done = listTasks(st, "done", "", 8);

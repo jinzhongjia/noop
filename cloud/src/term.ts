@@ -1,14 +1,15 @@
 // Remote terminal relay (Worker side). The owner opens a shell on a machine's Home folder from the web client or the app;
 // the Worker only pairs two sockets and copies frames between them, it never reads or stores them.
 //
-//   machine ──(always on, hibernating)── /api/term/host      tag th:<host>   Worker → machine: {"type":"open",id,cols,rows}
+//   machine ──(always on, hibernating)── /api/term/host      tag th:<host>   Worker → machine: {"type":"open",id,cols,rows[,term][,cwd|task,repo]}
 //   owner   ── POST /api/term/ticket {host, totp}  → one-time ticket (bound to the owner's session and the machine)
 //   owner   ── WS /api/term?ticket=…               tags to, ts:<id>   binary = keystrokes, text = {"type":"resize",cols,rows}
 //   machine ── WS /api/term/pipe?id=<id>           tags tp, ts:<id>   binary = shell output, text = {"type":"ready"|"exit",…}
 //
 // Only an owner session may open a terminal: the machine key (HUB_TOKEN, held by every machine) cannot, so a stolen
 // worker can not open a shell on the others. It could still register a machine's name to *receive* that machine's
-// terminals (the key is shared, so names are not proof): a re-registration over a live socket is announced in the chat.
+// terminals (the key is shared, so names are not proof): a re-registration over a socket that still answers the Worker's
+// probe is announced in the chat with both IPs (a leftover socket that stays silent is replaced without an alert).
 // The authenticator (2FA, required) is asked again for every terminal. Every open is announced too, so a hijacked
 // session shows up.
 //
@@ -35,21 +36,38 @@ export const clampSize = (cols: unknown, rows: unknown) => ({
 export interface Sock { send(data: string | ArrayBuffer | ArrayBufferView): void; close(code?: number, reason?: string): void; readyState?: number }
 export interface Sockets { byTag(tag: string): Sock[]; tagsOf(ws: Sock): string[] }
 
+/** Where the owner wants the shell to start. Optional; the machine decides what it means and falls back to Home (src/term.ts).
+ *  `cwd`: a folder (checked on the machine against its allowed roots). `task` (+ `repo`): that task's workspace. */
+export interface TermTarget { cwd?: string; task?: string; repo?: string }
+const TASK_ID = /^[A-Za-z0-9._-]{1,64}$/;
+// no control characters (incl. NUL, DEL), at most 512 chars
+const cleanText = (v: unknown): string => (typeof v === "string" && v.length > 0 && v.length <= 512 && !/[\u0000-\u001f\u007f]/.test(v) ? v : "");
+/** A target from an untrusted request body: only well-formed fields survive; a bad field is dropped (the shell then opens in Home). */
+export function cleanTarget(b: { cwd?: unknown; task?: unknown; repo?: unknown } | null | undefined): TermTarget {
+  const out: TermTarget = {};
+  const task = typeof b?.task === "string" && TASK_ID.test(b.task) ? b.task : "";
+  if (task) { out.task = task; const repo = cleanText(b?.repo); if (repo) out.repo = repo; }
+  else { const cwd = cleanText(b?.cwd); if (cwd) out.cwd = cwd; }
+  return out;
+}
+/** One short line for the chat: where the terminal was opened. */
+export const targetNote = (t: TermTarget) => (t.task ? ` · ${t.task}` : t.cwd ? ` · ${t.cwd.length > 80 ? t.cwd.slice(0, 77) + "..." : t.cwd}` : "");
+
 /** Pending tickets live in memory only: a ticket is used within seconds, and one lost to an eviction is simply asked for again. */
 export class Tickets {
-  private m = new Map<string, { session: string; host: string; exp: number; ua: string; term: string }>();
+  private m = new Map<string, { session: string; host: string; exp: number; ua: string; term: string; target: TermTarget }>();
   /** `term`: the id of a terminal the client wants to come back to (the machine keeps shells alive after a disconnect), or "". */
-  issue(session: string, host: string, ua: string, now = Date.now(), term = ""): string {
+  issue(session: string, host: string, ua: string, now = Date.now(), term = "", target: TermTarget = {}): string {
     for (const [k, v] of this.m) if (v.exp <= now) this.m.delete(k);
     const t = randomHex(32);
-    this.m.set(t, { session, host, exp: now + TICKET_TTL_MS, ua, term: SESSION_ID.test(term) ? term : "" });
+    this.m.set(t, { session, host, exp: now + TICKET_TTL_MS, ua, term: SESSION_ID.test(term) ? term : "", target: cleanTarget(target) });
     return t;
   }
   /** Single use: a ticket that was redeemed, expired or belongs to another session gets nothing. */
-  redeem(ticket: string, session: string, now = Date.now()): { host: string; ua: string; term: string } | null {
+  redeem(ticket: string, session: string, now = Date.now()): { host: string; ua: string; term: string; target: TermTarget } | null {
     const t = this.m.get(ticket);
     this.m.delete(ticket);
-    return t && t.exp > now && t.session === session ? { host: t.host, ua: t.ua, term: t.term } : null;
+    return t && t.exp > now && t.session === session ? { host: t.host, ua: t.ua, term: t.term, target: t.target } : null;
   }
 }
 

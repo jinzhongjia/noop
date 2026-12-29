@@ -530,6 +530,8 @@ export type SettingsView = {
     slack?: SlackView;
     /** The primary's Discord community watch (src/discord.ts); absent on an older primary. */
     discord?: DiscordView;
+    /** Monitored GitHub repositories & default PR merge method (src/prs.ts). */
+    github?: { repos: string[]; default_merge_method: "squash" | "merge" | "rebase" };
   };
   options: { clis: string[][]; autonomy: string[] };
 };

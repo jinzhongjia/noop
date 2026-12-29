@@ -1420,6 +1420,34 @@ describe("channel", () => {
     if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/terminal-page.png`);
   });
 
+  test("a task page opens a terminal in the task's workspace on its machine, with its own shell id, and only when that machine offers one", async () => {
+    const asked: Record<string, unknown>[] = [];
+    const task = { id: "T-0005", title: "修复登录页", agent: "dev", host: "linux-box", state: "active", created: ts(1), request: "请修复登录页" };
+    const run = async (hosts: string[]) => {
+      const app = await open("./App.tsx", {
+        storage: STORAGE, width: 1200, height: 800, platform: "macos",
+        network: {
+          ...hub([]), [`GET ${URL}/api/tasks/get?*`]: { body: task },
+          [`GET ${URL}/api/term/hosts`]: { body: { hosts, enabled: hosts, level: "ok" } },
+          [`POST ${URL}/api/term/ticket`]: (r: { body?: string | null }) => { asked.push(JSON.parse(r.body!)); return { status: 404, body: { error: "That machine has no terminal on", code: "host_offline" } }; },
+        },
+      });
+      await app.press("text:T-0005 >> nth=0");
+      await app.waitFor("id:task-head");
+      return app;
+    };
+    const none = await run([]);
+    expect(none.shows("id:task-open-terminal")).toBe(false);
+    const app = await run(["linux-box"]);
+    await app.waitFor("id:task-open-terminal");
+    await app.press("id:task-open-terminal");
+    await app.waitFor("That machine has no terminal on");
+    expect(asked.length).toBe(1);
+    expect(asked[0]).toMatchObject({ host: "linux-box", task: "T-0005" });
+    expect(/^[0-9a-f]{32}$/.test(String(asked[0].term))).toBe(true);
+    expect(app.shows("text:linux-box · Task T-0005")).toBe(true); // the page says which machine and task
+  });
+
   test("a machine's terminal is switched on with a 2FA code and off without one", async () => {
     const posts: unknown[] = [];
     let enabled: string[] = [];
