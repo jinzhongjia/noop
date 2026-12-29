@@ -41,8 +41,10 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
       const d = (await tf.json()) as { bound: boolean; since: number | null; allow_ips?: number | null };
       live = d.allow_ips;
       add(d.bound ? "ok" : "bad", "Worker", d.bound ? L(`2FA is bound (${new Date(d.since ?? 0).toISOString().slice(0, 10)})`, `两步验证已绑定（${new Date(d.since ?? 0).toISOString().slice(0, 10)}）`) : L("2FA is not bound: nobody can log in. Run noop 2fa setup", "两步验证还没绑定：任何人都无法登录。运行 noop 2fa setup"));
+      let noRoot = false;
       const rows = async (table: string) => {
         const r = await call(`/api/host/export?table=${table}&after=0&limit=200`).catch(() => null);
+        if (r?.status === 403 && !noRoot) { noRoot = true; add("warn", "Worker", L("Sessions, OAuth clients and login failures were not audited: a joined machine's token cannot export tables. Run noop security with the root key (HUB_TOKEN)", "未审计登录会话、OAuth 客户端和登录失败：加入的机器的凭据不能导出表。请用根密钥（HUB_TOKEN）运行 noop security")); }
         return r?.ok ? ((await r.json()) as { rows: Record<string, any>[] }).rows : null;
       };
       const ownerList = owners(cfg).map((e) => e.toLowerCase());
