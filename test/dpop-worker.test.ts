@@ -230,7 +230,7 @@ test("step-up: export/import page on one code for a short while; other operation
   t.hub.set("totp", { secret: SECRET, bound: Date.now() });
   const n = stepAt();
   expect((await t.up("/api/host/export", "GET", undefined, await codeAt(n - 1))).status).toBe(200);
-  expect((await t.up("/api/host/export?table=kv")).status).toBe(200); // same token, within the grant
+  expect((await t.up("/api/host/export?table=files")).status).toBe(200); // same token, within the grant
   expect((await t.up("/api/host/import", "POST", { table: "kv", rows: [] })).status).toBe(403); // import is its own operation
   expect((await t.up("/api/host/rekey", "POST", {})).status).toBe(403);
 });
@@ -254,12 +254,52 @@ test("step-up: not before 2FA is bound, not with an unbound token (unless HUB_DP
   expect((await off.raw(tok, "/api/host/export", "GET", undefined, { "x-noop-totp": await codeAt(n) })).status).toBe(200);
 });
 
-test("step-up failures count against the daily allowance and lock out", async () => {
-  const t = await boundHub();
+test("step-up failures lock that token out after 10 an hour, and never touch the sign-in counter", async () => {
+  const t = await boundHub(), other = await t.join(t.k);
   t.hub.set("totp", { secret: SECRET, bound: Date.now() });
-  for (let i = 0; i < 20; i++) await t.up("/api/host/export", "GET", undefined, "000000");
+  for (let i = 0; i < 10; i++) expect((await t.up("/api/host/export", "GET", undefined, "000000")).body.code).toBe("totp");
   const locked = await t.up("/api/host/export", "GET", undefined, await codeAt(stepAt()));
   expect([locked.status, locked.body.code]).toEqual([429, "locked"]);
+  expect(t.hub.get("auth_fails")).toBeFalsy(); // owners' logins are not affected
+  // another token is not locked, and an hour later this one is free again
+  expect((await t.signed(t.k, other, "/api/host/export", "GET", undefined, { "x-noop-totp": await codeAt(stepAt()) })).status).toBe(200);
+  const fails = t.hub.get("step_fails"); for (const v of Object.values(fails) as any[]) v.at -= 3601_000; t.hub.set("step_fails", fails);
+  expect((await t.up("/api/host/export", "GET", undefined, "000000")).body.code).toBe("totp");
+});
+
+test("step-up cannot export or import credential tables; root can", async () => {
+  const t = await boundHub();
+  t.hub.set("totp", { secret: SECRET, bound: Date.now() });
+  const n = stepAt();
+  expect((await t.up("/api/host/export", "GET", undefined, await codeAt(n - 1))).status).toBe(200);
+  const names = Object.keys((await t.up("/api/host/export")).body.tables);
+  for (const x of ["kv", "sessions", "machine_tokens", "secrets", "mcp_oauth", "oauth_refresh", "oauth_codes", "auth_codes"]) expect(names).not.toContain(x);
+  expect(names).toContain("events");
+  for (const x of ["kv", "sessions", "machine_tokens", "secrets", "mcp_oauth", "oauth_clients"]) {
+    const r = await t.up(`/api/host/export?table=${x}`);
+    expect([x, r.status, r.body.code]).toEqual([x, 403, "root_only_table"]);
+    const i = await t.up("/api/host/import", "POST", { table: x, rows: [{ k: "totp", v: "{}" }] });
+    expect([x, i.status]).toEqual([x, 403]);
+  }
+  expect(t.hub.totp().secret).toBe(SECRET); // untouched
+  expect((await t.up("/api/host/export?table=files")).status).toBe(200);
+  expect((await t.raw("root-token", "/api/host/export?table=kv")).status).toBe(200);
+  expect((await t.raw("root-token", "/api/host/export")).body.tables.kv).toBeDefined();
+  expect((await t.raw("root-token", "/api/host/import", "POST", { table: "kv", rows: [{ k: "zz", v: "1" }] })).status).toBe(200);
+});
+
+test("step-up grants slide with use and expired ones are pruned", async () => {
+  const t = await boundHub();
+  t.hub.set("totp", { secret: SECRET, bound: Date.now() });
+  expect((await t.up("/api/host/import", "POST", { table: "events", rows: [], reset: true }, await codeAt(stepAt() - 1))).status).toBe(200);
+  const key = [...t.hub.stepGrants.keys()].find((k: string) => k.startsWith("import:"))!;
+  t.hub.stepGrants.set(key, Date.now() + 2000); // nearly out
+  t.hub.stepGrants.set("export:stale", Date.now() - 1);
+  expect((await t.up("/api/host/import", "POST", { table: "events", rows: [] })).status).toBe(200); // a page, no new code
+  expect(t.hub.stepGrants.get(key)).toBeGreaterThan(Date.now() + 80_000); // pushed out again
+  expect(t.hub.stepGrants.has("export:stale")).toBe(false);
+  t.hub.stepGrants.set(key, Date.now() - 1); // 90 s of silence
+  expect((await t.up("/api/host/import", "POST", { table: "events", rows: [] })).status).toBe(403);
 });
 
 test("a machine token without DPoP never reaches the step-up", async () => {

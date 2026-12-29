@@ -81,7 +81,7 @@ const HOT = new Set(["status", "host_seen", "prs"]), HOT_PERSIST_MS = 5 * 60_000
 const CODE_TTL = 10 * 60_000, CODE_TRIES = 5, RESEND_MS = 60_000, SENDS_PER_HOUR = 10, SEEN_EVERY = 3600_000;
 // Wrong code guesses are capped per UTC day across every code (authcode.ts: 31^8 codes), so guessing can't add up over
 // weeks. Past the cap nobody can verify until 00:00 UTC — a lockout, not a way in.
-const FAILS_PER_DAY = 20;
+const FAILS_PER_DAY = 20, STEP_FAILS_PER_HOUR = 10;
 // Owner sessions (app, browser, MCP access tokens) die after this long unused.
 const SESSION_IDLE_MS = 30 * 86_400_000;
 const TOTP_MISSING = () => L("2FA (authenticator app) is not bound yet, nobody can log in: run noop 2fa setup on your host first", "还没有绑定两步验证（验证器 App），任何人都无法登录：先在你的主机上运行 noop 2fa setup");
@@ -663,6 +663,24 @@ export class Hub extends DurableObject<Env> {
   isRoot(req: Request, url: URL) { return sameStr(this.credential(req, url), this.env.HUB_TOKEN); }
   /** After a step-up for a bulk operation (export / import page through many requests) the same token may carry on briefly. */
   stepGrants = new Map<string, number>();
+  /** Sliding: each use pushes the expiry out again, so a long import (reset, then many pages) is never cut off half way by
+   *  the clock, only by 90 s of silence. Expired entries are dropped on every touch. */
+  grantUse(key: string, now: number, set = false): boolean {
+    for (const [k, at] of this.stepGrants) if (at <= now) this.stepGrants.delete(k);
+    if (!set && !this.stepGrants.has(key)) return false;
+    this.stepGrants.set(key, now + 90_000);
+    return true;
+  }
+  /** Tables a step-up may not export or import: sign-in state, credentials, the 2FA seed (kv), sealed secrets, OAuth and guests. Only HUB_TOKEN reaches them. */
+  stepUpDenied(table: string) { return /^(kv|sessions|machine_tokens|secrets|mcp_oauth|mcp_oauth_pending|auth_codes|auth_sends|push_subs|guests|guest_codes|mcp_sessions|mcp_events)$|^oauth_/.test(table); }
+  /** Failed step-up codes per machine token (10 an hour), kept apart from the sign-in counter: a compromised host must not be able to lock the owner out. */
+  stepFailed(id: string, now: number, bump = 0): number {
+    const all = (this.get("step_fails") ?? {}) as Record<string, { n: number; at: number }>;
+    for (const [k, v] of Object.entries(all)) if (now - v.at > 3600_000) delete all[k];
+    const cur = all[id] ?? { n: 0, at: now };
+    if (bump) { cur.n = Math.max(0, cur.n + bump); if (bump > 0 && !all[id]) cur.at = now; all[id] = cur; if (cur.n === 0) delete all[id]; this.set("step_fails", all); }
+    return cur.n;
+  }
   /** Gate for the root-only operations (binding 2FA, revoke-sessions, export, import, rekey). Null = allowed.
    *  HUB_TOKEN passes, as always. Otherwise a machine token (DPoP-checked already by who(); when HUB_DPOP is not off it must
    *  be a bound one) that sends `X-Noop-Totp: <code>`, a fresh code of the already-bound 2FA (steps advance, so a code works
@@ -677,13 +695,11 @@ export class Hub extends DurableObject<Env> {
     if (!tf) return deny(L("No 2FA is bound yet, so only the root machine key (HUB_TOKEN) can do this: bind 2FA with it first", "还没有绑定两步验证，现在只有根机器密钥（HUB_TOKEN）能做这个操作：先用它绑定两步验证"), "totp_required");
     if (this.mode() !== "off" && !jkt) return deny(L("A step-up needs a DPoP-bound machine token; this one is not bound (run `noop init` again)", "提权需要绑定了 DPoP 密钥的机器令牌；这个令牌没有绑定（请重新运行 `noop init`）"), "dpop_unbound");
     const id = await sha256(token), now = Date.now();
-    if ((op === "export" || op === "import") && (this.stepGrants.get(`${op}:${id}`) ?? 0) > now) return null;
+    if ((op === "export" || op === "import") && this.grantUse(`${op}:${id}`, now)) return null;
     const hdr = req.headers.get("x-noop-totp");
     if (!hdr) return deny(L("This needs the root machine key (HUB_TOKEN), or a bound machine token with a fresh 2FA code in the X-Noop-Totp header", "这个操作需要根机器密钥（HUB_TOKEN），或绑定的机器令牌加上 X-Noop-Totp 请求头里的新两步验证码"), "totp_required");
-    const day = new Date().toISOString().slice(0, 10), fails = this.get("auth_fails"); // shares the sign-in's and terminal's daily allowance
-    const failed = fails?.day === day ? Number(fails.n) || 0 : 0;
-    if (failed >= FAILS_PER_DAY) return deny(L("Too many failed verifications today, locked until 00:00 UTC", "今天验证失败次数太多，已锁定到 UTC 0 点"), "locked", 429);
-    this.set("auth_fails", { day, n: failed + 1 }); // reserve the attempt before the await so parallel guesses all count
+    if (this.stepFailed(id, now) >= STEP_FAILS_PER_HOUR) return deny(L("Too many wrong step-up codes from this machine token, try again in an hour", "这个机器令牌的提权验证码错误次数太多，一小时后再试"), "locked", 429);
+    this.stepFailed(id, now, 1); // reserve the attempt before the await so parallel guesses all count
     const step = await totpMatch(tf.secret, hdr, tf.last ?? -1);
     const host = req.headers.get("x-noop-host") ?? L("a host holding a machine token", "持有机器令牌的主机");
     if (step == null || (this.totp()?.last ?? -1) >= step) {
@@ -691,10 +707,9 @@ export class Hub extends DurableObject<Env> {
         facts: [[L("By", "操作方"), host]], ...this.origin(req), advice: [L("If this was not you, a machine token is in someone else's hands: revoke sessions from a host with the root key.", "如果不是你本人：机器令牌可能被别人拿到，请在持有根密钥的主机上撤销所有登录。")] });
       return deny(L("The 2FA code is wrong (or already used)", "两步验证码不对（或已用过）"), "totp");
     }
-    const cur = this.get("auth_fails"); // right code: give the reserved attempt back
-    if (cur?.day === day) this.set("auth_fails", { day, n: Math.max(0, (Number(cur.n) || 1) - 1) });
+    this.stepFailed(id, now, -1); // right code: give the reserved attempt back
     this.set("totp", { ...this.totp()!, last: step });
-    if (op === "export" || op === "import") this.stepGrants.set(`${op}:${id}`, now + 90_000);
+    if (op === "export" || op === "import") this.grantUse(`${op}:${id}`, now, true);
     this.alert({ level: "info", title: L("Root operation by step-up", "用提权完成了根操作"), facts: [[L("By", "操作方"), host], [L("Operation", "操作"), op]], advice: [] });
     return null;
   }
@@ -1007,10 +1022,12 @@ export class Hub extends DurableObject<Env> {
     if (p === "/api/host/export" && m === "GET") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       { const no = await this.isRootOrStepUp(req, url, "export"); if (no) return no; }
+      const stepped = !this.isRoot(req, url);
       const t = url.searchParams.get("table");
       const names = this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string);
-      if (!t) return json({ tables: Object.fromEntries(names.map((n) => [n, this.sql.exec(`SELECT COUNT(*) AS n FROM "${n}"`).one().n])) });
+      if (!t) return json({ tables: Object.fromEntries(names.filter((n) => !stepped || !this.stepUpDenied(n)).map((n) => [n, this.sql.exec(`SELECT COUNT(*) AS n FROM "${n}"`).one().n])) });
       if (!names.includes(t)) return json({ error: "no such table" }, 404);
+      if (stepped && this.stepUpDenied(t)) return json({ error: L(`Table ${t} holds credentials or sign-in state: only the root machine key (HUB_TOKEN) can export it`, `表 ${t} 里是凭据或登录状态：只有根机器密钥（HUB_TOKEN）能导出`), code: "root_only_table" }, 403);
       // ?after=<rowid of the last row> walks the table by key; ?offset= (old copiers) re-reads every skipped row
       const limit = Math.min(Number(url.searchParams.get("limit") ?? 100), 1000), after = url.searchParams.get("after");
       const rows = (after != null
@@ -1025,6 +1042,7 @@ export class Hub extends DurableObject<Env> {
       const { table: t, rows, reset } = (await req.json()) as { table: string; rows: Record<string, unknown>[]; reset?: boolean };
       const known = new Set(this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string));
       if (!known.has(t)) return json({ error: "no such table" }, 404);
+      if (!this.isRoot(req, url) && this.stepUpDenied(t)) return json({ error: L(`Table ${t} holds credentials or sign-in state: only the root machine key (HUB_TOKEN) can import into it`, `表 ${t} 里是凭据或登录状态：只有根机器密钥（HUB_TOKEN）能导入`), code: "root_only_table" }, 403);
       this.ctx.storage.transactionSync(() => {
         if (reset) this.sql.exec(`DELETE FROM "${t}"`);
         for (const r of rows) {

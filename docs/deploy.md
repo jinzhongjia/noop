@@ -86,7 +86,12 @@ bunx wrangler secret put HUB_OWNER_EMAIL     # 允许登录的邮箱，多个用
   openssl rand -hex 32 | bunx wrangler secret put SECRETS_KEK
   ```
   **轮换 `HUB_TOKEN` 的步骤**：1) `wrangler secret put SECRETS_KEK` 并 `wrangler deploy`；2) 用根密钥（或已绑定 2FA 时用绑定了 DPoP 的机器令牌加 `X-Noop-Totp: <6 位验证码>` 头）调用 `POST /api/host/rekey`，返回 `{secrets, mcp_oauth, remaining}`；3) 确认 `remaining` 为 0（不为 0 表示有旧值已经解不开，需要重新录入）；4) 只有这时才 `wrangler secret put HUB_TOKEN` 并重新部署。`SECRETS_KEK` 本身丢失会让所有 `k2.` 值无法解密，请单独备份。
-- 根操作（首次绑定 2FA 之外的 `2fa/setup`、`2fa/confirm`、`revoke-sessions`、`export`、`import`、`rekey`）除了 `HUB_TOKEN`，也接受已绑定 DPoP 的机器令牌加 `X-Noop-Totp` 头（新的两步验证码，每个码只能用一次，失败计入每日上限）。2FA 尚未绑定时仍只有 `HUB_TOKEN` 能绑定。`export` / `import` 成功提权后同一令牌 90 秒内可继续翻页。
+- 根操作（首次绑定 2FA 之外的 `2fa/setup`、`2fa/confirm`、`revoke-sessions`、`export`、`import`、`rekey`）除了 `HUB_TOKEN`，也接受已绑定 DPoP 的机器令牌加 `X-Noop-Totp` 头（新的两步验证码，每个码只能用一次，失败计入每日上限）。2FA 尚未绑定时仍只有 `HUB_TOKEN` 能绑定。
+  - 换绑 2FA 需要两个验证码：`2fa/setup` 和 `2fa/confirm` 各算一次提权，每个码只能用一次，所以要等下一个 30 秒再输入第二个码。
+  - 提权**不能**导出或导入凭据类的表：`kv`（含 2FA 种子）、`sessions`、`machine_tokens`、`secrets`、`mcp_oauth*`、`oauth_*`、`auth_*`、`push_subs`、`guests`、`guest_codes`、`mcp_sessions`、`mcp_events`；这些只有 `HUB_TOKEN` 能碰（`export` 的表清单里也不会出现）。所以只靠提权做迁移会缺这些表，迁移请用 `HUB_TOKEN`。
+  - `export` / `import` 提权成功后，同一令牌可以不再输入验证码继续翻页，宽限是滑动的：每次请求把到期时间推到 90 秒之后，静默 90 秒才失效（所以带 `reset` 的长导入不会被时钟切断一半）。
+  - 提权的错误验证码按令牌单独计数（每小时 10 次，超过返回 429），和登录的每日失败计数分开，被攻破的主机不能借此把主人锁在登录之外。
+- `HUB_MOVED_TO`（Worker 迁移到新地址）：绑定了 DPoP 的令牌签的是旧地址（htu），迁移后在新地址上会因 `dpop_htu` 失败，需要在迁移后重新运行 `noop init` 换发新令牌。
 - `HUB_LANG`：界面语言，设为 `en` 用英文，否则默认简体中文。
 - `HUB_TELEMETRY`：设为 `off` 关闭每日使用统计上报。
 - `HUB_VAPID_PUBLIC` / `HUB_VAPID_PRIVATE`：Web Push 密钥对，**可选**。不设置时 Worker 会自动生成一对密钥并持久化在 Durable Object 里，之后一直复用；如果显式设置了这两个密钥，则以配置的为准。一般不用手动设置。
