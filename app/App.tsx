@@ -252,6 +252,7 @@ import { type McpServer, mcpServers, mcpProblem, mcpVars, formatPairs, parsePair
 import { TermSession, termColor, TERM_BG, TERM_FG, type TermSocket } from "./term-client";
 import { keyToBytes } from "./term-keys";
 import { DEMO_CODE, DEMO_EMAIL, DEMO_TOKEN, DEMO_TOTP, DEMO_URL, hubFetch, isDemo, openSocket, type Socket } from "./demo";
+import { noBackdropBlur } from "./ui/glass";
 // Email sign-in code length (cloud/src/index.ts CODE_LEN): letters and digits, case-insensitive.
 const CODE_LEN = 8;
 
