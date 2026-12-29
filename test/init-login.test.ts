@@ -138,12 +138,34 @@ test("init --primary <url>: a cancelled login does not fall back to the saved to
 });
 
 test("a remote http:// Worker is refused before any code is sent; declining root removal keeps it with a trailing-slash url", async () => {
-  await init({ worker: "http://hub.example.com", interactive: true });
+  const realFetch = globalThis.fetch, out: string[] = [];
+  (globalThis as any).fetch = (i: any, o?: any) => { out.push(String(i?.url ?? i)); return realFetch(i, o); };
+  try { await init({ worker: "http://hub.example.com", interactive: true }); } finally { globalThis.fetch = realFetch; }
   expect(process.exitCode).toBe(1);
   expect(joins).toHaveLength(0);
+  expect(out).toEqual([]); // no request of any kind left the machine (not /api/auth/start, /verify or the status probe)
   process.exitCode = 0;
   const root = "r".repeat(48);
   writeFileSync(sync.hubTomlPath(), `[cloud]\nurl = "${URL_}/"\n[server]\ntoken = "${root}"\n`);
+  confirm = "n";
+  await init({ worker: URL_, interactive: true });
+  expect(joins).toHaveLength(0);
+  expect(readFileSync(sync.hubTomlPath(), "utf8")).toContain(root);
+  process.exitCode = 0;
+});
+
+test("init --primary for another hub never drops a saved root key without consent (declined, or no terminal)", async () => {
+  const root = "r".repeat(48);
+  for (const interactive of [true, false]) {
+    writeFileSync(sync.hubTomlPath(), `[cloud]\nurl = "https://hub-a.example.com"\n[server]\ntoken = "${root}"\n`);
+    confirm = "n";
+    await init({ primary: true, worker: URL_, interactive });
+    expect(process.exitCode).toBe(1);
+    expect(joins).toHaveLength(0);
+    expect(readFileSync(sync.hubTomlPath(), "utf8")).toContain(root);
+    process.exitCode = 0;
+  }
+  writeFileSync(sync.hubTomlPath(), `[server]\ntoken = "${root}"\n`); // root key but no hub recorded
   confirm = "n";
   await init({ worker: URL_, interactive: true });
   expect(joins).toHaveLength(0);

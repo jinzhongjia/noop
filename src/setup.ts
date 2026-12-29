@@ -90,10 +90,19 @@ const warnStored = (token: string) => console.error(token.startsWith("m_")
 /** A token already saved for this hub that has to be replaced by a login: it was refused (revoked), it is a root key, or it
  *  is a machine token without a device key. undefined: nothing to replace (use what is saved, or log in fresh);
  *  null: the login failed; otherwise the new login. */
-async function replaceSavedToken(url: string, me: string, interactive: boolean): Promise<Login | null | undefined> {
+const KEEP = Symbol("keep the saved root key");
+const httpRefused = (url: string) => !/^https:\/\//i.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(url);
+async function replaceSavedToken(url: string, me: string, interactive: boolean): Promise<Login | null | undefined | typeof KEEP> {
   const saved = readHubToml();
-  if (saved.cloud?.url && String(saved.cloud.url).replace(/\/$/, "") !== url) return undefined; // another hub: nothing saved applies
   const state = tokenState(saved);
+  const sameHub = !!saved.cloud?.url && String(saved.cloud.url).replace(/\/$/, "") === url;
+  if (httpRefused(url)) { console.error(`refusing ${url}: login codes and tokens would travel unencrypted. Use https:// (http:// only for localhost)`); return null; }
+  if (!sameHub) { // another hub (or none recorded): the saved token does not apply, but a saved root key must not be dropped without consent
+    if (state !== "root") return undefined;
+    if (!interactive) { console.error("note: noop.toml holds a root key; run noop init in a terminal to replace it. nothing changed"); return KEEP; }
+    if (!/^y(es)?$/i.test((prompt(CONFIRM_ROOT_REMOVAL) ?? "").trim())) { console.error("kept the saved root key; nothing changed"); return KEEP; }
+    return await joinViaLogin(url, me, true);
+  }
   if (state === "none") return undefined;
   if (state === "bound") {
     const chk = await hubFetch(saved, `${url}/api/status`, { signal: AbortSignal.timeout(30_000) }).catch(() => null);
@@ -127,10 +136,10 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
   if (!opts.primary && !primaryHere) {
     const url = (opts.worker || joined || (prompt("your noop URL (e.g. https://noop.example.com; set up the first machine with --primary):") ?? "")).trim().replace(/\/$/, "");
     if (!url) { console.error("no noop URL: run init <noop-url>, or init --primary on the machine that hosts it"); process.exitCode = 1; return; }
-    let login: Login | null | undefined;
+    let login: Login | null | undefined | typeof KEEP;
     if (opts.token) { warnStored(opts.token); login = { token: opts.token }; }
     else login = await replaceSavedToken(url, me, interactive);
-    if (login === null) { process.exitCode = 1; return; }
+    if (login === null || login === KEEP) { process.exitCode = 1; return; }
     // nothing to replace: keep what is saved for this hub (a bound token, or a root/unbound one that could not be replaced here), else log in
     login ??= String(joined ?? "").replace(/\/$/, "") === url && readHubToml().server?.token ? { token: String(readHubToml().server!.token), jkt: readHubToml().server?.jkt } : await joinViaLogin(url, me);
     if (!login) { process.exitCode = 1; return; }
@@ -155,18 +164,18 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
   if (opts.primary && opts.worker) {
     const a = adoptedWorker(opts.worker, opts.token, !!opts.token);
     if (!a) { process.exitCode = 1; return; }
-    let login: Login | null | undefined;
+    let login: Login | null | undefined | typeof KEEP;
     if (opts.token) { warnStored(opts.token); login = { token: a.token }; }
     else {
       login = await replaceSavedToken(a.cloud.url, me, interactive);
-      if (login === null) { process.exitCode = 1; return; } // the login failed or was cancelled: do not fall back to the saved token
+      if (login === null || login === KEEP) { process.exitCode = 1; return; } // the login failed or was cancelled: do not fall back to the saved token
       login ??= (String(readHubToml().cloud?.url ?? "").replace(/\/$/, "") === a.cloud.url && readHubToml().server?.token ? { token: String(readHubToml().server!.token), jkt: readHubToml().server?.jkt } : await joinViaLogin(a.cloud.url, me));
     }
     if (!login) { process.exitCode = 1; return; }
     adopt = { cloud: a.cloud, login };
   } else if (primaryHere && joined && !opts.token) { // a primary set up before device keys: swap its root key for a login
     const login = await replaceSavedToken(String(joined).replace(/\/$/, ""), me, interactive);
-    if (login === null) { process.exitCode = 1; return; }
+    if (login === null || login === KEEP) { process.exitCode = 1; return; }
     if (login) persistToken(login);
   }
   if (adopt) { writeHubToml({ cloud: adopt.cloud }); persistToken(adopt.login); }
