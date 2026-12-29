@@ -56,3 +56,25 @@ test("text is stripped of control characters and truncated", () => {
   expect(long.body.endsWith("…")).toBe(true);
   expect((run("\x1b]777;notify;t\x01t;b\x7fb\x07")[0] as any)).toEqual({ kind: "notify", title: "t t", body: "b b" });
 });
+
+import { handleOsc } from "../src/term-holder";
+
+test("handleOsc: a reminder dropped by the cooldown or by a missing daemon is not lost for good", () => {
+  const t: any = { id: "x", conn: null, oscState: null, lastNoteAt: 0 };
+  const got: string[] = [];
+  let up = false;
+  const o = { cooldownMs: 1000, notice: (n: { text: string }) => { if (!up) return false; got.push(n.text); return true; } };
+  const blocked = [{ kind: "state", state: "blocked", app: "a" }] as any;
+  handleOsc(t, blocked, o, 0); // daemon away: nothing sent, state not remembered
+  expect(got).toEqual([]);
+  up = true;
+  handleOsc(t, blocked, o, 10); // same state again now notifies
+  expect(got.length).toBe(1);
+  handleOsc(t, [{ kind: "state", state: "working" }, { kind: "state", state: "error" }] as any, o, 500); // inside the cooldown: dropped
+  expect(got.length).toBe(1);
+  handleOsc(t, [{ kind: "state", state: "error" }] as any, o, 2000); // still error, still not sent: now it is
+  expect(got.length).toBe(2);
+  t.conn = {};
+  handleOsc(t, [{ kind: "state", state: "done" }] as any, o, 9000); // attached: quiet
+  expect(got.length).toBe(2);
+});

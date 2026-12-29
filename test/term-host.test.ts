@@ -381,7 +381,7 @@ test("termCwd: a bare repo name with no checkout is not resolved against the dae
 test.skipIf(process.platform === "win32")("OSC reminders: none while attached; detached blocked/done notify once, repeats and the cooldown stay quiet", async () => {
   const c = fakeWorker();
   const notes: { host: string; text: string; state?: string }[] = [];
-  stop = startTermHost(cfgFor(server!.port as number), "box-1", opt({ onNotice: (n: any) => notes.push(n), oscCooldownMs: 600 }));
+  stop = startTermHost(cfgFor(server!.port as number), "box-1", opt({ onNotice: (n: any) => notes.push(n), oscCooldownMs: 1500 }));
   await until(() => !!c.host);
   const term = "5a".repeat(16);
   const send = (cmd: string) => c.pipe.send(new TextEncoder().encode(cmd + "\n"));
@@ -408,12 +408,12 @@ test.skipIf(process.platform === "win32")("OSC reminders: none while attached; d
   c.frames.length = 0; c.pipe = undefined; c.pipeClosed = false;
   c.host.send(JSON.stringify({ type: "open", id: "5d".repeat(16), term }));
   await until(() => !!c.pipe);
-  send("(sleep 0.1; printf '\\033]7501;state=done\\007'; sleep 1; printf '\\033]7501;state=working\\007\\033]7501;state=error\\007\\033]777;notify;T;B\\007') & echo C1");
+  send("(sleep 0.1; printf '\\033]7501;state=done\\007'; sleep 2; printf '\\033]7501;state=working\\007\\033]7501;state=error\\007\\033]777;notify;T;B\\007') & echo C1");
   await until(() => text(c).includes("C1\r\n"));
   c.pipe.close();
   await Bun.sleep(500);
-  expect(notes.length).toBe(1); // done fell inside the 600 ms cooldown
-  await until(() => notes.length === 2, 4000);
+  expect(notes.length).toBe(1); // done fell inside the cooldown
+  await until(() => notes.length === 2, 8000);
   expect(notes[1]).toMatchObject({ state: "error" });
   await Bun.sleep(150);
   expect(notes.length).toBe(2); // the 777 right behind it is in the cooldown too

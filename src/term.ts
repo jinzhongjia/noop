@@ -331,7 +331,7 @@ export function startTermHost(cfg: Cfg, host: string, opts: { sock?: string; spa
   // the machine key goes over this socket and the relay is not authenticated any other way: no plaintext off this machine
   if (!/^wss:\/\//i.test(base) && !/^ws:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?(\/|$)/i.test(base)) { console.log("terminal: refused, the Worker address must be https:// (plain http only for localhost)"); return null; }
   // reminders go through the ordinary notice path (chat timeline + phone push); event-driven, no change to the Worker protocol
-  const onNotice = opts.onNotice ?? ((n: TermNotice & { host: string }) => { void notify(`Terminal on ${n.host}: ${n.text}`, cfg, { kind: "notice" }).catch(() => {}); });
+  const onNotice = opts.onNotice ?? ((n: TermNotice & { host: string }) => { void notify(`Terminal on ${n.host}: ${n.text.replace(/[<>@]/g, "")}`, cfg, { kind: "notice" }).catch(() => {}); });
   const link = new HolderLink(opts.sock, opts.spawnHolder, opts.detachMs, opts.oscCooldownMs, (n) => onNotice({ ...n, host }));
   const env: Env = { wsBase: base, token: cfg.server.token, host, link, cfg, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS };
   const live = new Set<() => void>();
