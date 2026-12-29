@@ -43,6 +43,7 @@ import {
   ownerOverridePr,
   refreshPrSnapshot,
 } from "./prs";
+import { isCardReply } from "../app/genui/reply";
 
 export type Event = {
   id: string; ts: string; from: string; kind: "notice" | "decision" | "menu" | "proposals" | "login" | "owner" | "system";
@@ -585,8 +586,11 @@ export async function handleOwnerMessage(
     const files = await saveAttachments(att.key ?? crypto.randomUUID(), att.paths, att.fetch);
     text = withAttachments(text, files, att.paths.length - files.length);
   }
-  const m = text.match(ID);
-  const id = m?.[1] ?? (reply_to && /^[DLP]-[A-Z]?\d{4}$/.test(reply_to) ? reply_to : null);
+  // a reply from an agent's interactive card (docs/genui.md) answers no decision, whatever its words or reply_to say:
+  // the agent wrote the card, so it could word a button as an approval
+  const fromCard = isCardReply(text);
+  const m = fromCard ? null : text.match(ID);
+  const id = m?.[1] ?? (!fromCard && reply_to && /^[DLP]-[A-Z]?\d{4}$/.test(reply_to) ? reply_to : null);
   // a reply to an agent's message about a task (or a message on its page): it goes to that task, whatever came just before
   const replyTask = !id && reply_to && /^T-\d{4,}$/.test(reply_to) ? reply_to : undefined;
   const answer = (m ? m[2] : text).trim();
@@ -601,7 +605,7 @@ export async function handleOwnerMessage(
     await ownerTask(answer, { reply: id, sentAt: att.sentAt, ...(att.channel ? { channel: att.channel } : {}) });
   } else if (ownerTask) {
     // everything else goes to the chat brain: it answers, looks things up, and creates or adjusts work through the tools
-    const answered = !words && !noAmend && !replyTask && lastAnswer && Date.now() - lastAnswer.at < AMEND_MS ? lastAnswer.id : undefined;
+    const answered = !words && !noAmend && !fromCard && !replyTask && lastAnswer && Date.now() - lastAnswer.at < AMEND_MS ? lastAnswer.id : undefined;
     await ownerTask(words ? `${id} ${answer}` : text, { reply: replyTask, answered, sentAt: att.sentAt, thread: !!(att.thread && replyTask), ...(att.channel ? { channel: att.channel } : {}) });
   }
 }

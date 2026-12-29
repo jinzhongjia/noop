@@ -28,7 +28,9 @@ export function inQuiet(range: Quiet | undefined, tz: string | undefined, now = 
   return a <= b ? t >= a && t < b : t >= a || t < b;
 }
 
-const plain = (s: string) => s.replace(/```[\s\S]*?```/g, " ").replace(/[*_`#>\[\]]/g, "").replace(/\(https?:[^)]*\)/g, "").replace(/\s+/g, " ").trim();
+/** A card's title (the first string of its `Card(…)`, app/genui/blocks.ts), kept so a message that is only a card says something. */
+const CARD = /^`{3,}[ \t]*(?:openui|ui)[ \t]*\n[\s\S]*?\bCard\(\s*"((?:[^"\\\n]|\\.){1,120})"/im;
+const plain = (s: string) => s.replace(CARD, (m, title: string) => `${title.replace(/\\(.)/g, "$1")} ${m}`).replace(/```[\s\S]*?```/g, " ").replace(/[*_`#>\[\]]/g, "").replace(/\(https?:[^)]*\)/g, "").replace(/\s+/g, " ").trim();
 
 /** The title and body for an event, or null when it should not notify. */
 export function notificationFor(ev: NotifyEvent, prefs: NotifyRules, now = new Date()): { title: string; body: string } | null {

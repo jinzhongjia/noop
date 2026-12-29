@@ -43,6 +43,8 @@ import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
 import { AGENT_CLIS, L, cliName, allowedClis, cliPolicy, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, knownWorkers, pausedTags, unrunnableReason, whyUnservable, runningRev, runningRelease, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { acpRun } from "./acp-run";
+import { resultCard, uiCmd } from "./genui";
+import { guide as uiGuide, isCardReply, withBlock } from "../app/genui";
 import { devinGate } from "./devin-gate";
 import { termHolderMain } from "./term-holder";
 import { versionLine } from "./version";
@@ -404,6 +406,10 @@ async function processTask(path: string, cfg: Cfg, host: string) {
 
   if (!holdsClaim(meta, host)) return void await _commitPush(`[${host}] ${meta.id}: result dropped`);
   remember(agent, res.lessons, meta.id);
+  // an interactive card the agent added (docs/genui.md): only one that draws reaches the owner's message
+  const card = resultCard(res, out);
+  if (!card.program && card.problem) journal(host, L(`⚠ ${meta.id}: its card was left out (${card.problem})`, `⚠ ${meta.id} 的卡片没有附上（${card.problem}）`));
+  const carded = (t: string) => (card.program ? withBlock(t, card.program) : t);
   const depth = Number(meta.depth ?? 0) + 1;
   const capped = atFollowupLimit(meta, cfg);
   const ownerWork = meta.origin === "owner" || /^owner/.test(meta.source ?? "") || ownerPickedMenu(meta);
@@ -466,7 +472,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     // a stage finished before the wait: bring it to the main chat like a result, once per new summary (a recheck with nothing new stays quiet)
     if (waitProgressIsNew(answers ? { ...meta, wait_note: undefined } : meta, res)) {
       const text = `${res.summary!.trim()}\n${L("Waiting on", "等待")}: ${res.waiting_on ?? "?"}`;
-      void notify(ownerWork && !meta.parent && meta.source === "owner@chat" ? text : `${meta.title}\n${text}`, cfg,
+      void notify(carded(ownerWork && !meta.parent && meta.source === "owner@chat" ? text : `${meta.title}\n${text}`), cfg,
         tellOwner ? { kind: "notice", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}` }
           : { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
     }
@@ -485,10 +491,10 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     // the owner asked for this (and it is not an internal sub-step), or wrote on it → bring back the result
     if (res.status === "done" && !answers && !res.attachments?.length && !res.followups?.length && isNoChangeRoutine(meta.source, res.summary)) {} // journal only
     else if (res.status === "done" && (tellOwner || brief))
-      void notify(meta.source === "owner@chat" ? res.summary : `${meta.title}\n${res.summary}`, cfg, { kind: "notice", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, brief });
+      void notify(carded(meta.source === "owner@chat" ? res.summary : `${meta.title}\n${res.summary}`), cfg, { kind: "notice", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, brief });
     // every other finished task (routines, follow-ups, sub-steps) → a quiet result line in the team channel, no push
     else if (res.status === "done")
-      void notify(`${meta.title}\n${res.summary}`, cfg, { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
+      void notify(carded(`${meta.title}\n${res.summary}`), cfg, { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
     if (res.status !== "done") void track(handleFailure(meta, body, res.summary, out, cfg, host, brief));
   }
   await _commitPush(`[${host}] ${res.status} ${meta.id}: ${meta.title}`);
@@ -1506,6 +1512,7 @@ async function daemon(cfg: Cfg) {
   });
   const store = localStore({
     status: hubStatus, feed: () => feed("", 2000), github: githubItem,
+    uiGuide: (names) => uiGuide(names),
     models: () => {
       const c = loadConfig();
       return modelConfigView(c, accountsInfo(c).flatMap((a) => [...(a.state === "cooldown" ? [{ cli: a.cli, until: a.until }] : []), ...(a.cooling_models ?? []).map((m) => ({ cli: a.cli, model: m.model, until: m.until }))]));
@@ -1524,6 +1531,8 @@ async function daemon(cfg: Cfg) {
       answer_decision: async (op) => {
         const open = existsSync(P("decisions", "open", `${op.id}.md`));
         if (isConfigCard(op.id)) return { ok: false, error: `${op.id} changes settings: only the owner answers it, on the card itself` };
+        // what the owner pressed on an agent's card is never an approval: the agent wrote that card (docs/genui.md)
+        if (chatNow && isCardReply(chatNow.text)) return { ok: false, error: `a reply from an interactive card never answers ${op.id}: the owner answers it on its own decision card` };
         answerFromChat(op.id, op.answer, !open);
         return { ok: true, id: op.id, ...(open ? {} : { amended: true }) };
       },
@@ -1769,6 +1778,8 @@ const HELP = `Noop — your own AI team
   noop 2fa setup              bind (or re-bind) the authenticator app every sign-in requires; noop 2fa confirm <code> · noop 2fa status
   noop guest join <url> <code> · run   low-trust guest worker for shared machines (no memory, no machine key)
   noop guest invite <label> · list · assign <G-id> <T-id> · results [--ack] · revoke <G-id>   (primary side)
+  noop ui guide [Component…]  the interactive card components agents can add to a result or reply (docs/genui.md);
+                              noop ui check <file|-> validates a card, noop ui preview <file|-> prints its Markdown fallback
   noop revoke-sessions        security valve: sign out every phone, browser, MCP connector and joined machine token at once (root key only; the root key keeps working)
 `;
 
@@ -1779,6 +1790,7 @@ async function main() {
   if (cmd === "devin-gate") return devinGate(rest); // hidden: internal Devin/Antigravity hook, same as src/devin-gate.ts
   if (cmd === "--version" || cmd === "version") return void console.log(versionLine());
   if (cmd === "guest") return guestCmd(rest, loadConfig); // a guest machine has no hub config at all
+  if (cmd === "ui") return uiCmd(rest); // agents' card guide and checker: no hub config needed
   const cfg = loadConfig();
   setApprovalGate((src) => needsApproval(loadConfig(), src));
   setIdTag(idTagFor(cfg, hostName(cfg))); // every id minted on a non-primary host carries its tag (T-M0001)

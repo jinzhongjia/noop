@@ -46,6 +46,7 @@
 | `src/self.ts`, `src/version.ts`, `mise.toml` `build:daemon` | single-binary dispatch, version/build identity, daemon build task (`dist/daemon/noop-<os>-<arch>`) |
 | `cloud/` | the Worker: `index.ts` (routes, auth, feed), `files.ts`, `smtp.ts`, `push.ts` |
 | `app/` | the NSH client: `nsh package app` builds the native apps, `mise run build:web` the web package the Worker serves (`app/dist/web/noop`) |
+| `app/genui/`, `src/genui.ts` | interactive cards in messages (OpenUI Lang via `@openuidev/lang-core`, drawn natively; Markdown elsewhere): see [genui.md](genui.md) |
 | `templates/` | default config, agents, policies and memory seeded into a new install |
 
 Machine-local files live in `HOME_DIR` (`$NOOP_HOME`, else `~/.noop`, falling back to an existing `~/.agent-hub`): `noop.toml` (Worker URL + machine token), `sync.json`, `sync-base/` (last synced content of each file), `memory-snapshots/<day>/` (one copy of the memory files per day, newest 14 kept, never synced), `data/` (the mirror), accounts, logs.

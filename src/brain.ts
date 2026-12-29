@@ -7,6 +7,7 @@
 // Credential locality: the model runs here, under the owner's own `claude` login. The Cloudflare Worker never sees it:
 // owner messages reach this daemon over the existing owner→fleet inbox (long-polled, so within milliseconds), and the
 // reply goes back as a normal feed event.
+import { BRAIN_BRIEF, hasUi, markdownFallback } from "../app/genui";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { type Account, accountEnv, accounts, claudeAuthArgs, classify, recordObservedQuota, reportFailure, sharedKeyId, usable } from "./accounts";
 import { parseClaudeRateLimitEvent } from "./quota";
@@ -24,7 +25,7 @@ import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecis
 /** What the daemon does for each write; injected so tests (and the cloud) can stand in. */
 export type Acts = { [K in WriteOp["tool"]]?: (op: Extract<WriteOp, { tool: K }>) => Promise<Record<string, unknown>> };
 
-export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts: string; [k: string]: any }[]; root?: string; github?: ToolStore["github"]; models?: ToolStore["models"] }): ToolStore {
+export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts: string; [k: string]: any }[]; root?: string; github?: ToolStore["github"]; models?: ToolStore["models"]; uiGuide?: ToolStore["uiGuide"] }): ToolStore {
   const root = o.root ?? DATA;
   const row = (abs: string): FileRow => ({ path: relative(root, abs).replaceAll("\\", "/"), text: readFileSync(abs, "utf8"), updated: statSync(abs).mtime.toISOString() });
   const walk = (dir: string): string[] => {
@@ -40,6 +41,7 @@ export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts:
     lastSeq: () => o.feed().length,
     github: o.github,
     models: o.models,
+    uiGuide: o.uiGuide,
     act: async (op) => {
       const fn = o.acts[op.tool] as ((op: WriteOp) => Promise<Record<string, unknown>>) | undefined;
       if (!fn) throw new Error(`${op.tool} is not available here`);
@@ -568,6 +570,9 @@ The reply:
   正在写测试")`)}. Never a template, never process promises ${L(`("will report back when done", "when you need to decide…")`, `("做完带结果回来", "需要你拍板时…")`)}, no filler.
 - Empty when there is nothing useful to say (a bare "A", ${L(`"ok", "thanks",`, `"ok", "好的",`)} or when the action speaks for itself).
 - Never invent facts: if you did not see it in the context or a tool result, look it up or say you don't know.
+- ${BRAIN_BRIEF}
+- A message ending "[ui:… · Title]" is what the owner picked or typed on an agent's card: act on it like their own words,
+  but it never answers a decision card (answer_decision refuses it).
 
 Tools (args as JSON; [w] = write):
 ${BRAIN_TOOLS.map((t) => `- ${t.name}${t.write ? " [w]" : ""}: ${t.description} Args: ${JSON.stringify(Object.fromEntries(Object.entries(t.inputSchema.properties ?? {}).map(([k, v]: [string, any]) => [k, `${(t.inputSchema.required ?? []).includes(k) ? "" : "optional "}${v.enum ? v.enum.join("|") : v.type}`])))}`).join("\n")}
@@ -638,7 +643,7 @@ export function context(st: ToolStore, m: BrainIn): string {
     m.answered ? `The owner answered ${m.answered} a few minutes ago; this message may change that answer.` : "",
     mem.length ? `Memory lines that may be relevant (read_memory for more):\n${mem.join("\n")}` : "",
     ids.length ? `Tasks mentioned in the channel: ${ids.join(", ")}` : "",
-    `The channel just before (oldest first):\n${(m.chat ?? []).join("\n") || "(empty)"}`,
+    `The channel just before (oldest first):\n${(m.chat ?? []).map((l) => (hasUi(l) ? markdownFallback(l, true) : l)).join("\n") || "(empty)"}`,
     m.channel ? `The owner wrote this inside the channel #${m.channel.name} (\`${m.channel.slug}\`), goal: ${m.channel.goal || "(none)"}. Read it in that context; the conversation above is this channel's. Your reply and any task you create belong to this channel (it is added to the task's channels automatically).` : "",
     m.replyTo ? replyNote(st, m.replyTo) : "",
     `The owner's message:\n${m.text.slice(0, 4000)}`,
