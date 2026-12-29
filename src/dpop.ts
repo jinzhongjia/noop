@@ -3,7 +3,7 @@
 // (node:crypto) because WebSocket upgrades build their headers synchronously.
 // Never log the key, the tokens or a proof.
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { hubTomlPath } from "./sync";
 
@@ -35,7 +35,9 @@ export class FileKeyStore implements KeyStore {
   load(): PrivateJwk | null {
     try {
       const j = JSON.parse(readFileSync(this.path(), "utf8"));
-      return j?.kty === "EC" && j.crv === "P-256" && j.x && j.y && j.d ? j : null;
+      if (!(j?.kty === "EC" && j.crv === "P-256" && j.x && j.y && j.d)) return null;
+      createPrivateKey({ key: j, format: "jwk" }); // a key that cannot be imported would only fail later, at signing
+      return j;
     } catch { return null; }
   }
   save(jwk: PrivateJwk): PrivateJwk {
@@ -45,7 +47,9 @@ export class FileKeyStore implements KeyStore {
     // replacing, and a reader never sees a half-written key file.
     const tmp = `${f}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     const fd = openSync(tmp, "wx", 0o600);
-    try { writeSync(fd, JSON.stringify(jwk) + "\n"); } finally { closeSync(fd); }
+    try { writeFileSync(fd, JSON.stringify(jwk) + "\n"); } // writes every byte or throws (writeSync may be short)
+    catch (e) { try { closeSync(fd); } catch {} try { unlinkSync(tmp); } catch {} throw e; }
+    closeSync(fd);
     try {
       linkSync(tmp, f);
       try { chmodSync(f, 0o600); } catch {}

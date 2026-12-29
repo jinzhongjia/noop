@@ -18,8 +18,7 @@ function allowIps(cfg: Cfg): string | undefined {
 
 export type Finding = { level: "ok" | "warn" | "bad"; area: "Worker" | "本机"; text: string };
 
-/** opts.totp: an authenticator code, the step-up for the table audit when this machine has no root key. */
-export async function securityReport(cfg: Cfg, host: string, primary: boolean, opts: { totp?: string } = {}): Promise<Finding[]> {
+export async function securityReport(cfg: Cfg, host: string, primary: boolean): Promise<Finding[]> {
   const out: Finding[] = [];
   const add = (level: Finding["level"], area: Finding["area"], text: string) => out.push({ level, area, text });
   const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -30,15 +29,11 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean, o
   if (!url) add("warn", "Worker", L("[cloud] url is not configured: no cloud deployment to check", "没有配置 [cloud] url：没有云端部署可查"));
   else {
     // A dead or unroutable Worker must fail this check quickly, not hang the whole command.
-    let totpLeft = opts.totp; // one authenticator code serves one request: it goes to the first export call, later ones ask again
-    const call = (path: string, stepUp = false) => {
-      let totp: string | undefined;
-      if (stepUp) {
-        totp = totpLeft; totpLeft = undefined;
-        if (!totp && opts.totp && process.stdin.isTTY) totp = (prompt("6-digit authenticator code for the next audit request:") ?? "").replace(/\s/g, "") || undefined;
-      }
-      return hubFetch(cfg, `${url}${path}`, { headers: { "x-noop-host": host }, signal: AbortSignal.timeout(15_000) }, { totp });
-    };
+    // The table exports are root-only (credential tables are never open to a step-up): a HUB_TOKEN in the environment is
+    // used for this run only (key: null, not saved); otherwise the saved credentials.
+    const envRoot = process.env.HUB_TOKEN?.trim();
+    const call = (path: string, root = false) =>
+      hubFetch(cfg, `${url}${path}`, { headers: { "x-noop-host": host }, signal: AbortSignal.timeout(15_000) }, root && envRoot ? { token: envRoot, key: null } : {});
     const tf = await call("/api/host/2fa").catch((e) => e as Error);
     if (tf instanceof Error) add("bad", "Worker", L(`Cannot reach ${url}: ${tf.message}`, `连不上 ${url}：${tf.message}`));
     else if (tf.status === 403 && (await tf.clone().json().catch(() => ({})) as { error?: string }).error === "ip_blocked") {
@@ -57,7 +52,7 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean, o
       let noRoot = false;
       const rows = async (table: string) => {
         const r = await call(`/api/host/export?table=${table}&after=0&limit=200`, true).catch(() => null);
-        if (r?.status === 403 && !noRoot) { noRoot = true; add("warn", "Worker", L("Sessions, OAuth clients and login failures were not audited: a joined machine's token cannot export tables. Run noop security --totp <authenticator code> (or with HUB_TOKEN in the environment for one run)", "未审计登录会话、OAuth 客户端和登录失败：加入的机器的凭据不能导出表。请加 --totp <验证器上的数字> 运行 noop security（或临时在环境里设 HUB_TOKEN）")); }
+        if (r?.status === 403 && !noRoot) { noRoot = true; add("warn", "Worker", L("Sessions, OAuth clients and login failures were not audited: a joined machine's token cannot export tables. Run HUB_TOKEN=<root key> noop security (the value is used for that run only)", "未审计登录会话、OAuth 客户端和登录失败：加入的机器的凭据不能导出表。请用 HUB_TOKEN=<根密钥> noop security 运行（只用于这一次）")); }
         return r?.ok ? ((await r.json()) as { rows: Record<string, any>[] }).rows : null;
       };
       const ownerList = owners(cfg).map((e) => e.toLowerCase());
@@ -100,9 +95,12 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean, o
   else if (ts === "unbound") add("warn", "本机", L("This machine's token is not bound to a device key (made before DPoP, or the key file is missing): run noop init to log in again", "本机令牌没有绑定设备密钥（DPoP 之前签发的，或密钥文件丢了）：运行 noop init 重新登录"));
   else if (ts === "root") add("bad", "本机", L("A root-style key (HUB_TOKEN) is saved on this machine in plain text and is not bound to a device key: log in with noop init (it removes the saved key), keep the root key only in the Worker secret and your password manager", "本机明文保存着根密钥（HUB_TOKEN），且没有绑定设备密钥：运行 noop init 登录（会删除已保存的密钥），根密钥只放在 Worker secret 和密码管理器里"));
   const ks = keyStore();
-  if (ks instanceof FileKeyStore && ks.exists()) {
-    const m = ks.mode();
-    if (m !== null && m & 0o077) add("bad", "本机", L(`The device key file ${ks.describe()} has mode ${m.toString(8)}, readable by other users: chmod 600`, `设备密钥文件 ${ks.describe()} 权限是 ${m.toString(8)}，其他用户可读：chmod 600`));
+  let keyHere = false, m: number | null = null;
+  try { keyHere = ks instanceof FileKeyStore && ks.exists(); if (keyHere) m = (ks as FileKeyStore).mode(); }
+  catch (e) { add("warn", "本机", L(`The device key location could not be checked: ${(e as Error).message}`, `无法检查设备密钥的位置：${(e as Error).message}`)); }
+  if (keyHere) {
+    if (m === null) add("ok", "本机", L(`The device key file ${ks.describe()} exists; its permissions are not checked on this platform`, `设备密钥文件 ${ks.describe()} 存在；本平台不检查其权限`));
+    else if (m & 0o077) add("bad", "本机", L(`The device key file ${ks.describe()} has mode ${m.toString(8)}, readable by other users: chmod 600`, `设备密钥文件 ${ks.describe()} 权限是 ${m.toString(8)}，其他用户可读：chmod 600`));
     else add("ok", "本机", L("The device key is a 0600 file (a file only protects against a leaked token string, not a copied disk or a process running as you; Keychain/TPM storage is not available yet)", "设备密钥是 0600 文件（只能防 token 字符串泄露，防不了整盘被拷或同用户进程；Keychain/TPM 存储暂未支持）"));
   }
   if (token.length < 32) add("bad", "本机", L("The machine key is too short (< 32 characters)", "机器密钥太短（< 32 个字符）"));

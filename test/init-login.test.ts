@@ -128,3 +128,11 @@ test("removing a saved root key needs a y/N confirmation that says it will be go
   await init({ interactive: true });
   expect(toml().server.token.startsWith("m_")).toBe(true);
 });
+
+test("init --primary <url>: a cancelled login does not fall back to the saved token", async () => {
+  writeFileSync(sync.hubTomlPath(), `[cloud]\nurl = "${URL_}"\n[server]\ntoken = "m_old"\n`);
+  (globalThis as any).prompt = (q: string) => { asked.push(q); return ""; }; // email prompt cancelled
+  await init({ primary: true, worker: URL_, interactive: true });
+  expect(process.exitCode).toBe(1);
+  expect(existsSync(core.P("config.toml"))).toBe(false);
+});

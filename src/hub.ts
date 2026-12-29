@@ -62,7 +62,7 @@ export function hubHeaders(cfg: Cfg, method: string, url: string, base: Construc
   return h;
 }
 
-export function hubFetch(cfg: Cfg, pathOrUrl: string, init: RequestInit = {}, o: HubOpts = {}): Promise<Response> {
+export async function hubFetch(cfg: Cfg, pathOrUrl: string, init: RequestInit = {}, o: HubOpts = {}): Promise<Response> { // async: a bad URL or proof failure rejects, never throws synchronously
   const url = resolve(cfg, pathOrUrl);
   const headers = hubHeaders(cfg, init.method ?? "GET", url, init.headers, o);
   // never follow a redirect: it would carry the token (and a proof for the wrong URL) to another address

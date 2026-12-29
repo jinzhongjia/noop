@@ -1906,7 +1906,7 @@ async function main() {
     }
     case "security": {
       const { securityReport, formatReport } = await import("./security");
-      const items = await securityReport(cfg, host, isPrimary(cfg, host), { totp: takeTotpFlag(rest).totp ?? process.env.NOOP_TOTP });
+      const items = await securityReport(cfg, host, isPrimary(cfg, host));
       console.log(rest.includes("--json") ? JSON.stringify({ host, items }, null, 2) : formatReport(host, items));
       if (items.some((i) => i.level === "bad")) process.exitCode = 1;
       return;

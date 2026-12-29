@@ -156,7 +156,11 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
     if (!a) { process.exitCode = 1; return; }
     let login: Login | null | undefined;
     if (opts.token) { warnStored(opts.token); login = { token: a.token }; }
-    else login = (await replaceSavedToken(a.cloud.url, me, interactive)) ?? (String(readHubToml().cloud?.url ?? "").replace(/\/$/, "") === a.cloud.url && readHubToml().server?.token ? { token: String(readHubToml().server!.token), jkt: readHubToml().server?.jkt } : await joinViaLogin(a.cloud.url, me));
+    else {
+      login = await replaceSavedToken(a.cloud.url, me, interactive);
+      if (login === null) { process.exitCode = 1; return; } // the login failed or was cancelled: do not fall back to the saved token
+      login ??= (String(readHubToml().cloud?.url ?? "").replace(/\/$/, "") === a.cloud.url && readHubToml().server?.token ? { token: String(readHubToml().server!.token), jkt: readHubToml().server?.jkt } : await joinViaLogin(a.cloud.url, me));
+    }
     if (!login) { process.exitCode = 1; return; }
     adopt = { cloud: a.cloud, login };
   } else if (primaryHere && joined && !opts.token) { // a primary set up before device keys: swap its root key for a login

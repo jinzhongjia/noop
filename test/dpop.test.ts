@@ -130,3 +130,19 @@ test("hub calls never follow redirects", async () => {
   await hubFetch({ cloud: { url: "https://h.example" }, server: { token: "t" } }, "/x", {}, { fetcher: (async (_u: any, i: any) => { opts = i; return new Response("{}"); }) as any });
   expect(opts.redirect).toBe("manual");
 });
+
+test("a key whose private part cannot be imported is not loaded", () => {
+  const j = generateJwk();
+  const f = keyFilePath();
+  const had = existsSync(f);
+  if (had) return; // never touch a real key file
+  try {
+    writeFileSync(f, JSON.stringify({ ...j, d: "!" }));
+    expect(loadKey()).toBeNull();
+  } finally { try { unlinkSync(f); } catch {} }
+});
+
+test("hubFetch rejects (not throws) on a bad URL", async () => {
+  const p = hubFetch({ cloud: { url: "bad-url" }, server: { token: "x".repeat(48) } } as any, "/x", {}, { key: toKey(generateJwk()) });
+  await expect(p).rejects.toBeDefined();
+});
