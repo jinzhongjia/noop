@@ -14,6 +14,10 @@ const cell = (v: unknown) => String(v ?? "").replace(/\|/g, "\\|").replace(/\n/g
 const table = (cols: string[], rows: unknown[][]) =>
   [`| ${cols.map(cell).join(" | ")} |`, `|${cols.map(() => " --- ").join("|")}|`, ...rows.map((r) => `| ${cols.map((_, i) => cell(r[i])).join(" | ")} |`)].join("\n");
 
+/** A code fence longer than any backtick run inside `code`, so the code cannot close it and write Markdown after it. */
+const fenceFor = (code: string) => "`".repeat(Math.max(3, ...[...code.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+const hostOf = (url: string): string => { try { return /^https:\/\//i.test(url) ? new URL(url).host : ""; } catch { return ""; } };
+
 /** Markdown of an evaluated tree. `state` resolves bound values to what they hold. `compact` drops what only a reader of
  *  the drawn card needs (details of plans, every option's pros and cons) for the brain's context. */
 export function toMarkdown(root: unknown, state: Record<string, unknown> = {}, compact = false): string {
@@ -36,8 +40,8 @@ export function toMarkdown(root: unknown, state: Record<string, unknown> = {}, c
         const items: unknown[][] = Array.isArray(p.items) ? p.items : Object.entries(p.items ?? {});
         return items.map((r) => `- ${r[0]}: ${r[1] ?? ""}`).join("\n");
       }
-      case "Code": return `\`\`\`${p.language ?? ""}\n${p.code ?? ""}\n\`\`\``;
-      case "Link": return `[${p.label}](${p.url})`;
+      case "Code": { const code = String(p.code ?? ""); const f = fenceFor(code); return `${f}${String(p.language ?? "").replace(/[^\w+#.-]/g, "")}\n${code}\n${f}`; }
+      case "Link": return `[${String(p.label ?? "").replace(/[\[\]]/g, "")}](${p.url})${hostOf(String(p.url ?? "")) ? ` (${hostOf(String(p.url))})` : ""}`;
       case "Metric": return `**${p.label}**: ${p.value}${p.note ? ` (${p.note})` : ""}`;
       case "Table": return [table(p.columns ?? [], compact ? (p.rows ?? []).slice(0, 8) : p.rows ?? []), compact && (p.rows?.length ?? 0) > 8 ? `…${p.rows.length - 8} more rows` : "", p.caption ? `_${p.caption}_` : ""].filter(Boolean).join("\n");
       case "Chart": {

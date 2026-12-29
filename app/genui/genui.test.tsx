@@ -61,4 +61,9 @@ describe("generative UI cards", () => {
     expect(app.texts().some((t) => /own card|自己的卡片/.test(t))).toBe(true);
     expect(app.enabled("text:Send")).toBe(false);
   });
+
+  test("a button that sends text other than its label shows that text", async () => {
+    const app = await open("./genui.fixture.tsx", { width: 900, height: 2400 });
+    expect(app.texts().some((t) => /^(Sends: |发送：)Buy \d+ seats$/.test(t))).toBe(true);
+  });
 });

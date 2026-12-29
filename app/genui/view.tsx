@@ -370,12 +370,15 @@ function CodeView(props: { node: Get }) {
   );
 }
 
+/** The host a link really goes to: shown beside any label so a friendly label cannot hide where a tap leads. */
+const hostOf = (url: string): string => { try { return /^https:\/\//i.test(url) ? new URL(url).host : ""; } catch { return ""; } };
+
 function LinkView(props: { node: Get }) {
   const p = () => propsOf(props.node);
   const ok = () => /^https:\/\//i.test(str(p().url));
   return (
     <View role="link" accessibilityLabel={str(p().label)} onPress={() => ok() && void openUrl(str(p().url)).catch(() => {})} style={{ alignSelf: "flex-start", cursor: ok() ? "pointer" : "default" }}>
-      <Text style={{ fontSize: 14, color: ok() ? token("link") : colors.muted, textDecorationLine: "underline", textDecorationColor: token("link-underline") }}>{str(p().label)}</Text>
+      <Text style={{ fontSize: 14, color: ok() ? token("link") : colors.muted, textDecorationLine: "underline", textDecorationColor: token("link-underline") }}>{`${str(p().label)}${hostOf(str(p().url)) ? ` (${hostOf(str(p().url))})` : ""}`}</Text>
     </View>
   );
 }
@@ -880,10 +883,16 @@ function ButtonView(props: { node: Get; ctx: Ctx }) {
   const p = () => propsOf(props.node);
   // a button that only sets state (tabs, a calculator) works even on a card that sends nothing
   const sends = () => { const steps = (p().action as Props | undefined)?.steps as Props[] | undefined; return !steps || steps.some((s) => s?.type === "continue_conversation"); };
+  // What a press does must be readable on the button: the text it sends (when it is not the label itself) and the host it opens.
+  const steps = () => (((p().action as Props | undefined)?.steps as Props[] | undefined) ?? []);
+  const said = () => steps().filter((s) => s?.type === "continue_conversation").map((s) => str(s.message)).filter((m) => m && m !== str(p().label)).join(" / ");
+  const opens = () => steps().filter((s) => s?.type === "open_url").map((s) => hostOf(str(s.url)) || "?").join(", ");
   return (
-    <View style={{ alignSelf: "flex-start" }}>
+    <View style={{ alignSelf: "flex-start", gap: 2 }}>
       <Button testID={`genui-button-${str(p().label)}`} label={str(p().label)} variant={VARIANT[p().variant] ?? "secondary"} disabled={sends() && props.ctx.locked()}
         onPress={() => void props.ctx.view().triggerAction(str(p().label), props.ctx.form, p().action as any)} />
+      <If when={said()}><Text testID="genui-button-says" style={{ fontSize: 12, lineHeight: 16, color: colors.muted }}>{`${L("Sends: ", "发送：")}${said()}`}</Text></If>
+      <If when={opens()}><Text testID="genui-button-opens" style={{ fontSize: 12, lineHeight: 16, color: colors.muted }}>{`${L("Opens: ", "打开：")}${opens()}`}</Text></If>
     </View>
   );
 }

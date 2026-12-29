@@ -49,7 +49,11 @@ export const cardTitle = (program: string): string | undefined => {
 };
 
 /** `text` with one UI block appended as its own fenced block (the daemon adds an agent's card to its summary). */
-export const withBlock = (text: string, program: string) => `${text.trimEnd()}\n\n\`\`\`${FENCE}\n${program.trim()}\n\`\`\``;
+export const withBlock = (text: string, program: string) => {
+  const body = program.trim();
+  const fence = "`".repeat(Math.max(3, ...[...body.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+  return `${text.trimEnd()}\n\n${fence}${FENCE}\n${body}\n${fence}`;
+};
 
 /** The last ```openui block of an agent's raw output, if any (a card it wrote next to its result block). */
 export function lastBlock(output: string): string | undefined {

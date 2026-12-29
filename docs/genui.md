@@ -139,3 +139,7 @@ for a card it cannot draw (with its source a press away). An older app shows the
 | `app/genui/view.tsx` | the native renderer |
 | `src/genui.ts` | `noop ui guide · check · preview`; picking and checking a task's card |
 | `test/genui.test.ts`, `app/genui/genui.test.tsx` | core and guards; the renderer, headless |
+
+## What a press shows and does
+
+A button whose `@ToAssistant` text differs from its label shows that text under it ("Sends: …"), a `@OpenUrl` button shows the host it opens, and a `Link` shows its host after the label, so a card cannot send words the owner never saw or hide where a link leads. In the Markdown fallback, code is fenced with more backticks than it contains (it cannot close its fence and write Markdown after it), and `withBlock` does the same for a program.
