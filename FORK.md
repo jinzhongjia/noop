@@ -22,8 +22,8 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 
 ## Upstream sync
 
-Upstream commits are reviewed up to **`3d28ae7`** (huacnlee/noop `main`, 2026-12-28). The next review starts from
-`git log 3d28ae7..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
+Upstream commits are reviewed up to **`29f0c26`** (huacnlee/noop `main`, 2026-12-29), except the Pull Requests page rewrite
+listed below. The next review starts from `git log 29f0c26..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
 (`Ported from upstream huacnlee/noop@<hash>`).
 
 From `5783df7..51b1a1b`, taken: `385e100`, `7c12221`, `c8cc933`, `b2eea3d`, `c63fbb8`, `975c646`, `cf0dfbb`,
@@ -43,6 +43,14 @@ From `812a892..3d28ae7`, taken: `c984ea3`, `f69b6d4`, `9b63a33`. Skipped: `790e5
 `executionModel` and the settings fallback chains, and its signature differs), `d4a75a1` (App Store notes), and the
 Pull Requests decision workspace `c06c08d` (#745) with its follow-ups `6342dd5`, `41eedd4`, `c9aa33f`, `5c86fe3`,
 `c1cf50a`, `3d28ae7` (about 4,000 lines of new UI and merge actions, not wanted so far).
+
+From `3d28ae7..29f0c26`, taken: `5b57514` (#754), `d37d144` (#751), `a6e9e8f` (#755), `29f0c26` (#756), `bd569fc` (#746), `a4f330f`
+(#750, without the settings-row font change), `30dbfb4` (#752), `ec01629` (#748, without the quiet-hours row and its test).
+**Not ported yet:** the Pull Requests page rewrite, `68bc771`..`921d871` (32 commits: per-project dropdown, three-tab
+detail, embedded task chat, instant merge/override state) with `3fd71ad` (#747) and `a06d703` (#749). It rewrites about
+2,400 lines of `PrsPage.tsx` and collides with the fork's review fixes there (merge dialog bound to PR and head, Alt+2
+focus guard, queued-op feedback, single in-flight snapshot upload); it needs one hand merge, not a cherry-pick chain.
+Skipped: `53c0956`, `921d871` (App Store release notes).
 
 Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
 `backend/test/*.spec.ts` → `test/*.test.ts`, `App.tsx` and `src/state/` → `app/`, `src/ui/` → `app/ui/`;
