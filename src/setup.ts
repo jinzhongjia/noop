@@ -36,6 +36,7 @@ const CONFIRM_ROOT_REMOVAL = "The root key (HUB_TOKEN) saved in noop.toml will b
 /** Worker host: owner email login → POST /api/host/join {host, jwk} → this machine's own revocable token, bound to this
  *  machine's DPoP key (never the fleet-wide HUB_TOKEN). Returns the token and the key thumbprint to record. */
 export async function joinViaLogin(url: string, host: string, keepRoot = false): Promise<Login | null> {
+  if (!/^https:\/\//i.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(url)) { console.error(`refusing ${url}: login codes and tokens would travel unencrypted. Use https:// (http:// only for localhost)`); return null; }
   const cfg = { cloud: { url } };
   const post = async (path: string, body: unknown, session?: string) => {
     const r = await hubFetch(cfg, path, { method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(30_000),
@@ -131,7 +132,7 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
     else login = await replaceSavedToken(url, me, interactive);
     if (login === null) { process.exitCode = 1; return; }
     // nothing to replace: keep what is saved for this hub (a bound token, or a root/unbound one that could not be replaced here), else log in
-    login ??= url === joined && readHubToml().server?.token ? { token: String(readHubToml().server!.token), jkt: readHubToml().server?.jkt } : await joinViaLogin(url, me);
+    login ??= String(joined ?? "").replace(/\/$/, "") === url && readHubToml().server?.token ? { token: String(readHubToml().server!.token), jkt: readHubToml().server?.jkt } : await joinViaLogin(url, me);
     if (!login) { process.exitCode = 1; return; }
     writeHubToml({ cloud: { url } });
     persistToken(login);
@@ -201,6 +202,7 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
 export function adoptedWorker(worker: string, token?: string, requireToken = true): { cloud: { url: string; name: string }; token: string } | null {
   const url = worker.trim().replace(/\/$/, "");
   if (!/^https?:\/\/[^/\s]+$/.test(url)) { console.error(`not a Worker address: ${worker} (e.g. https://noop.<you>.workers.dev)`); return null; }
+  if (!/^https:\/\//.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(url)) { console.error(`refusing ${url}: login codes and tokens would travel unencrypted. Use https:// (http:// only for localhost)`); return null; }
   if (requireToken && !token?.trim()) { console.error("--token is required: the Worker's HUB_TOKEN"); return null; }
   const name = url.match(/^https:\/\/([a-z0-9-]+)\.[a-z0-9-]+\.workers\.dev$/i)?.[1] ?? "noop";
   return { cloud: { url, name }, token: (token ?? "").trim() };

@@ -1919,6 +1919,8 @@ async function main() {
       const call = async (path: string, body?: unknown, stepUp = false) => {
         let auth: HubOpts | null = null;
         if (stepUp) {
+          // the Worker only lets the root key (re)bind the authenticator: a machine login with --totp is refused there
+          if (!process.env.HUB_TOKEN?.trim() && tokenState(cfg) !== "root") { console.error(L("Binding or re-binding 2FA needs the root key: run HUB_TOKEN=<root key> noop 2fa ... (the value is used for that command only and is not saved)", "绑定或换绑两步验证需要根密钥：请用 HUB_TOKEN=<根密钥> noop 2fa ... 运行（只用于这一次，不会保存）")); throw new Error("no-root"); }
           auth = await nextAuth();
           if (!auth) throw new Error("no-root");
         }
@@ -1937,7 +1939,7 @@ async function main() {
         if (!c.ok) { process.exitCode = 1; return void console.log(`✗ ${d.error ?? `HTTP ${c.status}`}`); }
         return void console.log(d.replaced ? L("✓ Re-bound, the old authenticator no longer works.", "✓ 已换绑，旧的验证器已失效。") : L("✓ 2FA is on: logging in now needs the email code and the authenticator number.", "✓ 两步验证已开启：以后登录需要邮箱验证码 + 验证器上的数字。"));
       }
-      if (rest2[0] !== "setup") return void console.log(L("usage: noop 2fa setup | noop 2fa confirm <6 digits> | noop 2fa status   (add --totp <code> when this machine has no root key)", "usage: noop 2fa setup | noop 2fa confirm <6 位数字> | noop 2fa status   （本机没有根密钥时加 --totp <验证码>）"));
+      if (rest2[0] !== "setup") return void console.log(L("usage: noop 2fa setup | noop 2fa confirm <6 digits> | noop 2fa status   (setup/confirm need HUB_TOKEN=<root key>)", "usage: noop 2fa setup | noop 2fa confirm <6 位数字> | noop 2fa status   （setup/confirm 需要 HUB_TOKEN=<根密钥>）"));
       const st = (await (await call("/api/host/2fa")).json().catch(() => ({}))) as { bound?: boolean };
       if (st.bound) console.log(L("⚠ Already bound: confirming makes the old authenticator stop working at once.", "⚠ 已经绑定过：确认后旧的验证器立即失效。"));
       const r = await call("/api/host/2fa/setup", {}, true);

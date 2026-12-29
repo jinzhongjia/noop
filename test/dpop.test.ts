@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 await import("../src/core"); // sets the sync home (the key file sits next to noop.toml there)
-import { statSync, existsSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { statSync, existsSync, readdirSync, unlinkSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { dirname } from "node:path";
 import { FileKeyStore, b64u, createKey, dpopProof, htuOf, keyFilePath, loadKey, thumbprint, toKey, generateJwk } from "../src/dpop";
 import { rootAuth, stepUpSource, hubFetch, hubWsHeaders, tokenState, dpopRefusal } from "../src/hub";
@@ -132,14 +134,22 @@ test("hub calls never follow redirects", async () => {
 });
 
 test("a key whose private part cannot be imported is not loaded", () => {
-  const j = generateJwk();
-  const f = keyFilePath();
-  const had = existsSync(f);
-  if (had) return; // never touch a real key file
+  const dir = mkdtempSync(join(tmpdir(), "dpop-key-")); // its own key store: never the real key file, never an early return
   try {
-    writeFileSync(f, JSON.stringify({ ...j, d: "!" }));
-    expect(loadKey()).toBeNull();
-  } finally { try { unlinkSync(f); } catch {} }
+    const f = join(dir, "key.json");
+    const st = new FileKeyStore(() => f);
+    writeFileSync(f, JSON.stringify({ ...generateJwk(), d: "!" }));
+    expect(st.load()).toBeNull();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a saved key leaves no temp file behind", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dpop-key-"));
+  try {
+    const f = join(dir, "key.json");
+    new FileKeyStore(() => f).save(generateJwk());
+    expect(readdirSync(dir).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("hubFetch rejects (not throws) on a bad URL", async () => {

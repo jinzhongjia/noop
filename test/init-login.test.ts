@@ -35,7 +35,7 @@ beforeEach(() => {
   console.log = () => {};
   process.exitCode = 0;
 });
-afterAll(() => { server.stop(true); (globalThis as any).prompt = realPrompt; console.error = realErr; console.log = realLog; rmSync(core.DATA, { recursive: true, force: true }); });
+afterAll(() => { process.exitCode = 0; server.stop(true); (globalThis as any).prompt = realPrompt; console.error = realErr; console.log = realLog; rmSync(core.DATA, { recursive: true, force: true }); });
 const toml = () => sync.readHubToml();
 
 test("a worker login sends the public key, binds the token and proves possession", async () => {
@@ -135,4 +135,18 @@ test("init --primary <url>: a cancelled login does not fall back to the saved to
   await init({ primary: true, worker: URL_, interactive: true });
   expect(process.exitCode).toBe(1);
   expect(existsSync(core.P("config.toml"))).toBe(false);
+});
+
+test("a remote http:// Worker is refused before any code is sent; declining root removal keeps it with a trailing-slash url", async () => {
+  await init({ worker: "http://hub.example.com", interactive: true });
+  expect(process.exitCode).toBe(1);
+  expect(joins).toHaveLength(0);
+  process.exitCode = 0;
+  const root = "r".repeat(48);
+  writeFileSync(sync.hubTomlPath(), `[cloud]\nurl = "${URL_}/"\n[server]\ntoken = "${root}"\n`);
+  confirm = "n";
+  await init({ worker: URL_, interactive: true });
+  expect(joins).toHaveLength(0);
+  expect(readFileSync(sync.hubTomlPath(), "utf8")).toContain(root);
+  process.exitCode = 0;
 });

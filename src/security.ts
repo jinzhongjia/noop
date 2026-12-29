@@ -34,21 +34,9 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
     const envRoot = process.env.HUB_TOKEN?.trim();
     const call = (path: string, root = false) =>
       hubFetch(cfg, `${url}${path}`, { headers: { "x-noop-host": host }, signal: AbortSignal.timeout(15_000) }, root && envRoot ? { token: envRoot, key: null } : {});
-    const tf = await call("/api/host/2fa").catch((e) => e as Error);
-    if (tf instanceof Error) add("bad", "Worker", L(`Cannot reach ${url}: ${tf.message}`, `连不上 ${url}：${tf.message}`));
-    else if (tf.status === 403 && (await tf.clone().json().catch(() => ({})) as { error?: string }).error === "ip_blocked") {
-      const { ip } = await tf.json().catch(() => ({})) as { ip?: string };
-      add("bad", "Worker", L(`This machine's public IP is blocked by HUB_ALLOW_IPS: ${ip}`, `本机出口 IP 被 HUB_ALLOW_IPS 挡住了：${ip}`));
-    } else if (tf.status === 404) add("bad", "Worker", L("The Worker runs old code (no 2FA): redeploy the Worker", "Worker 运行的是旧代码（没有两步验证）：请重新部署 Worker"));
-    else if (tf.status === 401 && await dpopRefusal(tf)) add("bad", "Worker", L(`${await dpopRefusal(tf)}`, `Worker 拒绝了 DPoP 证明：${await dpopRefusal(tf)}（若与时钟有关，请校准本机时间）`));
-    else if (tf.status === 401) add("bad", "Worker", L("The Worker rejected the machine key (401): this machine's [server] token does not match the Worker's HUB_TOKEN", "机器密钥被 Worker 拒绝（401）：本机的 [server] token 和 Worker 的 HUB_TOKEN 不一致"));
-    else if (!tf.ok) add("bad", "Worker", L(`Checking 2FA failed: HTTP ${tf.status}`, `查询两步验证失败：HTTP ${tf.status}`));
-    else {
-      const skew = Date.parse(tf.headers.get("date") ?? "") - Date.now();
-      if (Math.abs(skew) > 45_000) add("warn", "本机", L(`This machine's clock is ${Math.round(Math.abs(skew) / 1000)}s ${skew > 0 ? "behind" : "ahead of"} the Worker's: DPoP proofs are rejected beyond about 60s. Turn on automatic time`, `本机时钟与 Worker 相差 ${Math.round(Math.abs(skew) / 1000)} 秒（${skew > 0 ? "慢了" : "快了"}）：超过约 60 秒 DPoP 证明会被拒绝。请开启自动校时`));
-      const d = (await tf.json()) as { bound: boolean; since: number | null; allow_ips?: number | null };
-      live = d.allow_ips;
-      add(d.bound ? "ok" : "bad", "Worker", d.bound ? L(`2FA is bound (${new Date(d.since ?? 0).toISOString().slice(0, 10)})`, `两步验证已绑定（${new Date(d.since ?? 0).toISOString().slice(0, 10)}）`) : L("2FA is not bound: nobody can log in. Run noop 2fa setup", "两步验证还没绑定：任何人都无法登录。运行 noop 2fa setup"));
+    let audited = false;
+    const audit = async () => {
+      audited = true;
       let noRoot = false;
       const rows = async (table: string) => {
         const r = await call(`/api/host/export?table=${table}&after=0&limit=200`, true).catch(() => null);
@@ -75,7 +63,25 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
         const f = JSON.parse(String(fails.v));
         if (f.day === new Date().toISOString().slice(0, 10) && f.n > 0) add(f.n >= 10 ? "warn" : "ok", "Worker", L(`${f.n} failed verification(s) today (locks at 20)`, `今天验证失败 ${f.n} 次（20 次锁定）`));
       }
+    };
+    const tf = await call("/api/host/2fa").catch((e) => e as Error);
+    if (tf instanceof Error) add("bad", "Worker", L(`Cannot reach ${url}: ${tf.message}`, `连不上 ${url}：${tf.message}`));
+    else if (tf.status === 403 && (await tf.clone().json().catch(() => ({})) as { error?: string }).error === "ip_blocked") {
+      const { ip } = await tf.json().catch(() => ({})) as { ip?: string };
+      add("bad", "Worker", L(`This machine's public IP is blocked by HUB_ALLOW_IPS: ${ip}`, `本机出口 IP 被 HUB_ALLOW_IPS 挡住了：${ip}`));
+    } else if (tf.status === 404) add("bad", "Worker", L("The Worker runs old code (no 2FA): redeploy the Worker", "Worker 运行的是旧代码（没有两步验证）：请重新部署 Worker"));
+    else if (tf.status === 401 && await dpopRefusal(tf)) add("bad", "Worker", L(`${await dpopRefusal(tf)}`, `Worker 拒绝了 DPoP 证明：${await dpopRefusal(tf)}（若与时钟有关，请校准本机时间）`));
+    else if (tf.status === 401) add("bad", "Worker", L("The Worker rejected the machine key (401): this machine's [server] token does not match the Worker's HUB_TOKEN", "机器密钥被 Worker 拒绝（401）：本机的 [server] token 和 Worker 的 HUB_TOKEN 不一致"));
+    else if (!tf.ok) add("bad", "Worker", L(`Checking 2FA failed: HTTP ${tf.status}`, `查询两步验证失败：HTTP ${tf.status}`));
+    else {
+      const skew = Date.parse(tf.headers.get("date") ?? "") - Date.now();
+      if (Math.abs(skew) > 45_000) add("warn", "本机", L(`This machine's clock is ${Math.round(Math.abs(skew) / 1000)}s ${skew > 0 ? "behind" : "ahead of"} the Worker's: DPoP proofs are rejected beyond about 60s. Turn on automatic time`, `本机时钟与 Worker 相差 ${Math.round(Math.abs(skew) / 1000)} 秒（${skew > 0 ? "慢了" : "快了"}）：超过约 60 秒 DPoP 证明会被拒绝。请开启自动校时`));
+      const d = (await tf.json()) as { bound: boolean; since: number | null; allow_ips?: number | null };
+      live = d.allow_ips;
+      add(d.bound ? "ok" : "bad", "Worker", d.bound ? L(`2FA is bound (${new Date(d.since ?? 0).toISOString().slice(0, 10)})`, `两步验证已绑定（${new Date(d.since ?? 0).toISOString().slice(0, 10)}）`) : L("2FA is not bound: nobody can log in. Run noop 2fa setup", "两步验证还没绑定：任何人都无法登录。运行 noop 2fa setup"));
+      await audit(); // the exports below
     }
+    if (!audited && envRoot) await audit(); // saved credentials refused: the root key from the environment can still audit
     // configuration that belongs on the Worker
     add(owners(cfg).length ? "ok" : "bad", "Worker", owners(cfg).length ? L(`Owner email allow-list: ${owners(cfg).join(", ")}`, `owner 邮箱白名单：${owners(cfg).join(", ")}`) : L("[email] to is not configured: no owner allow-list, and login notices cannot be sent", "没有配置 [email] to：没有 owner 白名单，登录通知也发不出去"));
     add(cfg.email?.host || cfg.email?.from ? "ok" : "warn", "Worker", cfg.email?.host || cfg.email?.from ? L("Email sending is configured (codes, login notices)", "发信已配置（验证码、登录通知）") : L("Email sending is not configured: no new-login notices", "没有配置发信：收不到新登录通知"));

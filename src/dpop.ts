@@ -47,10 +47,9 @@ export class FileKeyStore implements KeyStore {
     // replacing, and a reader never sees a half-written key file.
     const tmp = `${f}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     const fd = openSync(tmp, "wx", 0o600);
-    try { writeFileSync(fd, JSON.stringify(jwk) + "\n"); } // writes every byte or throws (writeSync may be short)
-    catch (e) { try { closeSync(fd); } catch {} try { unlinkSync(tmp); } catch {} throw e; }
-    closeSync(fd);
     try {
+      try { writeFileSync(fd, JSON.stringify(jwk) + "\n"); } // writes every byte or throws (writeSync may be short)
+      finally { closeSync(fd); } // a close error also leaves through the outer finally, which removes the temp key file
       linkSync(tmp, f);
       try { chmodSync(f, 0o600); } catch {}
       return jwk;
