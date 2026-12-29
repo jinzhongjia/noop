@@ -21,12 +21,13 @@ import { homedir } from "node:os";
 import { readdirSync, realpathSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { type Cfg } from "./core";
+import { notify } from "./notify";
 import { selfCommand } from "./self";
-import { CTL, DETACH_MS, HOLDER_PROTOCOL, FrameReader, IN, MAX_TERMS, OUT, Out, RING, TERM_ID, ctlFrame, dataFrame, holderSocketPath, parseCtl, pushRing, size, splitData, spawnPty, type SpawnPty, type Pty } from "./term-holder";
+import { CTL, DETACH_MS, OSC_COOLDOWN_MS, HOLDER_PROTOCOL, FrameReader, IN, MAX_TERMS, OUT, Out, RING, TERM_ID, ctlFrame, dataFrame, holderSocketPath, parseCtl, pushRing, size, splitData, spawnPty, type SpawnPty, type Pty, type TermNotice } from "./term-holder";
 import { localCheckout, workspaceName, workspaceRoot } from "./workspaces";
 
 export { DETACH_MS, MAX_TERMS, RING, pushRing, spawnPty };
-export type { SpawnPty, Pty };
+export type { SpawnPty, Pty, TermNotice };
 export const MAX_SESSIONS = 4;
 export const IDLE_MS = 30 * 60_000;
 export const MAX_MS = 12 * 3600_000;
@@ -102,7 +103,7 @@ export class HolderLink {
   private waiting = new Map<number, (m: any) => void>();
   private rid = 0;
   private hello: ((m: any) => void) | null = null;
-  constructor(readonly path: string = holderSocketPath(), private spawnHolder: (path: string, detachMs?: number) => void = defaultSpawnHolder, private detachMs?: number) {}
+  constructor(readonly path: string = holderSocketPath(), private spawnHolder: (path: string, detachMs?: number, oscCooldownMs?: number) => void = defaultSpawnHolder, private detachMs?: number, private oscCooldownMs?: number, private onNotice: (n: TermNotice) => void = () => {}) {}
 
   private async dial(check = true): Promise<void> {
     const reader = new FrameReader();
@@ -128,14 +129,14 @@ export class HolderLink {
   }
 
   /** Connect to the holder, starting one (detached) when none is listening. */
-  connect(spawn = true): Promise<void> {
+  connect(spawn = true, check = spawn): Promise<void> {
     if (this.sock) return Promise.resolve();
     return this.connecting ??= (async () => {
       try {
         if (Buffer.byteLength(this.path) > 100) throw new Error("the terminal holder socket path is too long for a Unix socket: " + this.path);
-        try { await this.dial(spawn); return; } catch (e) { if (BAD_HOLDER.test(String((e as Error).message))) throw e; } // else nothing listens (yet)
+        try { await this.dial(check); return; } catch (e) { if (BAD_HOLDER.test(String((e as Error).message))) throw e; } // else nothing listens (yet)
         if (!spawn) throw new Error("no terminal holder is listening");
-        this.spawnHolder(this.path, this.detachMs);
+        this.spawnHolder(this.path, this.detachMs, this.oscCooldownMs);
         let last: unknown;
         for (let i = 0; i < 100; i++) {
           await Bun.sleep(i < 10 ? 30 : 100);
@@ -171,6 +172,9 @@ export class HolderLink {
       const r = this.waiting.get(d.rid); this.waiting.delete(d.rid);
       if (d.resumed) this.at.get(d.tid)?.text({ type: "resumed" }); // before the repaint that follows in the stream
       r?.(d);
+    }
+    else if (d.op === "notice") { // a detached shell's OSC 7501/9/777 reminder (src/term-osc.ts)
+      if (typeof d.tid === "string" && typeof d.text === "string") try { this.onNotice({ tid: d.tid, text: d.text, app: typeof d.app === "string" ? d.app : undefined, state: typeof d.state === "string" ? d.state : undefined }); } catch {}
     }
     else if (d.op === "exit") {
       const a = this.at.get(d.tid);
@@ -217,11 +221,11 @@ export class HolderLink {
 }
 
 /** Start `noop term-holder` detached (its own session), so it survives this daemon's restart. */
-function defaultSpawnHolder(path: string, detachMs?: number) {
+function defaultSpawnHolder(path: string, detachMs?: number, oscCooldownMs?: number) {
   // the holder never needs Noop's credentials (its shells get an explicit environment), only where its data lives
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v != null && (!/^(NOOP_|HUB_)/.test(k) || ["NOOP_HOME", "HUB_DATA", "HUB_SYNC"].includes(k))) env[k] = v;
-  const proc = Bun.spawn(selfCommand("term-holder", "--sock", path, ...(detachMs ? ["--detach-ms", String(detachMs)] : [])), { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true, env, windowsHide: true });
+  const proc = Bun.spawn(selfCommand("term-holder", "--sock", path, ...(detachMs ? ["--detach-ms", String(detachMs)] : []), ...(oscCooldownMs !== undefined ? ["--osc-cooldown-ms", String(oscCooldownMs)] : [])), { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true, env, windowsHide: true });
   proc.unref();
 }
 
@@ -319,14 +323,16 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
 export type TermStop = (() => void) & { detach(): void; destroy(): Promise<void> };
 
 /** Keep the control socket to the Worker open and answer its "open" requests. Returns a stop function (tests; the daemon never stops it). */
-export function startTermHost(cfg: Cfg, host: string, opts: { sock?: string; spawnHolder?: (path: string, detachMs?: number) => void; detachMs?: number; idleMs?: number; maxMs?: number } = {}): TermStop | null {
+export function startTermHost(cfg: Cfg, host: string, opts: { sock?: string; spawnHolder?: (path: string, detachMs?: number, oscCooldownMs?: number) => void; detachMs?: number; idleMs?: number; maxMs?: number; onNotice?: (n: TermNotice & { host: string }) => void; oscCooldownMs?: number } = {}): TermStop | null {
   if (!termEnabled(cfg, host)) return null;
   if (process.platform === "win32") { console.log("terminal: not supported on Windows yet"); return null; }
   if (!termBase(cfg) || !cfg.server?.token) return null;
   const base = termBase(cfg).replace(/^http/i, "ws");
   // the machine key goes over this socket and the relay is not authenticated any other way: no plaintext off this machine
   if (!/^wss:\/\//i.test(base) && !/^ws:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?(\/|$)/i.test(base)) { console.log("terminal: refused, the Worker address must be https:// (plain http only for localhost)"); return null; }
-  const link = new HolderLink(opts.sock, opts.spawnHolder, opts.detachMs);
+  // reminders go through the ordinary notice path (chat timeline + phone push); event-driven, no change to the Worker protocol
+  const onNotice = opts.onNotice ?? ((n: TermNotice & { host: string }) => { void notify(`Terminal on ${n.host}: ${n.text.replace(/[<>@]/g, "")}`, cfg, { kind: "notice" }).catch(() => {}); });
+  const link = new HolderLink(opts.sock, opts.spawnHolder, opts.detachMs, opts.oscCooldownMs, (n) => onNotice({ ...n, host }));
   const env: Env = { wsBase: base, token: cfg.server.token, host, link, cfg, cwd: homedir(), shell: pickShell(cfg), idleMs: opts.idleMs ?? IDLE_MS, maxMs: opts.maxMs ?? MAX_MS };
   const live = new Set<() => void>();
   let backoff = 5_000, stopped = false, current: WebSocket | null = null;
@@ -351,6 +357,8 @@ export function startTermHost(cfg: Cfg, host: string, opts: { sock?: string; spa
     ws.onclose = () => { clearInterval(ping); if (!stopped) { setTimeout(connect, backoff); backoff = Math.min(backoff * 2, 5 * 60_000); } };
     ws.onerror = () => {};
   };
+  // a holder that outlived the previous daemon keeps its shells: reconnect now so their reminders reach us before any terminal opens
+  if (existsSync(link.path)) void link.connect(false, true).catch(() => {});
   connect();
   console.log(`terminal: offered to the owner via ${termBase(cfg)} (shell ${env.shell}, cwd ${env.cwd})`);
   const halt = () => { stopped = true; current?.close(); for (const s of [...live]) s(); };

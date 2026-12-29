@@ -10,16 +10,20 @@
 //   kind 1  shell output (holder → daemon) / kind 2 keystrokes (daemon → holder), payload = 32 ASCII chars of term id + bytes
 // Daemon → holder control: {op:"hello"} {op:"attach",tid,cols,rows,shell,cwd,env} {op:"detach",tid} {op:"resize",tid,cols,rows}
 //   {op:"kill",tid} {op:"destroyAll"}
-// Holder → daemon control: {op:"hello",v} {op:"attached",tid,resumed,error?} {op:"exit",tid,code}
+// Holder → daemon control: {op:"hello",v} {op:"attached",tid,resumed,error?} {op:"exit",tid,code} {op:"notice",tid,text,app?,state?}
+//   (notice: an OSC 7501/9/777 reminder from a shell nobody is attached to; see src/term-osc.ts. Old daemons ignore the unknown op.)
 import { chmodSync, existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { GhosttyScreen } from "./ghostty";
 import { HOME_DIR } from "./core";
+import { OscParser, cleanText, type OscEvent } from "./term-osc";
 
 export const HOLDER_PROTOCOL = 1;
 export const DETACH_MS = 12 * 3600_000;
 export const MAX_TERMS = 8;
 export const RING = 256 * 1024;
+/** Offline reminders from OSC 7501/9/777: at most one per shell per this long (free-plan budget, AGENTS.md). */
+export const OSC_COOLDOWN_MS = 30_000;
 /** More than this queued for a connection that does not read: drop it (the shells keep running, a re-attach repaints). */
 const MAX_PENDING = 8 * 1024 * 1024;
 export const TERM_ID = /^[0-9a-f]{32}$/;
@@ -124,6 +128,32 @@ export interface Term {
   detachedAt: number | null;
   cols: number; rows: number;
   dead: boolean;
+  /** OSC 7501/9/777 reader (independent of `screen`), the last 7501 state seen, and when a reminder was last sent. */
+  osc: OscParser; oscState: string | null; lastNoteAt: number;
+}
+
+/** What a detached shell wants to tell the owner. */
+export interface TermNotice { tid: string; text: string; app?: string; state?: string }
+
+/** Turn OSC events from a shell's output into at most one reminder per cooldown, and only while nobody is attached. */
+export function handleOsc(t: Pick<Term, "id" | "conn" | "oscState" | "lastNoteAt">, events: OscEvent[], o: { cooldownMs: number; notice: (n: TermNotice) => boolean | void }, now = Date.now()) {
+  for (const e of events) {
+    let text: string, app: string | undefined, state: string | undefined;
+    if (e.kind === "state") {
+      const changed = t.oscState !== e.state;
+      if (!["blocked", "done", "error"].includes(e.state)) { t.oscState = e.state; continue; }
+      if (!changed) continue; // (an alert state is remembered only once it was sent, so a reminder dropped below is not lost for good)
+      app = e.app; state = e.state;
+      text = `${e.app ?? "terminal"} ${e.state}${e.message ? `: ${e.message}` : ""}`;
+    } else text = e.title && e.title !== e.body ? `${e.title}: ${e.body}` : e.body;
+    if (t.conn != null) continue; // somebody is looking at it
+    if (t.lastNoteAt && now - t.lastNoteAt < o.cooldownMs) continue;
+    let sent = false;
+    try { sent = o.notice({ tid: t.id, text: cleanText(text), app, state }) !== false; } catch {}
+    if (!sent) continue; // nobody to tell (the daemon is restarting): keep the cooldown and the state for the next sequence
+    t.lastNoteAt = now;
+    if (e.kind === "state") t.oscState = e.state;
+  }
 }
 
 /** Keep the last RING bytes of a shell's output for the next attach. */
@@ -137,6 +167,8 @@ export interface HolderOpts {
   sock?: string;
   spawn?: SpawnPty;
   detachMs?: number;
+  /** Minimum time between two reminders from one shell (OSC 7501/9/777). */
+  oscCooldownMs?: number;
   /** How long a holder that nobody ever connected to waits before it exits. */
   idleExitMs?: number;
   /** Called when the holder is done (process: exit). */
@@ -157,7 +189,7 @@ export async function probe(path: string): Promise<boolean> {
 /** Start the holder's socket server. Returns null when another live holder already owns the socket. */
 export async function startHolder(o: HolderOpts = {}): Promise<Holder | null> {
   const path = o.sock ?? holderSocketPath();
-  const spawn = o.spawn ?? spawnPty, detachMs = o.detachMs ?? DETACH_MS, log = o.log ?? (() => {});
+  const spawn = o.spawn ?? spawnPty, oscCooldownMs = o.oscCooldownMs ?? OSC_COOLDOWN_MS, detachMs = o.detachMs ?? DETACH_MS, log = o.log ?? (() => {});
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   try { chmodSync(dirname(path), 0o700); } catch {}
   if (existsSync(path)) {
@@ -231,11 +263,14 @@ export async function startHolder(o: HolderOpts = {}): Promise<Holder | null> {
     if (terms.size >= MAX_TERMS) { c.out.send(ctlFrame({ op: "attached", rid: d.rid, tid, error: "too many shells are running on this machine" })); return; }
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(d.env ?? {})) if (typeof v === "string") env[k] = v;
-    const t: Term = { id: tid, pty: null as unknown as Pty, ring: [], ringBytes: 0, screen: GhosttyScreen.open(cols, rows), conn: c, detachedAt: null, cols, rows, dead: false };
+    const t: Term = { id: tid, pty: null as unknown as Pty, ring: [], ringBytes: 0, screen: GhosttyScreen.open(cols, rows), conn: c, detachedAt: null, cols, rows, dead: false, osc: new OscParser(), oscState: null, lastNoteAt: 0 };
     try {
       t.pty = spawn({
         shell: String(d.shell || "/bin/sh"), cwd: String(d.cwd || "/"), env, cols, rows,
-        onData: (b) => { const x = b.slice(); pushRing(t, x); t.screen?.write(x); if (t.conn && !t.conn.closed) t.conn.out.send(dataFrame(OUT, tid, x)); },
+        onData: (b) => {
+          const x = b.slice(); pushRing(t, x); t.screen?.write(x); if (t.conn && !t.conn.closed) t.conn.out.send(dataFrame(OUT, tid, x));
+          try { handleOsc(t, t.osc.feed(x), { cooldownMs: oscCooldownMs, notice: (n) => { for (const cn of conns) if (!cn.closed) { cn.out.send(ctlFrame({ op: "notice", ...n })); return true; } return false; } }); } catch {}
+        },
         // (a late exit of a shell already let go must not drop a newer one)
         onExit: (code) => { const cn = t.conn; free(t); if (cn && !cn.closed) cn.out.send(ctlFrame({ op: "exit", tid, code })); maybeExit(); },
       });
@@ -289,8 +324,8 @@ export const concat = (parts: Uint8Array[]) => {
 export async function termHolderMain(args: string[]): Promise<void> {
   const i = args.indexOf("--sock");
   const sock = i >= 0 ? args[i + 1] : undefined;
-  const j = args.indexOf("--detach-ms");
-  const h = await startHolder({ sock, detachMs: j >= 0 ? Number(args[j + 1]) || undefined : undefined, onExit: () => setTimeout(() => process.exit(0), 50) });
+  const j = args.indexOf("--detach-ms"), k = args.indexOf("--osc-cooldown-ms");
+  const h = await startHolder({ sock, detachMs: j >= 0 ? Number(args[j + 1]) || undefined : undefined, oscCooldownMs: k >= 0 ? (Number.isFinite(Number(args[k + 1])) && Number(args[k + 1]) >= 0 ? Number(args[k + 1]) : undefined) : undefined, onExit: () => setTimeout(() => process.exit(0), 50) });
   if (!h) process.exit(0); // another holder owns the socket
   for (const s of ["SIGTERM", "SIGINT"] as const) process.on(s, () => h!.stop());
   process.on("SIGHUP", () => {}); // our own session: a hang-up of whatever started us is not a reason to end the shells
