@@ -42,9 +42,9 @@ import {
   windowSize, token, openUrl, keyboardFrame, Keyboard, Picker, Clipboard, Notifications } from "nsh";
 import { Speech } from "nsh-extra";
 import fs from "fs/promises";
-import type { InputRef, InputStyle, JSX, ScrollRef, ViewStyle } from "nsh";
+import type { InputRef, InputStyle, JSX, ScrollRef, ViewRef, ViewStyle } from "nsh";
 import type { SpeechSession } from "nsh-extra";
-import { AlertDialog, Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewClasses, type TextViewCustomNode, type TextViewInline } from "nsh/base";
+import { Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewClasses, type TextViewCustomNode, type TextViewInline } from "nsh/base";
 // MenuButton through the namespace: runtimes before NSH's native iOS controls (longbridge/nsh#1736) lack the export, and
 // a missing named import would fail to link. Without it iOS keeps the drawn menu.
 import * as nshBase from "nsh/base";
@@ -67,6 +67,10 @@ import { attachmentName, docTitle, isDoc, isImage, recentDocs } from "./files";
 import logoDark from "./logo-dark.png";
 import logoLight from "./logo-light.png";
 import { parseHubMarkdown, wideTables } from "./markdown";
+import { dialogLayer, layers, showAlert } from "./layers";
+import { VIDEO } from "./markdown-media";
+import { MarkdownImage, MarkdownVideo } from "./ui/markdown-media";
+import { MediaMenu, MediaViewer, openMedia } from "./ui/media-viewer";
 import { messageTags, taskTagId } from "./message-tags";
 import { cardId, cardReplies, hasUi, segments, stripMark, isCardReply } from "./genui";
 import { GenUi } from "./genui/view";
@@ -923,12 +927,13 @@ function RichText(props: { text: string; muted?: boolean; quiet?: boolean; conte
         document={doc()}
         selectable
         classes={props.classes}
+        renderImage={(image, context) => <MarkdownImage image={image} linked={!!context.link} doc={doc} />}
         onLinkPress={({ url }) => {
           const task = taskTagId(url);
           if (task) taskLink(task);
           else if (/^(https?|mailto):/i.test(url)) void openUrl(url).catch(() => {});
         }}
-        renderCustom={(node) => <Custom node={node} small={small} />}
+        renderCustom={(node) => node.name === VIDEO ? <MarkdownVideo src={node.attributes?.src ?? ""} inline={!!node.attributes?.inline} doc={doc} /> : <Custom node={node} small={small} />}
         styles={{
           root: { gap: 8 * k(), fontSize: fontSize(), lineHeight: lineHeight(), color: small ? colors.muted : colors.text },
           code: { fontFamily: MONO, fontSize: (small ? 13 : 14.5) * k(), color: colors.text, backgroundColor: alpha(colors.text, 0.07) },
@@ -940,81 +945,9 @@ function RichText(props: { text: string; muted?: boolean; quiet?: boolean; conte
   );
 }
 
-/** Says that copying or saving an image failed: the menu it was asked from has closed, so nothing else would show it. */
-const imageFailed = (title: string) => void showAlert({ title, actions: [{ id: "ok", label: L("OK", "好"), role: "cancel" }] });
-
-/** Puts an image (by URL) on the system clipboard as an image, not as its link. */
-async function copyImage(src: string): Promise<void> {
-  try {
-    const r = await fetch(src);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const bytes = new Uint8Array(await r.arrayBuffer());
-    let bin = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    const type = r.headers.get("content-type")?.split(";")[0] || "image/png";
-    await Clipboard.writeImage(`data:${type};base64,${btoa(bin)}`);
-  } catch {
-    imageFailed(L("Couldn’t copy the image", "图片复制失败"));
-  }
-}
-
-/**
- * Saves an image (by URL) where the user picks in the system's save dialog. When the dialog or the write fails, it opens
- * the image's link instead, which the browser or the default app downloads.
- */
-async function saveImage(src: string, name: string): Promise<void> {
-  try {
-    let fileName = name;
-    // a message just sent still shows its `blob:` previews, whose URLs carry no file name
-    if (!/\.\w+$/.test(name)) {
-      const type = (await fetch(src)).headers.get("content-type")?.match(/^image\/(\w+)/)?.[1] ?? "png";
-      fileName = `image.${type === "jpeg" ? "jpg" : type}`;
-    }
-    const path = await FileDialog.saveFile({ fileName });
-    if (!path) return;
-    const r = await fetch(src);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    await fs.writeFile(path, new Uint8Array(await r.arrayBuffer()));
-  } catch {
-    const opened = await openUrl(src).then((o) => o.opened, () => false);
-    if (!opened) imageFailed(L("Couldn’t save the image", "图片保存失败"));
-  }
-}
-
-/**
- * The menu of an image (`children`) about its pixels, wherever the app shows one: a message's thumbnail, the full-size
- * viewer, a thumbnail in the composer. A right click, or a long press on touch: copy the image itself (Android's
- * clipboard holds text only), save it (desktops, which have a save dialog), else open it in the browser, which can
- * save it (`https:` only, the one web scheme nsh.json lets the app open; an image not sent yet is a `blob:`). `onZoom`
- * adds the row that opens the viewer. With no row to show there is no menu.
- */
-function ImageMenu(props: { src: string; name: string; onZoom?: () => void; children: JSX.Element }) {
-  const copies = platform.os !== "android";
-  const opens = () => !desktopChrome && /^https:/i.test(props.src);
-  return (
-    <ContextMenu disabled={!copies && !opens() && !props.onZoom} margin={8} popupStyle={menuBox()} popupStartingStyle={menuEnter()} trigger={props.children}>
-      <MenuPanel>
-        <If when={copies}>
-          <MenuRow testID="copy-image" icon="copy" label={L("Copy", "复制")} onSelect={() => void copyImage(props.src)} />
-        </If>
-        <If when={desktopChrome}>
-          <MenuRow testID="save-image" icon="download" label={L("Save as…", "另存为…")} onSelect={() => void saveImage(props.src, props.name)} />
-        </If>
-        <If when={opens()}>
-          <MenuRow testID="open-image" icon="globe" label={L("Open in browser", "在浏览器中打开")} onSelect={() => void openUrl(props.src).catch(() => {})} />
-        </If>
-        <If when={props.onZoom}>
-          <MenuRow testID="zoom-image" icon="zoom-in" label={L("Zoom", "查看大图")} onSelect={() => props.onZoom?.()} />
-        </If>
-      </MenuPanel>
-    </ContextMenu>
-  );
-}
-
 function Media(props: { hub: Hub; path: string; /** Every attachment of its message, to page through when zoomed. */ siblings?: string[] }) {
   const src = mediaUrl(props.hub.cfg.url, props.hub.cfg.token, props.path);
   const ratio = signal(16 / 10);
-  const zoomed = signal(false);
   const frame: ViewStyle = { borderRadius: radius.inset, backgroundColor: colors.inset };
   const compact = (props.siblings ?? []).filter((path) => isImage(path) || isVideo(path)).length > 1;
   const tile = { width: 144, height: 108 };
@@ -1027,24 +960,16 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
   const size = () => compact ? tile : (ratio() >= 1 ? { width: THUMB, height: THUMB / ratio() } : { width: THUMB * ratio(), height: THUMB });
   // the message's images and videos, which the zoomed view pages through in a loop
   const media = () => (props.siblings ?? [props.path]).filter((p) => isImage(p) || isVideo(p));
-  const viewer = (
-    <Dialog
-      open={zoomed()}
-      animation="fade"
-      onOpenChange={({ open }) => !open && zoomed.set(false)}
-      {...viewerDialog()}
-    >
-      {/* laid out afresh at each opening: a pager kept from an earlier, smaller window sat off-center */}
-      <If when={zoomed()}>
-        <ImagePager urls={media().map((p) => mediaUrl(props.hub.cfg.url, props.hub.cfg.token, p))} start={() => Math.max(0, media().indexOf(props.path))} shown={zoomed} onClose={() => zoomed.set(false)} />
-      </If>
-    </Dialog>
-  );
+  let thumb: ViewRef | undefined;
+  const zoom = () => {
+    const paths = media();
+    void openMedia(paths.map((p) => ({ src: mediaUrl(props.hub.cfg.url, props.hub.cfg.token, p), video: isVideo(p) })), paths.indexOf(props.path), thumb);
+  };
   if (isVideo(props.path)) {
     // the first frame as a still with a play badge: a video plays in the zoomed viewer, never at thumbnail size
     return (
-      <>
-        <View testID="video-thumb" role="button" accessibilityLabel={L("Play video", "播放视频")} onPress={() => zoomed.set(true)} style={{ cursor: "pointer" }}>
+      <MediaMenu src={src} name={attachmentName(props.path)} video onZoom={zoom}>
+        <View ref={(r: ViewRef) => { thumb = r; }} testID="video-thumb" role="button" accessibilityLabel={L("Play video", "播放视频")} onPress={zoom} style={{ cursor: "pointer" }}>
           <Video
             src={src}
             paused
@@ -1058,8 +983,7 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
             </View>
           </View>
         </View>
-        {viewer}
-      </>
+      </MediaMenu>
     );
   }
   const gone = signal(false); // past the media retention (or otherwise unavailable)
@@ -1072,8 +996,8 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
         </View>
       }
     >
-      <ImageMenu src={src} name={attachmentName(props.path)} onZoom={() => zoomed.set(true)}>
-        <View accessibilityLabel={L("View full size", "查看大图")} onPress={() => zoomed.set(true)} style={{ cursor: "pointer" }}>
+      <MediaMenu src={src} name={attachmentName(props.path)} onZoom={zoom}>
+        <View ref={(r: ViewRef) => { thumb = r; }} accessibilityLabel={L("View full size", "查看大图")} onPress={zoom} style={{ cursor: "pointer" }}>
           <Image
             src={src}
             onLoad={({ size }) => size.width && size.height && ratio.set(size.width / size.height)}
@@ -1081,8 +1005,7 @@ function Media(props: { hub: Hub; path: string; /** Every attachment of its mess
             style={{ ...frame, ...size(), objectFit: "cover" }}
           />
         </View>
-      </ImageMenu>
-      {viewer}
+      </MediaMenu>
     </If>
   );
 }
@@ -1224,186 +1147,6 @@ function MediaStrip(props: { hub: Hub; paths: string[]; gap: number }) {
       <If when={over()}>
         <CarouselPrevious testID="media-row-prev" accessibilityLabel={L("Previous", "上一个")} style={side(true)}><Icon name="back" size={14} tint="#ffffff" /></CarouselPrevious>
         <CarouselNext testID="media-row-next" accessibilityLabel={L("Next", "下一个")} style={side(false)}><Icon name="chevron" size={14} tint="#ffffff" /></CarouselNext>
-      </If>
-    </Carousel>
-  );
-}
-
-/** The dialogs and system alerts on screen, newest last. Escape is the top one's: the page's own binding (a pending reply, the sidebar) stands back. */
-type Layer = {
-  /** Closes it where NSH does not (`appCloses`); a system alert has none. */
-  close?: () => void;
-  appCloses: boolean;
-};
-const layers = signal<Layer[]>([]);
-/** Puts a layer on top; the result takes it away. */
-function addLayer(layer: Layer) {
-  layers.set([...untracked(layers), layer]);
-  return () => layers.set(untracked(layers).filter((l) => l !== layer));
-}
-/**
- * Tells Escape about a `Dialog` or `Sheet`. NSH closes the newest one itself, but not on a hardware keyboard on Android, nor
- * (before NSH 0.11, longbridge/nsh#6374) on Windows while one of its fields has the focus (`fields`): there the app does.
- */
-function dialogLayer(open: () => boolean, close: () => void, fields = false) {
-  effect(() => {
-    if (!open()) return;
-    cleanup(addLayer({ close: () => untracked(close), appCloses: touch || (fields && platform.os === "windows") }));
-  });
-}
-/** `AlertDialog.show`, on top of the layers while it shows. */
-const showAlert: typeof AlertDialog.show = async (options) => {
-  const done = addLayer({ appCloses: false });
-  try {
-    return await AlertDialog.show(options);
-  } finally {
-    done();
-  }
-};
-
-/**
- * The full-size viewer's Dialog. Phones show it like the system photo viewer: full screen on black, no inset, border or
- * shadow. Desktops keep it inset over the scrim.
- */
-function viewerDialog() {
-  const phone = platform.os === "ios" || platform.os === "android";
-  return phone
-    ? { backdropStyle: { backgroundColor: "#000000" } as ViewStyle, style: { flex: 1, padding: 0, borderWidth: 0, borderRadius: 0, boxShadow: "none", backgroundColor: "#000000" } as ViewStyle }
-    : { backdropClass: "bg-scrim", style: { flex: 1, padding: 24, pointerEvents: "box-none" } as ViewStyle };
-}
-
-/** The full-size viewer's zoom: up to 4x, the desktop buttons step by 1.5x. */
-const ZOOM_MAX = 4;
-const ZOOM_STEP = 1.5;
-const zoomButton = (off: boolean): ViewStyle => ({
-  width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center",
-  backgroundColor: alpha("#000000", 0.45), opacity: off ? 0.4 : 1, cursor: off ? "default" : "pointer",
-});
-
-/**
- * Images and videos full size, paged in a loop (NSH's `Carousel`; not on Android, see `loops`): swipe, the arrow keys or the side
- * buttons (desktop only) move on, past the last back to the first; a press on an image or the close button closes it. An image zooms (a zoomable `Scroll`):
- * a pinch on touch screens and trackpads, Control + wheel on macOS and the zoom buttons on desktops; zoomed in, a swipe pans
- * it, a press zooms back out, and leaving the page resets it (the pager is made afresh at each opening). A video plays with the system's
- * controls, mounted only while it is the page on screen and the viewer is open. A message's attachments and the composer's own
- * thumbnails both open it, so it takes ready URLs rather than hub paths.
- */
-function ImagePager(props: { urls: string[]; /** The file names to save the images under, by page (by default the ones in the URLs). */ names?: string[]; start: () => number; /** The viewer is open: a video's player exists only then. */ shown?: () => boolean; onClose: () => void }) {
-  dialogLayer(() => true, () => props.onClose()); // mounted only while its Dialog is open
-  const index = signal(props.start());
-  // the viewer stays mounted between openings: follow the image the caller last pressed
-  effect(() => index.set(props.start()));
-  const many = props.urls.length > 1;
-  // NSH's looping Carousel opens blank on Android: the slides are placed for a scroll offset of 0 while the
-  // content rests on the first slide's middle-period offset, until a swipe moves it. Page without the loop there.
-  const loops = many && platform.os !== "android";
-  // per page: the zoom scroll view, its scale, and the page's size (the zoomed content's unzoomed size)
-  const zooms: (ScrollRef | undefined)[] = [];
-  const scales = props.urls.map(() => signal(1));
-  const page = signal({ width: 0, height: 0 });
-  const zoomed = () => (scales[index()]?.() ?? 1) > 1.01;
-  const atMax = () => (scales[index()]?.() ?? 1) >= ZOOM_MAX - 0.01;
-  // a page left behind starts unzoomed when it comes back
-  let shownAt = index();
-  effect(() => {
-    const at = index();
-    if (at !== shownAt && untracked(() => scales[shownAt]?.() ?? 1) !== 1) {
-      zooms[shownAt]?.zoomTo({ scale: 1, animated: false });
-      scales[shownAt]?.set(1);
-    }
-    shownAt = at;
-  });
-  const zoomBy = (step: number) => {
-    const at = index();
-    zooms[at]?.zoomTo({ scale: Math.min(ZOOM_MAX, Math.max(1, (scales[at]?.() ?? 1) * step)) });
-  };
-  const side = (left: boolean): ViewStyle => ({
-    position: "absolute", top: "50%", marginTop: -20, [left ? "left" : "right"]: 8, width: 40, height: 40, borderRadius: 20,
-    alignItems: "center", justifyContent: "center", backgroundColor: alpha("#000000", 0.45), cursor: "pointer",
-  });
-  return (
-    <Carousel testID="image-viewer" index={index()} looping={loops} onChange={({ index: i }) => index.set(i)} accessibilityLabel={L("Images", "图片")} style={{ flex: 1 }}>
-      <CarouselContent style={{ flex: 1 }}>
-        <Each of={props.urls}>
-          {(p, i) => (
-            <CarouselItem
-              accessibilityLabel={`${i() + 1} / ${props.urls.length}`}
-              onLayout={({ bounds }) => { if (i() === 0) page.set({ width: bounds.size.width, height: bounds.size.height }); }}
-              style={{ width: "100%", height: "100%" }}
-            >
-              <If
-                when={!isVideo(p())}
-                else={
-                  // a player only for the page on screen while the viewer is open: one plays, none waits hidden
-                  <If when={(props.shown?.() ?? true) && index() === i()}>
-                    <Video
-                      testID="video-player"
-                      src={p()}
-                      controls
-                      style={{ width: "100%", height: "100%", objectFit: "contain", backgroundColor: "#000000" }}
-                    />
-                  </If>
-                }
-              >
-                <Scroll
-                  ref={(r: ScrollRef) => { zooms[i()] = r; }}
-                  testID={`image-zoom-${i()}`}
-                  minimumZoomScale={1}
-                  maximumZoomScale={ZOOM_MAX}
-                  centerContent
-                  scrollEventThrottle={50}
-                  onScroll={(e) => scales[i()]?.set(e.zoomScale)}
-                  scrollbar={false}
-                  style={{ flex: 1 }}
-                >
-                  <ImageMenu src={p()} name={props.names?.[i()] ?? attachmentName(p())}>
-                    <View
-                      accessibilityLabel={L("Close image", "关闭大图")}
-                      // zoomed in, a press zooms back out; at full view it closes
-                      onPress={() => ((scales[i()]?.() ?? 1) > 1.01 ? zooms[i()]?.zoomTo({ scale: 1 }) : props.onClose())}
-                      style={{ width: page().width || "100%", height: page().height || "100%", alignItems: "center", justifyContent: "center", cursor: "zoom-out" }}
-                    >
-                      <Image src={p()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
-                    </View>
-                  </ImageMenu>
-                </Scroll>
-              </If>
-            </CarouselItem>
-          )}
-        </Each>
-      </CarouselContent>
-      <If when={props.urls.some(isVideo)}>
-        {/* a press on a video reaches its controls, so it closes from here */}
-        <View
-          testID="media-close"
-          role="button"
-          accessibilityLabel={L("Close", "关闭")}
-          onPress={props.onClose}
-          style={{ position: "absolute", top: 8, right: 8, width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: alpha("#000000", 0.45), backdropFilter: "blur(12px)", cursor: "pointer" }}
-        >
-          <Icon name="close" size={16} tint="#ffffff" />
-        </View>
-      </If>
-      {/* phones page by swipe: the side arrows only cover the image there */}
-      <If when={many && !touch}>
-        <CarouselPrevious testID="image-prev" accessibilityLabel={L("Previous image", "上一张")} style={side(true)}><Icon name="back" size={18} tint="#ffffff" /></CarouselPrevious>
-        <CarouselNext testID="image-next" accessibilityLabel={L("Next image", "下一张")} style={side(false)}><Icon name="chevron" size={18} tint="#ffffff" /></CarouselNext>
-      </If>
-      {/* desktops: a mouse has no pinch (only macOS zooms on Control + wheel), so zoom buttons; phones pinch */}
-      <If when={!touch && !isVideo(props.urls[index()] ?? "")}>
-        <View style={{ position: "absolute", bottom: 8, right: 8, flexDirection: "row", gap: 6 }}>
-          <View testID="image-zoom-out" role="button" accessibilityLabel={L("Zoom out", "缩小")} disabled={!zoomed()} onPress={() => zoomBy(1 / ZOOM_STEP)} style={zoomButton(!zoomed())}>
-            <Text style={{ fontSize: 18, lineHeight: 20, color: "#ffffff" }}>−</Text>
-          </View>
-          <View testID="image-zoom-in" role="button" accessibilityLabel={L("Zoom in", "放大")} disabled={atMax()} onPress={() => zoomBy(ZOOM_STEP)} style={zoomButton(atMax())}>
-            <Text style={{ fontSize: 18, lineHeight: 20, color: "#ffffff" }}>+</Text>
-          </View>
-        </View>
-      </If>
-      <If when={many}>
-        <View style={{ position: "absolute", bottom: 8, alignSelf: "center", paddingHorizontal: 10, height: 24, borderRadius: 12, justifyContent: "center", backgroundColor: alpha("#000000", 0.45), backdropFilter: "blur(12px)" }}>
-          <Text style={{ fontSize: 12, color: "#ffffff", fontVariant: ["tabular-nums"] }}>{`${index() + 1} / ${props.urls.length}`}</Text>
-        </View>
       </If>
     </Carousel>
   );
@@ -3156,9 +2899,9 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
               {(a) => (
                 <View testID="task-attachment" style={{ width: 56, height: 56 }}>
                   <If when={a().type === "text/markdown"} else={
-                    <ImageMenu src={a().preview} name={a().name}>
+                    <MediaMenu src={a().preview} name={a().name}>
                       <Image src={a().preview} accessibilityLabel={a().name} style={{ width: 56, height: 56, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }} />
-                    </ImageMenu>
+                    </MediaMenu>
                   }>
                     <PastedDoc name={a().name} size={56} />
                   </If>
@@ -8289,7 +8032,6 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     draft.set("");
     replyTo.set(null);
     attachments.set([]);
-    viewing.set(null);
     attachNote.set(null);
     inputHeight.set(28);
     const id = `local:${crypto.randomUUID()}`;
@@ -8298,18 +8040,15 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   }
 
   // Images the owner attaches: pasted, dropped on the window, or picked.
-  const { list: attachments, note: attachNote, attach, unattach: dropAttachment, attachUris, paste } = createAttachments();
+  const { list: attachments, note: attachNote, attach, unattach, attachUris, paste } = createAttachments();
   /** The attached images (pasted text files are not paged through as images). */
   const imageAttachments = () => attachments().filter((a) => a.type !== "text/markdown");
-  /** The thumbnail whose full-size view is open; it pages through every attached image. */
-  const viewing = signal<string | null>(null);
-  const viewingIndex = () => Math.max(0, imageAttachments().findIndex((a) => a.id === viewing()));
+  const viewAttachment = (id: string) => {
+    const images = imageAttachments();
+    void openMedia(images.map((a) => ({ src: a.preview, name: a.name })), images.findIndex((a) => a.id === id));
+  };
   // A file drag over the window: null when none, else the offered files (empty until the shell reports them).
   const dropping = signal<string[] | null>(null);
-  function unattach(id: string) {
-    if (viewing() === id) viewing.set(null);
-    dropAttachment(id);
-  }
   async function pickImages() {
     try {
       const picked = await Picker.pickImages({ multiple: true, limit: 10 });
@@ -8986,11 +8725,11 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                         {(a) => (
                           <View testID="attachment" style={{ width: 64, height: 64 }}>
                             <If when={a().type === "text/markdown"} else={
-                              <ImageMenu src={a().preview} name={a().name} onZoom={() => viewing.set(a().id)}>
+                              <MediaMenu src={a().preview} name={a().name} onZoom={() => viewAttachment(a().id)}>
                                 <View
                                   role="button"
                                   accessibilityLabel={L(`View ${a().name}`, `查看 ${a().name}`)}
-                                  onPress={() => viewing.set(a().id)}
+                                  onPress={() => viewAttachment(a().id)}
                                   style={{ width: 64, height: 64, cursor: "pointer" }}
                                 >
                                   <Image
@@ -8998,7 +8737,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                                     style={{ width: 64, height: 64, borderRadius: radius.inset, backgroundColor: colors.inset, objectFit: "cover" }}
                                   />
                                 </View>
-                              </ImageMenu>
+                              </MediaMenu>
                             }>
                               <PastedDoc name={a().name} size={64} />
                             </If>
@@ -9021,16 +8760,6 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                         )}
                       </Each>
                     </View>
-                    <Dialog
-                      open={viewing() != null}
-                      animation="fade"
-                      onOpenChange={({ open }) => !open && viewing.set(null)}
-                      {...viewerDialog()}
-                    >
-                      <If when={viewing() != null}>
-                        <ImagePager urls={imageAttachments().map((a) => a.preview)} names={imageAttachments().map((a) => a.name)} start={viewingIndex} onClose={() => viewing.set(null)} />
-                      </If>
-                    </Dialog>
                   </>
                 </If>
                 <If when={attachNote()}>
@@ -9441,6 +9170,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
         )}
       </If>
 
+      <MediaViewer />
       <HelpSheet open={help()} onClose={() => help.set(false)} />
       <If when={dropping()}>
         {(files) => <DropTarget files={files()} />}
