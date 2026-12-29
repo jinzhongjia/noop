@@ -37,9 +37,13 @@ async function joinViaLogin(url: string, host: string): Promise<string | null> {
   const v = await post("/api/auth/verify", { email, code, totp });
   if (!v.ok || !v.json?.session) { console.error(`verification failed (${v.status}): ${v.json?.error ?? ""}`); return null; }
   const j = await post("/api/host/join", { host }, v.json.session);
-  // No logout here: the machine token lives and dies with this login (logging it out, or `noop revoke-sessions`, kills the token).
+  // No logout here: the machine token lives and dies with this login (logging it out kills the token; `noop revoke-sessions` is root-key only and sweeps all machine tokens).
   if (!j.ok || !j.json?.token) { console.error(`join failed (${j.status}): ${j.json?.error ?? ""}; or use: noop init ${url} --token <machine-token>`); return null; }
-  return String(j.json.token);
+  const token = String(j.json.token);
+  // An older Worker or CLI pairing can hand back a token that is already dead (e.g. its login was logged out): check it now.
+  const chk = await fetch(url + "/api/status", { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) }).catch(() => null);
+  if (!chk?.ok) { console.error(`the new machine token does not work (GET /api/status: ${chk ? `HTTP ${chk.status}` : "no response"}); upgrade the Worker and this CLI together, then run init again`); return null; }
+  return token;
 }
 
 /** `hub init [<hub-url>] [--token <machine-token>]` (the default): join an existing hub as a worker and mirror its data.

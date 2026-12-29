@@ -879,14 +879,12 @@ export class Hub extends DurableObject<Env> {
     if (p === "/api/host/revoke-sessions" && m === "POST") {
       await req.text().catch(() => ""); // drain body
       if (who !== "machine") return json({ error: "forbidden" }, 403);
-      // A joined machine calling this keeps its own lineage (so it isn't cut off mid-call); every other login, and every
-      // machine token those logins minted, goes. HUB_TOKEN is unaffected.
-      const t = this.credential(req, url);
-      const keep = MACHINE_TOKEN.test(t) ? String(this.sql.exec("SELECT origin FROM machine_tokens WHERE id = ?", await sha256(t)).toArray()[0]?.origin ?? "") : "";
-      const n = this.sql.exec("SELECT COUNT(*) AS n FROM sessions WHERE id != ?", keep).one().n;
-      this.sql.exec("DELETE FROM sessions WHERE id != ?", keep);
-      this.sql.exec("DELETE FROM push_subs WHERE session != ?", keep);
-      sweepMachines(this.sql, keep || undefined);
+      // Root key only: a joined machine's token comes from a login, so a stolen login could join and then sign everyone out.
+      if (!this.isRoot(req, url)) return json({ error: L("Run revoke-sessions with the root key (HUB_TOKEN); a joined machine's token cannot", "revoke-sessions 需要用根密钥（HUB_TOKEN）运行，加入的机器自己的令牌不行") }, 403);
+      const n = this.sql.exec("SELECT COUNT(*) AS n FROM sessions").one().n;
+      this.sql.exec("DELETE FROM sessions");
+      this.sql.exec("DELETE FROM push_subs");
+      sweepMachines(this.sql); // every machine token's login is gone now, so they all go
       // connectors too: a refresh token would otherwise mint a fresh session right back
       this.sql.exec("DELETE FROM oauth_refresh");
       this.sql.exec("DELETE FROM oauth_codes");

@@ -1741,7 +1741,7 @@ const HELP = `Noop — your own AI team
   noop 2fa setup              bind (or re-bind) the authenticator app every sign-in requires; noop 2fa confirm <code> · noop 2fa status
   noop guest join <url> <code> · run   low-trust guest worker for shared machines (no memory, no machine key)
   noop guest invite <label> · list · assign <G-id> <T-id> · results [--ack] · revoke <G-id>   (primary side)
-  noop revoke-sessions        security valve: sign out every phone, browser and MCP connector at once (machines keep working)
+  noop revoke-sessions        security valve: sign out every phone, browser, MCP connector and joined machine token at once (root key only; the root key keeps working)
 `;
 
 async function main() {
@@ -1910,7 +1910,7 @@ async function main() {
       process.exitCode = 1;
       return void console.log(L("Not confirmed, the binding did not take effect.", "没有确认，绑定未生效。"));
     }
-    case "revoke-sessions": { // a sign-in alert you didn't expect: everyone but the machines is out
+    case "revoke-sessions": { // a sign-in alert you didn't expect: everyone but the root key is out; run it with the root key, a joined machine's token gets 403
       const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
       if (!url) return void console.log(L("[cloud] url is not configured", "没有配置 [cloud] url"));
       const r = await fetch(`${url}/api/host/revoke-sessions`, { method: "POST", headers: { Authorization: `Bearer ${cfg.server?.token}`, "x-noop-host": host } }).catch((e) => e as Error);
