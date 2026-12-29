@@ -137,6 +137,17 @@ test("init --primary <url>: a cancelled login does not fall back to the saved to
   expect(existsSync(core.P("config.toml"))).toBe(false);
 });
 
+test("--token over a remote http:// Worker is refused: nothing is saved and no request is made", async () => {
+  const realFetch = globalThis.fetch, out: string[] = [];
+  (globalThis as any).fetch = (i: any, o?: any) => { out.push(String(i?.url ?? i)); return realFetch(i, o); };
+  const before = existsSync(sync.hubTomlPath()) ? readFileSync(sync.hubTomlPath(), "utf8") : "";
+  try { await init({ worker: "http://hub.example.com", token: "t".repeat(40), interactive: true }); } finally { globalThis.fetch = realFetch; }
+  expect(process.exitCode).toBe(1);
+  expect(out).toEqual([]);
+  expect(existsSync(sync.hubTomlPath()) ? readFileSync(sync.hubTomlPath(), "utf8") : "").toBe(before);
+  process.exitCode = 0;
+});
+
 test("a remote http:// Worker is refused before any code is sent; declining root removal keeps it with a trailing-slash url", async () => {
   const realFetch = globalThis.fetch, out: string[] = [];
   (globalThis as any).fetch = (i: any, o?: any) => { out.push(String(i?.url ?? i)); return realFetch(i, o); };

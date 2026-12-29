@@ -137,6 +137,7 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
     const url = (opts.worker || joined || (prompt("your noop URL (e.g. https://noop.example.com; set up the first machine with --primary):") ?? "")).trim().replace(/\/$/, "");
     if (!url) { console.error("no noop URL: run init <noop-url>, or init --primary on the machine that hosts it"); process.exitCode = 1; return; }
     let login: Login | null | undefined | typeof KEEP;
+    if (opts.token && httpRefused(url)) { console.error(`refusing ${url}: the token would travel unencrypted. Use https:// (http:// only for localhost)`); process.exitCode = 1; return; }
     if (opts.token) { warnStored(opts.token); login = { token: opts.token }; }
     else login = await replaceSavedToken(url, me, interactive);
     if (login === null || login === KEEP) { process.exitCode = 1; return; }
@@ -164,6 +165,7 @@ export async function init(opts: { worker?: string; token?: string; primary?: bo
   if (opts.primary && opts.worker) {
     const a = adoptedWorker(opts.worker, opts.token, !!opts.token);
     if (!a) { process.exitCode = 1; return; }
+    if (opts.token && httpRefused(a.cloud.url)) { console.error(`refusing ${a.cloud.url}: the token would travel unencrypted. Use https:// (http:// only for localhost)`); process.exitCode = 1; return; }
     let login: Login | null | undefined | typeof KEEP;
     if (opts.token) { warnStored(opts.token); login = { token: a.token }; }
     else {
