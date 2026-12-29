@@ -128,3 +128,18 @@ test("output redraws at once after a quiet moment and a burst is folded into one
   expect(n).toBe(before + 2);
   s.close();
 });
+
+test("a task target goes with the ticket request next to the term id; the machine's folder note shows up", async () => {
+  const { ws } = fake();
+  const calls: unknown[] = [];
+  const s = new TermSession({
+    api: async (m, p, b) => { calls.push([m, p, b]); return { ok: true, status: 200, data: { ticket: "T2" } }; },
+    wsBase: "https://hub.example", token: "sess", open: () => ws, changed: () => {}, term: async () => "ab".repeat(16),
+  });
+  await s.start("box-1", "", { task: "T-0136", repo: "o/noop" });
+  expect(calls).toEqual([["POST", "/api/term/ticket", { host: "box-1", term: "ab".repeat(16), task: "T-0136", repo: "o/noop" }]]);
+  ws.onmessage!({ data: JSON.stringify({ type: "cwd", dir: "/w/noop-T-0136", fellBack: false }) });
+  expect([s.dir, s.fellBack]).toEqual(["/w/noop-T-0136", false]);
+  ws.onmessage!({ data: JSON.stringify({ type: "cwd", dir: "/home/x", fellBack: true }) });
+  expect(s.fellBack).toBe(true);
+});

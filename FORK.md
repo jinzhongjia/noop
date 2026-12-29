@@ -22,8 +22,8 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 
 ## Upstream sync
 
-Upstream commits are reviewed up to **`812a892`** (huacnlee/noop `main`, 2026-12-28). The next review starts from
-`git log 812a892..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
+Upstream commits are reviewed up to **`3d28ae7`** (huacnlee/noop `main`, 2026-12-28). The next review starts from
+`git log 3d28ae7..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
 (`Ported from upstream huacnlee/noop@<hash>`).
 
 From `5783df7..51b1a1b`, taken: `385e100`, `7c12221`, `c8cc933`, `b2eea3d`, `c63fbb8`, `975c646`, `cf0dfbb`,
@@ -38,6 +38,11 @@ From `51b1a1b..e58cbdf`, taken: `9c05dde`, `0835752`, `360c826`, `581422e`, `def
 
 From `e58cbdf..812a892`, taken: `976a18a`, `1ea8f1d`, `aa60ea0`, `52e51b8`, `1cb9628`, `812a892`. Skipped: `04fbfb4` (#735; the fork's
 `onAccounts` already has `onlyUsable` and its router call uses it), `a32bde4` (#738, self-update).
+
+From `812a892..3d28ae7`, taken: `c984ea3`, `f69b6d4`, `9b63a33`. Skipped: `790e537` (#740; the fork picks models with
+`executionModel` and the settings fallback chains, and its signature differs), `d4a75a1` (App Store notes), and the
+Pull Requests decision workspace `c06c08d` (#745) with its follow-ups `6342dd5`, `41eedd4`, `c9aa33f`, `5c86fe3`,
+`c1cf50a`, `3d28ae7` (about 4,000 lines of new UI and merge actions, not wanted so far).
 
 Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
 `backend/test/*.spec.ts` → `test/*.test.ts`, `App.tsx` and `src/state/` → `app/`, `src/ui/` → `app/ui/`;
@@ -66,6 +71,11 @@ Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/c
   not updated in place.
 - Removed upstream files: the shell/PowerShell/client installer scripts, `deploy/cloudflare`, `website/`,
   upstream's `release.yml` (replaced by this fork's own), `website.yml`.
+
+- **Pull Requests decision workspace** (upstream `c06c08d` #745 and its follow-ups `6342dd5`, `41eedd4`, `c9aa33f`,
+  `5c86fe3`, `c1cf50a`, `3d28ae7`), ported on request: `src/prs.ts`, `app/prs/PrsPage.tsx`, `app/prs.ts`, the
+  Settings → GitHub section and the Worker's `/api/prs/*` routes. **Not taken:** upstream's removal of the Channels
+  section from the sidebar, its sidebar and Settings restyle, and the Settings command editor; the fork keeps its own.
 
 ## Still tied to upstream
 

@@ -156,14 +156,52 @@ test("wrong codes count toward the sign-in's daily lockout and raise an alert", 
   expect(hub.get("auth_fails").n).toBe(20);
 });
 
-test("a machine that registers over a live socket is announced in the chat", async () => {
+const notices = (hub: any) => (hub.sql.exec("SELECT json FROM events").toArray() as any[]).map((r) => JSON.parse(r.json).text as string);
+/** What an up-to-date machine does: answer the Worker's probe. */
+const answerProbes = (ws: FakeSocket, hub: any) => { const send = ws.send.bind(ws); ws.send = (d: unknown) => { send(d); try { const p = JSON.parse(String(d)); if (p.type === "probe") queueMicrotask(() => hub.webSocketMessage(ws, JSON.stringify({ type: "probe-ack", n: p.n }))); } catch {} }; };
+
+test("a registration over a socket that still answers its probe is announced, with both IPs", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const r1 = await hub.handle(new Request("https://hub.test/api/term/host", { headers: { authorization: "Bearer machine-key", "x-noop-host": "box-1", upgrade: "websocket", "cf-connecting-ip": "1.1.1.1" } }));
+  expect(r1.headers.get("x-ws")).toBe("1");
+  const first = pairs.at(-1)!;
+  answerProbes(first, hub);
+  expect(notices(hub).some((t) => /registered its terminal again/.test(t))).toBe(false);
+  await hub.handle(new Request("https://hub.test/api/term/host", { headers: { authorization: "Bearer machine-key", "x-noop-host": "box-1", upgrade: "websocket", "cf-connecting-ip": "2.2.2.2" } }));
+  expect(first.closed?.reason).toBe("replaced");
+  const n = notices(hub).find((t) => /box-1/.test(t) && /(registered its terminal again|终端在旧连接仍然响应)/.test(t));
+  expect(n).toContain("2.2.2.2");
+  expect(n).toContain("1.1.1.1");
+});
+
+test("two live copies reconnecting over each other raise one alert, not one per reconnect", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const reg = async () => { await hub.handle(new Request("https://hub.test/api/term/host", { headers: { authorization: "Bearer machine-key", "x-noop-host": "box-1", upgrade: "websocket" } })); answerProbes(pairs.at(-1)!, hub); };
+  await reg();
+  for (let i = 0; i < 4; i++) await reg();
+  expect(notices(hub).filter((t) => /box-1/.test(t) && /终端在旧连接仍然响应|registered its terminal again/.test(t)).length).toBe(1);
+});
+
+test("a leftover socket that never answers is replaced without an alert", async () => {
   const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
   const first = await machineOnline(hub);
-  const events = () => (hub.sql.exec("SELECT json FROM events").toArray() as any[]).map((r) => JSON.parse(r.json).text as string);
-  expect(events().some((t) => /registered its terminal again/.test(t))).toBe(false);
-  await machineOnline(hub); // same name again
+  const t0 = Date.now();
+  hub.probeMs = 30; // a short probe window for the test
+  await machineOnline(hub);
   expect(first.closed?.reason).toBe("replaced");
-  expect(events().some((t) => /box-1/.test(t) && /(registered its terminal again|终端在已有连接时又注册)/.test(t))).toBe(true);
+  expect(first.sent.some((m: any) => String(m).includes('"probe"'))).toBe(true);
+  expect(notices(hub).some((t) => /box-1/.test(t) && /(registered its terminal again|终端在旧连接仍然响应)/.test(t))).toBe(false);
+  expect(Date.now() - t0).toBeLessThan(2000);
+});
+
+test("a socket whose send throws is dead at once", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const first = await machineOnline(hub);
+  first.send = () => { throw new Error("closed"); };
+  const t0 = Date.now();
+  await machineOnline(hub);
+  expect(Date.now() - t0).toBeLessThan(1000);
+  expect(notices(hub).some((t) => /box-1/.test(t) && /(registered its terminal again|终端在旧连接仍然响应)/.test(t))).toBe(false);
 });
 
 test("after one good code the same login opens terminals without another for the grace period; another login or an expired grace asks again", async () => {
@@ -189,6 +227,35 @@ test("after one good code the same login opens terminals without another for the
   machine.sent.length = 0;
   await hub.handle(req(`/api/term?ticket=${(await t2.json() as any).ticket}&cols=80&rows=24&token=${session}`, { ws: true }));
   expect(JSON.parse(String(machine.sent[0])).term).toBeUndefined();
+});
+
+test("a task or folder the owner asks for reaches the machine's open message, cleaned; bad values are dropped and the chat says where", async () => {
+  const { hub } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
+  const session = await ownerSession(hub);
+  const machine = await machineOnline(hub);
+  const opened = async (body: Record<string, unknown>) => {
+    const t = await hub.handle(req("/api/term/ticket", { token: session, body: { host: "box-1", totp: await freshCode(hub), ...body } }));
+    machine.sent.length = 0;
+    await hub.handle(req(`/api/term?ticket=${(await t.json() as any).ticket}&cols=80&rows=24&token=${session}`, { ws: true }));
+    const msg = JSON.parse(String(machine.sent[0]));
+    pairs.at(-1)!.close(); // free the slot (4 open terminals at most)
+    return msg;
+  };
+  const a = await opened({ task: "T-0136", repo: "jinzhongjia/noop" });
+  expect([a.task, a.repo, a.cwd]).toEqual(["T-0136", "jinzhongjia/noop", undefined]);
+  const b = await opened({ cwd: "~/work/noop" });
+  expect([b.cwd, b.task]).toEqual(["~/work/noop", undefined]);
+  const c = await opened({ task: "T-1", cwd: "/etc" }); // a task wins over a folder: one meaning per open
+  expect([c.task, c.cwd]).toEqual(["T-1", undefined]);
+  for (const bad of [{ cwd: "a\u0000b" }, { cwd: "a\nb" }, { cwd: "x".repeat(513) }, { cwd: 5 }, { task: "../x" }, { task: "a b" }, { task: "T-1".repeat(30) }]) {
+    const d = await opened(bad as Record<string, unknown>);
+    expect([d.cwd, d.task, d.repo]).toEqual([undefined, undefined, undefined]); // opens in Home, as before
+  }
+  const e = await opened({ task: "T-9", repo: "bad\u0007repo" });
+  expect([e.task, e.repo]).toEqual(["T-9", undefined]);
+  const texts = (hub.sql.exec("SELECT json FROM events").toArray() as any[]).map((r) => JSON.parse(r.json).text as string);
+  expect(texts.some((t) => /Terminal opened on box-1 · T-0136 /.test(t) || /终端已在 box-1 · T-0136 /.test(t))).toBe(true);
+  expect(texts.some((t) => /~\/work\/noop/.test(t))).toBe(true);
 });
 
 test("the owner may send resize and kill to the machine, nothing else", async () => {

@@ -5,6 +5,7 @@
 import type { ViewStyle } from "nsh";
 import { platform } from "nsh";
 import { alpha, colors } from "./theme";
+import { clearComposerGlass } from "./glass";
 
 /** A touch screen: 44-point targets. */
 export const touch = !(platform.idiom === "desktop" || platform.idiom === "mac");
@@ -22,9 +23,9 @@ export const size = {
   field: touch ? 44 : 32,
   control: touch ? 44 : 32,
   controlSm: touch ? 36 : 24,
-  row: touch ? 44 : 34,
-  bar: touch ? 56 : 52,
-  sidebar: 288,
+  row: touch ? 44 : 32,
+  bar: touch ? 56 : 48,
+  sidebar: 256,
   column: 880,
 };
 
@@ -34,10 +35,10 @@ export const size = {
  */
 export const font = touch
   ? ({ key: 12, badge: 12, xs: 13, sm: 15, md: 17, lg: 20 } as const)
-  : ({ key: 12, badge: 12, xs: 12, sm: 14, md: 16, lg: 17 } as const);
+  : ({ key: 11.5, badge: 11.5, xs: 12, sm: 13.5, md: 15, lg: 17 } as const);
 export const leading = touch
   ? ({ key: 16, badge: 16, xs: 18, sm: 20, md: 22, lg: 25 } as const)
-  : ({ key: 16, badge: 16, xs: 16, sm: 20, md: 22, lg: 24 } as const);
+  : ({ key: 16, badge: 16, xs: 16, sm: 19, md: 22, lg: 24 } as const);
 
 /** What moves with a control's size: its height, side padding, gaps, glyph and type. Shared by every control. */
 export const controlMetrics = (sm: boolean) =>
@@ -147,14 +148,7 @@ export const menuGlass = (tint: string, cornerRadius: number): ViewStyle => ({
  * with a light tint; the desktops keep their tinted glass.
  */
 export const composerGlass = (active = false): ViewStyle => ({
-  ...glass(colors.field, corner.composer),
-  // Keep the material, fill, border and overflow mask on the same curve.
-  // Use the same circular outline for the compact pill and expanded field.
-  borderCurve: "circular",
-  ...(platform.os === "ios" ? { backgroundColor: iosGlass ? "transparent" : alpha(colors.field, 0.25) } : {}),
-  boxShadow: iosGlass ? "none" : "0 4px 16px rgba(0,0,0,0.06)",
-  borderWidth: platform.os === "ios" || platform.os === "macos" ? 0 : 1,
-  borderColor: alpha(colors.text, active ? 0.22 : 0.1),
+  ...clearComposerGlass(corner.composer, active),
   transitionProperty: "border-color",
   transitionDuration: duration.quick,
 });

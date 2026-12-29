@@ -14,6 +14,8 @@ export type TermSocket = {
   close(code?: number, reason?: string): void;
 };
 type Api = (method: string, path: string, body?: unknown) => Promise<{ ok: boolean; status: number; data: Record<string, unknown> }>;
+/** Where a new shell should start (the machine checks it; anything it refuses opens in Home). */
+export type TermTarget = { cwd?: string; task?: string; repo?: string };
 export type TermState = "idle" | "connecting" | "live" | "closed";
 /** How long the machine has to answer after the Worker asked it to open a shell (the Worker gives up after 15 s). */
 const READY_MS = 16_000;
@@ -30,6 +32,8 @@ export class TermSession {
   state: TermState = "idle";
   /** Why it closed or failed to start, for the owner. `code` is the Worker's: "totp" asks for a fresh 2FA code. */
   error = ""; code = "";
+  /** The folder the machine started the shell in, when a target was asked for; `fellBack`: it was not honoured and the shell is in Home. */
+  dir = ""; fellBack = false;
   private ws: TermSocket | null = null;
   private closing = false;
   private timers: ReturnType<typeof setTimeout>[] = [];
@@ -42,19 +46,20 @@ export class TermSession {
   private set(state: TermState, error = "", code = "") { this.state = state; this.error = error; this.code = code; this.o.changed(); }
 
   /** `totp`: the authenticator's code, when the Worker asks for one. */
-  async start(host: string, totp = ""): Promise<boolean> {
+  async start(host: string, totp = "", target: TermTarget = {}): Promise<boolean> {
     if (this.state === "connecting" || this.state === "live") return false;
     this.closing = false;
     const previous = this.ws; // detach the last socket first: its late close event must not touch this attempt
     this.ws = null;
     try { previous?.close(1000, "replaced"); } catch {}
     this.screen.reset();
+    this.dir = ""; this.fellBack = false;
     this.set("connecting");
     let timer: ReturnType<typeof setTimeout> | undefined;
     const r = await Promise.race([
       this.o.term
-        ? this.o.term().then((term) => this.o.api("POST", "/api/term/ticket", { host, ...(totp ? { totp } : {}), ...(term ? { term } : {}) }))
-        : this.o.api("POST", "/api/term/ticket", { host, ...(totp ? { totp } : {}) }),
+        ? this.o.term().then((term) => this.o.api("POST", "/api/term/ticket", { host, ...(totp ? { totp } : {}), ...(term ? { term } : {}), ...target }))
+        : this.o.api("POST", "/api/term/ticket", { host, ...(totp ? { totp } : {}), ...target }),
       new Promise<{ ok: boolean; status: number; data: Record<string, unknown> }>((res) => { timer = setTimeout(() => res({ ok: false, status: 0, data: { error: "The terminal request timed out", code: "timeout" } }), TICKET_MS); }),
     ]);
     clearTimeout(timer);
@@ -75,6 +80,7 @@ export class TermSession {
           try { ws.send(JSON.stringify({ type: "resize", cols: this.cols, rows: this.rows })); } catch {}
           this.ping = setInterval(() => { try { ws.send("ping"); } catch {} }, 60_000);
         }
+        else if (d?.type === "cwd") { this.dir = String(d.dir ?? ""); this.fellBack = d.fellBack === true; this.o.changed(); }
         else if (d?.type === "exit") this.finish(d.error ? String(d.error) : `exit ${d.code ?? 0}`);
       } else if (m.data instanceof ArrayBuffer || ArrayBuffer.isView(m.data)) {
         const v = m.data as ArrayBufferView;

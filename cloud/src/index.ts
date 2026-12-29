@@ -44,7 +44,7 @@ import { sendPush, newVapidKeys, type Jwk, type PushSub, type Vapid } from "./pu
 import { CORS, Mcp } from "./mcp";
 import { L, setLang } from "./i18n";
 import { DailyReport, NSMETRY_URL, telemetryOn } from "./telemetry";
-import { HOST_NAME, MAX_SESSIONS, SESSION_ID, TERM_GRACE_MS, Tickets, unlockedFor, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
+import { cleanTarget, targetNote, HOST_NAME, MAX_SESSIONS, SESSION_ID, TERM_GRACE_MS, Tickets, unlockedFor, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
 import { ipAllowed, normalizeAllowList, parseAllowList } from "./ipallow";
 import { notificationFor, type NotifyRules } from "../../app/notify";
 
@@ -72,7 +72,7 @@ const MAX_MEDIA = 30_000_000;
 const STALE_MS = 3 * 60_000;
 // Free-plan budget (cloud/src/budget.ts): every request and every row read/written is metered below.
 const SHEDDABLE = new Set(["system", "daemon", "notice"]);
-const HOT = new Set(["status", "host_seen"]), HOT_PERSIST_MS = 5 * 60_000;
+const HOT = new Set(["status", "host_seen", "prs"]), HOT_PERSIST_MS = 5 * 60_000;
 const CODE_TTL = 10 * 60_000, CODE_TRIES = 5, RESEND_MS = 60_000, SENDS_PER_HOUR = 10, SEEN_EVERY = 3600_000;
 // Wrong code guesses are capped per UTC day across every code (authcode.ts: 31^8 codes), so guessing can't add up over
 // weeks. Past the cap nobody can verify until 00:00 UTC — a lockout, not a way in.
@@ -82,6 +82,8 @@ const SESSION_IDLE_MS = 30 * 86_400_000;
 const TOTP_MISSING = () => L("2FA (authenticator app) is not bound yet, nobody can log in: run noop 2fa setup on your host first", "还没有绑定两步验证（验证器 App），任何人都无法登录：先在你的主机上运行 noop 2fa setup");
 
 const hex = (b: ArrayBuffer | Uint8Array) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+/** How long a terminal socket gets to answer "are you there?" before a new registration replaces it quietly. */
+const PROBE_MS = 4000;
 const sha256 = async (s: string) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
 function sameStr(a: string, b: string) { // constant-time for equal lengths
   if (a.length !== b.length) return false;
@@ -350,6 +352,11 @@ export class Hub extends DurableObject<Env> {
   mem = new Map<string, string>();
   /** One-time tickets for remote terminals (cloud/src/term.ts): memory only. */
   tickets = new Tickets();
+  /** Probes in flight: nonce → called with each socket that answered. Memory only; a probe lives for seconds. */
+  termProbes = new Map<string, (ws: WebSocket) => void>();
+  /** When each terminal-name alert last went out (memory only): a second copy or an impostor reconnects every few seconds, one chat notice per quarter hour is enough. */
+  termAlertAt = new Map<string, number>();
+  termAlertDue(key: string): boolean { const now = Date.now(); if (now - (this.termAlertAt.get(key) ?? 0) < 900_000) return false; this.termAlertAt.set(key, now); if (this.termAlertAt.size > 200) this.termAlertAt.clear(); return true; }
   get termSockets(): Sockets { return { byTag: (t) => this.ctx.getWebSockets(t), tagsOf: (w) => this.ctx.getTags(w as WebSocket) }; }
   /** Public IPs machines called from lately (memory only, never billed): an allow-list edit that would shut one out asks twice. */
   machineIps = new Map<string, number>();
@@ -573,6 +580,12 @@ export class Hub extends DurableObject<Env> {
   /** Owner clients that asked for status frames (?v=2) get the dashboard pushed instead of polling for it. */
   pushStatus() {
     const s = JSON.stringify({ $status: this.statusView() });
+    for (const ws of this.ctx.getWebSockets("v2")) try { ws.send(s); } catch {}
+  }
+  pushPrs() {
+    const prs = this.get("prs");
+    if (!prs) return;
+    const s = JSON.stringify({ $prs: prs });
     for (const ws of this.ctx.getWebSockets("v2")) try { ws.send(s); } catch {}
   }
 
@@ -939,6 +952,61 @@ export class Hub extends DurableObject<Env> {
     }
 
     if (p === "/api/status") return json(this.statusView());
+    if (p === "/api/prs" && m === "GET") return json(this.get("prs") ?? { items: [], repos: [], updatedAt: "", ops: [] });
+    if (p === "/api/prs/refresh" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const { force } = (await req.json().catch(() => ({}))) as { force?: unknown };
+      this.toInbox({ type: "pr_refresh", force: force === true });
+      return json({ ok: true, queued: true });
+    }
+    if (p === "/api/prs/merge" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; headSha?: unknown; method?: unknown; subject?: unknown; body?: unknown; title?: unknown; deleteBranch?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number), headSha = String(b.headSha ?? "").trim();
+      const method = typeof b.method === "string" && ["squash", "merge", "rebase"].includes(b.method) ? b.method : undefined;
+      const subject = typeof b.subject === "string" ? b.subject.trim().slice(0, 256) : "";
+      const body = typeof b.body === "string" ? b.body.slice(0, 8000) : undefined;
+      const title = typeof b.title === "string" ? b.title.trim().slice(0, 256) : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !/^[0-9a-f]{7,40}$/i.test(headSha))
+        return json({ error: "repo, number and headSha required" }, 400);
+      const opId = `merge:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_merge", repo, number, headSha, ...(method ? { method } : {}), ...(subject ? { subject } : {}), ...(body !== undefined ? { body } : {}), ...(title ? { title } : {}), deleteBranch: b.deleteBranch === true, opId });
+      return json({ ok: true, queued: true, opId });
+    }
+    if (p === "/api/prs/title" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; title?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
+      const title = typeof b.title === "string" ? b.title.trim().slice(0, 256) : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !title)
+        return json({ error: "repo, number and title required" }, 400);
+      const opId = `title:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_title", repo, number, title, opId });
+      return json({ ok: true, queued: true, opId });
+    }
+    if (p === "/api/prs/override" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; status?: unknown; reason?: unknown; dispatchFix?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
+      const status = b.status === "approved" || b.status === "changes_requested" ? b.status : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !status)
+        return json({ error: "repo, number and status required" }, 400);
+      const opId = `override:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_override", repo, number, status, reason: typeof b.reason === "string" ? b.reason.slice(0, 800) : "", dispatchFix: b.dispatchFix === true, opId });
+      return json({ ok: true, queued: true, opId });
+    }
+    if (p === "/api/prs/action" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; action?: unknown; note?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
+      const allowed = new Set(["resolve_conflict", "resolve_conflict_and_merge", "followup_stale", "review", "fix_ci", "custom"]);
+      const action = typeof b.action === "string" && allowed.has(b.action) ? b.action : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !action)
+        return json({ error: "repo, number and action required" }, 400);
+      const opId = `action:${action}:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_action", repo, number, action, note: typeof b.note === "string" ? b.note.slice(0, 1200) : "", opId });
+      return json({ ok: true, queued: true, opId });
+    }
 
     // IP allow-list (HUB_ALLOW_IPS): read-only here; set the secret and redeploy the Worker to change it
     if (p === "/api/allow-ips" && m === "GET") return json(this.allowView(req));
@@ -1109,6 +1177,14 @@ export class Hub extends DurableObject<Env> {
       // watchers: owner clients connected right now. With none, the primary skips live-activity-only refreshes.
       return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });
     }
+    if (p === "/api/host/prs" && m === "PUT") {
+      if (who !== "machine") return json({ error: "forbidden" }, 403);
+      const prs = await req.json();
+      const shed = this.level() === "shed" && Date.now() - (this.flushed.get("prs_at") ?? 0) < 10 * 60_000;
+      if (!shed) { this.flushed.set("prs_at", Date.now()); this.set("prs", prs); this.pushPrs(); }
+      this.touchHost();
+      return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });
+    }
     if (p === "/api/host/stream") { // the daemon's hibernating socket: a nudge per inbox item instead of a long-poll
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
@@ -1177,14 +1253,21 @@ export class Hub extends DurableObject<Env> {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       if (!ws) return json({ error: "websocket expected" }, 426);
       if (!HOST_NAME.test(hostName)) return json({ error: "bad host name" }, 400);
+      const ip = req.headers.get("cf-connecting-ip") ?? "";
       if (this.termHeldOff(hostName)) return json({ error: "terminal switched off" }, 403); // the machine has not read the owner's off switch yet
-      // A live socket under this name is replaced (a machine reconnecting after a dead link), but the owner is told: the
-      // machine key is shared, so a rogue holder could register a real machine's name to receive its terminals.
+      // A socket already under this name is replaced, but first asked whether it is still alive: after a restart, a sleep or a
+      // network change the old one is a leftover that never closed, and that is not worth an alert. One that answers is a real
+      // second client, and the owner is told, with where the new one came from.
       const old = hostSockets(this.termSockets, hostName);
+      const alive = old.length ? await this.probeTermSockets(old) : [];
       for (const o of old) try { o.close(1000, "replaced"); } catch {}
-      if (old.length) this.append({ from: "hub", kind: "notice", text: L(`${hostName} registered its terminal again while one was connected. If no machine restarted, another holder of the machine key may be posing as it.`, `${hostName} 的终端在已有连接时又注册了一次。如果没有机器重启过，可能是持有机器密钥的另一方在冒充它。`) });
+      if (alive.length && this.termAlertDue(`twice:${hostName}`)) {
+        const was = alive.map((w) => (w as unknown as WebSocket).deserializeAttachment?.() as { ip?: string } | null).map((a) => a?.ip).filter(Boolean).join(", ");
+        this.append({ from: "hub", kind: "notice", text: L(`${hostName} registered its terminal again while its earlier connection was still answering (new IP ${ip || "unknown"}${was ? `, earlier IP ${was}` : ""}). If no second copy of Noop is running on it, another holder of its machine key may be posing as it.`, `${hostName} 的终端在旧连接仍然响应时又注册了一次（新连接 IP ${ip || "未知"}${was ? `，旧连接 IP ${was}` : ""}）。如果这台机器上没有第二个 Noop 在运行，可能是持有它机器密钥的另一方在冒充。`) });
+      }
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server, ["termhost", `th:${hostName}`]);
+      server.serializeAttachment({ ip, at: Date.now() });
       return new Response(null, { status: 101, webSocket: client });
     }
     if (p === "/api/term/pipe") { // the machine's side of one session, dialled after it was told to open
@@ -1231,7 +1314,7 @@ export class Hub extends DurableObject<Env> {
       return json({ ok: true, enabled: [...list].sort() });
     }
     if (p === "/api/term/ticket" && m === "POST") {
-      const body = (await req.json().catch(() => null)) as { host?: unknown; totp?: unknown; term?: unknown } | null;
+      const body = (await req.json().catch(() => null)) as { host?: unknown; totp?: unknown; term?: unknown; cwd?: unknown; task?: unknown; repo?: unknown } | null;
       const host = String(body?.host ?? "");
       if (!HOST_NAME.test(host) || !hostSockets(this.termSockets, host).length) return json({ error: L("That machine has no terminal on (switch it on in Settings → Machines, or set [terminal] enabled = true there)", "这台机器没有开启终端（在 设置 → 机器 里开启，或在它的配置里写 [terminal] enabled = true）"), code: "host_offline" }, 404);
       if (this.level() === "shed") return json({ error: L("Over today's free-plan budget; terminals are off until 00:00 UTC", "今日免费额度已用尽，终端暂停到 UTC 零点"), code: "shed" }, 503);
@@ -1244,7 +1327,7 @@ export class Hub extends DurableObject<Env> {
         this.set("term_unlock", { session: who.session, until: Date.now() + TERM_GRACE_MS });
       }
       const until = Number(this.get("term_unlock")?.until) || 0;
-      return json({ ticket: this.tickets.issue(who.session, host, req.headers.get("user-agent") ?? "", Date.now(), typeof body?.term === "string" ? body.term : ""), unlocked_until: until });
+      return json({ ticket: this.tickets.issue(who.session, host, req.headers.get("user-agent") ?? "", Date.now(), typeof body?.term === "string" ? body.term : "", cleanTarget(body)), unlocked_until: until });
     }
     if (p === "/api/term" && m === "GET") {
       if (!ws) return json({ error: "websocket expected" }, 426);
@@ -1257,18 +1340,36 @@ export class Hub extends DurableObject<Env> {
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server, ["to", sessionTag(id)]);
       server.serializeAttachment({ host: t.host });
-      try { target.send(JSON.stringify({ type: "open", id, ...size, ...(t.term ? { term: t.term } : {}) })); } catch { try { server.close(1011, "host offline"); } catch {} }
+      try { target.send(JSON.stringify({ type: "open", id, ...size, ...(t.term ? { term: t.term } : {}), ...t.target })); } catch { try { server.close(1011, "host offline"); } catch {} }
       setTimeout(() => { // the machine never answered: free the slot instead of leaving a dead terminal
         if (!this.ctx.getWebSockets(sessionTag(id)).some((w) => this.ctx.getTags(w).includes("tp"))) try { server.close(1011, "host did not answer"); } catch {}
       }, 15_000);
-      this.append({ from: "hub", kind: "notice", text: L(`Terminal opened on ${t.host} from ${deviceOf(t.ua)}.`, `终端已在 ${t.host} 上打开（来自 ${deviceOf(t.ua)}）。`) });
+      this.append({ from: "hub", kind: "notice", text: L(`Terminal opened on ${t.host}${targetNote(t.target)} from ${deviceOf(t.ua)}.`, `终端已在 ${t.host}${targetNote(t.target)} 上打开（来自 ${deviceOf(t.ua)}）。`) });
       return new Response(null, { status: 101, webSocket: client });
     }
     return json({ error: "not found" }, 404);
   }
 
+  /** Ask machine terminal sockets whether anyone is there; resolves to the ones that answered within `probeMs`. */
+  probeMs = PROBE_MS;
+  probeTermSockets(socks: WebSocket[]): Promise<WebSocket[]> {
+    return new Promise((resolve) => {
+      const nonce = randomHex(8), alive: WebSocket[] = [];
+      let waiting = 0;
+      const done = () => { clearTimeout(timer); this.termProbes.delete(nonce); resolve(alive); };
+      const timer = setTimeout(done, this.probeMs);
+      this.termProbes.set(nonce, (ws) => { alive.push(ws); if (alive.length >= waiting) done(); });
+      for (const w of socks) try { w.send(JSON.stringify({ type: "probe", n: nonce })); waiting++; } catch { /* dead */ }
+      if (!waiting) done();
+    });
+  }
+
   webSocketMessage(ws: WebSocket, data: string | ArrayBuffer) { // incoming frames bill as 1/20 of a request (pings are auto-answered)
     this.settle(1 / 20, "ws");
+    if (typeof data === "string" && data.length < 100 && data.includes("probe-ack") && this.ctx.getTags(ws).includes("termhost")) {
+      try { const d = JSON.parse(data) as { type?: unknown; n?: unknown }; if (d.type === "probe-ack") this.termProbes.get(String(d.n))?.(ws); } catch {}
+      return;
+    }
     if (data != null && this.ctx.getTags(ws).some((t) => t.startsWith("ts:"))) {
       if (this.level() === "shed") { closePeers(this.termSockets, ws, "budget"); try { ws.close(1013, "over today's budget"); } catch {} return; } // established terminals stop too
       if (!forward(this.termSockets, ws, data)) try { ws.close(1009, "bad frame"); } catch {}

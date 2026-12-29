@@ -44,6 +44,7 @@ import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopie
 import { AGENT_CLIS, L, cliName, allowedClis, cliPolicy, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, knownWorkers, pausedTags, unrunnableReason, whyUnservable, runningRev, runningRelease, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { acpRun } from "./acp-run";
 import { devinGate } from "./devin-gate";
+import { termHolderMain } from "./term-holder";
 import { versionLine } from "./version";
 import { accountEnv, accountsInfo, accountsStatus, classify, cliUnavailable, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
@@ -1324,7 +1325,7 @@ Tasks:
 ${todo.map((t) => `- ${t.meta.id} [agent ${t.meta.agent}${t.meta.requires ? `, already requires ${t.meta.requires}` : ""}]: ${t.meta.title} — ${t.body.slice(0, 500).replace(/\s+/g, " ")}`).join("\n")}
 
 Reply with exactly one fenced json block: {"<task id>": {"requires": "", "cli": "claude" or omitted, "difficulty": "normal", "channels": []}, ...}`,
-    cfg, P("logs", "runs", `plan-${Date.now()}.log`));
+    cfg, P("logs", "runs", `plan-${Date.now()}.log`), (out) => { if (networkBlocked(out)) void reportNetworkBlock(cfg, host); });
   if (!r || typeof r !== "object") return; // planner unavailable: tasks run unplanned after plan_wait_minutes
   await locked(async () => {
     await _pull();
@@ -1745,6 +1746,7 @@ const HELP = `Noop — your own AI team
 async function main() {
   const [cmd, ...rest] = Bun.argv.slice(2);
   if (cmd === "acp-run") return acpRun(rest); // hidden: internal ACP adapter, same as src/acp-run.ts
+  if (cmd === "term-holder") return termHolderMain(rest); // hidden: holds the remote terminal's shells across daemon restarts, same as src/term-holder.ts
   if (cmd === "devin-gate") return devinGate(rest); // hidden: internal Devin/Antigravity hook, same as src/devin-gate.ts
   if (cmd === "--version" || cmd === "version") return void console.log(versionLine());
   if (cmd === "guest") return guestCmd(rest, loadConfig); // a guest machine has no hub config at all
