@@ -347,3 +347,20 @@ test("set_task_channels moves a task to the channels the owner names, replacing 
   expect(readDoc(join(DATA, "tasks/done/T-0315.md")).meta.channels).toBeUndefined();
   for (const f of ["channels/noop-security.md", "channels/zig-analyzer.md", "tasks/done/T-0315.md"]) rmSync(join(DATA, f), { force: true });
 });
+
+test("get_model_config: brain-only, whitelisted cli/model per stage plus cooling minutes, no secrets", async () => {
+  const { modelConfigView } = await import("../src/brain");
+  expect(toolsFor("brain").some((t) => t.name === "get_model_config")).toBe(true);
+  expect(toolsFor("mcp").some((t) => t.name === "get_model_config")).toBe(false);
+  expect(TOOLS.find((t) => t.name === "get_model_config")!.write).toBeFalsy();
+  const cfg: any = { fallbacks: { chat: [{ cli: "claude", model: "claude-haiku-5-5", api_key: "sk-SECRET" }, { cli: "devin", model: "swe-2-1-medium" }] }, clis: { claude: { token: "tok-SECRET" } } };
+  const soon = new Date(Date.now() + 30 * 60_000).toISOString(), past = new Date(Date.now() - 60_000).toISOString();
+  const view = modelConfigView(cfg, [{ cli: "claude", model: "claude-haiku-5-5", until: soon }, { cli: "devin", until: past }, { cli: "../../x", until: soon }]) as any;
+  expect(view.fallbacks.chat).toEqual(["claude/claude-haiku-5-5", "devin/swe-2-1-medium"]);
+  expect(Object.keys(view.fallbacks).sort()).toEqual(["chat", "execution", "judge", "planner"]);
+  expect(view.cooling).toEqual([{ target: "claude/claude-haiku-5-5", minutes_left: 30 }, { target: "?", minutes_left: 30 }]);
+  expect(JSON.stringify(view)).not.toMatch(/SECRET|sk-|tok-|@/);
+  const st = localStore({ acts: {}, status: () => ({}), feed: () => [], models: () => view });
+  expect(await runTool(st, "get_model_config", {})).toEqual({ ok: true, data: view });
+  expect((await runTool(localStore({ acts: {}, status: () => ({}), feed: () => [] }), "get_model_config", {})).ok).toBe(false);
+});

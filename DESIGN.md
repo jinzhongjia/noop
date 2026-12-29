@@ -29,11 +29,9 @@ legible. When a change here and the code disagree, fix one of them in the same c
 
 ## Transparency is always frosted
 
-- Anything see-through that content can pass under is blurred: a translucent fill alone lets text show through and
-  mix with what is on top. Use `glass()` (`tokens.ts`): a tinted fill with `backdropFilter: "blur(20px)"`, Liquid
-  Glass where the platform draws it. Small overlays on images take `blur(12px)`.
-- The composer, the notices over the timeline (back to bottom, sent) and the image viewer's controls are frosted on every platform that draws a backdrop (Windows included). Only Linux and Android
-  before 12 draw none, and there these surfaces stay opaque.
+- The composer uses **X-grade clear Liquid Glass** (`clearComposerGlass` in `app/ui/glass.ts`, applied through `app/ui/tokens.ts`): on iOS 26+ and macOS 26+, `glassEffect: "clear"` with `backgroundColor: "transparent"`, `borderWidth: 0`, `boxShadow: "none"` and a calibrated `glassTintColor` — never an opaque fill over `"regular"`, which turns glass milky grey. Notices over the timeline (`↓ N 条新消息`, `回到底部`, `已发送`) keep this fork's own `glass()` / `noticeGlass()` surfaces; `clearGlassPill` is available in `app/ui/glass.ts` but is not what they use.
+- On earlier macOS/iOS, Web and Android 12+, floating surfaces fall back to `backdropFilter: "blur(24px) saturate(1.6)"` with a crisp specular rim. Only Linux and Android before 12 draw none, and there these surfaces stay opaque.
+- Selected sidebar and list rows (and the segmented indicator) use `selectedGlass()` (`regular interactive` on macOS 26+, specular-lit layered pill elsewhere). The floating chat pane keeps its own `paneGlass` rim (a hairline border); `paneGlassEdge` and `sidebarBevel` are not applied to it.
 - A popup's layer (menus, the account menu) does not see the window under it on Windows, so a blur there has nothing
   to blur. Popups stay all but opaque (0.96) on Windows; the blur is kept for when the runtime draws it.
 - Surfaces that lie directly on the system material (the window tint, the chat pane) need no blur of their own: the

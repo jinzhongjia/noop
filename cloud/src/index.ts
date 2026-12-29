@@ -46,7 +46,7 @@ import { sendPush, newVapidKeys, type Jwk, type PushSub, type Vapid } from "./pu
 import { CORS, Mcp } from "./mcp";
 import { L, setLang } from "./i18n";
 import { DailyReport, NSMETRY_URL, telemetryOn } from "./telemetry";
-import { HOST_NAME, MAX_SESSIONS, SESSION_ID, TERM_GRACE_MS, Tickets, unlockedFor, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
+import { cleanTarget, targetNote, HOST_NAME, MAX_SESSIONS, SESSION_ID, TERM_GRACE_MS, Tickets, unlockedFor, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
 import { ipAllowed, normalizeAllowList, parseAllowList } from "./ipallow";
 import { notificationFor, type NotifyRules } from "../../app/notify";
 
@@ -74,7 +74,7 @@ const MAX_MEDIA = 30_000_000;
 const STALE_MS = 3 * 60_000;
 // Free-plan budget (cloud/src/budget.ts): every request and every row read/written is metered below.
 const SHEDDABLE = new Set(["system", "daemon", "notice"]);
-const HOT = new Set(["status", "host_seen"]), HOT_PERSIST_MS = 5 * 60_000;
+const HOT = new Set(["status", "host_seen", "prs"]), HOT_PERSIST_MS = 5 * 60_000;
 const CODE_TTL = 10 * 60_000, CODE_TRIES = 5, RESEND_MS = 60_000, SENDS_PER_HOUR = 10, SEEN_EVERY = 3600_000;
 // Wrong code guesses are capped per UTC day across every code (authcode.ts: 31^8 codes), so guessing can't add up over
 // weeks. Past the cap nobody can verify until 00:00 UTC — a lockout, not a way in.
@@ -585,6 +585,12 @@ export class Hub extends DurableObject<Env> {
     const s = JSON.stringify({ $status: this.statusView() });
     for (const ws of this.ctx.getWebSockets("v2")) try { ws.send(s); } catch {}
   }
+  pushPrs() {
+    const prs = this.get("prs");
+    if (!prs) return;
+    const s = JSON.stringify({ $prs: prs });
+    for (const ws of this.ctx.getWebSockets("v2")) try { ws.send(s); } catch {}
+  }
 
   // ---- auth
   credential(req: Request, url: URL) {
@@ -968,6 +974,61 @@ export class Hub extends DurableObject<Env> {
     }
 
     if (p === "/api/status") return json(this.statusView());
+    if (p === "/api/prs" && m === "GET") return json(this.get("prs") ?? { items: [], repos: [], updatedAt: "", ops: [] });
+    if (p === "/api/prs/refresh" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const { force } = (await req.json().catch(() => ({}))) as { force?: unknown };
+      this.toInbox({ type: "pr_refresh", force: force === true });
+      return json({ ok: true, queued: true });
+    }
+    if (p === "/api/prs/merge" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; headSha?: unknown; method?: unknown; subject?: unknown; body?: unknown; title?: unknown; deleteBranch?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number), headSha = String(b.headSha ?? "").trim();
+      const method = typeof b.method === "string" && ["squash", "merge", "rebase"].includes(b.method) ? b.method : undefined;
+      const subject = typeof b.subject === "string" ? b.subject.trim().slice(0, 256) : "";
+      const body = typeof b.body === "string" ? b.body.slice(0, 8000) : undefined;
+      const title = typeof b.title === "string" ? b.title.trim().slice(0, 256) : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !/^[0-9a-f]{7,40}$/i.test(headSha))
+        return json({ error: "repo, number and headSha required" }, 400);
+      const opId = `merge:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_merge", repo, number, headSha, ...(method ? { method } : {}), ...(subject ? { subject } : {}), ...(body !== undefined ? { body } : {}), ...(title ? { title } : {}), deleteBranch: b.deleteBranch === true, opId });
+      return json({ ok: true, queued: true, opId });
+    }
+    if (p === "/api/prs/title" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; title?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
+      const title = typeof b.title === "string" ? b.title.trim().slice(0, 256) : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !title)
+        return json({ error: "repo, number and title required" }, 400);
+      const opId = `title:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_title", repo, number, title, opId });
+      return json({ ok: true, queued: true, opId });
+    }
+    if (p === "/api/prs/override" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; status?: unknown; reason?: unknown; dispatchFix?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
+      const status = b.status === "approved" || b.status === "changes_requested" ? b.status : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !status)
+        return json({ error: "repo, number and status required" }, 400);
+      const opId = `override:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_override", repo, number, status, reason: typeof b.reason === "string" ? b.reason.slice(0, 800) : "", dispatchFix: b.dispatchFix === true, opId });
+      return json({ ok: true, queued: true, opId });
+    }
+    if (p === "/api/prs/action" && m === "POST") {
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; action?: unknown; note?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
+      const allowed = new Set(["resolve_conflict", "resolve_conflict_and_merge", "followup_stale", "review", "fix_ci", "custom"]);
+      const action = typeof b.action === "string" && allowed.has(b.action) ? b.action : "";
+      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !action)
+        return json({ error: "repo, number and action required" }, 400);
+      const opId = `action:${action}:${repo}#${number}:${Date.now()}`;
+      this.toInbox({ type: "pr_action", repo, number, action, note: typeof b.note === "string" ? b.note.slice(0, 1200) : "", opId });
+      return json({ ok: true, queued: true, opId });
+    }
 
     // IP allow-list (HUB_ALLOW_IPS): read-only here; set the secret and redeploy the Worker to change it
     if (p === "/api/allow-ips" && m === "GET") return json(this.allowView(req));
@@ -1138,6 +1199,14 @@ export class Hub extends DurableObject<Env> {
       // watchers: owner clients connected right now. With none, the primary skips live-activity-only refreshes.
       return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });
     }
+    if (p === "/api/host/prs" && m === "PUT") {
+      if (who !== "machine") return json({ error: "forbidden" }, 403);
+      const prs = await req.json();
+      const shed = this.level() === "shed" && Date.now() - (this.flushed.get("prs_at") ?? 0) < 10 * 60_000;
+      if (!shed) { this.flushed.set("prs_at", Date.now()); this.set("prs", prs); this.pushPrs(); }
+      this.touchHost();
+      return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });
+    }
     if (p === "/api/host/stream") { // the daemon's hibernating socket: a nudge per inbox item instead of a long-poll
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
@@ -1275,7 +1344,7 @@ export class Hub extends DurableObject<Env> {
       return json({ ok: true, enabled: [...list].sort() });
     }
     if (p === "/api/term/ticket" && m === "POST") {
-      const body = (await req.json().catch(() => null)) as { host?: unknown; totp?: unknown; term?: unknown } | null;
+      const body = (await req.json().catch(() => null)) as { host?: unknown; totp?: unknown; term?: unknown; cwd?: unknown; task?: unknown; repo?: unknown } | null;
       const host = String(body?.host ?? "");
       if (!HOST_NAME.test(host) || !hostSockets(this.termSockets, host).length) return json({ error: L("That machine has no terminal on (switch it on in Settings → Machines, or set [terminal] enabled = true there)", "这台机器没有开启终端（在 设置 → 机器 里开启，或在它的配置里写 [terminal] enabled = true）"), code: "host_offline" }, 404);
       if (this.level() === "shed") return json({ error: L("Over today's free-plan budget; terminals are off until 00:00 UTC", "今日免费额度已用尽，终端暂停到 UTC 零点"), code: "shed" }, 503);
@@ -1288,7 +1357,7 @@ export class Hub extends DurableObject<Env> {
         this.set("term_unlock", { session: who.session, until: Date.now() + TERM_GRACE_MS });
       }
       const until = Number(this.get("term_unlock")?.until) || 0;
-      return json({ ticket: this.tickets.issue(who.session, host, req.headers.get("user-agent") ?? "", Date.now(), typeof body?.term === "string" ? body.term : ""), unlocked_until: until });
+      return json({ ticket: this.tickets.issue(who.session, host, req.headers.get("user-agent") ?? "", Date.now(), typeof body?.term === "string" ? body.term : "", cleanTarget(body)), unlocked_until: until });
     }
     if (p === "/api/term" && m === "GET") {
       if (!ws) return json({ error: "websocket expected" }, 426);
@@ -1301,11 +1370,11 @@ export class Hub extends DurableObject<Env> {
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server, ["to", sessionTag(id)]);
       server.serializeAttachment({ host: t.host });
-      try { target.send(JSON.stringify({ type: "open", id, ...size, ...(t.term ? { term: t.term } : {}) })); } catch { try { server.close(1011, "host offline"); } catch {} }
+      try { target.send(JSON.stringify({ type: "open", id, ...size, ...(t.term ? { term: t.term } : {}), ...t.target })); } catch { try { server.close(1011, "host offline"); } catch {} }
       setTimeout(() => { // the machine never answered: free the slot instead of leaving a dead terminal
         if (!this.ctx.getWebSockets(sessionTag(id)).some((w) => this.ctx.getTags(w).includes("tp"))) try { server.close(1011, "host did not answer"); } catch {}
       }, 15_000);
-      this.append({ from: "hub", kind: "notice", text: L(`Terminal opened on ${t.host} from ${deviceOf(t.ua)}.`, `终端已在 ${t.host} 上打开（来自 ${deviceOf(t.ua)}）。`) });
+      this.append({ from: "hub", kind: "notice", text: L(`Terminal opened on ${t.host}${targetNote(t.target)} from ${deviceOf(t.ua)}.`, `终端已在 ${t.host}${targetNote(t.target)} 上打开（来自 ${deviceOf(t.ua)}）。`) });
       return new Response(null, { status: 101, webSocket: client });
     }
     return json({ error: "not found" }, 404);

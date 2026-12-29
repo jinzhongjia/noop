@@ -35,3 +35,12 @@ test("owner tags accept a list or a comma string and drop junk", () => {
   expect(ownerTags({}, "a")).toEqual([]);
   expect(capOk("android|ios", ["ios"])).toBe(true);
 });
+
+test("bare CLI names normalize to cli:<name> and match machines that report it", () => {
+  expect(normalizeRequires("gh")).toBe("cli:gh");
+  expect(normalizeRequires("gh, cargo|bun, cli:node")).toBe("cli:gh,cli:cargo|cli:bun,cli:node");
+  expect(normalizeRequires("docker")).toBe("docker"); // docker is a plain detected tag
+  expect(normalizeRequires("cli:gh")).toBe("cli:gh"); // stable on a second pass
+  expect(matches({ requires: normalizeRequires("gh") }, ["os:macos", "cli:gh"])).toBe(true);
+  expect(matches({ requires: normalizeRequires("gh") }, ["os:macos"])).toBe(false);
+});
