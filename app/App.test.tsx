@@ -4,6 +4,8 @@ import { URL as ParsedURL } from "url";
 const URL = "http://hub.test:8787";
 // most tests start with the Channels section open; the fold tests clear "hub.channelsOpen"
 const STORAGE = { "hub.url": URL, "hub.token": "tok", "hub.channelsOpen": "1" };
+/** A small picture, with its width written down: a headless run loads no images, so it has no other. */
+const dot = (alt: string) => `<img width="200" alt="${alt}" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAEUlEQVR42mM4YWODFTFQTwIA4k0oAUZvm1sAAAAASUVORK5CYII=">`;
 const ts = (min: number) => new Date(Date.now() - (60 - min) * 60000).toISOString();
 
 const events = [
@@ -1794,6 +1796,17 @@ describe("images", () => {
     // the next one leaves the page as before
     await app.keyboard.press("Escape");
     await app.waitUntil(() => !app.shows("id:task-composer"));
+  });
+
+  test("an image in a message's Markdown opens the same viewer", async () => {
+    const said = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: `改好了：\n\n${dot("对比图")}` };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [said]) } });
+    await app.waitFor("id:markdown-image");
+    await app.press("id:markdown-image");
+    await app.waitFor("id:image-viewer");
+    expect(app.shows("id:media-copy")).toBe(true);
+    await app.press("id:media-close");
+    await app.waitFor("id:image-viewer", { state: "gone" });
   });
 
   test("Escape closes the full-size viewer before it cancels a pending reply", async () => {

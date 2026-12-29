@@ -1,15 +1,20 @@
-import { cleanup, Overlay, platform, reduceMotion, safeArea, signal, Text } from "nsh";
+import { cleanup, Overlay, platform, reduceMotion, safeArea, signal, Text, View } from "nsh";
 import { Toast, ToastManager, ToastStack, type ToastEntry } from "nsh/base";
 import { colors, Icon, IconButton, toastGlassSurface } from "./ui";
 
 /** A phone shows it as a banner under the status bar; a desktop or the web at the bottom right, as Nex's notices do. */
 const mobile = platform.os === "ios" || platform.os === "android";
 
-/** One retained save confirmation, shared by all settings pages and PR actions. */
+/** What a toast reports. A failure stays long enough to be read, and never looks like a success. */
+export type ToastTone = "success" | "danger";
+export const TOAST_MS: Record<ToastTone, number> = { success: 2200, danger: 10_000 };
+
+/** One retained result, shared by all settings pages and PR actions. */
 export function createSettingsToast() {
   const manager = new ToastManager();
   const entries = signal<ToastEntry[]>([]);
   const expanded = signal(false);
+  const tone = signal<ToastTone>("success");
   let timer: ReturnType<typeof setInterval> | undefined;
   let disposed = false;
   const sync = () => entries.set(manager.visible(1));
@@ -28,10 +33,11 @@ export function createSettingsToast() {
   }
   cleanup(() => { disposed = true; clearInterval(timer); manager.dispose(); });
   return {
-    entries, expanded, dismiss,
-    show(message: string) {
+    entries, expanded, tone, dismiss,
+    show(message: string, as: ToastTone = "success") {
       if (disposed) return;
-      manager.push("settings-saved", message, { timeout: 2200 });
+      tone.set(as);
+      manager.push("settings-saved", message, { timeout: TOAST_MS[as] });
       run();
     },
   };
@@ -39,6 +45,7 @@ export function createSettingsToast() {
 
 /** Nex-inspired Liquid Glass toast notification: airy frosted glass with specular rim, semantic icon, and quiet dismiss. */
 export function SettingsToast(props: { state: ReturnType<typeof createSettingsToast> }) {
+  const failed = () => props.state.tone() === "danger";
   return (
     <Overlay
       style={mobile
@@ -59,6 +66,8 @@ export function SettingsToast(props: { state: ReturnType<typeof createSettingsTo
               testID="settings-toast"
               transitionStatus={entry().status}
               accessibilityLabel={String(entry().value)}
+              swipeDirection={mobile ? "up" : "right"}
+              swipeThreshold={mobile ? 24 : 50}
               onDismissRequest={props.state.dismiss}
               class="transition-all duration-200 motion-reduce:transition-none"
               startingClass={reduceMotion() ? "" : mobile ? "opacity-0 -translate-y-3" : "opacity-0 translate-y-2"}
@@ -74,8 +83,10 @@ export function SettingsToast(props: { state: ReturnType<typeof createSettingsTo
                 paddingVertical: mobile ? 11 : 7,
               }}
             >
-              <Icon name="check-circle" size={16} tint={colors.up} />
-              <Text style={{ flex: 1, minWidth: 0, fontSize: mobile ? 14.5 : 13, fontWeight: "500", color: colors.text }}>
+              <View testID={failed() ? "settings-toast-failed" : "settings-toast-ok"}>
+                <Icon name={failed() ? "alert-triangle" : "check-circle"} size={15} tint={failed() ? colors.danger : colors.up} />
+              </View>
+              <Text style={{ flexShrink: 1, minWidth: 0, fontSize: mobile ? 14 : 13, lineHeight: mobile ? 19 : 18, fontWeight: "500", color: colors.text, numberOfLines: failed() ? 4 : 2 }}>
                 {String(entry().value)}
               </Text>
               <If when={!mobile}>

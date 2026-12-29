@@ -60,6 +60,8 @@ export function setTransport(t: Transport | null) { transport = t; }
  *  stamped heartbeats hours in the past, so every other machine counted it offline while it ran fine (T-12561). */
 let skewMs = 0;
 export const clockSkewMs = () => skewMs;
+/** Now on the server's clock: for a time that another machine compares with its own. */
+export const serverNow = () => new Date(Date.now() + skewMs);
 /** Record the server's clock from a reply. The header has 1s resolution and the round trip adds its own delay,
  *  so small differences are noise and stay 0. */
 export function noteServerDate(date: string | null | undefined, sentAt: number, receivedAt: number) {

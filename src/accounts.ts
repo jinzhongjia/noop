@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { type Cfg, AGENT_CLIS, L, P, allowedClis, cliName, executionClis, executionModel, failoverAllowed, hm, hostName, journal, setBeatAccounts, HOME_DIR } from "./core";
 import { notify } from "./notify";
 import { cachedSecrets, secretsLoaded, sharedSecrets } from "./secrets";
+import { serverNow } from "./sync";
 
 const HOME = join(HOME_DIR, "accounts");
 const STATE = join(HOME, "state.json");
@@ -41,6 +42,7 @@ type AState = {
   quota?: AccountQuota;
   quota_backoff?: QuotaBackoff;
   needs_login?: boolean; last_error?: string; login_id?: string; token?: string;
+  /** When the cooldown was last set, on the server's clock: compared with the owner's switch-on time (AccountPref.on_at). */ limited_at?: string;
   cred?: number; told?: string; login_fails?: number; login_tried?: number; key?: string;
 };
 type State = { accounts: Record<string, AState>; seq: number; alerted?: Record<string, string>; modes?: Record<string, AuthMode> };
@@ -82,7 +84,27 @@ export function accounts(cfg: Cfg, cli: string): Account[] {
     clearCooldown(cfg, cli, mode);
     journal(hostName(cfg), `🔐 ${cli} sign-in switched to ${mode} by the owner`);
   }
-  return applyMode(allAccounts(cfg, cli).filter((a) => enabled(a, cfg)), mode);
+  const on = allAccounts(cfg, cli).filter((a) => enabled(a, cfg));
+  dropOldLimits(cfg, on);
+  return applyMode(on, mode);
+}
+
+/** The owner switches an account back on because it has credit again: forget a limit it hit before that. Without this only
+ *  a machine that had never hit the limit used the account; the others sat out the old cooldown, until midnight for a
+ *  daily budget, with work queued (T-17751). Times are compared, not on/off states, so a machine that slept through the
+ *  switch catches up, and a run still holding older settings cannot drop a limit hit since. */
+function dropOldLimits(cfg: Cfg, list: Account[]) {
+  const prefs = accountPrefs(cfg);
+  const s = load();
+  let changed = false;
+  for (const a of list) {
+    const onAt = Date.parse(prefs[prefKey(a)]?.on_at ?? ""), st = s.accounts[key(a)];
+    if (!onAt || !st?.cooldown_until || Date.parse(st.limited_at ?? "") > onAt) continue;
+    if (Date.parse(st.cooldown_until) > Date.now()) journal(hostName(cfg), `🔐 ${key(a)} was switched back on by the owner: its old cooldown is dropped`);
+    s.accounts[key(a)] = { ...st, cooldown_until: undefined, told: undefined };
+    changed = true;
+  }
+  if (changed) save(s);
 }
 
 /** The owner's on/off switch for an account (Settings → AI accounts): off parks it on every machine until switched
@@ -97,7 +119,8 @@ export function allAccounts(cfg: Cfg, cli: string): Account[] {
 /** The owner's per-account settings (settings.json `claude_accounts`, keyed by account name: "default" is the
  *  subscription login, "api" the API key, a named account its lowercase name; Codex accounts as "codex.<name>"):
  *  a display label, a priority, and whether it is switched on (default on). */
-export type AccountPref = { label?: string; priority?: number; enabled?: boolean };
+export type AccountPref = { label?: string; priority?: number; enabled?: boolean;
+  /** Set by the hub when the owner switches the account back on (saveSettings), never by the app. */ on_at?: string };
 export function accountPrefs(cfg: Cfg): Record<string, AccountPref> {
   const t = cfg.claude_accounts;
   return t && typeof t === "object" && !Array.isArray(t) ? t : {};
@@ -538,6 +561,7 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
   // A shared setup-token outranks anything a login on this machine saves: only replacing it in Settings → Keys helps.
   const sharedToken = kind === "auth" && !gateway && !!st.key;
   if (kind === "quota") {
+    st.limited_at = serverNow().toISOString();
     const explicitReset = opts?.resetsAt && Date.parse(opts.resetsAt) > Date.now()
       ? new Date(Date.parse(opts.resetsAt) + 60_000).toISOString()
       : undefined;
@@ -575,6 +599,7 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     // the account forever (L-0288…L-0310 for claude, L-0019…L-0073 for a codex gateway).
     st.needs_login = false;
     st.cooldown_until = new Date(Date.now() + 60 * 60_000).toISOString();
+    st.limited_at = serverNow().toISOString();
     const day = new Date().toISOString().slice(0, 10);
     if (st.told !== `gateway:${day}`) {
       st.told = `gateway:${day}`;
