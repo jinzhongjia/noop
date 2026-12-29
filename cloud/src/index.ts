@@ -837,7 +837,7 @@ export class Hub extends DurableObject<Env> {
     if (p.startsWith("/api/host/2fa")) {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       // Re-binding 2FA replaces the owner's second factor: only the root key may do it, not a per-machine token.
-      if (this.totp() && p !== "/api/host/2fa" && !this.isRoot(req, url)) return json({ error: L("Re-binding 2FA needs the root machine key (HUB_TOKEN), not a joined machine's token", "换绑两步验证需要根机器密钥（HUB_TOKEN），加入的机器自己的凭据不行") }, 403);
+      if (p !== "/api/host/2fa" && !this.isRoot(req, url)) return json({ error: L("Binding 2FA needs the root machine key (HUB_TOKEN), not a joined machine's token", "绑定两步验证需要根机器密钥（HUB_TOKEN），加入的机器自己的凭据不行") }, 403);
       const host = req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机");
       if (p === "/api/host/2fa" && m === "GET") { // also what `noop security` can't see from config.toml: the live allow-list
         const t = this.totp(), allow = parseAllowList(this.env.HUB_ALLOW_IPS);
@@ -899,6 +899,7 @@ export class Hub extends DurableObject<Env> {
     //   POST /api/host/import {table, rows, reset} (reset empties the table first)
     if (p === "/api/host/export" && m === "GET") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
+      if (!this.isRoot(req, url)) return json({ error: L("This needs the root machine key (HUB_TOKEN), not a joined machine's token", "这个操作需要根机器密钥（HUB_TOKEN），加入的机器自己的令牌不行") }, 403);
       const t = url.searchParams.get("table");
       const names = this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string);
       if (!t) return json({ tables: Object.fromEntries(names.map((n) => [n, this.sql.exec(`SELECT COUNT(*) AS n FROM "${n}"`).one().n])) });
@@ -913,6 +914,7 @@ export class Hub extends DurableObject<Env> {
     }
     if (p === "/api/host/import" && m === "POST") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
+      if (!this.isRoot(req, url)) return json({ error: L("This needs the root machine key (HUB_TOKEN), not a joined machine's token", "这个操作需要根机器密钥（HUB_TOKEN），加入的机器自己的令牌不行") }, 403);
       const { table: t, rows, reset } = (await req.json()) as { table: string; rows: Record<string, unknown>[]; reset?: boolean };
       const known = new Set(this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string));
       if (!known.has(t)) return json({ error: "no such table" }, 404);
