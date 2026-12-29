@@ -91,11 +91,14 @@ function pushStatus(force = false) {
   for (const ws of watching) try { ws.send(s); } catch { /* the socket is going away */ }
 }
 type Inbound = { id: string; answer: string; source: string };
-/** Answers waiting for the daemon's next tick live on disk (primary-local, next to the feed): kept in memory, an answer
+/** Answers the daemon has yet to handle live on disk (primary-local, next to the feed): kept in memory, an answer
  * that came in just before a restart was lost with no receipt, and its card stayed open. */
 const INBOUND = join(DATA, "..", "inbound.json");
 const queue = (items: Inbound[]) => items.length ? writeFileSync(INBOUND, JSON.stringify(items)) : rmSync(INBOUND, { force: true });
-const enqueue = (r: Inbound) => queue([...pendingInbound(), r]);
+let answerCame: (() => void) | null = null;
+/** Called after every queued answer, so the daemon can handle it now instead of at its next tick. */
+export const onAnswer = (fn: () => void) => { answerCame = fn; };
+const enqueue = (r: Inbound) => { queue([...pendingInbound(), r]); answerCame?.(); };
 /** A chat message goes to the chat brain (src/brain.ts), which replies and acts through noop's tools. `reply`: the task
  * whose message the owner replied to ("T-0125"), or whose page they wrote on; `answered`: the decision the owner answered
  * moments ago (the message may change that answer); `sentAt`: when the owner sent it (for latency). */

@@ -726,22 +726,24 @@ function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heav
  *  exclusive and the host is busy, the host starts nothing and drains; a lower-ranked exclusive task never holds the
  *  queue, it waits behind the others like any task.
  *  A task that requires `bench` is NOT exclusive any more (T-15718): it held the host for its whole run while it mostly
- *  read code and built, and every Linux/Windows-VM task queued behind it. Bench tasks run one at a time per host
- *  (`benchRunning`, so measurements never overlap, T-13698) beside ordinary tasks, and isolate each measurement with
- *  `noop bench -- <cmd>` (src/bench.ts), which pauses the other agents for that command only. */
+ *  read code and built, and every Linux/Windows-VM task queued behind it. Bench tasks run beside ordinary tasks
+ *  (`benchSlots` allows more than one), and isolate each measurement with `noop bench -- <cmd>` (src/bench.ts),
+ *  which pauses the other agents for that command only, so measurements never overlap (T-13698). */
 export const isExclusive = (meta: Record<string, string>): boolean => meta.weight === "exclusive";
 
-/** A measurement task: needs the quiet `bench` host and runs one at a time there. */
+/** A measurement task: needs the quiet `bench` host. */
 export const isBench = (meta: Record<string, string>): boolean => reqList(meta.requires).includes("bench");
 
-/** The bench task currently running on this host, if any: no second one starts beside it. */
-export function benchRunning(host: string, ids?: Set<string>): string | null {
-  for (const p of list(P("tasks", "active"), /^T-.*\.md$/)) {
-    const m = readDoc(p).meta;
-    if (m.claimed_by === host && isBench(m) && (!ids || ids.has(m.id))) return m.id;
-  }
-  return null;
-}
+/** The bench tasks currently running on this host. */
+export const benchTasks = (host: string, ids?: Set<string>): string[] =>
+  list(P("tasks", "active"), /^T-.*\.md$/).map((p) => readDoc(p).meta)
+    .filter((m) => m.claimed_by === host && isBench(m) && (!ids || ids.has(m.id))).map((m) => m.id);
+export const benchRunning = (host: string, ids?: Set<string>): string | null => benchTasks(host, ids)[0] ?? null;
+
+/** How many bench tasks may run side by side here: `[host] bench_tasks` in config.local.toml, one unless the machine says
+ *  otherwise. Measurements stay serial whatever the number: `noop bench` has one lease per host and pauses every other
+ *  agent, another bench task included. */
+export const benchSlots = (cfg: Cfg): number => Math.max(1, Math.floor(Number(cfg.host?.bench_tasks) || 1));
 
 /** The exclusive task currently running on this host, if any (the tick loop starts nothing else while it runs). */
 export function exclusiveRunning(host: string, ids?: Set<string>): string | null {
@@ -1066,13 +1068,13 @@ export function readAll(dir: string, tail = 12000, keep: string[] = [], loaded =
 /** The hub's daily journal files; agents may leave other notes in journal/ that sort after them by name. */
 export const JOURNAL_DAY = /^\d{4}-\d{2}-\d{2}\.md$/;
 /** Scheduler bookkeeping, about a third of the journal's lines and nothing an agent can act on: tasks parked, planned,
- *  requeued or handed between machines, routines queued or skipped, usage limits, daemon restarts. Matched by wording, not
- *  by emoji alone: ↩️ also marks a card the judge sent back or an agent withdrew, ↻ a rerun with the owner's follow-up. */
+ *  requeued or handed between machines, routines queued or skipped, usage limits, daemon restarts, chat reconnects (a wait
+ *  of 600 s is a rejected token, which someone must fix). Matched by wording, not by emoji alone: ↩️ also marks a card the judge sent back or an agent withdrew, ↻ a rerun with the owner's follow-up. */
 const JOURNAL_NOISE = new RegExp("^- [\\d:]+ `[^`]*` (?:" + [
   "🅿️ \\S+ parked until", "🧭 \\S+ planned:", "♻️ (?:requeued|dropped the stale claim)", "💾 ",
   "↩️ (?:took back|收回|dropped the queued copy|删除 \\S+ 的排队副本|\\S+?[:：] ?(?:dropped this run|本次运行的结果不采用))",
   "⏰ (?:routine `[^`]*`(?: skipped:| →|: \\S+ supersedes)|\\S+ (?:wait over|等待结束))",
-  "↻ \\S+ requeued \\(", "⏸ \\d", "🔄 daemon self-update", "🟢 daemon started", "\\S+ hit usage limit",
+  "↻ \\S+ requeued \\(", "⏸ \\d", "🔄 daemon self-update", "🟢 daemon started", "\\S+ hit usage limit", "⚠️ (?:Discord|Slack) connection .*reconnecting in (?!600s)",
 ].join("|") + ")", "u");
 export const recentJournal = (days = 2, tail = 3500) =>
   list(P("journal"), JOURNAL_DAY).slice(-days).map((p) => {

@@ -4,6 +4,7 @@
 // sidebar + toolbar layout; sized up for reading a chat all day (16 pt text, 40 pt controls).
 import { composerBeam } from "./ui/composer-beam";
 import { L, lang, LANG_KEY, LANGS, systemLang } from "./i18n";
+import { followLang } from "./interface-locale";
 
 /** A sender's name in the current language (agents localized, others without the @host). */
 const displayName = (from: string): string => agentDisplayName(from, lang() === "zh");
@@ -100,6 +101,7 @@ import {
   composerGlass,
   corner,
   controlFont,
+  cardFill,
   seeThrough,
   edge,
   fill,
@@ -252,6 +254,7 @@ import { type McpServer, mcpServers, mcpProblem, mcpVars, formatPairs, parsePair
 import { TermSession, termColor, TERM_BG, TERM_FG, type TermSocket } from "./term-client";
 import { keyToBytes } from "./term-keys";
 import { DEMO_CODE, DEMO_EMAIL, DEMO_TOKEN, DEMO_TOTP, DEMO_URL, hubFetch, isDemo, openSocket, type Socket } from "./demo";
+import { noBackdropBlur } from "./ui/glass";
 // Email sign-in code length (cloud/src/index.ts CODE_LEN): letters and digits, case-insensitive.
 const CODE_LEN = 8;
 
@@ -1291,7 +1294,6 @@ function ImagePager(props: { urls: string[]; /** The file names to save the imag
   // the viewer stays mounted between openings: follow the image the caller last pressed
   effect(() => index.set(props.start()));
   const many = props.urls.length > 1;
-  const touch = platform.os === "ios" || platform.os === "android";
   // NSH's looping Carousel opens blank on Android: the slides are placed for a scroll offset of 0 while the
   // content rests on the first slide's middle-period offset, until a swipe moves it. Page without the loop there.
   const loops = many && platform.os !== "android";
@@ -1812,6 +1814,9 @@ const isWide = () => {
   return width >= WIDE || (touch && width >= ROOMY && height >= ROOMY);
 };
 
+/** The room the PR page needs for its list (336) beside a detail that still reads; under it, one at a time (an iPad upright). */
+const PRS_BOTH = 336 + 320;
+
 function persona(from: string): { tint: string; mark: string } {
   const id = from.split("@")[0].toLowerCase();
   let h = 0;
@@ -2230,10 +2235,12 @@ function Message(props: {
         </View>
         {ask ? (
           <View
+            testID={`ask-card-${e.ref}`}
             style={{
               marginTop: 6,
               borderRadius: radius.card,
-              backgroundColor: seeThrough(colors.surface),
+              // the see-through pane is near the card's own color (macOS, Windows), so there the card is a wash over it
+              backgroundColor: windowMaterial ? cardFill() : colors.surface,
               opacity: 1,
               overflow: "hidden",
               transitionProperty: "opacity",
@@ -3794,8 +3801,9 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
   const email = signal("");
   void Storage.getItem(KEYS.email).then((e) => email.set(isDemo(props.hub.cfg.url) ? DEMO_EMAIL : e ?? ""));
   const account = () => email().split("@")[0] ?? "";
-  // A pointer gets a compact popup at the trigger; a finger gets the sheet at the bottom with rows it can hit.
-  const touch = platform.os === "ios" || platform.os === "android";
+  // A pointer gets a compact popup at the trigger; a finger gets the sheet at the bottom with rows it can hit. A phone's
+  // browser counts too; a tablet's keeps the popup, as `Menu` makes no sheet of a window that wide.
+  const touch = platform.os === "ios" || platform.os === "android" || platform.idiom === "phone";
   /** iOS shows the system's own pull-down menu (`MenuButton`'s UIMenu) instead of the drawn one below. */
   const ios = platform.os === "ios";
   const m = touch
@@ -3804,7 +3812,7 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
     : { row: menuRow.height, padX: menuRow.padX, gap: menuRow.gap, icon: menuRow.icon, label: menuRow.label.fontSize, value: font.xs, avatar: 30, name: font.sm, mail: font.xs, seg: 28, segH: 22, sepX: menuRow.padX };
   const sheet = (): ViewStyle => ({ left: 12, right: 12, bottom: Math.max(12, safeArea().bottom), padding: 12 });
   const surface = (): ViewStyle => touch
-    // Android: opaque, as the sheet sits over the sidebar's own rows.
+    // Android and phone browsers: opaque, as the sheet sits over the sidebar's own rows.
     ? { backgroundColor: colors.raised, borderRadius: corner.sheet, borderCurve: "continuous", boxShadow: "0 10px 40px rgba(0,0,0,0.18)", ...sheet() }
     // No minWidth here: the language submenu takes this same style and should fit its rows; the menu gets its width from its header.
     // Windows: a popup's layer does not see the window under it, so its blur has nothing to blur; it stays all but opaque.
@@ -3813,7 +3821,7 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
   const label = (text: string) => <Text style={{ flex: 1, minWidth: 0, fontSize: m.label, color: colors.text, ...(touch ? {} : { numberOfLines: 1 }) }}>{text}</Text>;
   const lead = (name: IconName) => <Icon name={name} size={m.icon} tint={colors.muted} />;
   const sep = () => <MenuSep />;
-  /** A group of rows on Android's sheet. */
+  /** A group of rows on the drawn sheet. */
   const group = () => colors.surface;
   /** The current appearance's segment: a raised field (iOS shows the system menu's checks instead). */
   const selectedSegment = (): ViewStyle => ({ backgroundColor: colors.field, boxShadow: "0 1px 2px rgba(0,0,0,0.14)" });
@@ -6303,7 +6311,7 @@ function SetRow(props: {
         {props.below}
       </View>
       <If when={props.value}>
-        <Text style={{ flexShrink: 1, fontSize: 15, color: props.glass ? alpha(colors.text, 0.85) : colors.faint, numberOfLines: 1 }}>{props.value}</Text>
+        <Text style={{ flexShrink: 1, fontSize: touch ? 15 : 13, color: props.glass ? alpha(colors.text, 0.85) : colors.faint, numberOfLines: 1 }}>{props.value}</Text>
       </If>
       {props.trailing}
       <If when={props.chevron}>
@@ -7767,12 +7775,17 @@ type Route =
 const CHANNEL: Route = { name: "channel" };
 
 /**
- * The phone sidebar's sheet: Liquid Glass, as the macOS sidebar. iOS 26 takes the bare material (`menuGlass`); Android 12+
- * and earlier iOS a tinted blur; where nothing is drawn behind (Android before 12) it stays the opaque sidebar color.
+ * The phone sidebar's sheet: Liquid Glass, as the macOS sidebar. iOS 26 takes the bare material (`menuGlass`); Android 12+,
+ * phone browsers and earlier iOS a tinted blur; where nothing is drawn behind (Android before 12) it stays the opaque sidebar color.
  * Only the edge away from the screen's side is rounded.
  */
 const drawerGlass = (): ViewStyle => ({
   ...(platform.os === "ios" ? menuGlass(colors.sidebar, corner.sheet) : glass(colors.sidebar, corner.sheet)),
+  // the conversation behind stays a blur of color, not lines of text between the rows (as the composer's glass)
+  ...(iosGlass ? { backgroundColor: alpha(colors.sidebar, 0.78) } : {}),
+  // Android's glass is a light frost in the dark appearance too, and in a phone's browser the dimmed page behind turns a
+  // light sheet grey: a blur under a nearly opaque tint keeps the sheet the sidebar's color
+  ...(platform.os !== "ios" ? { glassEffect: undefined, backgroundColor: alpha(colors.sidebar, noBackdropBlur ? 1 : 0.92) } : {}),
   borderTopLeftRadius: 0,
   borderBottomLeftRadius: 0,
   borderWidth: 0,
@@ -9237,7 +9250,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "tasks": return <TaskHistory hub={hub} wide={wide()} onTask={openTask} />;
       case "prs": return (
         <PrsPage
-          wide={wide()}
+          wide={wide() && chatRoom() >= PRS_BOTH}
           bridge={{
             prs: hub.prs,
             api: hub.api,
@@ -9874,6 +9887,7 @@ function App() {
     keepMainWindow();
   }
   Scrollbar.setTheme(scrollbarTheme);
+  followLang();
   watchUpdates();
   const trayChat = signal<TrayChat | null>(null);
   setupTray(trayChat);

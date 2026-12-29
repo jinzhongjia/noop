@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { type Cfg, AGENT_CLIS, L, P, allowedClis, cliName, executionClis, executionModel, failoverAllowed, hm, hostName, journal, setBeatAccounts, HOME_DIR } from "./core";
 import { notify } from "./notify";
-import { cachedSecrets, sharedSecrets } from "./secrets";
+import { cachedSecrets, secretsLoaded, sharedSecrets } from "./secrets";
 
 const HOME = join(HOME_DIR, "accounts");
 const STATE = join(HOME, "state.json");
@@ -286,7 +286,9 @@ export function sharedKeyId(a: Account, shared: Record<string, string> = cachedS
 export function usable(a: Account, model?: string): boolean {
   const all = load();
   const s = all.accounts[key(a)] ?? {};
-  if ((s.needs_login || s.cooldown_until || s.models) && (s.key ?? "") !== sharedKeyId(a)) {
+  // Before the first fetch every shared key looks removed: each restart (and each `noop` command) dropped the limits,
+  // and the next batch of tasks spent three minutes per account finding out again (T-17686).
+  if (secretsLoaded() && (s.needs_login || s.cooldown_until || s.models) && (s.key ?? "") !== sharedKeyId(a)) {
     // A subscription parked for login before the owner shared a setup-token in Settings → Keys stayed parked for good:
     // the shared token never touches .credentials.json, and setup-token cannot replace it. Try the new credential now.
     all.accounts[key(a)] = { ...s, needs_login: false, cooldown_until: undefined, models: undefined, cred: undefined, told: undefined, login_fails: undefined, key: undefined };
@@ -852,7 +854,8 @@ export async function retryLogins(cfg: Cfg) {
   for (const cli of AGENT_CLIS) for (const a of accounts(cfg, cli)) {
     const st = s.accounts[key(a)];
     if (!st?.needs_login || pending.size || !Bun.which(cli)) continue;
-    if (sharedKeyId(a)) continue; // a shared token is replaced in Settings → Keys, a login here cannot
+    // a shared token is replaced in Settings → Keys, a login here cannot; `st.key` says it ran on one while they are not read yet
+    if (sharedKeyId(a) || (st.key && !secretsLoaded())) continue;
 
     if (usesGateway(a)) {
       // A gateway account signs in with its gateway token; setup-token can never finish. Clear a stale flag

@@ -18,6 +18,11 @@ export const isWindows = platform.os === "windows";
 export const isLiquidMac = isMac && Number.parseInt(platform.version, 10) >= 26;
 export const isLiquidIos = isIos && Number.parseFloat(platform.version) >= 26;
 export const hasLiquidGlass = isLiquidMac || isLiquidIos;
+/**
+ * The glass of a neutral pill, which carries text. With Reduce Transparency on, macOS draws `"clear"` as an opaque dark
+ * grey, in light mode too, which leaves dark text on grey; `"regular"` turns into a plain light or dark fill there.
+ */
+const pillGlass = isLiquidMac ? "regular" : "clear";
 export const noBackdropBlur =
   platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31);
 
@@ -67,7 +72,7 @@ export function clearGlassPill(opts: {
       borderWidth: 0,
       backgroundColor: "transparent",
       boxShadow: "none",
-      glassEffect: interactive ? "clear interactive" : "clear",
+      glassEffect: interactive ? (`${pillGlass} interactive` as const) : pillGlass,
       glassTintColor,
     };
   }

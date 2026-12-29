@@ -66,4 +66,6 @@ export async function sharedSecrets(cfg: Cfg, fetcher: typeof fetch = fetch, max
 }
 /** The last fetched shared values, for synchronous readers (account selection). Empty until the first fetch. */
 export const cachedSecrets = (): Record<string, string> => cache.values;
+/** False until this process has read the shared values once: an empty `cachedSecrets()` then means "not known yet". */
+export const secretsLoaded = (): boolean => cache.at > 0;
 export const _resetSecretCache = () => { cache = { at: 0, values: {} }; };
