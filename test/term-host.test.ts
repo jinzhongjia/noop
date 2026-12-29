@@ -376,3 +376,49 @@ test("termCwd: a bare repo name with no checkout is not resolved against the dae
   try { expect(termCwd(t.cfg, { task: "T-9999", repo: "nosuchrepo" }, t.home)).toEqual({ dir: t.home, fellBack: true }); }
   finally { process.chdir(was); }
 });
+
+// T-0134: OSC 7501 / 9 / 777 in a detached shell's output become one reminder each (cooldown, transitions only).
+test.skipIf(process.platform === "win32")("OSC reminders: none while attached; detached blocked/done notify once, repeats and the cooldown stay quiet", async () => {
+  const c = fakeWorker();
+  const notes: { host: string; text: string; state?: string }[] = [];
+  stop = startTermHost(cfgFor(server!.port as number), "box-1", opt({ onNotice: (n: any) => notes.push(n), oscCooldownMs: 1500 }));
+  await until(() => !!c.host);
+  const term = "5a".repeat(16);
+  const send = (cmd: string) => c.pipe.send(new TextEncoder().encode(cmd + "\n"));
+  c.host.send(JSON.stringify({ type: "open", id: "5b".repeat(16), term }));
+  await until(() => !!c.pipe);
+  send("printf '\\033]7501;state=blocked:app=claude:message=need you\\007'; echo A1");
+  await until(() => text(c).includes("A1\r\n"));
+  expect(notes).toEqual([]); // attached: nobody to remind
+  c.pipe.close();
+  await until(() => c.pipeClosed);
+  // the shell keeps running; a program inside it reports through a timer so it prints while detached
+  c.frames.length = 0; c.pipe = undefined; c.pipeClosed = false;
+  c.host.send(JSON.stringify({ type: "open", id: "5c".repeat(16), term }));
+  await until(() => !!c.pipe);
+  send("(sleep 0.3; printf '\\033]7501;state=working\\007\\033]7501;state=blocked:app=claude:message=need you\\007\\033]7501;state=blocked\\007') & echo B1");
+  await until(() => text(c).includes("B1\r\n"));
+  c.pipe.close();
+  await until(() => c.pipeClosed);
+  await until(() => notes.length === 1);
+  expect(notes[0]).toMatchObject({ host: "box-1", state: "blocked", app: "claude", text: "claude blocked: need you" });
+  await Bun.sleep(300);
+  expect(notes.length).toBe(1); // same state again: no repeat
+  // reattach, detach again; "done" inside the cooldown is dropped, after it notifies
+  c.frames.length = 0; c.pipe = undefined; c.pipeClosed = false;
+  c.host.send(JSON.stringify({ type: "open", id: "5d".repeat(16), term }));
+  await until(() => !!c.pipe);
+  send("(sleep 0.1; printf '\\033]7501;state=done\\007'; sleep 2; printf '\\033]7501;state=working\\007\\033]7501;state=error\\007\\033]777;notify;T;B\\007') & echo C1");
+  await until(() => text(c).includes("C1\r\n"));
+  c.pipe.close();
+  await Bun.sleep(500);
+  expect(notes.length).toBe(1); // done fell inside the cooldown
+  await until(() => notes.length === 2, 8000);
+  expect(notes[1]).toMatchObject({ state: "error" });
+  await Bun.sleep(150);
+  expect(notes.length).toBe(2); // the 777 right behind it is in the cooldown too
+  c.pipe = undefined;
+  c.host.send(JSON.stringify({ type: "open", id: "5e".repeat(16), term }));
+  await until(() => !!c.pipe);
+  c.pipe.send(JSON.stringify({ type: "kill" }));
+});
