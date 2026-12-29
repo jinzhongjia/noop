@@ -29,9 +29,10 @@ import { sendMail, type SmtpCfg } from "./smtp";
 import { loginCodeMail, mimeBody } from "./codemail";
 import { EmailMessage } from "cloudflare:email";
 
-import { MACHINE_TOKEN, initMachineSchema, machineWho, mintMachine, revokeMachinesOf, sweepMachines } from "./machines";
+import { MACHINE_TOKEN, initMachineSchema, machineCounts, machineJkt, machineWho, mintMachine, revokeMachinesOf, sweepMachines } from "./machines";
+import { DpopError, JtiCache, checkRequest, dpopMode, thumbprint, cleanJwk } from "./dpop";
 import { GUEST_TOKEN, guestApi, guestJoin, guestWho, guestsAdmin, initGuestSchema } from "./guests";
-import { ACCOUNT_SECRET, seal, secretProblem, unseal } from "./secrets";
+import { ACCOUNT_SECRET, isLegacySealed, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, freshTokens, oauthVar, pkceChallenge, randomToken, register, tokenRequest } from "./mcp-oauth";
 import { mcpServers } from "../../app/mcp-servers";
 
@@ -61,6 +62,8 @@ interface Env {
   HUB_MOVED_TO?: string;    // the hub moved to another Worker (e.g. another account): forward every request there
   HUB_LANG?: string;        // [owner] language: "en" gives English text, otherwise Simplified Chinese
   HUB_ALLOW_IPS?: string;   // optional source-IP allow-list (IPs / CIDRs, comma or space separated); set → everyone else gets 403
+  HUB_DPOP?: string;        // "off" | "warn" (default) | "require": DPoP proofs for machine tokens (cloud/src/dpop.ts)
+  SECRETS_KEK?: string;     // optional key-encryption secret: new shared secrets / MCP OAuth state are sealed under it, not HUB_TOKEN
   HUB_TELEMETRY?: string;   // "off": no daily usage report (telemetry.ts); from [telemetry] enabled
   HUB_DAILY_WRITE_BUDGET?: string; // optional deployment-specific SQLite row allowance for throttling
   NOOP_VERSION?: string;    // optional release this Worker was deployed from (git describe); injected by `mise run deploy:worker`
@@ -600,13 +603,42 @@ export class Hub extends DurableObject<Env> {
   /** The owner allow-list (HUB_OWNER_EMAIL). Empty only before email is set up, when codes are shown by `noop login`. */
   owners() { return (this.env.HUB_OWNER_EMAIL ?? "").split(",").map(normEmail).filter(Boolean); }
   ownerOk(email: unknown) { const o = this.owners(); return !o.length || o.includes(normEmail(email)); }
-  /** "machine" for HUB_TOKEN, the session for an owner session, null otherwise. A session whose email left the
-   *  allow-list, or that went unused for SESSION_IDLE_MS, is deleted on sight. */
-  async who(req: Request, url: URL): Promise<"machine" | { session: string; scope: "owner" | "mcp" } | null> {
+  /** "machine" for HUB_TOKEN or a machine token, the session for an owner session, null otherwise. A session whose email
+   *  left the allow-list, or that went unused for SESSION_IDLE_MS, is deleted on sight. `deny` says why a machine token
+   *  was refused (missing / bad DPoP proof, unbound token under HUB_DPOP=require). */
+  async who(req: Request, url: URL): Promise<"machine" | { session: string; scope: "owner" | "mcp" } | null> { return (await this.whoEx(req, url)).who; }
+  async whoEx(req: Request, url: URL): Promise<{ who: "machine" | { session: string; scope: "owner" | "mcp" } | null; deny?: Response }> {
     const t = this.credential(req, url);
-    if (!t) return null;
-    if (sameStr(t, this.env.HUB_TOKEN)) return "machine";
-    if (MACHINE_TOKEN.test(t)) return await machineWho(this.sql, t, (o) => this.originAlive(o)) ? "machine" : null;
+    if (!t) return { who: null };
+    if (sameStr(t, this.env.HUB_TOKEN)) return { who: "machine" };
+    if (MACHINE_TOKEN.test(t)) {
+      const mw = await machineWho(this.sql, t, (o) => this.originAlive(o), (jkt) => this.dpopGate(req, url, t, jkt));
+      if (!mw) return { who: null };
+      return "deny" in mw ? { who: null, deny: mw.deny } : { who: "machine" };
+    }
+    return { who: await this.sessionWho(t) };
+  }
+  mode() { return dpopMode(this.env.HUB_DPOP); }
+  /** Unbound-token uses seen since this isolate started (HUB_DPOP=warn), for the 2fa status. */
+  dpopWarnings = 0;
+  jtis = new JtiCache();
+  /** Refuses a machine token whose DPoP proof is missing or wrong. Bound tokens need a proof unless HUB_DPOP=off; plain
+   *  tokens pass under off/warn (warn counts and logs them) and are refused under require. WebSocket upgrades are checked
+   *  here too: machine clients send the header on the handshake (htm is GET). */
+  async dpopGate(req: Request, url: URL, token: string, jkt: string | null): Promise<Response | null> {
+    const mode = this.mode();
+    if (mode === "off") return null;
+    const refuse = (code: string, message: string) => Response.json({ error: message, code, mode }, { status: 401, headers: { "www-authenticate": `DPoP error="invalid_dpop_proof"`, "cache-control": "no-store" } });
+    if (!jkt) {
+      if (mode === "require") return refuse("dpop_unbound", L("This machine token is not bound to a device key and HUB_DPOP=require: run `noop init` again to get a bound token.", "这个机器令牌没有绑定设备密钥，而 HUB_DPOP=require：请重新运行 `noop init` 获取绑定的令牌。"));
+      this.dpopWarnings++;
+      console.warn(`dpop: unbound machine token used (${req.method} ${url.pathname}, host ${(req.headers.get("x-noop-host") ?? "?").slice(0, 60)})`);
+      return null;
+    }
+    try { await checkRequest(this.jtis, req.headers.get("dpop"), { method: req.method, url, token }, jkt); return null; }
+    catch (e) { if (e instanceof DpopError) return refuse(e.code, e.message); throw e; }
+  }
+  async sessionWho(t: string): Promise<{ session: string; scope: "owner" | "mcp" } | null> {
     if (!/^[0-9a-f]{64}$/.test(t)) return null;
     const id = await sha256(t); // store only hashes of session ids
     const r = this.sql.exec("SELECT last_seen, email, ua, scope FROM sessions WHERE id = ?", id).toArray()[0];
@@ -629,6 +661,43 @@ export class Hub extends DurableObject<Env> {
   }
   /** True for HUB_TOKEN itself: the root credential, which a machine token minted by /api/host/join is not. */
   isRoot(req: Request, url: URL) { return sameStr(this.credential(req, url), this.env.HUB_TOKEN); }
+  /** After a step-up for a bulk operation (export / import page through many requests) the same token may carry on briefly. */
+  stepGrants = new Map<string, number>();
+  /** Gate for the root-only operations (binding 2FA, revoke-sessions, export, import, rekey). Null = allowed.
+   *  HUB_TOKEN passes, as always. Otherwise a machine token (DPoP-checked already by who(); when HUB_DPOP is not off it must
+   *  be a bound one) that sends `X-Noop-Totp: <code>`, a fresh code of the already-bound 2FA (steps advance, so a code works
+   *  once). The very first 2FA binding stays root-only: with no authenticator bound there is nothing to step up with. */
+  async isRootOrStepUp(req: Request, url: URL, op: string): Promise<Response | null> {
+    if (this.isRoot(req, url)) return null;
+    const deny = (error: string, code = "step_up", status = 403) => json({ error, code }, status);
+    const token = this.credential(req, url);
+    const jkt = await machineJkt(this.sql, token);
+    if (jkt === undefined) return deny(L("This needs the root machine key (HUB_TOKEN), not a joined machine's token", "这个操作需要根机器密钥（HUB_TOKEN），加入的机器自己的令牌不行"));
+    const tf = this.totp();
+    if (!tf) return deny(L("No 2FA is bound yet, so only the root machine key (HUB_TOKEN) can do this: bind 2FA with it first", "还没有绑定两步验证，现在只有根机器密钥（HUB_TOKEN）能做这个操作：先用它绑定两步验证"), "totp_required");
+    if (this.mode() !== "off" && !jkt) return deny(L("A step-up needs a DPoP-bound machine token; this one is not bound (run `noop init` again)", "提权需要绑定了 DPoP 密钥的机器令牌；这个令牌没有绑定（请重新运行 `noop init`）"), "dpop_unbound");
+    const id = await sha256(token), now = Date.now();
+    if ((op === "export" || op === "import") && (this.stepGrants.get(`${op}:${id}`) ?? 0) > now) return null;
+    const hdr = req.headers.get("x-noop-totp");
+    if (!hdr) return deny(L("This needs the root machine key (HUB_TOKEN), or a bound machine token with a fresh 2FA code in the X-Noop-Totp header", "这个操作需要根机器密钥（HUB_TOKEN），或绑定的机器令牌加上 X-Noop-Totp 请求头里的新两步验证码"), "totp_required");
+    const day = new Date().toISOString().slice(0, 10), fails = this.get("auth_fails"); // shares the sign-in's and terminal's daily allowance
+    const failed = fails?.day === day ? Number(fails.n) || 0 : 0;
+    if (failed >= FAILS_PER_DAY) return deny(L("Too many failed verifications today, locked until 00:00 UTC", "今天验证失败次数太多，已锁定到 UTC 0 点"), "locked", 429);
+    this.set("auth_fails", { day, n: failed + 1 }); // reserve the attempt before the await so parallel guesses all count
+    const step = await totpMatch(tf.secret, hdr, tf.last ?? -1);
+    const host = req.headers.get("x-noop-host") ?? L("a host holding a machine token", "持有机器令牌的主机");
+    if (step == null || (this.totp()?.last ?? -1) >= step) {
+      this.alert({ level: "warn", title: L("Wrong 2FA code for a step-up", "提权的两步验证码错误"), lead: L(`A machine token asked for a root operation (${op}) with a wrong or reused 2FA code.`, `有机器令牌用错误或已用过的两步验证码申请根操作（${op}）。`),
+        facts: [[L("By", "操作方"), host]], ...this.origin(req), advice: [L("If this was not you, a machine token is in someone else's hands: revoke sessions from a host with the root key.", "如果不是你本人：机器令牌可能被别人拿到，请在持有根密钥的主机上撤销所有登录。")] });
+      return deny(L("The 2FA code is wrong (or already used)", "两步验证码不对（或已用过）"), "totp");
+    }
+    const cur = this.get("auth_fails"); // right code: give the reserved attempt back
+    if (cur?.day === day) this.set("auth_fails", { day, n: Math.max(0, (Number(cur.n) || 1) - 1) });
+    this.set("totp", { ...this.totp()!, last: step });
+    if (op === "export" || op === "import") this.stepGrants.set(`${op}:${id}`, now + 90_000);
+    this.alert({ level: "info", title: L("Root operation by step-up", "用提权完成了根操作"), facts: [[L("By", "操作方"), host], [L("Operation", "操作"), op]], advice: [] });
+    return null;
+  }
 
   async auth(p: string, req: Request): Promise<Response> {
     if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
@@ -689,16 +758,42 @@ export class Hub extends DurableObject<Env> {
     const st = this.get("settings") as { current?: { mcp_servers?: unknown } } | undefined;
     return mcpServers(st?.current?.mcp_servers).find((s) => s.name === name && s.type === "http");
   }
+  /** The keys values are sealed with: HUB_TOKEN, plus SECRETS_KEK when the deployment has one. */
+  keys() { return { token: this.env.HUB_TOKEN, kek: this.env.SECRETS_KEK || undefined }; }
+  /** Opens a stored value; a legacy one (HUB_TOKEN-keyed) is re-sealed under the KEK on the way when there is one (best effort). */
+  async openSealed(table: "secrets" | "mcp_oauth", name: string, aad: string, sealed: string): Promise<string | null> {
+    const v = await unseal(this.keys(), aad, sealed);
+    if (v !== null && this.env.SECRETS_KEK && isLegacySealed(sealed)) {
+      try { this.sql.exec(`UPDATE ${table} SET sealed = ? WHERE name = ? AND sealed = ?`, await seal(this.keys(), aad, v), name, sealed); } catch { /* next read retries */ }
+    }
+    return v;
+  }
+  /** Re-seals every legacy value under the KEK. `remaining` counts values still HUB_TOKEN-keyed (or unreadable). Never logs values. */
+  async rekey(): Promise<{ secrets: number; mcp_oauth: number; remaining: number }> {
+    const n = { secrets: 0, mcp_oauth: 0, remaining: 0 };
+    for (const [table, aad] of [["secrets", (name: string) => name], ["mcp_oauth", (name: string) => `mcp-oauth:${name}`]] as const) {
+      for (const r of this.sql.exec(`SELECT name, sealed FROM ${table}`).toArray()) {
+        const sealed = r.sealed as string;
+        if (!isLegacySealed(sealed)) continue;
+        const v = await unseal(this.keys(), aad(r.name as string), sealed);
+        if (v === null) continue; // stays counted in `remaining`
+        this.sql.exec(`UPDATE ${table} SET sealed = ? WHERE name = ? AND sealed = ?`, await seal(this.keys(), aad(r.name as string), v), r.name, sealed);
+        n[table]++;
+      }
+    }
+    for (const t of ["secrets", "mcp_oauth"]) n.remaining += Number(this.sql.exec(`SELECT COUNT(*) AS n FROM ${t} WHERE sealed NOT LIKE 'k2.%'`).one().n);
+    return n;
+  }
   mcpOAuthNames(): string[] {
     return this.sql.exec("SELECT name FROM mcp_oauth").toArray().map((r) => r.name as string);
   }
   async mcpOAuthRead(name: string): Promise<OAuthState | null> {
     const r = this.sql.exec("SELECT sealed FROM mcp_oauth WHERE name = ?", name).toArray()[0];
-    const v = r ? await unseal(this.env.HUB_TOKEN, `mcp-oauth:${name}`, r.sealed as string) : null;
+    const v = r ? await this.openSealed("mcp_oauth", name, `mcp-oauth:${name}`, r.sealed as string) : null;
     try { return v ? (JSON.parse(v) as OAuthState) : null; } catch { return null; }
   }
   async mcpOAuthWrite(name: string, s: OAuthState) {
-    this.sql.exec("INSERT OR REPLACE INTO mcp_oauth (name, sealed, updated) VALUES (?, ?, ?)", name, await seal(this.env.HUB_TOKEN, `mcp-oauth:${name}`, JSON.stringify(s)), new Date().toISOString());
+    this.sql.exec("INSERT OR REPLACE INTO mcp_oauth (name, sealed, updated) VALUES (?, ?, ?)", name, await seal(this.keys(), `mcp-oauth:${name}`, JSON.stringify(s)), new Date().toISOString());
   }
   /** The access token to hand a machine now (refreshed when it ends soon), or null. */
   async mcpOAuthToken(name: string): Promise<string | null> {
@@ -798,8 +893,9 @@ export class Hub extends DurableObject<Env> {
     }
     // the browser lands here after signing in to an MCP server: no session, the one-time state is the credential
     if (p === "/api/mcp-oauth/callback" && m === "GET") return this.mcpOAuthCallback(url);
-    if (isMcpPath(p)) return this.mcp.fetch(req, await this.who(req, url));
-    const who = await this.who(req, url);
+    const { who, deny } = await this.whoEx(req, url);
+    if (deny) return deny;
+    if (isMcpPath(p)) return this.mcp.fetch(req, who);
     if (!who) return json({ error: "unauthorized" }, 401);
     if (who === "machine") { const ip = req.headers.get("cf-connecting-ip"); if (ip) this.machineIps.set(ip, Date.now()); }
     // a connector's OAuth token is for /mcp only: never the owner API (settings, machine key via /api/host/join, …)
@@ -840,11 +936,12 @@ export class Hub extends DurableObject<Env> {
     if (p.startsWith("/api/host/2fa")) {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       // Re-binding 2FA replaces the owner's second factor: only the root key may do it, not a per-machine token.
-      if (p !== "/api/host/2fa" && !this.isRoot(req, url)) return json({ error: L("Binding 2FA needs the root machine key (HUB_TOKEN), not a joined machine's token", "绑定两步验证需要根机器密钥（HUB_TOKEN），加入的机器自己的凭据不行") }, 403);
+      if (p !== "/api/host/2fa") { const no = await this.isRootOrStepUp(req, url, "2fa"); if (no) return no; } // re-binding replaces the owner's second factor: root key, or a step-up once 2FA is bound
       const host = req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机");
       if (p === "/api/host/2fa" && m === "GET") { // also what `noop security` can't see from config.toml: the live allow-list
         const t = this.totp(), allow = parseAllowList(this.env.HUB_ALLOW_IPS);
-        return json({ bound: !!t, since: t?.bound ?? null, allow_ips: this.env.HUB_ALLOW_IPS?.trim() ? allow.nets.length : null });
+        return json({ bound: !!t, since: t?.bound ?? null, allow_ips: this.env.HUB_ALLOW_IPS?.trim() ? allow.nets.length : null,
+          dpop: { mode: this.mode(), ...machineCounts(this.sql), warnings: this.dpopWarnings }, kek: !!this.env.SECRETS_KEK });
       }
       if (p === "/api/host/2fa/setup" && m === "POST") {
         const secret = newSecret();
@@ -873,17 +970,23 @@ export class Hub extends DurableObject<Env> {
     }
     if (p === "/api/host/join" && m === "POST") { // a new machine, approved by the owner's login, gets the machine key
       if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { host } = (await req.json().catch(() => ({}))) as { host?: string };
+      const { host, jwk } = (await req.json().catch(() => ({}))) as { host?: string; jwk?: unknown };
+      // With a device public key the token is bound to it (dpop.ts): every later request needs a proof signed by that key.
+      let jkt: string | null = null;
+      if (jwk !== undefined && jwk !== null) {
+        jkt = await thumbprint(cleanJwk(jwk));
+        if (!jkt) return json({ error: L("jwk must be a P-256 public key {kty:\"EC\", crv:\"P-256\", x, y}", "jwk 必须是 P-256 公钥 {kty:\"EC\", crv:\"P-256\", x, y}"), code: "dpop_key" }, 400);
+      }
       // Its own revocable credential, tied to this login: signing the login out (or revoking all) kills it. Never HUB_TOKEN.
-      const token = await mintMachine(this.sql, who.session, String(host ?? "?"));
+      const token = await mintMachine(this.sql, who.session, String(host ?? "?"), jkt);
       this.append({ from: "hub", kind: "notice", text: L(`New machine ${String(host ?? "?").slice(0, 60)} joined the team.`, `新机器 ${String(host ?? "?").slice(0, 60)} 已加入团队。`) });
-      return json({ token });
+      return json({ token, bound: !!jkt });
     }
     if (p === "/api/host/revoke-sessions" && m === "POST") {
       await req.text().catch(() => ""); // drain body
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       // Root key only: a joined machine's token comes from a login, so a stolen login could join and then sign everyone out.
-      if (!this.isRoot(req, url)) return json({ error: L("Run revoke-sessions with the root key (HUB_TOKEN); a joined machine's token cannot", "revoke-sessions 需要用根密钥（HUB_TOKEN）运行，加入的机器自己的令牌不行") }, 403);
+      { const no = await this.isRootOrStepUp(req, url, "revoke-sessions"); if (no) return no; }
       const n = this.sql.exec("SELECT COUNT(*) AS n FROM sessions").one().n;
       this.sql.exec("DELETE FROM sessions");
       this.sql.exec("DELETE FROM push_subs");
@@ -903,7 +1006,7 @@ export class Hub extends DurableObject<Env> {
     //   POST /api/host/import {table, rows, reset} (reset empties the table first)
     if (p === "/api/host/export" && m === "GET") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
-      if (!this.isRoot(req, url)) return json({ error: L("This needs the root machine key (HUB_TOKEN), not a joined machine's token", "这个操作需要根机器密钥（HUB_TOKEN），加入的机器自己的令牌不行") }, 403);
+      { const no = await this.isRootOrStepUp(req, url, "export"); if (no) return no; }
       const t = url.searchParams.get("table");
       const names = this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string);
       if (!t) return json({ tables: Object.fromEntries(names.map((n) => [n, this.sql.exec(`SELECT COUNT(*) AS n FROM "${n}"`).one().n])) });
@@ -918,7 +1021,7 @@ export class Hub extends DurableObject<Env> {
     }
     if (p === "/api/host/import" && m === "POST") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
-      if (!this.isRoot(req, url)) return json({ error: L("This needs the root machine key (HUB_TOKEN), not a joined machine's token", "这个操作需要根机器密钥（HUB_TOKEN），加入的机器自己的令牌不行") }, 403);
+      { const no = await this.isRootOrStepUp(req, url, "import"); if (no) return no; }
       const { table: t, rows, reset } = (await req.json()) as { table: string; rows: Record<string, unknown>[]; reset?: boolean };
       const known = new Set(this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string));
       if (!known.has(t)) return json({ error: "no such table" }, 404);
@@ -1052,7 +1155,7 @@ export class Hub extends DurableObject<Env> {
       const bad = secretProblem(name, value);
       if (bad) return json({ error: bad }, 400);
       if (value === null || value === "") this.sql.exec("DELETE FROM secrets WHERE name = ?", name as string);
-      else this.sql.exec("INSERT OR REPLACE INTO secrets (name, sealed, updated) VALUES (?, ?, ?)", name as string, await seal(this.env.HUB_TOKEN, name as string, value as string), new Date().toISOString());
+      else this.sql.exec("INSERT OR REPLACE INTO secrets (name, sealed, updated) VALUES (?, ?, ?)", name as string, await seal(this.keys(), name as string, value as string), new Date().toISOString());
       return json({ secrets: this.sql.exec("SELECT name, updated FROM secrets ORDER BY name").toArray() });
     }
     // the owner's AI-account editor shows the stored keys (masked until asked) and hosts, so they can be edited in place;
@@ -1064,7 +1167,7 @@ export class Hub extends DurableObject<Env> {
       const out: Record<string, string> = {};
       for (const n of new Set(names as string[])) {
         const r = this.sql.exec("SELECT sealed FROM secrets WHERE name = ?", n).toArray()[0];
-        const v = r ? await unseal(this.env.HUB_TOKEN, n, r.sealed as string) : null;
+        const v = r ? await this.openSealed("secrets", n, n, r.sealed as string) : null;
         if (v !== null) out[n] = v;
       }
       return Response.json({ values: out }, { headers: { "Cache-Control": "no-store" } });
@@ -1073,7 +1176,7 @@ export class Hub extends DurableObject<Env> {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       const out: Record<string, string> = {};
       for (const r of this.sql.exec("SELECT name, sealed FROM secrets").toArray()) {
-        const v = await unseal(this.env.HUB_TOKEN, r.name as string, r.sealed as string);
+        const v = await this.openSealed("secrets", r.name as string, r.name as string, r.sealed as string);
         if (v !== null) out[r.name as string] = v;
       }
       for (const name of this.mcpOAuthNames()) {
@@ -1081,6 +1184,14 @@ export class Hub extends DurableObject<Env> {
         if (t) out[oauthVar(name)] = t;
       }
       return Response.json({ values: out }, { headers: { "Cache-Control": "no-store" } });
+    }
+    // Move every value from HUB_TOKEN-keyed to SECRETS_KEK-keyed sealing: run it after setting SECRETS_KEK, and rotate HUB_TOKEN only when `remaining` is 0
+    if (p === "/api/host/rekey" && m === "POST") {
+      await req.text().catch(() => "");
+      if (who !== "machine") return json({ error: "forbidden" }, 403);
+      { const no = await this.isRootOrStepUp(req, url, "rekey"); if (no) return no; }
+      if (!this.env.SECRETS_KEK) return json({ error: L("SECRETS_KEK is not set: run `wrangler secret put SECRETS_KEK` and redeploy first", "还没有设置 SECRETS_KEK：先运行 `wrangler secret put SECRETS_KEK` 并重新部署"), code: "kek_missing" }, 409);
+      return json(await this.rekey());
     }
     // signing in to remote MCP servers (mcp-oauth.ts): the owner starts and signs out, machines get tokens above
     if (p === "/api/mcp-oauth" && m === "GET") return json({ servers: await this.mcpOAuthList() });
