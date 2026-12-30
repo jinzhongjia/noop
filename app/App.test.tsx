@@ -955,6 +955,11 @@ describe("channel", () => {
           "#748\r",
           "```\r",
           "After CRLF #749",
+          "- ```",
+          "  #750",
+          "  ```",
+          "",
+          "After list fence #751",
         ].join("\n"),
       },
     ];
@@ -967,7 +972,8 @@ describe("channel", () => {
     expect(pressedFenceRef).toBe(false);
     await app.press("text:#746");
     await app.press("text:#749");
-    expect(app.openedUrls()).toEqual(["https://github.com/acme/nsh/issues/746", "https://github.com/acme/nsh/issues/749"]);
+    await app.press("text:#751");
+    expect(app.openedUrls()).toEqual(["https://github.com/acme/nsh/issues/746", "https://github.com/acme/nsh/issues/749", "https://github.com/acme/nsh/issues/751"]);
   });
 
   test("a paragraph links each PR once: the bare URL after its ref is dropped", async () => {

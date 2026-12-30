@@ -111,6 +111,7 @@ export function allowedParallel(s: Stats, cfg: Cfg, running: number, fresh = 0):
   // while the owner uses it. Here loadavg does count: only a reading far above a desktop's usual 1-3 per core.
   if (s.ownerActive) {
     max = Math.min(max, r.owner_parallel ?? Math.max(2, Math.min(Math.floor(s.cores / 2), fits)));
+    if (max <= 0) return 0; // owner_parallel = 0 must hold through the pressure branches' minimum-one fallbacks too
     if (s.loadRatio > (r.owner_max_load ?? 4)) return Math.min(running, max);
   }
   // Judge headroom by CPU actually spent, not by loadavg: on macOS loadavg counts every runnable thread of every
@@ -129,7 +130,7 @@ export function allowedParallel(s: Stats, cfg: Cfg, running: number, fresh = 0):
 
 /** Tasks with a tag in `[resources] owner_hold` stay queued while the owner uses this Mac. Empty by default. */
 export const heldForOwner = (s: Stats, cfg: Cfg, meta: Record<string, string | undefined>): boolean =>
-  !!s.ownerActive && reqList(meta.requires).some((t) => (cfg.resources?.owner_hold ?? []).includes(t));
+  !!s.ownerActive && reqList(meta.requires).some((t) => t.split("|").some((a) => (cfg.resources?.owner_hold ?? []).includes(a.trim())));
 
 /** Heavy tasks (benchmarks, full builds, perf validation) only start with real headroom. */
 export const canRunHeavy = (s: Stats, cfg: Cfg, running: number) =>

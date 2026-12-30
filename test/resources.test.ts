@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { alertStatePath, allowedParallel, busyShare, canRunHeavy, cleanupLine, diskAlertDue, pressureOf, readAlertState, settling, staleDerivedData, writeAlertState } from "../src/resources";
+import { alertStatePath, allowedParallel, busyShare, canRunHeavy, cleanupLine, diskAlertDue, heldForOwner, pressureOf, readAlertState, settling, staleDerivedData, writeAlertState } from "../src/resources";
 
 test("busyShare measures the busy fraction of a CPU tick delta", () => {
   expect(busyShare(null, { idle: 100, total: 200 })).toBeNull(); // no baseline
@@ -448,3 +448,19 @@ test("gitWork treats broken worktrees as files and merged or closed PR branches 
     expect(await gitWork(orphan, async () => [])).toBe("files");
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 180_000); // dozens of git spawns: ~5 s idle, but over 60 s on this suite's self-update runs at load 20-40/8 cores with swap full
+
+test("owner_parallel = 0 holds even under CPU or memory pressure", () => {
+  const s = { cores: 8, load1: 1, loadRatio: 0.1, cpuBusyPct: 85, memFreePct: 15, diskFreeGB: 500, diskFreePct: 50, ownerActive: true };
+  const cfg = { resources: { owner_parallel: 0 } } as any;
+  expect(allowedParallel(s, cfg, 0)).toBe(0);
+  expect(allowedParallel({ ...s, cpuBusyPct: 10, memFreePct: 60 }, cfg, 0)).toBe(0);
+});
+
+test("owner_hold matches each alternative of a requirement", () => {
+  const s = { ownerActive: true } as any, cfg = { resources: { owner_hold: ["ios"] } } as any;
+  expect(heldForOwner(s, cfg, { requires: "ios" })).toBe(true);
+  expect(heldForOwner(s, cfg, { requires: "ios|android" })).toBe(true);
+  expect(heldForOwner(s, cfg, { requires: "os:macos, android|ios" })).toBe(true);
+  expect(heldForOwner(s, cfg, { requires: "android|os:macos" })).toBe(false);
+  expect(heldForOwner({ ownerActive: false } as any, cfg, { requires: "ios" })).toBe(false);
+});
