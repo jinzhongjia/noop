@@ -26,6 +26,7 @@ disk_hard_min_gb = 5                  # below this → stop starting new agents
 mem_min_pct = 10                      # available memory below this → stop starting new agents
 mem_low_pct = 20                      # below this → add no agent to the ones already running
 mem_per_agent_gb = 6                  # the default for host.max_parallel also stays within total memory / this
+mem_reserve_gb = 4                    # Linux: memory set aside for each agent in its first 15 minutes, before it shows in a reading
 load_mid = 0.7                        # load/cores ratio → halve parallelism
 load_high = 0.9                       # → stop adding agents
 # owner_parallel = 4                  # agents at most while the owner uses this Mac; default = cores/2 within memory

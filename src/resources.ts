@@ -93,8 +93,14 @@ export function sample(cfg: Cfg): Stats {
   };
 }
 
-/** How many agents may run concurrently right now. */
-export function allowedParallel(s: Stats, cfg: Cfg, running: number): number {
+/** Runs so new that the memory they will use does not show in a reading yet. Linux only: there systemd-oomd kills whole
+ *  runs when memory runs out (backend/src/scope.ts), while macOS and Windows swap. */
+const SETTLE_MS = 15 * 60_000;
+export const settling = (started: Iterable<string | undefined>, now = Date.now(), platform: string = process.platform): number =>
+  platform !== "linux" ? 0 : [...started].filter((at) => now - Date.parse(at ?? "") < SETTLE_MS).length;
+
+/** How many agents may run concurrently right now. `fresh` of the `running` ones have not reached their memory use yet. */
+export function allowedParallel(s: Stats, cfg: Cfg, running: number, fresh = 0): number {
   const r = cfg.resources ?? {};
   // An agent that builds Rust needs about 6 GB with its compilers: many cores with little memory must not start more
   // agents than fit (24 cores and 33 GB ran 8 and more, and systemd-oomd killed them all, seven times in one day).
@@ -111,7 +117,11 @@ export function allowedParallel(s: Stats, cfg: Cfg, running: number): number {
   // GUI app, so a Mac at two thirds idle reads 2-4x its core count and used to pin the fleet to one agent forever.
   const pressure = pressureOf(s);
   if (s.memFreePct < (r.mem_min_pct ?? 10) || s.diskFreeGB < (r.disk_hard_min_gb ?? 5)) return Math.min(running, 1) || 0;
-  if (s.memFreePct < (r.mem_low_pct ?? 20)) return Math.max(1, Math.min(running, max)); // keep what runs, add nothing
+  // When a usage limit resets, the whole queue starts within a minute, and every start saw the memory free that the ones
+  // before it were about to fill: 14 to 21 agents on 33 GB, 19 runs killed in three days (huacnlee-omarchy-lb, 2026-12-28).
+  // So set memory aside for each fresh run. `max_parallel` is still reached when the agents turn out to be light.
+  const reserved = s.memTotalGB ? (Math.min(fresh, running) * (r.mem_reserve_gb ?? 4) * 100) / s.memTotalGB : 0;
+  if (s.memFreePct - reserved < (r.mem_low_pct ?? 20)) return Math.max(1, Math.min(running, max)); // keep what runs, add nothing
   if (pressure > (r.load_high ?? 0.9)) return Math.max(1, Math.min(running, max - 1));
   if (pressure > (r.load_mid ?? 0.7)) return Math.max(1, Math.ceil(max / 2));
   return max;

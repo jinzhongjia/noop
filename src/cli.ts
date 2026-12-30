@@ -20,7 +20,7 @@ import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, 
 import { loadedRules, maybeCompactMemory, writeRules } from "./rules";
 import { answersFollowUp, backoffMinutes, CHECKED_FALLBACK_MIN, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta } from "./waits";
 import { benchCmd, leaseHeld, recoverLease, resetAgents } from "./bench";
-import { allowedParallel, budget, canRunHeavy, ensureDisk, heldForOwner, openTaskIds, pressureOf, sample } from "./resources";
+import { allowedParallel, budget, canRunHeavy, ensureDisk, heldForOwner, openTaskIds, pressureOf, sample, settling } from "./resources";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { init } from "./setup";
@@ -1241,7 +1241,7 @@ export async function tick(cfg: Cfg, background = false) {
   for (;;) {
     if (draining || coordinatorOnly) break; // stopping or coordinator-only host: start nothing new
     const s = sample(cfg);
-    const max = allowedParallel(s, cfg, running);
+    const max = allowedParallel(s, cfg, running, settling(runStarted.values()));
     if (running >= max) { stall = `${L("resources", "资源")}: ${running} running, ${max} allowed (mem free ${s.memFreePct}%, disk ${s.diskFreeGB}GB, load ${s.load1}/${s.cores}${s.ownerActive ? L(", owner at this Mac", "，老板正在用这台机器") : ""})`; break; }
     if (!pickAccount(cfg, AGENT_CLIS.filter((c) => Bun.which(c)))) { stall = L("no usable AI account", "没有可用的 AI 账户"); break; }
     if ((await githubStarved(cfg)).starved && list(P("tasks", "inbox"), /^T-.*\.md$/).every((p) => GH_HEAVY.has(readDoc(p).meta.agent))) { stall = L("GitHub quota too low for these agents", "GitHub 配额过低，跑不了这些 agent"); break; }

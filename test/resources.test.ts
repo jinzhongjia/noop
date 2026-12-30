@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { alertStatePath, allowedParallel, busyShare, canRunHeavy, cleanupLine, diskAlertDue, pressureOf, readAlertState, staleDerivedData, writeAlertState } from "../src/resources";
+import { alertStatePath, allowedParallel, busyShare, canRunHeavy, cleanupLine, diskAlertDue, pressureOf, readAlertState, settling, staleDerivedData, writeAlertState } from "../src/resources";
 
 test("busyShare measures the busy fraction of a CPU tick delta", () => {
   expect(busyShare(null, { idle: 100, total: 200 })).toBeNull(); // no baseline
@@ -57,6 +57,30 @@ test("allowedParallel adds no agent while memory is low, and keeps those running
   expect(allowedParallel(s, {} as any, 0)).toBe(1);
   expect(allowedParallel({ ...s, memFreePct: 20 }, {} as any, 3)).toBe(5);
   expect(allowedParallel(s, { host: { max_parallel: 0 } } as any, 0)).toBe(0);
+});
+
+// 2026-12-29 12:22: a usage limit reset and 21 agents started within a minute, each seeing the same free memory.
+test("a full queue starts no more agents at once than memory can take, and goes on once they have settled", () => {
+  const s = { cores: 24, load1: 2, loadRatio: 0.08, cpuBusyPct: 10, memFreePct: 79, diskFreeGB: 1400, diskFreePct: 70, memTotalGB: 33 };
+  const cfg = { host: { max_parallel: 20 } } as any;
+  const burst = (settled: number, c = cfg) => {
+    let running = settled;
+    while (running < allowedParallel(s, c, running, running - settled)) running++;
+    return running;
+  };
+  expect(burst(0)).toBe(5);
+  expect(burst(5)).toBe(10); // the first five turned out light: max_parallel can still be reached
+  expect(burst(18)).toBe(20);
+  expect(burst(0, { ...cfg, resources: { mem_reserve_gb: 0 } })).toBe(20);
+  expect(allowedParallel({ ...s, memFreePct: 25 }, cfg, 0, 0)).toBe(20); // an idle machine always starts one
+  expect(allowedParallel({ ...s, memTotalGB: undefined }, cfg, 6, 6)).toBe(20); // memory unknown
+});
+
+test("settling counts the runs of the last 15 minutes, on Linux only", () => {
+  const now = Date.parse("2026-12-29T04:30:00Z");
+  const started = ["2026-12-29T04:29:00Z", "2026-12-29T04:16:00Z", "2026-12-29T04:14:00Z", undefined];
+  expect(settling(started, now, "linux")).toBe(2);
+  expect(settling(started, now, "darwin")).toBe(0);
 });
 
 test("allowedParallel honours max_parallel = 0 even under high CPU pressure", () => {
