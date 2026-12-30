@@ -75,7 +75,7 @@ export function openDecision(task: Record<string, string>, res: Result, host: st
   return id;
 }
 
-const SLOWER = /变慢|性能代价|剩余代价|slowdown|regression|\bslower\b/i;
+const SLOWER = /变慢|性能代价|剩余代价|slowdown|performance regression|perf regression|\bslower\b/i;
 const NOISE = /A\/A|噪声|波动|noise|main (?:against|vs\.?) main|main (?:自身|自己|对 ?main)/i;
 const MEMORY = /内存|\bmemory\b|\bRSS\b/i;
 const PICTURE = /\.(?:png|jpe?g|webp|gif|mp4|mov|webm)$/i;
@@ -91,7 +91,7 @@ export function cardLacks(res: Pick<Result, "question" | "summary" | "options" |
     if (!NOISE.test(text)) lacks.push("how much main varies against itself (an A/A run), so the slowdown can be told from noise");
     if (!MEMORY.test(text)) lacks.push("the peak memory of main and of the change");
   }
-  if (about.includes("visible") && (res.attachments ?? []).filter((a) => PICTURE.test(a)).length < 2)
+  if (about.includes("visible") && new Set((res.attachments ?? []).filter((a) => PICTURE.test(a))).size < 2)
     lacks.push("two pictures of the same scene, before and after, as attachments");
   return lacks;
 }

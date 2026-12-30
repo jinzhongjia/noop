@@ -24,6 +24,9 @@ test("a slowdown needs the noise and the peak memory", () => {
   expect(cardLacks(card({ about: ["slower"], summary: "每个请求的指令数多约 1%。" }))).toHaveLength(2);
 });
 
+test("a functional regression is not a slowdown", () =>
+  expect(cardLacks(card({ question: "Fix login regression?", summary: "Restores sign-in." }))).toEqual([]));
+
 test("a slowdown named in passing is not what the card asks", () =>
   expect(cardLacks(card({ summary: "其余各项没有测出变慢。", options: ["A: take it, nothing gets slower", "B: leave it"] }))).toEqual([]));
 
@@ -32,6 +35,7 @@ test("a visible change needs two pictures", () => {
   expect(lacks()).toBe(1);
   expect(lacks("/r/after.png", "/r/report.md")).toBe(1);
   expect(lacks("/r/before.png", "/r/after.PNG")).toBe(0);
+  expect(lacks("/r/after.png", "/r/after.png")).toBe(1);
 });
 
 test("text in place of the list does not break the check", () => expect(cardLacks(card({ about: "visible" }))).toEqual([]));

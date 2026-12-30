@@ -122,8 +122,8 @@ export const _pull = async (opts?: Parameters<typeof sync.pull>[0]): Promise<boo
  *  from the text, so two machines that see the same file make the same note. */
 export function collectNotes() {
   for (const folder of ["inbox", "active", "waiting", "blocked"]) for (const p of list(P("tasks", folder), /^T-.*\.md$/)) try {
-    if (readDoc(p).meta.id) continue;
     const raw = readFileSync(p), note = raw.toString("utf8").trim();
+    if (/^---\n(?:[^\n]*\n)*?id:\s*\S[^\n]*\n(?:[^\n]*\n)*?---(?:\n|$)/.test(raw.toString("utf8"))) continue; // an id read from the same bytes that would be set aside
     if (!note || isDamaged(p, raw)) continue; // being written, or torn by a crash: sync reports those
     const name = `${fileId(p)}-${Bun.hash(note).toString(36)}.md`, dest = P("tasks", "notes", name);
     const known = existsSync(dest);

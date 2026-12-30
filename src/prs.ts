@@ -1337,7 +1337,7 @@ export function githubSettingsPatch(v: unknown): Record<string, unknown> {
 export async function compareCheckout(repo: string, cfg: Cfg): Promise<string | null> {
   const own = localCheckout(repo, cfg);
   if (existsSync(join(own, ".git"))) return own;
-  const dir = join(workspaceRoot(cfg), "pr-compare", repo.replace("/", "-"));
+  const dir = join(workspaceRoot(cfg), "pr-compare", repo.replace(/-/g, "--").replace("/", "-_"));
   if (existsSync(join(dir, ".git"))) return dir;
   const half = `${dir}.part`; // a clone cut off by a restart must not pass for a whole one
   rmSync(half, { recursive: true, force: true });

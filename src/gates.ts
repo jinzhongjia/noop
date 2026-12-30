@@ -28,6 +28,7 @@ export function defaultBranchPushGates(branches = PROTECTED_PUSH_BRANCHES): stri
 export function restrictedPushGates(flags = RESTRICTED_PUSH_FLAGS): string[] {
   return ["git push", "git -C * push"].flatMap((push) => [
     ...flags.flatMap((f) => f === "--force" ? [`Bash(${push} ${f}*)`, `Bash(${push} * ${f}*)`]
+      : f === "-f" ? [`Bash(${push} ${f}*)`, `Bash(${push} * ${f}*)`]  // -f, and -fu / -fv: short flags clustered after f
       : [`Bash(${push} ${f})`, `Bash(${push} ${f} *)`, `Bash(${push} * ${f})`, `Bash(${push} * ${f} *)`]),
     `Bash(${push} * +*)`,
   ]);

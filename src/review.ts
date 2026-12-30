@@ -131,7 +131,7 @@ export function reviewProblems(form: ReviewForm, f: ReviewFacts): Problem[] {
     if (lost.length) {
       const c = card(perf.accepted);
       // a cost is taken for one pull request, so the card has to name it
-      const taken = c?.byOwner && new RegExp(`${f.repo}(?:/pull/|#)${f.number}(?!\\d)`, "i").test(c.text);
+      const taken = c?.byOwner && new RegExp(`(?<![\\w.-])${f.repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:/pull/|#)${f.number}(?!\\d)`, "i").test(c.text);
       if (!taken) {
         const why = !said(perf.accepted) ? "" : !c ? ` (${perf.accepted} is no answered card)` : !c.byOwner ? ` (the owner did not decide ${perf.accepted})` : ` (${perf.accepted} does not name this pull request)`;
         for (const l of lost) add("perf-slower", `slower than main: ${l}${why}`);

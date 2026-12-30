@@ -587,7 +587,7 @@ export function withAttachments(text: string, files: string[], missing = 0): str
 const PASTED_MAX = 60_000;
 
 /** A saved attachment as any machine's text names it: <home>/.noop/attachments/<message>/<media id>. */
-const ATTACHMENT = /(?<![\w.\-\/~])(?:~|(?:\/[\w.\-]+)+)\/\.(?:noop|agent-hub)\/attachments\/([\w\-][\w.\-]*)\/(\w(?:[\w.\-]*\w)?)(?![\w.\-]*\/)/g;
+const ATTACHMENT = /(?<![\w.\-\/~])(?:~|(?:\/[\w.\-]+)+)\/\.(?:noop|agent-hub)\/attachments\/([\w\-][\w.\-]*)\/([\w](?:[\w.\-]*[\w\-])?)(?![\w.\-]*\/)/g;
 
 /** A task's text for the agent on this machine. The owner's attachments are saved on the primary, so the ones missing here
  *  are downloaded, and their paths become this machine's. One that cannot be had is said in the text; it never stops the task.
