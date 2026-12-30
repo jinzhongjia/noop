@@ -41,6 +41,8 @@ export type Result = {
   question?: string;
   options?: string[];
   recommendation?: string;
+  /** What the card asks the owner to accept or to look at; src/decisions.ts `cardLacks` checks the evidence. */
+  about?: string[];
   lessons?: string[];
   attachments?: string[];
   /** Ask for a place in the owner's Briefing (src/briefing.ts); rationed per agent. */
@@ -92,6 +94,7 @@ const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACT
   "question": "needs_decision only: one short sentence (under 30 characters) naming what the PR or change does and what to decide, e.g. ${L("gpui-fast #97 (faster scrolling): take the new API?", "gpui-fast #97 滚动提速：收新接口吗？")}; the owner sees several cards in a row, so never a wording that would fit another card with only the number changed; name PRs/issues with their full URL in summary and options",
   "options": ["A: <recommended> — consequence", "B: ... — consequence"],
   "recommendation": "A",
+  "about": ["slower", "visible"],   // needs_decision only, leave out what does not apply. "slower": the card asks to accept a case that is slower or uses more memory; the summary then gives the peak memory and what main against main varies. "visible": the owner would see the difference on screen; attach the same scene before and after. A card that lacks these comes back to you once
   "lessons": ["durable lesson for your own memory (optional): only if without it you would likely get it wrong next time, or it is needed often, or getting it wrong is costly; leave the field out otherwise"],
   "attachments": ["/abs/path/screenshot.png", "/abs/path/recording.mp4", "/abs/path/report.md"],   // optional: shown to the owner with the message; a long report goes as a .md file the owner opens in the chat, never as "see file"
   "attention": {"reason": "risk" | "milestone" | "blocker", "why": "one sentence"},   // optional, rare: see # Briefing below

@@ -11,7 +11,7 @@ import {
   list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchSlots, benchTasks, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
 } from "./core";
 import { applyApprovedConfig, expireConfigCards, isConfigCard, proposeModelConfig } from "./model-proposal";
-import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, judge, tellWithdrawn, withdrawDecision } from "./decisions";
+import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openCardIds, openDecision, returnIncomplete, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, judge, tellWithdrawn, withdrawDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
 import { startScopes } from "./scope";
@@ -479,10 +479,13 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     }
     if (!sameWaitAgain(meta, res.waiting_on)) journal(host, w.kind === "human" ? L(`⏳ ${meta.id} waiting on you: ${res.waiting_on ?? ""} (no timer, continues on the event)`, `⏳ ${meta.id} 等你处理：${res.waiting_on ?? ""}（不定时唤醒，事件到达再继续）`) : w.kind === "event" ? L(`⏳ ${meta.id} waiting on ${res.waiting_on ?? ""} (wakes when its check changes, at the latest ${w.wake_at})`, `⏳ ${meta.id} 等待 ${res.waiting_on ?? ""}（检查命令变化即唤醒，最迟 ${w.wake_at}）`) : L(`⏳ ${meta.id} waiting on ${res.waiting_on ?? ""}, checking again in ${w.minutes} minutes`, `⏳ ${meta.id} 等待 ${res.waiting_on ?? ""}，${w.minutes} 分钟后再看`));
   } else if (res.status === "needs_decision") {
+    const before = openCardIds();
     const did = openDecision(meta, res, host);
     writeDoc(P("tasks", "blocked", `${meta.id}.md`), { ...done, decision: did }, body + runNote);
     journal(host, `⏸ ${meta.id} → ${did}: ${res.question}`);
-    pendingRoute.push(did);
+    const lacks = returnIncomplete(did, meta, res, before.has(did));
+    if (lacks.length) journal(host, L(`↩️ card check sent back ${did}: lacks ${lacks.join("; ")}`, `↩️ 卡片检查退回 ${did}，缺：${lacks.join("; ")}`));
+    else pendingRoute.push(did);
   } else {
     const folder = res.status === "done" ? "done" : "failed";
     const { brief, note } = briefFor(meta, res, agent);

@@ -70,10 +70,46 @@ export function openDecision(task: Record<string, string>, res: Result, host: st
     created: prior?.created ?? now(), source: task.source,
     question: res.question ?? "", recommendation: res.recommendation ?? "", options: opts.join(" | "),
     attachments: (res.attachments ?? []).join(" | ") || undefined,
-    kind: task.kind === "menu" ? "menu" : undefined,
+    kind: task.kind === "menu" ? "menu" : undefined, about: Array.isArray(res.about) && res.about.length ? res.about.join(",") : undefined,
   }, `## Context\n${res.summary}\n\n## Options\n${opts.map((o) => `- ${o}`).join("\n")}\n`);
   return id;
 }
+
+const SLOWER = /变慢|性能代价|剩余代价|slowdown|regression|\bslower\b/i;
+const NOISE = /A\/A|噪声|波动|noise|main (?:against|vs\.?) main|main (?:自身|自己|对 ?main)/i;
+const MEMORY = /内存|\bmemory\b|\bRSS\b/i;
+const PICTURE = /\.(?:png|jpe?g|webp|gif|mp4|mov|webm)$/i;
+
+/** Evidence a card must carry before the judge or the owner reads it. The agent names the kind in `about`; a question that
+ *  itself speaks of a slowdown counts too. The rest of the text does not: over 336 cards "slower" stood in 44, most of them
+ *  not asking about it. What a visible change is, no word tells: only `about` does. */
+export function cardLacks(res: Pick<Result, "question" | "summary" | "options" | "attachments" | "about">): string[] {
+  const about = Array.isArray(res.about) ? res.about : [];
+  const text = [res.question, res.summary, ...(res.options ?? [])].join("\n");
+  const lacks: string[] = [];
+  if (about.includes("slower") || SLOWER.test(res.question ?? "")) {
+    if (!NOISE.test(text)) lacks.push("how much main varies against itself (an A/A run), so the slowdown can be told from noise");
+    if (!MEMORY.test(text)) lacks.push("the peak memory of main and of the change");
+  }
+  if (about.includes("visible") && (res.attachments ?? []).filter((a) => PICTURE.test(a)).length < 2)
+    lacks.push("two pictures of the same scene, before and after, as attachments");
+  return lacks;
+}
+
+/** Give a new card back to its agent, before anyone reads it, when it lacks evidence. Once per task: the check may be wrong,
+ *  and a card must never be lost to it. A refreshed card stays: the owner may be reading it. The task is parked already. */
+export function returnIncomplete(id: string, task: Record<string, string>, res: Result, refreshed: boolean): string[] {
+  const lacks = refreshed || task.card_returned || task.kind === "menu" || isReplyCard(task) ? [] : cardLacks(res);
+  if (!lacks.length) return [];
+  const t = P("tasks", "blocked", `${task.id}.md`);
+  const { meta, body } = readDoc(t);
+  writeDoc(t, { ...meta, card_returned: id }, body);
+  closeDecision(id, `SENT BACK by the card check: the card lacks ${lacks.join("; ")}. Add it to the summary and ask again. ` +
+    "If it cannot be had or does not apply, say so in the summary: the card goes through the second time.", "system");
+  return lacks;
+}
+
+export const openCardIds = () => new Set(list(P("decisions", "open")).map((p) => readDoc(p).meta.id));
 
 type Verdict = { verdict: "decided" | "sent_back" | "hold"; answer?: string; reason: string; cite?: string };
 
