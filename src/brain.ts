@@ -565,7 +565,7 @@ How to decide:
   with a decision card.
 
 The reply:
-- In the owner's language; one or two short sentences (a list only when asked for one); specific, like a person. Say what you did or found ${L(`("Noted: …", "T-0184 is running on the macbook,
+- In the owner's language; one or two short sentences of text (a list only when asked for one; structured content goes in an openui card after the text, see Cards below); specific, like a person. Say what you did or found ${L(`("Noted: …", "T-0184 is running on the macbook,
   writing tests")`, `("记下了：…", "T-0184 在 macbook 上跑，
   正在写测试")`)}. Never a template, never process promises ${L(`("will report back when done", "when you need to decide…")`, `("做完带结果回来", "需要你拍板时…")`)}, no filler.
 - Empty when there is nothing useful to say (a bare "A", ${L(`"ok", "thanks",`, `"ok", "好的",`)} or when the action speaks for itself).
