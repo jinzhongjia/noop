@@ -34,10 +34,10 @@ import { githubStarved } from "./github";
 import { prMergeCmd, pushCmd } from "./merge";
 import { sharedSecrets } from "./secrets";
 import { doctor, visual } from "./visual";
-import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onAnswer, onSettingsSaved, startServer, status as hubStatus } from "./server";
+import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, localAttachments, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onAnswer, onSettingsSaved, startServer, status as hubStatus } from "./server";
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
-import { startCloudBridge } from "./cloud";
+import { cloudMedia, startCloudBridge } from "./cloud";
 import { type HubOpts, dpopRefusal, hubFetch, rootAuth, stepUpSource, takeTotpFlag, tokenState } from "./hub";
 import { superviseTerm } from "./term";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
@@ -270,7 +270,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
       journal(host, `▶ ${meta.id} ${agentName(agent)}/${cli}: ${meta.title}`);
       await _commitPush(`[${host}] start ${meta.id}`);
     });
-    const promptBody = `${body}${recoveryNote}${metricsNote}`;
+    const promptBody = `${await localAttachments(body, (p) => cloudMedia(cfg, p))}${recoveryNote}${metricsNote}`;
 
     const log = P("logs", "runs", `${meta.id}-${Date.now()}-${cli}.log`);
     const gh = await githubStarved(cfg);
@@ -292,6 +292,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
       try { writeRules(); } catch (e) { console.error(`rules.md: ${e}`); }
       return loadedRules(accountEnv(acct).CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR);
     };
+    if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // the owner cancelled it while its attachments came down
     out = await runAgent(cli, buildPrompt(promptMeta, `${promptBody}${hopNote}`, cfg, b.note, limits, undefined, rules()), cwd, workCfg, log, !!meta.gate_override,
       { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent }, true, acct);
     if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // the owner cancelled it while it ran
