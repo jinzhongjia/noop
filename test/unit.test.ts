@@ -915,7 +915,7 @@ test("every way of pushing to main or master is gated; agent branches and noop p
     "git push origin refs/heads/main", "git push origin main --tags", "git push --force-with-lease origin HEAD:main",
     "git push upstream main", "git -C /tmp/repo push origin HEAD:main", "git -C /tmp/repo push origin main",
     "git push origin HEAD:refs/heads/master --no-verify", "git push origin +refs/heads/main", "git push --all origin",
-    "git push --mirror origin", "git push --force origin agent/x", "git push -f origin agent/x", "git push -fu origin agent/x", "git push origin agent/x -fu",
+    "git push --mirror origin", "git push --force origin agent/x", "git push -f origin agent/x", "git push -fu origin agent/x", "git push -uf origin agent/x", "git push origin agent/x -vf", "git push origin agent/x -fu",
     // the flag at the end, behind -C, or as a `+` refspec
     "git push origin agent/x --force", "git push origin agent/x -f", "git push origin agent/x --force-with-lease=agent/x",
     "git push -u -f origin agent/x", "git push -f", "git -C /tmp/repo push -f origin agent/x", "git -C /tmp/repo push --force",
