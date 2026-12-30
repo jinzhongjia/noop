@@ -22,8 +22,8 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 
 ## Upstream sync
 
-Upstream commits are reviewed up to **`7d42b4a`** (huacnlee/noop `main`, 2026-12-30), except the Pull Requests page rewrite
-listed below. The next review starts from `git log 7d42b4a..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
+Upstream commits are reviewed up to **`a44a769`** (huacnlee/noop `main`, 2026-12-30), except the Pull Requests page rewrite
+listed below. The next review starts from `git log a44a769..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
 (`Ported from upstream huacnlee/noop@<hash>`).
 
 From `5783df7..51b1a1b`, taken: `385e100`, `7c12221`, `c8cc933`, `b2eea3d`, `c63fbb8`, `975c646`, `cf0dfbb`,
@@ -59,6 +59,14 @@ has no such offset). **Not ported, all on the Pull Requests page or the form she
 still open, and `merge-queue` and `form-sheet` do not exist here): `7d42b4a`, `9062a19`, `42bcbc1`, `ef4b54a`, `07930b2`,
 `88d5116`, `20fb78c`, `5c18f1e`, `dec2640`, `0535b61`, `5891de8`, `82dc4e5`, `e3f707d`, `e1dd9bb`, `33a7f1d`, `0cd9558`,
 `a022dd8`, and the merge-queue specs `9b7e3e5`, `58dc9a8`, `add7093`. Store notes `f49cae0` skipped.
+
+From `7d42b4a..a44a769`, taken: `8b7e812` (#792), `f562463` (#794, without `medic.ts`), `c49d9c8` (#793), `28c123b` (#798),
+`3a901c3` (#799). Already here: `32d778d` (#802, the 120 s timeout). Skipped: `de47d6e` (#801, `install.sh` removed). **Not ported:**
+the `noop pr-review` / `pr-carry` command with its record and label (`3de6153` #790, `9c4bd82` #796, with the PR-description
+parsing `69f6970` #795 and `a44a769` #806 that only it uses; new `review.ts`), `1607a88` (#791, scheduler wait reasons; needs
+upstream's merge-queue hand-off), `01ea2e3` (#803, gateway 403 failover; needs `classifyFor`, which the fork's multi-CLI
+accounts do not have), `3bd8b60` (#804, Settings keeps edits until saved; rewrites `App.tsx` settings) and `9603dfd` (#797,
+keyboard-only focus ring; collides with the fork's restyle of `app/ui`).
 
 Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
 `backend/test/*.spec.ts` → `test/*.test.ts`, `App.tsx` and `src/state/` → `app/`, `src/ui/` → `app/ui/`;
