@@ -4539,6 +4539,18 @@ describe("interactive cards in the chat (docs/genui.md)", () => {
     expect(posts[0].text).toBe("D-0077 A");
   });
 
+  test("a card in the chat brain's reply is pressable and sends a marked reply, never a decision answer", async () => {
+    const posts: { text: string }[] = [];
+    const brain = { ...card, id: "ev-brain-1", from: "hub", kind: "system", ref: undefined };
+    const app = await open("./App.tsx", { ...desk, network: hub(posts, [brain]) });
+    await app.waitFor("text:Go with SQLite");
+    expect(app.enabled("text:Go with SQLite")).toBe(true);
+    await app.press("text:Go with SQLite");
+    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    expect(posts[0].text).toBe("Go with SQLite\n[ui:evbrain1 · Database]");
+    expect(/^D-\d+ /.test(posts[0].text)).toBe(false);
+  });
+
   test("a card answered earlier shows the answer and sends nothing more", async () => {
     const posts: { text: string }[] = [];
     const answer = { id: "o9", ts: ts(9), from: "owner", kind: "owner", ref: "T-0005", text: "Go with Postgres\n[ui:evcard42 · Database]" };
