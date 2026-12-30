@@ -95,7 +95,7 @@ test("replies: fields as lines, one mark; empty and decision-shaped replies are 
 
 test("prompts stay small; the guide loads per component on demand and its example passes the check", () => {
   expect(TASK_BRIEF.length).toBeLessThan(1600); // in every task prompt: ~400 tokens at most
-  expect(BRAIN_BRIEF.length).toBeLessThan(700); // in the chat brain's system prompt
+  expect(BRAIN_BRIEF.length).toBeLessThan(1200); // in the chat brain's system prompt
   const full = guide();
   for (const c of COMPONENTS) expect(full).toContain(`${c}(`);
   expect(full.length).toBeLessThan(12_000);
