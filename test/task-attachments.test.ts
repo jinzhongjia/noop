@@ -60,6 +60,7 @@ test("a task on a worker starts with local copies, its file keeps the primary's 
     import { mock } from "bun:test";
     import assert from "node:assert/strict";
     import { existsSync, mkdirSync } from "node:fs";
+    import { join } from "node:path";
     const core = { ...await import("./src/core") };
     const accounts = { ...await import("./src/accounts") };
     const resources = { ...await import("./src/resources") };
@@ -92,7 +93,7 @@ test("a task on a worker starts with local copies, its file keeps the primary's 
       await tick(cfg, false);
     };
     await run("T-9701");
-    const here = ATTACH_DIR + "/${KEY}/${SHOT}";
+    const here = join(ATTACH_DIR, "${KEY}", "${SHOT}");
     assert.ok(prompt.includes("- " + here + "\\n"), "the prompt lacks the local path");
     assert.ok(existsSync(here));
     assert.ok(prompt.includes("- ${REMOTE}/${NOTES} (could not be downloaded"), "the prompt hides the missing file");
