@@ -131,6 +131,7 @@ test("checkpoint fallback parks with an executable time-based wait_check", () =>
   expect(checkpointFallback("T-1", "/tmp/run.log", 300_000)).toMatchObject({
     status: "waiting",
     wait_kind: "ci",
+    wait_reason: "time",
     wait_minutes: 5,
     wait_check: 'test "$(date +%s)" -ge 300',
   });

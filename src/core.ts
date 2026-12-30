@@ -1,13 +1,13 @@
 import "./test-isolation";
 // noop core — shared files as the world (stigmergy; synced via the owner's Worker, src/sync.ts), task queue, agent runner, journal, memory.
 import { OFFLINE_AFTER_MINUTES } from "../cloud/src/budget";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { homedir, networkInterfaces } from "node:os";
 import { machineName } from "./machine";
 import { simulatorFault, simulatorFaultSince } from "./simulator";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import * as sync from "./sync";
-import { recoverMemory, snapshotMemory } from "./integrity";
+import { isDamaged, recoverMemory, snapshotMemory } from "./integrity";
 import { BUILTIN_ROUTINES } from "./builtin-routines";
 import { COMPILED } from "./self";
 import { type ModelOption, loadModelCatalog } from "./models";
@@ -108,11 +108,42 @@ export const hasRemote = async () => (await sync.syncMode()) === "remote";
 
 export const pull = (opts?: Parameters<typeof sync.pull>[0]) => locked(() => _pull(opts));
 /** Apply remote changes to DATA (remote wins on paths edited on both sides, except mergeable appends). */
-export const _pull = (opts?: Parameters<typeof sync.pull>[0]): Promise<boolean> => sync.pull(opts);
+export const _pull = async (opts?: Parameters<typeof sync.pull>[0]): Promise<boolean> => {
+  collectNotes(); // first: the pull may bring the deletion of that path, and the remote side wins
+  const ok = await sync.pull(opts);
+  collectNotes(); // and those other machines pushed
+  return ok;
+};
+
+/** Files among the open tasks that have no `id` are not tasks. An agent adds a note to a task that has just moved to another
+ *  folder, and its append creates a new file holding only that note. Requeued like a task, one became
+ *  tasks/inbox/undefined.md, which nothing reads (2026-12-29, T-17778). Set them aside as tasks/notes/<task>-<hash>.md before
+ *  anything walks these folders or writes the task's file there; joinNotes (cli.ts) adds them to the task. The name comes
+ *  from the text, so two machines that see the same file make the same note. */
+export function collectNotes() {
+  for (const folder of ["inbox", "active", "waiting", "blocked"]) for (const p of list(P("tasks", folder), /^T-.*\.md$/)) try {
+    if (readDoc(p).meta.id) continue;
+    const raw = readFileSync(p), note = raw.toString("utf8").trim();
+    if (!note || isDamaged(p, raw)) continue; // being written, or torn by a crash: sync reports those
+    const name = `${fileId(p)}-${Bun.hash(note).toString(36)}.md`, dest = P("tasks", "notes", name);
+    const known = existsSync(dest);
+    mkdirSync(dirname(dest), { recursive: true });
+    renameSync(p, dest); // not a copy: a command still writing to the file goes on writing to the note
+    const first = note.split("\n").find((l) => l.trim() && l !== "---")?.slice(0, 120) ?? "";
+    if (!known) journal(hostName(loadConfig()), L(`📎 tasks/${folder}/${fileId(p)}.md is not a task (no id): kept as tasks/notes/${name}, not queued: ${first}`,
+      `📎 tasks/${folder}/${fileId(p)}.md 不是任务（没有编号），已存为 tasks/notes/${name}，不会排队执行：${first}`));
+  } catch (e) {
+    // moved by another process meanwhile, or held open by one (Windows): the next pass looks again
+    if (!["ENOENT", "EBUSY", "EPERM", "EACCES"].includes((e as { code?: string }).code ?? "")) throw e;
+  }
+}
 
 /** Commit every local change via the Worker's compare-and-swap; false if we lost a race (or are offline). */
 export const commitPush = (msg: string, opts?: { force?: boolean }) => locked(() => _commitPush(msg, opts));
-export const _commitPush = (msg: string, opts?: { force?: boolean }): Promise<boolean> => sync.commitPush(msg, opts);
+export const _commitPush = (msg: string, opts?: { force?: boolean }): Promise<boolean> => {
+  collectNotes(); // a conflict pulls inside the commit
+  return sync.commitPush(msg, opts);
+};
 
 /** Discard local edits and re-pull. */
 export const resetToUpstream = () => sync.resetToUpstream();
@@ -763,7 +794,7 @@ export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0, canS
   const cands = list(P("tasks", "inbox"), /^T-.*\.md$/)
     .map((p) => ({ p, m: readDoc(p).meta }))
     // the planner decides where a task runs first; unplanned tasks wait for it (at most plan_wait_minutes)
-    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk) && !(benchBusy && isBench(m)) && canStart(m))
+    .filter(({ m }) => m.id && (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk) && !(benchBusy && isBench(m)) && canStart(m))
     .sort((a, b) => (rank[a.m.priority] ?? 2) - (rank[b.m.priority] ?? 2) || a.p.localeCompare(b.p));
   const top = cands[0];
   if (!top) return null;
@@ -778,6 +809,7 @@ export const atFollowupLimit = (meta: Record<string, string | undefined>, cfg: C
 /** Move inbox → active and push. The Worker's compare-and-swap commit is the distributed lock between machines. */
 export const claim = (path: string, host: string) => locked(() => _claim(path, host));
 async function _claim(path: string, host: string): Promise<string | null> {
+  collectNotes(); // the claim writes active/<id>.md over whatever is there
   if (!existsSync(path)) return null;
   const raw = readFileSync(path);
   const { meta, body } = readDoc(path);

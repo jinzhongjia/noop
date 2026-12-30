@@ -316,7 +316,7 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
     maxAgeHours: s.max_age_hours ?? 3, maxWakes: s.max_wakes ?? 3, decision: decisionState,
   };
   const tasks: (Task & { path: string })[] = (["waiting", "blocked"] as const).flatMap((folder) =>
-    list(P("tasks", folder), /^T-.*\.md$/).map((path) => ({ path, folder, ...readDoc(path) })));
+    list(P("tasks", folder), /^T-.*\.md$/).map((path) => ({ path, folder, ...readDoc(path) }))).filter((x) => x.meta.id); // without an id: a stray note (core.ts collectNotes)
   const verdicts: Verdict[] = [];
   const counts = { reroute: 0, resume: 0, requeue: 0, cards: 0, merged: 0, parked: 0 };
   let merged = 0;
@@ -369,7 +369,7 @@ export function supervise(cfg: Cfg, host: string, t = Date.now(), readPrState = 
     if (!held.length) continue;
     const urls = held.map((r) => `https://github.com/${r.replace("#", "/pull/")}`).join(" ");
     const on = L(`approve and run the PR's CI on GitHub: ${urls}`, `在 GitHub 上批准运行 PR 的 CI（Approve and run）：${urls}`);
-    writeDoc(task.path, { ...m, wait_kind: "human", wake_at: undefined, waiting_on: `${on}${m.waiting_on ? ` — ${m.waiting_on}` : ""}`, supervisor_ci_approval: sig }, task.body ?? "");
+    writeDoc(task.path, { ...m, wait_kind: "human", wait_reason: "person", wake_at: undefined, waiting_on: `${on}${m.waiting_on ? ` — ${m.waiting_on}` : ""}`, supervisor_ci_approval: sig }, task.body ?? "");
     tasks.splice(tasks.indexOf(task), 1, { ...task, meta: { ...m, wait_kind: "human" } });
     journal(host, L(`⏳ ${m.id} waiting on you: ${on} (CI has not started; the task continues once it runs)`, `⏳ ${m.id} 等你处理：${on}（CI 还没开始跑，批准后任务自动继续）`));
   }

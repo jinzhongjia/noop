@@ -61,12 +61,14 @@ still open, and `merge-queue` and `form-sheet` do not exist here): `7d42b4a`, `9
 `a022dd8`, and the merge-queue specs `9b7e3e5`, `58dc9a8`, `add7093`. Store notes `f49cae0` skipped.
 
 From `7d42b4a..a44a769`, taken: `8b7e812` (#792), `f562463` (#794, without `medic.ts`), `c49d9c8` (#793), `28c123b` (#798),
-`3a901c3` (#799). Already here: `32d778d` (#802, the 120 s timeout). Skipped: `de47d6e` (#801, `install.sh` removed). **Not ported:**
-the `noop pr-review` / `pr-carry` command with its record and label (`3de6153` #790, `9c4bd82` #796, with the PR-description
-parsing `69f6970` #795 and `a44a769` #806 that only it uses; new `review.ts`), `1607a88` (#791, scheduler wait reasons; needs
-upstream's merge-queue hand-off), `01ea2e3` (#803, gateway 403 failover; needs `classifyFor`, which the fork's multi-CLI
-accounts do not have), `3bd8b60` (#804, Settings keeps edits until saved; rewrites `App.tsx` settings) and `9603dfd` (#797,
-keyboard-only focus ring; collides with the fork's restyle of `app/ui`).
+`3a901c3` (#799), `3de6153` (#790, `noop pr review` with its record and label; new `review.ts`), `9c4bd82` (#796, `noop pr carry`),
+`69f6970` (#795) and `a44a769` (#806) (PR-description parsing that `review.ts` shares with the PR list), `1607a88` (#791, scheduler
+wait reasons and stray notes). In `prs.ts` the fork's own ledger parser got upstream's fixed-line reading, `apiSectionOf` /
+`changesNothing`, `runBounded` and `compareCheckout`; `headChange` lives in `head-change.ts` (upstream keeps it in the merge queue).
+Already here: `32d778d` (#802, the 120 s timeout). Skipped: `de47d6e` (#801, `install.sh` removed). **Not ported:**
+`01ea2e3` (#803, gateway 403 failover; needs `classifyFor`, which the fork's multi-CLI accounts do not have), `3bd8b60` (#804,
+Settings keeps edits until saved; rewrites `App.tsx` settings) and `9603dfd` (#797, keyboard-only focus ring; collides with the
+fork's restyle of `app/ui`).
 
 Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
 `backend/test/*.spec.ts` → `test/*.test.ts`, `App.tsx` and `src/state/` → `app/`, `src/ui/` → `app/ui/`;

@@ -117,6 +117,58 @@ describe("ledger parsing & authoritative review status", () => {
     expect(clearedByLedger.apiChange).toBe(false);
   });
 
+  test("a review that says the public API stays as it is raises no API flag", () => {
+    const flags = (line: string) => parseReviewLedger(`# longbridge/nsh#1\n## 2026-12-29 · T-17794 · head 4b18817829 · ✅ Approve · round 1\n- ${line}\n`, "4b18817829").risks;
+    for (const line of [
+      "无公开 API 变化；CI 的 check、clippy 失败在本 PR 没改的文件。", "没有公开 API，每次开菜单只跑一次。", "无新增/变更公开 API", "无新公开 API，Design record 合规。", "公开 API 不变，21 个测试通过。",
+      "No new public API.", "New public API: no", "Public API added: none (pub(crate) only)", "Bug fix, no source/API change.", "Fixed; no new pub name.",
+    ]) expect({ line, apiChange: flags(line).apiChange }).toEqual({ line, apiChange: false });
+    for (const line of [
+      "新增公开 API `Tree::onItemPress`。", "New public API: DiffState::set_files_collapsed", "No Important. Adds public API `replace_ranges`.",
+      "**Public API**: one `nsh.json` key. No Rust/TS API.", "没有必要新增公开 API `foo`，建议不收。",
+      "Public API: no objection to `foo`.",
+    ]) expect({ line, apiChange: flags(line).apiChange }).toEqual({ line, apiChange: true });
+  });
+
+  test("a regression test is no performance regression", () => {
+    const flags = (line: string) => parseReviewLedger(`# longbridge/nsh#1\n## 2026-12-29 · head 4b18817829 · ✅ Approve\n- ${line}\n`, "4b18817829").risks;
+    for (const line of ["The new regression test fails on main.", "作者表无变慢。", "No case slower with a client; peak memory equal."])
+      expect({ line, perf: flags(line).perfRegression }).toEqual({ line, perf: false });
+    for (const line of ["Performance regression: 108.3 ms, 58.9 ms on main.", "Regression test passes, but scrolling is slower.", "Important (perf): +14% commit; regression test added.", "Important: start and load +0.05%; peak memory at or below main.", "长文本变慢 6%。"])
+      expect({ line, perf: flags(line).perfRegression }).toEqual({ line, perf: true });
+  });
+
+  test("a risk shows what the review wrote, never the heading of its entry", () => {
+    const { risks } = parseReviewLedger("# r\n## 2026-12-29 · T-17676 · head f81817444 · 💡 API card sent\n- Waits for the owner.\n", "f81817444");
+    expect(risks.apiChange).toBe(true);
+    expect(risks.apiSummary).toBeUndefined();
+  });
+
+  test("an older round that found no API change does not clear a later head", () => {
+    const { latestText, risks } = parseReviewLedger("# r\n## 2026-12-28 · head aaaaaaa1 · ✅ Approve · round 1\n- No new public API.\n## 2026-12-29 · head bbbbbbb2 · ✅ Approve · round 2\n- Conflict fixed.\n", "bbbbbbb2");
+    expect(detectBodyRisks("## Public API\nAdds `X::y`.\n", risks, latestText).apiChange).toBe(true);
+  });
+
+  test("a Public API section that lists nothing raises no flag", () => {
+    const flag = (sec: string) => detectBodyRisks(`## Public API\n${sec}\n\n## Testing\nok\n`, { apiChange: false, perfRegression: false }).apiChange;
+    for (const sec of ["None.", "None: a bug fix inside the backend.", "- No new names.", "No public API change.", "No.", "无"]) expect({ sec, flag: flag(sec) }).toEqual({ sec, flag: false });
+    for (const sec of ["Adds `Tree::onItemPress`.", "None of the names change, `press` takes one more field.", "No change to `a`; adds `b`."]) expect({ sec, flag: flag(sec) }).toEqual({ sec, flag: true });
+  });
+
+  test("a Public API section is read past the blank line under its heading", () => {
+    const risks = (sec: string) => detectBodyRisks(`## Public API\n\n${sec}\n\n## Testing\n\nok\n`, { apiChange: false, perfRegression: false });
+    for (const sec of ["None.", "No new public names.", "`None`", "Not applicable.", "_None_", "<!-- every new name -->\nNone", "<!-- every new name -->", "-"])
+      expect({ sec, flag: risks(sec).apiChange }).toEqual({ sec, flag: false });
+    for (const [sec, shown] of [
+      ["- `nsh-core`: `Role::Splitter`", "`nsh-core`: `Role::Splitter`"],
+      ["<!-- every new name -->\n\nAdds `x`.", "Adds `x`."],
+      ["-\nsh-dev: `SceneQuery::ScrollSnaps`", "sh-dev: `SceneQuery::ScrollSnaps`"], // an empty bullet first
+      ["| | |\n|---|---|\n| New names | `font-size` |", "| New names | `font-size` |"],
+      ["```rust\nfn park()\n```", "fn park()"],
+      ["None for apps. `head_deadline` is new and hidden from the docs.", "None for apps. `head_deadline` is new and hidden from the docs."],
+    ]) expect({ sec, ...risks(sec) }).toEqual({ sec, apiChange: true, perfRegression: false, apiSummary: shown });
+  });
+
   test("NEVER trusts spoofable GitHub Approved label without real review or trusted ledger", () => {
     const r = resolveReviewStatus({
       author: "contributor",
