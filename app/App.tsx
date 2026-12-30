@@ -1917,13 +1917,14 @@ function Message(props: {
   onCardReply?: (text: string, event: HubEvent) => Promise<unknown> | unknown;
 }) {
   const e = props.event;
-  const ui: UiHost | undefined = hasUi(e.text) && !isHub(e.from) ? {
+  const ask = isAsk(e);
+  // a decision card shows an agent's openui material (tables, charts) read-only, hub-relayed or not: only its native option buttons answer it
+  const ui: UiHost | undefined = hasUi(e.text) && (ask || !isHub(e.from)) ? {
     id: e.id,
-    send: props.onCardReply ? (t) => props.onCardReply!(t, e) : undefined,
+    send: props.onCardReply && !ask ? (t) => props.onCardReply!(t, e) : undefined,
     answers: () => answersOf(props.events?.() ?? props.hub.events()),
   } : undefined;
   const selection = props.selection ?? new Map<string, Signal<Set<string>>>();
-  const ask = isAsk(e);
   // an agent's message about a task can be replied to: the reply goes to that task
   const replyable = !ask && !isHub(e.from) && !!e.ref && /^T-\d{4,}$/.test(e.ref);
   const over = signal(false);
@@ -1937,7 +1938,7 @@ function Message(props: {
   };
   const body = (
     <View selectable style={{ gap: 10 }}>
-      <Rich text={ask ? e.text.replace(/\n*^(?:建议：|Recommended: ).*$/m, "").trimEnd() : e.text} muted={e.kind === "system" && isHub(e.from)} context={about()} ui={ask ? undefined : ui} />
+      <Rich text={ask ? e.text.replace(/\n*^(?:建议：|Recommended: ).*$/m, "").trimEnd() : e.text} muted={e.kind === "system" && isHub(e.from)} context={about()} ui={ui} />
       <If when={e.attachments?.length}>
         <MediaRow hub={props.hub} paths={e.attachments ?? []} gap={10} />
       </If>
