@@ -22,8 +22,8 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 
 ## Upstream sync
 
-Upstream commits are reviewed up to **`29f0c26`** (huacnlee/noop `main`, 2026-12-29), except the Pull Requests page rewrite
-listed below. The next review starts from `git log 29f0c26..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
+Upstream commits are reviewed up to **`7d42b4a`** (huacnlee/noop `main`, 2026-12-30), except the Pull Requests page rewrite
+listed below. The next review starts from `git log 7d42b4a..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
 (`Ported from upstream huacnlee/noop@<hash>`).
 
 From `5783df7..51b1a1b`, taken: `385e100`, `7c12221`, `c8cc933`, `b2eea3d`, `c63fbb8`, `975c646`, `cf0dfbb`,
@@ -51,6 +51,14 @@ detail, embedded task chat, instant merge/override state) with `3fd71ad` (#747) 
 2,400 lines of `PrsPage.tsx` and collides with the fork's review fixes there (merge dialog bound to PR and head, Alt+2
 focus guard, queued-op feedback, single in-flight snapshot upload); it needs one hand merge, not a cherry-pick chain.
 Skipped: `53c0956`, `921d871` (App Store release notes).
+
+From `29f0c26..7d42b4a`, taken: `2a601a7` (#780), `69b6fa0` (#788), `16c582a` (#770), `2ca0c67` (#777), `bc6b4f7` (#768). Already
+here from #39: `205eba3` (#764), `5c11f24` (#759), `8e42ab8` (#761), `f49cae0`. Skipped: `03047dc` (#775, patches of the
+removed self-update), `235bc17` (#772, Discord test), `449c0db` (#781, Windows Settings buttons; the fork's Settings window
+has no such offset). **Not ported, all on the Pull Requests page or the form sheets it needs** (the rewrite above is
+still open, and `merge-queue` and `form-sheet` do not exist here): `7d42b4a`, `9062a19`, `42bcbc1`, `ef4b54a`, `07930b2`,
+`88d5116`, `20fb78c`, `5c18f1e`, `dec2640`, `0535b61`, `5891de8`, `82dc4e5`, `e3f707d`, `e1dd9bb`, `33a7f1d`, `0cd9558`,
+`a022dd8`, and the merge-queue specs `9b7e3e5`, `58dc9a8`, `add7093`. Store notes `f49cae0` skipped.
 
 Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
 `backend/test/*.spec.ts` → `test/*.test.ts`, `App.tsx` and `src/state/` → `app/`, `src/ui/` → `app/ui/`;
