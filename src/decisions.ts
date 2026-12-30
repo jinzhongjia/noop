@@ -421,10 +421,10 @@ export function sendBack(id: string, reason: string) {
   closeDecision(id, `SENT BACK by judge: ${reason}`, "judge");
 }
 
-export async function routeDecision(id: string, cfg: Cfg, host: string) {
-  let v = await judge(id, cfg);
+export async function routeDecision(id: string, cfg: Cfg, host: string, judged: Verdict | null | Promise<Verdict | null> = judge(id, cfg)) {
+  let v = await judged;
   const f = P("decisions", "open", `${id}.md`);
-  if (!existsSync(f)) return; // withdrawn while the judge read it
+  if (!existsSync(f)) return; // answered or withdrawn while the judge read it
   let { meta, body } = readDoc(f);
   // Every judge run is recorded (hold included) so closeDecision can score it against the owner's answer.
   if (meta.kind !== "menu" && cfg.judge?.enabled !== false) {

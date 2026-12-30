@@ -14,6 +14,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { dirname, join } from "node:path";
 import { hostname } from "node:os";
 import { machineName } from "./machine";
+import { hubFetch } from "./hub";
 import { LAZY_PUSH_MS, PULL_MIN_MS, latestOnly } from "../cloud/src/budget";
 import { isDamaged, nulCount, writeFileDurable } from "./integrity";
 
@@ -49,6 +50,18 @@ export function writeHubToml(patch: Record<string, Record<string, string>>) {
   try { chmodSync(hubTomlPath(), 0o600); } catch {}
 }
 
+/** Drop keys from noop.toml sections (e.g. the old HUB_TOKEN after a login). */
+export function removeHubTomlKeys(section: string, keys: string[]) {
+  const cur = readHubToml();
+  if (!cur[section]) return;
+  for (const k of keys) delete cur[section][k];
+  const q = (v: unknown) => JSON.stringify(String(v));
+  const text = "# machine-local Noop bootstrap (never synced): your Worker URL + this machine's token\n" +
+    Object.entries(cur).map(([s, kv]) => `[${s}]\n${Object.entries(kv as object).map(([k, v]) => `${k} = ${q(v)}`).join("\n")}\n`).join("\n");
+  writeFileSync(hubTomlPath(), text);
+  try { chmodSync(hubTomlPath(), 0o600); } catch {}
+}
+
 // ------------------------------------------------------------------ transport
 export type Reply = { status: number; json: any } | null; // null = network failure
 export type Transport = ((path: string, init?: { method?: string; body?: unknown }) => Promise<Reply>) & { meter?: { requests: number; rowsWritten: number } };
@@ -60,6 +73,8 @@ export function setTransport(t: Transport | null) { transport = t; }
  *  stamped heartbeats hours in the past, so every other machine counted it offline while it ran fine (T-12561). */
 let skewMs = 0;
 export const clockSkewMs = () => skewMs;
+/** Now on the server's clock: for a time that another machine compares with its own. */
+export const serverNow = () => new Date(Date.now() + skewMs);
 /** Record the server's clock from a reply. The header has 1s resolution and the round trip adds its own delay,
  *  so small differences are noise and stay 0. */
 export function noteServerDate(date: string | null | undefined, sentAt: number, receivedAt: number) {
@@ -69,14 +84,14 @@ export function noteServerDate(date: string | null | undefined, sentAt: number, 
   skewMs = Math.abs(d) < 60_000 ? 0 : d;
 }
 
-function httpTransport(url: string, token: string): Transport {
+function httpTransport(url: string, token: string, jkt?: string): Transport {
   const base = url.replace(/\/$/, "");
   return async (path, init = {}) => {
     try {
       const sentAt = Date.now();
-      const r = await fetch(base + path, {
+      const r = await hubFetch({ cloud: { url: base }, server: { token, jkt } }, path, {
         method: init.method ?? "GET", body: init.body === undefined ? undefined : JSON.stringify(init.body),
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Noop-Host": process.env.HUB_HOST || machineName() }, signal: AbortSignal.timeout(60_000),
+        headers: { "Content-Type": "application/json", "X-Noop-Host": process.env.HUB_HOST || machineName() }, signal: AbortSignal.timeout(60_000),
       });
       noteServerDate(r.headers.get("date"), sentAt, Date.now());
       return { status: r.status, json: await r.json().catch(() => ({})) };
@@ -124,7 +139,7 @@ async function getTransport(): Promise<Transport | null> {
   if (process.env.HUB_SYNC === "local") return (transport = null);
   const h = readHubToml();
   const url = h.cloud?.url, token = h.server?.token;
-  return (transport = url && token ? httpTransport(String(url), String(token)) : null);
+  return (transport = url && token ? httpTransport(String(url), String(token), h.server?.jkt ? String(h.server.jkt) : undefined) : null);
 }
 /** The shared config names a different Worker (the hub moved, e.g. to another account): switch this machine to it. */
 export function adoptCloudUrl(url: unknown): boolean {

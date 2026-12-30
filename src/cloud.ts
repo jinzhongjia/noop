@@ -4,6 +4,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type Cfg, _commitPush, loadConfig, locked, HOME_DIR } from "./core";
+import { dpopRefusal, hubFetch, hubWsHeaders } from "./hub";
 import { updateChannel } from "./channels";
 import { briefFeedback } from "./briefing";
 import { checkSlack, slackStatus } from "./slack";
@@ -14,18 +15,25 @@ import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettin
 import { dispatchPrAction, getPrSnapshot, onPrsChanged, ownerEditPrTitle, ownerMergePr, ownerOverridePr, refreshPrSnapshot, shouldAutoRefreshPrs } from "./prs";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
-const headers = (cfg: Cfg) => ({ Authorization: `Bearer ${cfg.server?.token}`, "Content-Type": "application/json" });
+
+/** A DPoP refusal (bad proof, clock skew) is worth one log line now and then, never the token or the proof. */
+let lastRefusal = 0;
+async function reportRefusal(r: Response) {
+  if (Date.now() - lastRefusal < 5 * 60_000) return;
+  const why = await dpopRefusal(r);
+  if (why) { lastRefusal = Date.now(); console.error(`cloud bridge: ${why}`); }
+}
 
 async function call(cfg: Cfg, path: string, init: RequestInit = {}, timeoutMs = 15_000) {
-  const r = await fetch(base(cfg) + path, { ...init, headers: headers(cfg), signal: AbortSignal.timeout(timeoutMs) }).catch(() => null);
-  if (!r?.ok) return null;
+  const r = await hubFetch(cfg, path, { ...init, headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(timeoutMs) }).catch(() => null);
+  if (!r?.ok) { if (r?.status === 401) void reportRefusal(r); return null; }
   return r.json() as Promise<any>;
 }
 
 /** One of the Worker's media files ("/media/<id>": the owner's uploaded images), as bytes. */
 export async function cloudMedia(cfg: Cfg, path: string): Promise<Uint8Array | null> {
   if (!/^\/media\/[\w.\-]+$/.test(path)) return null;
-  const r = await fetch(base(cfg) + path, { headers: { Authorization: `Bearer ${cfg.server?.token}` }, signal: AbortSignal.timeout(60_000) }).catch(() => null);
+  const r = await hubFetch(cfg, path, { signal: AbortSignal.timeout(60_000) }).catch(() => null);
   return r?.ok ? new Uint8Array(await r.arrayBuffer()) : null;
 }
 
@@ -39,7 +47,7 @@ export function startCloudBridge(cfg: Cfg) {
     if (!url.startsWith("/media/") || !existsSync(f)) return url;
     const fd = new FormData();
     fd.append("file", Bun.file(f), basename(f));
-    const r = await fetch(base(cfg) + "/api/media", { method: "POST", body: fd, headers: { Authorization: `Bearer ${cfg.server?.token}` }, signal: AbortSignal.timeout(60_000) }).catch(() => null);
+    const r = await hubFetch(cfg, "/api/media", { method: "POST", body: fd, signal: AbortSignal.timeout(60_000) }).catch(() => null);
     return r?.ok ? ((await r.json()) as { url: string }).url : null;
   };
   // One flush at a time: the mirror hook and the 3s loop both call this, and two overlapping runs post the same
@@ -208,7 +216,8 @@ export function startCloudBridge(cfg: Cfg) {
   };
   let backoff = 5_000;
   const connect = () => {
-    const ws = new WebSocket(base(cfg).replace(/^http/i, "ws") + "/api/host/stream", { headers: { Authorization: `Bearer ${cfg.server?.token}` } } as any);
+    const wsUrl = base(cfg).replace(/^http/i, "ws") + "/api/host/stream";
+    const ws = new WebSocket(wsUrl, { headers: hubWsHeaders(cfg, wsUrl) } as any);
     let ping: ReturnType<typeof setInterval> | undefined, pong = Date.now();
     ws.onopen = () => {
       live = true; backoff = 5_000; pong = Date.now();

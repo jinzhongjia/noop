@@ -22,6 +22,7 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { type Cfg } from "./core";
 import { notify } from "./notify";
+import { hubWsHeaders } from "./hub";
 import { selfCommand } from "./self";
 import { CTL, DETACH_MS, OSC_COOLDOWN_MS, HOLDER_PROTOCOL, FrameReader, IN, MAX_TERMS, OUT, Out, RING, TERM_ID, ctlFrame, dataFrame, holderSocketPath, parseCtl, pushRing, size, splitData, spawnPty, type SpawnPty, type Pty, type TermNotice } from "./term-holder";
 import { localCheckout, workspaceName, workspaceRoot } from "./workspaces";
@@ -238,7 +239,8 @@ export function serveSession(o: Env, open: { id: unknown; cols?: unknown; rows?:
   const id = String(open.id ?? "");
   if (!/^[0-9a-f]{32}$/.test(id)) { onDone(); return () => {}; }
   const tid = TERM_ID.test(String(open.term ?? "")) ? String(open.term) : id;
-  const ws = new WebSocket(`${o.wsBase}/api/term/pipe?id=${id}`, { headers: { Authorization: `Bearer ${o.token}`, "x-noop-host": o.host } } as any);
+  const pipeUrl = `${o.wsBase}/api/term/pipe?id=${id}`;
+  const ws = new WebSocket(pipeUrl, { headers: hubWsHeaders(o.cfg, pipeUrl, { "x-noop-host": o.host }, { token: o.token }) } as any);
   ws.binaryType = "arraybuffer";
   let attached = false, ended = false, queue: Uint8Array[] = [], queued = 0, timer: ReturnType<typeof setTimeout> | null = null, lastFlush = 0;
   let lastInput = Date.now();
@@ -338,7 +340,8 @@ export function startTermHost(cfg: Cfg, host: string, opts: { sock?: string; spa
   let backoff = 5_000, stopped = false, current: WebSocket | null = null;
   const connect = () => {
     if (stopped) return;
-    const ws = new WebSocket(`${base}/api/term/host`, { headers: { Authorization: `Bearer ${env.token}`, "x-noop-host": host } } as any);
+    const hostUrl = `${base}/api/term/host`;
+    const ws = new WebSocket(hostUrl, { headers: hubWsHeaders(cfg, hostUrl, { "x-noop-host": host }, { token: env.token }) } as any);
     current = ws;
     let ping: ReturnType<typeof setInterval> | undefined, pong = Date.now();
     ws.onopen = () => {

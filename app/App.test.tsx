@@ -4,6 +4,8 @@ import { URL as ParsedURL } from "url";
 const URL = "http://hub.test:8787";
 // most tests start with the Channels section open; the fold tests clear "hub.channelsOpen"
 const STORAGE = { "hub.url": URL, "hub.token": "tok", "hub.channelsOpen": "1" };
+/** A small picture, with its width written down: a headless run loads no images, so it has no other. */
+const dot = (alt: string) => `<img width="200" alt="${alt}" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAEUlEQVR42mM4YWODFTFQTwIA4k0oAUZvm1sAAAAASUVORK5CYII=">`;
 const ts = (min: number) => new Date(Date.now() - (60 - min) * 60000).toISOString();
 
 const events = [
@@ -1794,6 +1796,17 @@ describe("images", () => {
     // the next one leaves the page as before
     await app.keyboard.press("Escape");
     await app.waitUntil(() => !app.shows("id:task-composer"));
+  });
+
+  test("an image in a message's Markdown opens the same viewer", async () => {
+    const said = { id: "i1", ts: ts(8), from: "lead@mac", kind: "notice", text: `改好了：\n\n${dot("对比图")}` };
+    const app = await open("./App.tsx", { ...desk, network: { ...hub([], [said]) } });
+    await app.waitFor("id:markdown-image");
+    await app.press("id:markdown-image");
+    await app.waitFor("id:image-viewer");
+    expect(app.shows("id:media-copy")).toBe(true);
+    await app.press("id:media-close");
+    await app.waitFor("id:image-viewer", { state: "gone" });
   });
 
   test("Escape closes the full-size viewer before it cancels a pending reply", async () => {
@@ -4450,3 +4463,34 @@ describe("resilience", () => {
 });
 
 
+
+describe("interactive cards in the chat (docs/genui.md)", () => {
+  const desk = { storage: STORAGE, width: 1200, height: 900, platform: "macos" as const };
+  const card = {
+    id: "ev-card-42", ts: ts(8), from: "dev@linux-box", kind: "notice", ref: "T-0005",
+    text: "选哪个数据库？\n\n```openui\nroot = Card(\"Database\", [Compare([{title: \"SQLite\", pros: [\"no server\"], recommended: true}, {title: \"Postgres\"}], \"Go with\")])\n```",
+  };
+
+  test("an agent's card draws natively; a press replies to its task with the card's mark, shown without it", async () => {
+    const posts: { text: string; reply_to?: string }[] = [];
+    const app = await open("./App.tsx", { ...desk, network: hub(posts, [card]) });
+    await app.waitFor("text:Go with SQLite");
+    expect(app.texts()).toContain("选哪个数据库？");
+    expect(app.texts().some((t) => t.includes("```openui") || t.includes("Compare("))).toBe(false);
+    await app.press("text:Go with SQLite");
+    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    expect(posts[0].text).toBe("Go with SQLite\n[ui:evcard42 · Database]");
+    expect(posts[0].reply_to).toBe("T-0005");
+    await app.waitFor("id:card-reply");
+    expect(app.texts().some((t) => t.includes("[ui:"))).toBe(false);
+    await app.waitFor("id:genui-answered");
+  });
+
+  test("a card answered earlier shows the answer and sends nothing more", async () => {
+    const posts: { text: string }[] = [];
+    const answer = { id: "o9", ts: ts(9), from: "owner", kind: "owner", ref: "T-0005", text: "Go with Postgres\n[ui:evcard42 · Database]" };
+    const app = await open("./App.tsx", { ...desk, network: hub(posts, [card, answer]) });
+    await app.waitFor("id:genui-answered");
+    expect(app.enabled("text:Go with SQLite")).toBe(false);
+  });
+});

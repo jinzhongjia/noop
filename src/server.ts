@@ -13,6 +13,7 @@
 //   GET  /api/files/list?prefix=  · GET /api/files/read?path=   → read-only rules & memory (same shape as the Worker)
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { hubFetch } from "./hub";
 import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
@@ -28,6 +29,7 @@ import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
 import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
+import { serverNow } from "./sync";
 import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { DISCORD_PERMISSIONS, discordRules, discordStatus } from "./discord";
 import { type McpServer, mcpProblem, mcpServers } from "../app/mcp-servers";
@@ -43,6 +45,7 @@ import {
   ownerOverridePr,
   refreshPrSnapshot,
 } from "./prs";
+import { isCardReply } from "../app/genui/reply";
 
 export type Event = {
   id: string; ts: string; from: string; kind: "notice" | "decision" | "menu" | "proposals" | "login" | "owner" | "system";
@@ -90,11 +93,14 @@ function pushStatus(force = false) {
   for (const ws of watching) try { ws.send(s); } catch { /* the socket is going away */ }
 }
 type Inbound = { id: string; answer: string; source: string };
-/** Answers waiting for the daemon's next tick live on disk (primary-local, next to the feed): kept in memory, an answer
+/** Answers the daemon has yet to handle live on disk (primary-local, next to the feed): kept in memory, an answer
  * that came in just before a restart was lost with no receipt, and its card stayed open. */
 const INBOUND = join(DATA, "..", "inbound.json");
 const queue = (items: Inbound[]) => items.length ? writeFileSync(INBOUND, JSON.stringify(items)) : rmSync(INBOUND, { force: true });
-const enqueue = (r: Inbound) => queue([...pendingInbound(), r]);
+let answerCame: (() => void) | null = null;
+/** Called after every queued answer, so the daemon can handle it now instead of at its next tick. */
+export const onAnswer = (fn: () => void) => { answerCame = fn; };
+const enqueue = (r: Inbound) => { queue([...pendingInbound(), r]); answerCame?.(); };
 /** A chat message goes to the chat brain (src/brain.ts), which replies and acts through noop's tools. `reply`: the task
  * whose message the owner replied to ("T-0125"), or whose page they wrote on; `answered`: the decision the owner answered
  * moments ago (the message may change that answer); `sentAt`: when the owner sent it (for latency). */
@@ -166,7 +172,7 @@ export async function uploadMedia(path: string, cfg: Cfg): Promise<string | null
   const fd = new FormData();
   fd.append("file", Bun.file(path), basename(path));
   try {
-    const r = await fetch(`${url.replace(/\/$/, "")}/api/media`, { method: "POST", body: fd, headers: { Authorization: `Bearer ${cfg.server?.token}` } });
+    const r = await hubFetch(cfg, `${url.replace(/\/$/, "")}/api/media`, { method: "POST", body: fd });
     if (!r.ok) { console.error(`uploadMedia ${url}: HTTP ${r.status}`); return null; }
     return ((await r.json()) as any).url;
   } catch (e) {
@@ -180,8 +186,8 @@ export async function forwardEvent(e: Omit<Event, "id" | "ts">, cfg: Cfg) {
   const url = cfg.server?.url;
   if (!url) return false;
   try {
-    const r = await fetch(`${url.replace(/\/$/, "")}/api/events`, {
-      method: "POST", body: JSON.stringify(e), headers: { Authorization: `Bearer ${cfg.server?.token}`, "Content-Type": "application/json" },
+    const r = await hubFetch(cfg, `${url.replace(/\/$/, "")}/api/events`, {
+      method: "POST", body: JSON.stringify(e), headers: { "Content-Type": "application/json" },
     });
     if (!r.ok) { console.error(`forwardEvent ${url}: HTTP ${r.status}`); return false; }
     return true;
@@ -421,6 +427,12 @@ export function fallbacksPatch(v: unknown): Record<string, FallbackStep[] | null
   return out;
 }
 
+/** Stamp the accounts this save switches back on, so every machine forgets the limit each hit before (accounts.ts, dropOldLimits). */
+export function stampSwitchedOn(cur: unknown, patch: Record<string, any>, now = serverNow()): Record<string, any> {
+  const was = (cur ?? {}) as Record<string, any>;
+  return Object.fromEntries(Object.entries(patch).map(([n, p]) => [n, p.enabled === true && was[n]?.enabled === false ? { ...p, on_at: now.toISOString() } : p]));
+}
+
 export async function saveSettings(patch: Record<string, unknown>) {
   const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
   const deep = (a: any, b: any): any => {
@@ -443,7 +455,7 @@ export async function saveSettings(patch: Record<string, unknown>) {
   }
   if ("slack" in clean) clean.slack = slackRules(clean.slack);
   if ("discord" in clean) clean.discord = discordRules(clean.discord); // rules only; the bot token is a shared key
-  if ("claude_accounts" in clean) clean.claude_accounts = accountPrefsPatch(clean.claude_accounts);
+  if ("claude_accounts" in clean) clean.claude_accounts = stampSwitchedOn(cur.claude_accounts, accountPrefsPatch(clean.claude_accounts));
   if ("fallbacks" in clean) {
     const fb = fallbacksPatch(clean.fallbacks);
     if (Object.keys(fb).length) clean.fallbacks = fb; else delete clean.fallbacks;
@@ -594,8 +606,11 @@ export async function handleOwnerMessage(
     const files = await saveAttachments(att.key ?? crypto.randomUUID(), att.paths, att.fetch);
     text = withAttachments(text, files, att.paths.length - files.length);
   }
-  const m = text.match(ID);
-  const id = m?.[1] ?? (reply_to && /^[DLP]-[A-Z]?\d{4}$/.test(reply_to) ? reply_to : null);
+  // a reply from an agent's interactive card (docs/genui.md) answers no decision, whatever its words or reply_to say:
+  // the agent wrote the card, so it could word a button as an approval
+  const fromCard = isCardReply(text);
+  const m = fromCard ? null : text.match(ID);
+  const id = m?.[1] ?? (!fromCard && reply_to && /^[DLP]-[A-Z]?\d{4}$/.test(reply_to) ? reply_to : null);
   // a reply to an agent's message about a task (or a message on its page): it goes to that task, whatever came just before
   const replyTask = !id && reply_to && /^T-\d{4,}$/.test(reply_to) ? reply_to : undefined;
   const answer = (m ? m[2] : text).trim();
@@ -610,7 +625,7 @@ export async function handleOwnerMessage(
     await ownerTask(answer, { reply: id, sentAt: att.sentAt, ...(att.channel ? { channel: att.channel } : {}) });
   } else if (ownerTask) {
     // everything else goes to the chat brain: it answers, looks things up, and creates or adjusts work through the tools
-    const answered = !words && !noAmend && !replyTask && lastAnswer && Date.now() - lastAnswer.at < AMEND_MS ? lastAnswer.id : undefined;
+    const answered = !words && !noAmend && !fromCard && !replyTask && lastAnswer && Date.now() - lastAnswer.at < AMEND_MS ? lastAnswer.id : undefined;
     await ownerTask(words ? `${id} ${answer}` : text, { reply: replyTask, answered, sentAt: att.sentAt, thread: !!(att.thread && replyTask), ...(att.channel ? { channel: att.channel } : {}) });
   }
 }

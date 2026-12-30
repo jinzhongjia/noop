@@ -18,6 +18,7 @@
 import type { InputRef, ViewStyle } from "nsh";
 import { cleanup, computed, effect, keymap, List, openUrl, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import { Dialog, Input as BaseInput, Menu, Submenu } from "nsh/base";
+import { layers } from "../layers";
 import { liquidGlassButton } from "../ui/glass";
 import { menuBox, menuEnter, MenuPanel, menuRow, menuRowCorner, menuRowHover, MenuRow, MenuSep } from "../ui/menu";
 import { L } from "../i18n";
@@ -66,7 +67,7 @@ export type PrsHubBridge = {
   onOpenMediaDoc: (path: string, name: string) => void;
   onOpenDecision: (id: string) => void;
   onOpenGithubSettings?: () => void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, tone?: "success" | "danger") => void;
 };
 
 /** Clean display copy: strip markdown inline backticks and leading status emojis so the UI stays refined and editorial. */
@@ -353,7 +354,9 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
         ...(opts?.body !== undefined ? { body: opts.body } : {}),
       });
       if (!r.ok) {
-        feedback.set({ tone: "danger", text: String(r.data.error ?? L("Merge failed.", "合并失败。")) });
+        const err = String(r.data.error ?? L("Merge failed.", "合并失败。"));
+        feedback.set({ tone: "danger", text: err });
+        b.onToast?.(err, "danger");
       } else {
         mergeConfirmOpen.set(false);
         const msg = r.data.queued
@@ -430,7 +433,9 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
     try {
       const r = await b.api("POST", "/api/prs/override", { repo: pr.repo, number: pr.number, status, reason, dispatchFix });
       if (!r.ok) {
-        feedback.set({ tone: "danger", text: String(r.data.error ?? L("Update failed.", "改判失败。")) });
+        const err = String(r.data.error ?? L("Update failed.", "改判失败。"));
+        feedback.set({ tone: "danger", text: err });
+        b.onToast?.(err, "danger");
       } else {
         const msg = r.data.queued
           ? L("Updating review state…", "正在更新评审状态…")
@@ -460,6 +465,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
   effect(() => {
     if (touch) return;
     const move = (delta: number) => {
+      if (untracked(layers).length) return;
       const list = untracked(filtered);
       if (!list.length) return;
       const cur = untracked(current);
@@ -471,7 +477,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
     // (the PR search) has focus: that binding is registered separately under "notEditing".
     const act = (slot: 1 | 2 | 3, conflictMergeOnly = false) => {
       if (conflictMergeOnly !== (slot === 2 && untracked(current)?.mergeable === "CONFLICTING")) return;
-      if (untracked(mergeConfirmOpen) || untracked(editTitleOpen) || untracked(overrideOpen) || untracked(customOpen)) return;
+      if (untracked(layers).length || untracked(mergeConfirmOpen) || untracked(editTitleOpen) || untracked(overrideOpen) || untracked(customOpen)) return;
       const pr = untracked(current);
       if (!pr) return;
       if (pr.mergeable === "CONFLICTING") {

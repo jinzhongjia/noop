@@ -9,6 +9,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHmac } from "node:crypto";
 import { CODE, type Cfg } from "./core";
+import { hubWsHeaders } from "./hub";
 import { DEFAULT_STUN_URLS, MAX_SCREEN_SESSIONS, type IceServer } from "../cloud/src/screen";
 
 export { MAX_SCREEN_SESSIONS };
@@ -280,9 +281,8 @@ export function serveScreenSession(
     return () => {};
   }
 
-  const ws = new WebSocket(`${o.wsBase}/api/screen/pipe?id=${id}`, {
-    headers: { Authorization: `Bearer ${o.token}`, "x-noop-host": o.host },
-  } as any);
+  const pipeUrl = `${o.wsBase}/api/screen/pipe?id=${id}`;
+  const ws = new WebSocket(pipeUrl, { headers: hubWsHeaders(o.cfg, pipeUrl, { "x-noop-host": o.host }) } as any);
 
   let ended = false;
   let sidecar: SidecarHandle | null = null;
@@ -446,9 +446,8 @@ export function startScreenHost(
 
   const connect = () => {
     if (stopped) return;
-    const ws = new WebSocket(`${base}/api/screen/host`, {
-      headers: { Authorization: `Bearer ${envCfg.token}`, "x-noop-host": host },
-    } as any);
+    const hostUrl = `${base}/api/screen/host`;
+    const ws = new WebSocket(hostUrl, { headers: hubWsHeaders(cfg, hostUrl, { "x-noop-host": host }) } as any);
     current = ws;
     let ping: ReturnType<typeof setInterval> | undefined;
     let pong = Date.now();

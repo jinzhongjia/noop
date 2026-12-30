@@ -1,4 +1,5 @@
 import { TextView, type MarkdownExtension, type TextViewClasses } from "nsh/base";
+import { videoTags, withVideos } from "./markdown-media";
 
 /** A GFM table's delimiter row ("|---|:--:|", "--- | ---"): dashes with optional colons, cells split by pipes. */
 const TABLE_DELIMITER = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
@@ -42,7 +43,8 @@ export function hubMarkdown(text: string): string {
 /** Reports use the source verbatim; chat preserves single-line breaks. HTML is
  * interpreted by TextView's native document parser, never a browser/WebView. */
 export function parseHubMarkdown(text: string, report = false, extensions: MarkdownExtension[] = []) {
-  return TextView.parse(report ? text : hubMarkdown(text), { math: false, html: true }, extensions);
+  const source = videoTags(text);
+  return withVideos(TextView.parse(report ? source : hubMarkdown(source), { math: false, html: true }, extensions));
 }
 
 /** A wide table's room grows in steps of this many points, one container query each. */

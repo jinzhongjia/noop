@@ -6,6 +6,7 @@ import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ACCOUNT_SECRET, type SecretInfo, seal, secretProblem, unseal } from "../cloud/src/secrets";
 import { type Cfg, HOME_DIR } from "./core";
+import { hubFetch } from "./hub";
 
 const FILE = () => join(HOME_DIR, "secrets.json");
 type Stored = Record<string, { sealed: string; updated: string }>;
@@ -51,7 +52,7 @@ export async function sharedSecrets(cfg: Cfg, fetcher: typeof fetch = fetch, max
   const token = String(cfg.server?.token ?? "");
   const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
   if (url && token) {
-    const r = await fetcher(`${url}/api/secrets/values`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) }).catch(() => null);
+    const r = await hubFetch(cfg, `${url}/api/secrets/values`, { signal: AbortSignal.timeout(10_000) }, { fetcher }).catch(() => null);
     const j = r?.ok ? ((await r.json().catch(() => null)) as { values?: Record<string, string> } | null) : null;
     if (j?.values && typeof j.values === "object") cache = { at: Date.now(), values: j.values };
     return cache.values;
@@ -66,4 +67,6 @@ export async function sharedSecrets(cfg: Cfg, fetcher: typeof fetch = fetch, max
 }
 /** The last fetched shared values, for synchronous readers (account selection). Empty until the first fetch. */
 export const cachedSecrets = (): Record<string, string> => cache.values;
+/** False until this process has read the shared values once: an empty `cachedSecrets()` then means "not known yet". */
+export const secretsLoaded = (): boolean => cache.at > 0;
 export const _resetSecretCache = () => { cache = { at: 0, values: {} }; };

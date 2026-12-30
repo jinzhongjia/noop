@@ -1,4 +1,5 @@
 // Slack / Discord: outbound notifications + polling owner replies (no public webhook server needed).
+import { hasUi, markdownFallback } from "../app/genui";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { type Cfg, P, fileId, hostName, isPrimary, list } from "./core";
@@ -44,6 +45,8 @@ export async function notify(text: string, cfg: Cfg, o: NotifyOpts = {}): Promis
     if (await forwardEvent({ ...ev, attachments: urls }, cfg)) ids.push("hub");
   }
   if (o.quiet) return ids;
+  // Slack, Discord and ntfy draw no cards: they get the card as Markdown (docs/genui.md); the hub keeps the card itself
+  if (hasUi(text)) text = markdownFallback(text);
   // 2) phone push via ntfy (self-hostable; tap opens the chat page)
   try {
     if (n.ntfy_url) await fetch(n.ntfy_url, { method: "POST", body: text.replace(/\*/g, "").slice(0, 3000),

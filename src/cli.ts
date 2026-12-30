@@ -8,10 +8,10 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "
 import { parseArgs } from "node:util";
 import {
   type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, atFollowupLimit, guardMemory, heartbeat, hostCaps, hostName, journal,
-  list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
+  list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchSlots, benchTasks, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
 } from "./core";
 import { applyApprovedConfig, expireConfigCards, isConfigCard, proposeModelConfig } from "./model-proposal";
-import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, tellWithdrawn, withdrawDecision } from "./decisions";
+import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, judge, tellWithdrawn, withdrawDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
 import { startScopes } from "./scope";
@@ -34,16 +34,19 @@ import { githubStarved } from "./github";
 import { prMergeCmd, pushCmd } from "./merge";
 import { sharedSecrets } from "./secrets";
 import { doctor, visual } from "./visual";
-import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onSettingsSaved, startServer, status as hubStatus } from "./server";
+import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onAnswer, onSettingsSaved, startServer, status as hubStatus } from "./server";
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
 import { startCloudBridge } from "./cloud";
+import { type HubOpts, dpopRefusal, hubFetch, rootAuth, stepUpSource, takeTotpFlag, tokenState } from "./hub";
 import { superviseTerm } from "./term";
 import { superviseScreen } from "./screen";
 import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
 import { AGENT_CLIS, L, cliName, allowedClis, cliPolicy, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, knownWorkers, pausedTags, unrunnableReason, whyUnservable, runningRev, runningRelease, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { acpRun } from "./acp-run";
+import { resultCard, uiCmd } from "./genui";
+import { guide as uiGuide, isCardReply, withBlock } from "../app/genui";
 import { devinGate } from "./devin-gate";
 import { termHolderMain } from "./term-holder";
 import { versionLine } from "./version";
@@ -405,6 +408,10 @@ async function processTask(path: string, cfg: Cfg, host: string) {
 
   if (!holdsClaim(meta, host)) return void await _commitPush(`[${host}] ${meta.id}: result dropped`);
   remember(agent, res.lessons, meta.id);
+  // an interactive card the agent added (docs/genui.md): only one that draws reaches the owner's message
+  const card = resultCard(res, out);
+  if (!card.program && card.problem) journal(host, L(`⚠ ${meta.id}: its card was left out (${card.problem})`, `⚠ ${meta.id} 的卡片没有附上（${card.problem}）`));
+  const carded = (t: string) => (card.program ? withBlock(t, card.program) : t);
   const depth = Number(meta.depth ?? 0) + 1;
   const capped = atFollowupLimit(meta, cfg);
   const ownerWork = meta.origin === "owner" || /^owner/.test(meta.source ?? "") || ownerPickedMenu(meta);
@@ -467,7 +474,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     // a stage finished before the wait: bring it to the main chat like a result, once per new summary (a recheck with nothing new stays quiet)
     if (waitProgressIsNew(answers ? { ...meta, wait_note: undefined } : meta, res)) {
       const text = `${res.summary!.trim()}\n${L("Waiting on", "等待")}: ${res.waiting_on ?? "?"}`;
-      void notify(ownerWork && !meta.parent && meta.source === "owner@chat" ? text : `${meta.title}\n${text}`, cfg,
+      void notify(carded(ownerWork && !meta.parent && meta.source === "owner@chat" ? text : `${meta.title}\n${text}`), cfg,
         tellOwner ? { kind: "notice", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}` }
           : { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
     }
@@ -486,10 +493,10 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     // the owner asked for this (and it is not an internal sub-step), or wrote on it → bring back the result
     if (res.status === "done" && !answers && !res.attachments?.length && !res.followups?.length && isNoChangeRoutine(meta.source, res.summary)) {} // journal only
     else if (res.status === "done" && (tellOwner || brief))
-      void notify(meta.source === "owner@chat" ? res.summary : `${meta.title}\n${res.summary}`, cfg, { kind: "notice", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, brief });
+      void notify(carded(meta.source === "owner@chat" ? res.summary : `${meta.title}\n${res.summary}`), cfg, { kind: "notice", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, brief });
     // every other finished task (routines, follow-ups, sub-steps) → a quiet result line in the team channel, no push
     else if (res.status === "done")
-      void notify(`${meta.title}\n${res.summary}`, cfg, { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
+      void notify(carded(`${meta.title}\n${res.summary}`), cfg, { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
     if (res.status !== "done") void track(handleFailure(meta, body, res.summary, out, cfg, host, brief));
   }
   await _commitPush(`[${host}] ${res.status} ${meta.id}: ${meta.title}`);
@@ -599,15 +606,29 @@ const CORRECTION = /^## Owner correction to /m; // decisions.ts amendDecision
 
 /** Chat answers are dropped from the on-disk queue only after the loop: a restart mid-loop hands them to the next daemon
  * (a card already answered is not answered twice), and one that throws is not replayed every tick. */
-async function handleReplies(cfg: Cfg, host: string) {
-  const queued = pendingInbound();
-  try { await answerReplies(cfg, host, queued); } finally { ackInbound(queued.length); }
+export function handleReplies(cfg: Cfg, host: string): Promise<void> {
+  // one at a time: a tick and an answer that just came in would both take the same queue
+  return replying = replying.catch(() => {}).then(async () => {
+    const queued = pendingInbound();
+    try { await answerReplies(cfg, host, queued); } finally { ackInbound(queued.length); }
+  });
 }
+let replying: Promise<void> = Promise.resolve();
 
 async function answerReplies(cfg: Cfg, host: string, queued: ReturnType<typeof pendingInbound>) {
   const open = openDecisionIds();
   const judged = recentJudgeIds();
   const replies = [...queued, ...await pollReplies(cfg, new Set([...open, ...judged, ...pendingLoginIds()]))];
+  /** Close a card and send its task on its way; false when the card is gone by now (withdrawn, or answered twice).
+   *  A sync that fails must not lose the answer: it is applied here and goes up with the next commit. */
+  const settle = (id: string, close: () => boolean, line: string) => locked(async () => {
+    const synced = (e: unknown) => console.error(`answer ${id}: sync failed, the next commit carries it: ${e}`);
+    await _pull().catch(synced);
+    if (!close()) return false;
+    journal(host, line);
+    await _commitPush(`[${host}] answer ${id}`).catch(synced);
+    return true;
+  });
   for (const r of replies) {
     if (r.id.startsWith("P-")) {
       if (resolveProposals(r.id, r.answer, `owner(${r.source})`)) {
@@ -628,13 +649,9 @@ async function answerReplies(cfg: Cfg, host: string, queued: ReturnType<typeof p
       } else await handleOwnerMessage(r.answer, undefined, true);
       continue;
     }
-    if (open.has(r.id) && r.answer.trim() === IGNORE) {
-      ignoreDecision(r.id, `owner(${r.source})`);
-      journal(host, `🙈 ${r.id} owner ignored it`);
+    if (open.has(r.id) && r.answer.trim() === IGNORE && await settle(r.id, () => ignoreDecision(r.id, `owner(${r.source})`), `🙈 ${r.id} owner ignored it`)) {
       await notify(L(`Ignored ${r.id}: the task continues, the agent decides and will not ask again`, `已忽略 ${r.id}：任务继续，由 agent 自己判断，不再追问`), cfg);
-    } else if (open.has(r.id)) {
-      closeDecision(r.id, r.answer, `owner(${r.source})`);
-      journal(host, `✔ ${r.id} owner answered via ${r.source}: ${r.answer}`);
+    } else if (open.has(r.id) && await settle(r.id, () => closeDecision(r.id, r.answer, `owner(${r.source})`), `✔ ${r.id} owner answered via ${r.source}: ${r.answer}`)) {
       const applied = await applyApprovedConfig(r.id, host).catch((e) => { journal(host, `⚠️ ${r.id} config not applied: ${e}`); return "not applied"; });
       if (applied) await notify(L(`${r.id}: ${applied}`, `${r.id}：${applied === "not applied" ? "未应用" : "已应用 " + applied.replace(/^applied /, "")}`), cfg);
       await notify(L(`Got ${r.id}: ${r.answer} — task requeued`, `收到 ${r.id}：${r.answer} — 任务已重新排队`), cfg);
@@ -1148,6 +1165,14 @@ function maybeSupervise(cfg: Cfg, host: string) {
   try { supervise(cfg, host, undefined, undefined, undefined, withdrawnCards); } catch (e) { journal(host, `💥 supervisor: ${e}`); }
 }
 
+/** What an open card asks, to tell whether it changed while the judge read it; "" once it is closed. */
+function cardAsks(id: string): string {
+  const f = P("decisions", "open", `${id}.md`);
+  if (!existsSync(f)) return "";
+  const { meta, body } = readDoc(f);
+  return JSON.stringify([meta.question, meta.options, meta.recommendation, body]);
+}
+
 export async function tick(cfg: Cfg, background = false) {
   const host = hostName(cfg);
   // first thing: a measurement whose process died (or overran) must not leave the other agents paused (src/bench.ts)
@@ -1187,7 +1212,15 @@ export async function tick(cfg: Cfg, background = false) {
       .filter((m) => !m.held && m.kind !== "proposals").map((m) => m.id)];
     for (const id of new Set(toRoute)) {
       if (!require("node:fs").existsSync(P("decisions", "open", `${id}.md`))) continue;
-      await locked(async () => { await _pull(); await routeDecision(id, cfg, host); await _commitPush(`[${host}] route ${id}`); });
+      // the judge thinks for minutes when accounts are out of quota: outside the lock, or the owner's answers and chat wait for it
+      const asked = cardAsks(id);
+      const verdict = await judge(id, cfg);
+      await locked(async () => {
+        await _pull();
+        if (cardAsks(id) !== asked) return; // answered, or its task asks something new: that card is judged on the next tick
+        await routeDecision(id, cfg, host, verdict);
+        await _commitPush(`[${host}] route ${id}`);
+      });
     }
   }
   // resource governor: disk first, then adaptive parallelism
@@ -1225,7 +1258,7 @@ export async function tick(cfg: Cfg, background = false) {
       if (!startable.has(k)) startable.set(k, !!taskAccount(cfg, m));
       return startable.get(k)!;
     };
-    const benchBusy = running > 0 && !!benchRunning(host, runningIds);
+    const benchBusy = running > 0 && benchTasks(host, runningIds).length >= benchSlots(cfg);
     // a task still running here can be queued again by a host that thinks this one is offline: never start it twice
     // An excluded exclusive task waits until the tasks started after it finish; its claim just failed anyway.
     const untried = (m: Record<string, string>) => !tried.has(m.id);
@@ -1482,6 +1515,7 @@ async function daemon(cfg: Cfg) {
   });
   const store = localStore({
     status: hubStatus, feed: () => feed("", 2000), github: githubItem,
+    uiGuide: (names) => uiGuide(names),
     models: () => {
       const c = loadConfig();
       return modelConfigView(c, accountsInfo(c).flatMap((a) => [...(a.state === "cooldown" ? [{ cli: a.cli, until: a.until }] : []), ...(a.cooling_models ?? []).map((m) => ({ cli: a.cli, model: m.model, until: m.until }))]));
@@ -1500,6 +1534,8 @@ async function daemon(cfg: Cfg) {
       answer_decision: async (op) => {
         const open = existsSync(P("decisions", "open", `${op.id}.md`));
         if (isConfigCard(op.id)) return { ok: false, error: `${op.id} changes settings: only the owner answers it, on the card itself` };
+        // what the owner pressed on an agent's card is never an approval: the agent wrote that card (docs/genui.md)
+        if (chatNow && isCardReply(chatNow.text)) return { ok: false, error: `a reply from an interactive card never answers ${op.id}: the owner answers it on its own decision card` };
         answerFromChat(op.id, op.answer, !open);
         return { ok: true, id: op.id, ...(open ? {} : { amended: true }) };
       },
@@ -1538,6 +1574,8 @@ async function daemon(cfg: Cfg) {
     } finally { chatNow = null; }
     logBrain(m, out, got);
   });
+  // an answer is handled as it comes in, not after the planner and the judge of the current tick are done
+  if (isPrimary(cfg, host)) onAnswer(() => void track(handleReplies(loadConfig(), host).then(wakeDaemon).catch((e) => console.error("answer failed", e))));
   startScopes(); // before the recovery below: it ends agents a killed daemon left running
   await locked(async () => { // recover tasks this host was running when it died/restarted
     await _pull();
@@ -1639,7 +1677,7 @@ async function status(cfg: Cfg, brief = false) {
   if (!hub) row("server", warn("local only") + C.dim("  not connected to a hub: noop init <url>"));
   else {
     // one request per `noop status`, run by a person: today's Cloudflare usage against the free plan (cloud/src/budget.ts)
-    const r = await fetch(`${hub}/api/usage`, { headers: { Authorization: `Bearer ${cfg.server?.token}` }, signal: AbortSignal.timeout(5000) }).catch((e) => e as Error);
+    const r = await hubFetch(cfg, `${hub}/api/usage`, { signal: AbortSignal.timeout(5000) }).catch((e) => e as Error);
     const u = r instanceof Error || !r.ok ? null : await r.json().catch(() => null) as any;
     row("server", `${r instanceof Error ? bad("unreachable") : r.ok ? ok("connected") : warn(`HTTP ${r.status}`)}  ${hub}`);
     if (!(r instanceof Error)) {
@@ -1713,8 +1751,8 @@ export function cardAge(meta: Record<string, string>, nowMs = Date.now()): strin
 const HELP = `Noop — your own AI team
 
   noop --version              print the version, commit and build time (also: noop version)
-  noop init [<hub-url>] [--token <machine-token>]   join your hub (owner email login, or a machine token); asks for the URL if not given
-  noop init --primary [<worker-url> --token <token>]   the primary machine: seed ~/.noop/data, or join a Worker that is already deployed
+  noop init [<hub-url>] [--token <machine-token>]   join your hub (owner email login; --token is the older way and stores a secret on disk); asks for the URL if not given
+  noop init --primary [<worker-url>]   the primary machine: seed ~/.noop/data, or log in to a Worker that is already deployed (no HUB_TOKEN on disk)
   noop run                    run the daemon in the foreground (Ctrl-C or SIGTERM stops once running tasks finish);
                               to keep it running, start it with your package's service (e.g. brew services start noop)
   noop status                 is noop healthy here: heartbeat, server, Cloudflare usage, machines, accounts
@@ -1725,7 +1763,7 @@ const HELP = `Noop — your own AI team
   noop tasks                  the work queue, routines waiting for approval and open decisions
   noop tick                   one cycle: pull → routines → replies → judge → run tasks → push
   noop add "title" [-b body] [-a agent] [-r os:linux (hard)] [--prefer os:macos (soft)] [-w heavy|exclusive] [--host name] [--repo ~/work/x] [-p high] [--cli claude|codex|agy|opencode|devin]
-  (-w exclusive: starts only on an idle host and nothing else starts there while it runs; -r bench: one per host, beside other tasks)
+  (-w exclusive: starts only on an idle host and nothing else starts there while it runs; -r bench: one per host (more with [host] bench_tasks), beside other tasks)
   noop bench [--max 20] -- <cmd>  run one measurement with the other agents on this host paused (resumed after)
   noop decide D-0001 "A"      answer a decision from the terminal (the owner only)
   noop withdraw D-0001 "why"  take back an open card nobody needs to answer any more; approves nothing, wakes the task that asked
@@ -1743,7 +1781,9 @@ const HELP = `Noop — your own AI team
   noop 2fa setup              bind (or re-bind) the authenticator app every sign-in requires; noop 2fa confirm <code> · noop 2fa status
   noop guest join <url> <code> · run   low-trust guest worker for shared machines (no memory, no machine key)
   noop guest invite <label> · list · assign <G-id> <T-id> · results [--ack] · revoke <G-id>   (primary side)
-  noop revoke-sessions        security valve: sign out every phone, browser and MCP connector at once (machines keep working)
+  noop ui guide [Component…]  the interactive card components agents can add to a result or reply (docs/genui.md);
+                              noop ui check <file|-> validates a card, noop ui preview <file|-> prints its Markdown fallback
+  noop revoke-sessions        security valve: sign out every phone, browser, MCP connector and joined machine token at once (root key only; the root key keeps working)
 `;
 
 async function main() {
@@ -1753,6 +1793,7 @@ async function main() {
   if (cmd === "devin-gate") return devinGate(rest); // hidden: internal Devin/Antigravity hook, same as src/devin-gate.ts
   if (cmd === "--version" || cmd === "version") return void console.log(versionLine());
   if (cmd === "guest") return guestCmd(rest, loadConfig); // a guest machine has no hub config at all
+  if (cmd === "ui") return uiCmd(rest); // agents' card guide and checker: no hub config needed
   const cfg = loadConfig();
   setApprovalGate((src) => needsApproval(loadConfig(), src));
   setIdTag(idTagFor(cfg, hostName(cfg))); // every id minted on a non-primary host carries its tag (T-M0001)
@@ -1860,7 +1901,7 @@ async function main() {
       return;
     case "login": { // show the pending sign-in code (used when email isn't configured)
       const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
-      const r = url ? await fetch(`${url}/api/host/login-code`, { headers: { Authorization: `Bearer ${cfg.server?.token}` } }).catch(() => null) : null;
+      const r = url ? await hubFetch(cfg, `${url}/api/host/login-code`).catch(() => null) : null;
       if (!r?.ok) return void console.log(L("No pending code: enter your email in the app, press Send code, then run noop login", "没有待使用的验证码：先在 app 里输入邮箱，点「发送验证码」，再运行 noop login"));
       const c = (await r.json()) as { email: string; code: string; expires: number };
       return void console.log(L(`\n  Code for ${c.email}: ${c.code}  (valid for ${Math.max(1, Math.round((c.expires - Date.now()) / 60000))} minutes)\n`, `\n  ${c.email} 的验证码：${c.code}  （${Math.max(1, Math.round((c.expires - Date.now()) / 60000))} 分钟内有效）\n`));
@@ -1872,27 +1913,38 @@ async function main() {
       if (items.some((i) => i.level === "bad")) process.exitCode = 1;
       return;
     }
-    case "2fa": { // the mandatory second factor; bound from a machine only (the machine key is the root of trust)
+    case "2fa": { // the mandatory second factor. First binding needs the root key (HUB_TOKEN, via the environment); changing it later can use this machine's login + the current authenticator code
       const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
       if (!url) return void console.log(L("[cloud] url is not configured", "没有配置 [cloud] url"));
-      const call = (path: string, body?: unknown) => fetch(`${url}${path}`, { method: body === undefined ? "GET" : "POST",
-        headers: { Authorization: `Bearer ${cfg.server?.token}`, "x-noop-host": host, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-      if (rest[0] === "status" || !rest[0]) {
+      const { totp: flagTotp, args: rest2 } = takeTotpFlag(rest);
+      const nextAuth = stepUpSource(cfg, flagTotp, async () => ((await (await hubFetch(cfg, `${url}/api/host/2fa`)).json().catch(() => ({}))) as { bound?: boolean }).bound === true); // a fresh code per request
+      const call = async (path: string, body?: unknown, stepUp = false) => {
+        let auth: HubOpts | null = null;
+        if (stepUp) {
+          // the Worker only lets the root key (re)bind the authenticator: a machine login with --totp is refused there
+          if (!process.env.HUB_TOKEN?.trim() && tokenState(cfg) !== "root") { console.error(L("Binding or re-binding 2FA needs the root key: run HUB_TOKEN=<root key> noop 2fa ... (the value is used for that command only and is not saved)", "绑定或换绑两步验证需要根密钥：请用 HUB_TOKEN=<根密钥> noop 2fa ... 运行（只用于这一次，不会保存）")); throw new Error("no-root"); }
+          auth = await nextAuth();
+          if (!auth) throw new Error("no-root");
+        }
+        return hubFetch(cfg, `${url}${path}`, { method: body === undefined ? "GET" : "POST", headers: { "x-noop-host": host, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }, auth ?? {});
+      };
+      try {
+      if (rest2[0] === "status" || !rest2[0]) {
         const r = await call("/api/host/2fa");
         if (!r.ok) { process.exitCode = 1; const body = await r.text(); return void console.log(L(`Query failed: HTTP ${r.status} ${body}`, `查询失败：HTTP ${r.status} ${body}`)); }
         const d = (await r.json()) as { bound: boolean; since: number | null };
         return void console.log(d.bound ? L(`✓ 2FA is bound (${new Date(d.since ?? 0).toLocaleString()})`, `✓ 两步验证已绑定（${new Date(d.since ?? 0).toLocaleString()}）`) : L("✗ 2FA is not bound: nobody can log in. Run noop 2fa setup", "✗ 还没有绑定两步验证：任何人都无法登录。运行 noop 2fa setup"));
       }
-      if (rest[0] === "confirm") { // the second half of setup when it can't prompt (no terminal)
-        const c = await call("/api/host/2fa/confirm", { totp: String(rest[1] ?? "").trim() });
+      if (rest2[0] === "confirm") { // the second half of setup when it can't prompt (no terminal)
+        const c = await call("/api/host/2fa/confirm", { totp: String(rest2[1] ?? "").trim() }, true);
         const d = (await c.json().catch(() => ({}))) as { error?: string; replaced?: boolean };
         if (!c.ok) { process.exitCode = 1; return void console.log(`✗ ${d.error ?? `HTTP ${c.status}`}`); }
         return void console.log(d.replaced ? L("✓ Re-bound, the old authenticator no longer works.", "✓ 已换绑，旧的验证器已失效。") : L("✓ 2FA is on: logging in now needs the email code and the authenticator number.", "✓ 两步验证已开启：以后登录需要邮箱验证码 + 验证器上的数字。"));
       }
-      if (rest[0] !== "setup") return void console.log(L("usage: noop 2fa setup | noop 2fa confirm <6 digits> | noop 2fa status", "usage: noop 2fa setup | noop 2fa confirm <6 位数字> | noop 2fa status"));
+      if (rest2[0] !== "setup") return void console.log(L("usage: noop 2fa setup | noop 2fa confirm <6 digits> | noop 2fa status   (setup/confirm need HUB_TOKEN=<root key>)", "usage: noop 2fa setup | noop 2fa confirm <6 位数字> | noop 2fa status   （setup/confirm 需要 HUB_TOKEN=<根密钥>）"));
       const st = (await (await call("/api/host/2fa")).json().catch(() => ({}))) as { bound?: boolean };
       if (st.bound) console.log(L("⚠ Already bound: confirming makes the old authenticator stop working at once.", "⚠ 已经绑定过：确认后旧的验证器立即失效。"));
-      const r = await call("/api/host/2fa/setup", {});
+      const r = await call("/api/host/2fa/setup", {}, true);
       if (!r.ok) { process.exitCode = 1; const body = await r.text(); return void console.log(L(`Failed: HTTP ${r.status} ${body}`, `失败：HTTP ${r.status} ${body}`)); }
       const { secret, uri } = (await r.json()) as { secret: string; uri: string };
       console.log(L("\nScan the QR code with an authenticator app (Google Authenticator / 1Password / Authy …):\n", "\n用验证器 App（Google Authenticator / 1Password / Authy …）扫描二维码：\n"));
@@ -1904,19 +1956,23 @@ async function main() {
       for (let i = 0; i < 3; i++) {
         const code = (prompt(L("Enter the 6 digits from the authenticator app to confirm:", "输入验证器 App 上的 6 位数字确认：")) ?? "").trim();
         if (!code) break;
-        const c = await call("/api/host/2fa/confirm", { totp: code });
+        const c = await call("/api/host/2fa/confirm", { totp: code }, true);
         const d = (await c.json().catch(() => ({}))) as { ok?: boolean; error?: string; replaced?: boolean };
         if (c.ok) return void console.log(d.replaced ? L("✓ Re-bound, the old authenticator no longer works.", "✓ 已换绑，旧的验证器已失效。") : L("✓ 2FA is on: logging in now needs the email code and the authenticator number.", "✓ 两步验证已开启：以后登录需要邮箱验证码 + 验证器上的数字。"));
         console.log(`✗ ${d.error ?? `HTTP ${c.status}`}`);
       }
       process.exitCode = 1;
       return void console.log(L("Not confirmed, the binding did not take effect.", "没有确认，绑定未生效。"));
+      } catch (e) { if ((e as Error).message === "no-root") { process.exitCode = 1; return; } throw e; }
     }
-    case "revoke-sessions": { // a sign-in alert you didn't expect: everyone but the machines is out
+    case "revoke-sessions": { // a sign-in alert you didn't expect: everyone but the root key is out. Root key (HUB_TOKEN in the environment) or this machine's login + an authenticator code
       const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
       if (!url) return void console.log(L("[cloud] url is not configured", "没有配置 [cloud] url"));
-      const r = await fetch(`${url}/api/host/revoke-sessions`, { method: "POST", headers: { Authorization: `Bearer ${cfg.server?.token}`, "x-noop-host": host } }).catch((e) => e as Error);
-      if (r instanceof Error || !r.ok) { process.exitCode = 1; const why = r instanceof Error ? r.message : `HTTP ${r.status} ${await r.text()}`; return void console.log(L(`Revoke failed: ${why}`, `撤销失败：${why}`)); }
+      const { totp: flagTotp } = takeTotpFlag(rest);
+      const auth = await rootAuth(cfg, flagTotp, async () => true);
+      if (!auth) { process.exitCode = 1; return; }
+      const r = await hubFetch(cfg, `${url}/api/host/revoke-sessions`, { method: "POST", headers: { "x-noop-host": host } }, auth).catch((e) => e as Error);
+      if (r instanceof Error || !r.ok) { process.exitCode = 1; const why = r instanceof Error ? r.message : (await dpopRefusal(r)) ?? `HTTP ${r.status} ${await r.text()}`; return void console.log(L(`Revoke failed: ${why}`, `撤销失败：${why}`)); }
       const { revoked } = (await r.json()) as { revoked: number };
       return void console.log(L(`✓ Revoked ${revoked} login(s) (phones, browsers, MCP connectors). Log in again with an email code.\n  If you suspect the mailbox is compromised, change its password first, then consider rotating the machine key.`, `✓ 已撤销 ${revoked} 个登录（手机、浏览器、MCP 连接器）。需要重新用邮箱验证码登录。\n  如果怀疑邮箱被盗，先改邮箱密码，再考虑轮换机器密钥。`));
     }

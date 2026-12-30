@@ -46,6 +46,7 @@
 | `src/self.ts`, `src/version.ts`, `mise.toml` `build:daemon` | single-binary dispatch, version/build identity, daemon build task (`dist/daemon/noop-<os>-<arch>`) |
 | `cloud/` | the Worker: `index.ts` (routes, auth, feed), `files.ts`, `smtp.ts`, `push.ts` |
 | `app/` | the NSH client: `nsh package app` builds the native apps, `mise run build:web` the web package the Worker serves (`app/dist/web/noop`) |
+| `app/genui/`, `src/genui.ts` | interactive cards in messages (OpenUI Lang via `@openuidev/lang-core`, drawn natively; Markdown elsewhere): see [genui.md](genui.md) |
 | `templates/` | default config, agents, policies and memory seeded into a new install |
 
 Machine-local files live in `HOME_DIR` (`$NOOP_HOME`, else `~/.noop`, falling back to an existing `~/.agent-hub`): `noop.toml` (Worker URL + machine token), `sync.json`, `sync-base/` (last synced content of each file), `memory-snapshots/<day>/` (one copy of the memory files per day, newest 14 kept, never synced), `data/` (the mirror), accounts, logs.
@@ -54,7 +55,7 @@ On each tick a machine writes a heartbeat to `data/fleet/hosts/<host>.json` with
 
 ## Worker API
 
-Auth: the machine token (hosts) or an owner session from email login (clients). `?token=` is accepted only for WebSocket and media URLs.
+Auth: the machine token (hosts) or an owner session from email login (clients). A joined machine's token lives as long as the login session that minted it; it cannot export or import tables, revoke sessions or bind 2FA (root key `HUB_TOKEN` only), but still reads shared secret values for the daemon. `?token=` is accepted only for WebSocket and media URLs.
 
 | Route | Who | Purpose |
 |---|---|---|

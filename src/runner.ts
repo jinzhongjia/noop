@@ -28,6 +28,7 @@ import { parseClaudeRateLimitEvent } from "./quota";
 import { sharedSecrets } from "./secrets";
 import { slackDir } from "./slack";
 import { discordDir } from "./discord";
+import { TASK_BRIEF } from "../app/genui/prompt";
 
 export type Result = {
   status: "done" | "needs_decision" | "failed" | "delegated" | "waiting";
@@ -45,6 +46,8 @@ export type Result = {
   /** Ask for a place in the owner's Briefing (src/briefing.ts); rationed per agent. */
   attention?: { reason: "risk" | "milestone" | "blocker"; why: string };
   channels?: unknown[];
+  /** An optional interactive card (OpenUI Lang, docs/genui.md) added to the owner's message; checked before it is. */
+  ui?: string;
   followups?: { title: string; body?: string; agent?: string; priority?: string; repo?: string; requires?: string; host?: string; channels?: unknown[] }[];
 };
 
@@ -86,13 +89,14 @@ const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACT
   "wait_minutes": 15,   // waiting only: latest time to wake you to check again (5-120)
   "wait_check": "waiting only: a quick read-only shell command whose exit code changes when the wait is over, e.g. gh pr checks 123 -R o/r (exits 8 while pending); the daemon runs it every few minutes and wakes you as soon as it changes",
   "summary": "1-3 sentences: what you did / found (links to PRs, commits, files). For needs_decision this is all the owner reads before choosing: say what the PR / change does and what is at stake, the facts they need to choose (not why it needs them, they know)",
-  "question": "needs_decision only: one short sentence (under 30 characters) naming what to decide, e.g. Merge gpui-fast #97 now?; name PRs/issues with their full URL in summary and options",
+  "question": "needs_decision only: one short sentence (under 30 characters) naming what the PR or change does and what to decide, e.g. ${L("gpui-fast #97 (faster scrolling): take the new API?", "gpui-fast #97 滚动提速：收新接口吗？")}; the owner sees several cards in a row, so never a wording that would fit another card with only the number changed; name PRs/issues with their full URL in summary and options",
   "options": ["A: <recommended> — consequence", "B: ... — consequence"],
   "recommendation": "A",
   "lessons": ["durable lesson for your own memory (optional)"],
   "attachments": ["/abs/path/screenshot.png", "/abs/path/recording.mp4", "/abs/path/report.md"],   // optional: shown to the owner with the message; a long report goes as a .md file the owner opens in the chat, never as "see file"
   "attention": {"reason": "risk" | "milestone" | "blocker", "why": "one sentence"},   // optional, rare: see # Briefing below
   "channels": ["existing-slug", {"name": "New topic", "goal": "what it is for"}],   // see # Channels; [] when none fits
+  "ui": "optional: an interactive card for the owner (see # Interactive cards)",
   "followups": [{"title": "...", "body": "...", "agent": "<agent id>", "priority": "normal", "channels": ["the slug(s) of this followup's own topic; set it whenever this task covers several channels, else it inherits all of them"], "difficulty": "hard if it needs deep engineering/design work", "requires": "a capability tag only when it cannot run elsewhere: os:macos (macOS), ios (iOS simulator), android (Android emulator), os:windows|windows-vm (Windows), bench (benchmarks). Use only these words, and one machine must have all of them; a need without a tag (a real phone) goes in the body; omit otherwise"}]
 }
 Write summary, question, options in the owner's language (${L("English", "Simplified Chinese")} unless the owner writes otherwise), plain text, no emoji; keep identifiers, links and code as they are.
@@ -150,6 +154,8 @@ ${resourceNote}
 
 # Run deadline
 ${deadlinePrompt(limits)}
+
+${TASK_BRIEF}
 
 ${channelPrompt()}
 
@@ -961,7 +967,7 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string, onFail
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
   const steps = roleChain(cfg, "judge").filter((s) => Bun.which(s.cli));
   const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
-  const timeoutMs = (cfg.judge?.timeout_minutes ?? 10) * 60_000; // runs inside locked()
+  const timeoutMs = (cfg.judge?.timeout_minutes ?? 10) * 60_000;
   let log = "";
   let result: any = null;
   for (const step of steps) {
