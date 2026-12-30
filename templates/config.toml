@@ -28,6 +28,9 @@ mem_low_pct = 20                      # below this → add no agent to the ones 
 mem_per_agent_gb = 6                  # the default for host.max_parallel also stays within total memory / this
 load_mid = 0.7                        # load/cores ratio → halve parallelism
 load_high = 0.9                       # → stop adding agents
+# owner_parallel = 4                  # agents at most while the owner uses this Mac; default = cores/2 within memory
+# owner_max_load = 4                  # load/cores above this while the owner uses it → start nothing new
+# owner_hold = ["ios"]                # tasks with these tags wait until the owner has been away for 10 minutes
 heavy_max_load = 0.5                  # heavy tasks (bench/full build) start only below this
 stale_repo_days = 7                   # target/ of repos (and, on macOS, Xcode DerivedData / ccache entries) untouched this long may be removed
 

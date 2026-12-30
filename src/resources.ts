@@ -4,7 +4,8 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { $ } from "bun";
-import { type Cfg, L, P, homeDir, journal } from "./core";
+import { type Cfg, L, P, homeDir, journal, reqList } from "./core";
+import { ownerActive } from "./presence";
 import { simulatorFault } from "./simulator";
 
 export type Stats = {
@@ -13,6 +14,8 @@ export type Stats = {
   cpuBusyPct?: number | null;
   memFreePct: number; diskFreeGB: number; diskFreePct: number;
   memTotalGB?: number;
+  /** The owner used this Mac in the last ten minutes (presence.ts). */
+  ownerActive?: boolean;
 };
 
 type CpuTicks = { idle: number; total: number };
@@ -86,6 +89,7 @@ export function sample(cfg: Cfg): Stats {
     memFreePct: Math.round((availMem() / totalmem()) * 100),
     diskFreeGB: Math.round(free / 1e9), diskFreePct: Math.round((free / total) * 100),
     memTotalGB: Math.round(totalmem() / 1e9),
+    ownerActive: ownerActive(cfg),
   };
 }
 
@@ -95,8 +99,14 @@ export function allowedParallel(s: Stats, cfg: Cfg, running: number): number {
   // An agent that builds Rust needs about 6 GB with its compilers: many cores with little memory must not start more
   // agents than fit (24 cores and 33 GB ran 8 and more, and systemd-oomd killed them all, seven times in one day).
   const fits = s.memTotalGB ? Math.floor(s.memTotalGB / (r.mem_per_agent_gb ?? 6)) : Infinity;
-  const max = cfg.host?.max_parallel ?? Math.max(2, Math.min(Math.floor(s.cores / 3), fits));
+  let max = cfg.host?.max_parallel ?? Math.max(2, Math.min(Math.floor(s.cores / 3), fits));
   if (max <= 0) return 0; // explicitly disabled (e.g. a coordinator-only primary)
+  // max_parallel is shared by the whole fleet (20 on an 8-core Mac), so it says nothing about what this Mac can carry
+  // while the owner uses it. Here loadavg does count: only a reading far above a desktop's usual 1-3 per core.
+  if (s.ownerActive) {
+    max = Math.min(max, r.owner_parallel ?? Math.max(2, Math.min(Math.floor(s.cores / 2), fits)));
+    if (s.loadRatio > (r.owner_max_load ?? 4)) return Math.min(running, max);
+  }
   // Judge headroom by CPU actually spent, not by loadavg: on macOS loadavg counts every runnable thread of every
   // GUI app, so a Mac at two thirds idle reads 2-4x its core count and used to pin the fleet to one agent forever.
   const pressure = pressureOf(s);
@@ -106,6 +116,10 @@ export function allowedParallel(s: Stats, cfg: Cfg, running: number): number {
   if (pressure > (r.load_mid ?? 0.7)) return Math.max(1, Math.ceil(max / 2));
   return max;
 }
+
+/** Tasks with a tag in `[resources] owner_hold` stay queued while the owner uses this Mac. Empty by default. */
+export const heldForOwner = (s: Stats, cfg: Cfg, meta: Record<string, string | undefined>): boolean =>
+  !!s.ownerActive && reqList(meta.requires).some((t) => (cfg.resources?.owner_hold ?? []).includes(t));
 
 /** Heavy tasks (benchmarks, full builds, perf validation) only start with real headroom. */
 export const canRunHeavy = (s: Stats, cfg: Cfg, running: number) =>
