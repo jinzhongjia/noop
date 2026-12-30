@@ -4486,6 +4486,21 @@ describe("interactive cards in the chat (docs/genui.md)", () => {
     await app.waitFor("id:genui-answered");
   });
 
+  test("a decision card draws its openui material read-only: the card's own button sends nothing, the native option answers", async () => {
+    const posts: { text: string }[] = [];
+    const ask = {
+      id: "ev-ask-7", ts: ts(8), from: "hub", kind: "decision", ref: "D-0077", options: ["A: 合并", "B: 先不合"],
+      text: "选哪个数据库？\n\n```openui\nroot = Card(\"Database\", [Compare([{title: \"SQLite\", recommended: true}, {title: \"Postgres\"}], \"Go with\")])\n```",
+    };
+    const app = await open("./App.tsx", { ...desk, network: hub(posts, [ask]) });
+    await app.waitFor("text:Go with SQLite");
+    expect(app.enabled("text:Go with SQLite")).toBe(false);
+    expect(posts).toEqual([]);
+    await app.press("id:opt-D-0077-A");
+    await app.waitUntil(() => posts.length === 1, { timeout: 8000 });
+    expect(posts[0].text).toBe("D-0077 A");
+  });
+
   test("a card answered earlier shows the answer and sends nothing more", async () => {
     const posts: { text: string }[] = [];
     const answer = { id: "o9", ts: ts(9), from: "owner", kind: "owner", ref: "T-0005", text: "Go with Postgres\n[ui:evcard42 · Database]" };
