@@ -938,6 +938,44 @@ describe("channel", () => {
     expect(app.openedUrls()).toEqual(["https://github.com/acme/core-api/issues/41", "https://github.com/acme/core-api/issues/42"]);
   });
 
+  test("refs inside fenced code blocks (including CRLF) stay verbatim; refs outside still link", async () => {
+    const thread = [
+      prDecision,
+      {
+        id: "e12", ts: ts(12), from: "lead@linux-box", kind: "notice", ref: "T-0130",
+        text: [
+          "Check #746",
+          "```ts",
+          "// nsh#8625 and #8626",
+          "```",
+          "~~~",
+          "// fixes #747",
+          "~~~",
+          "```txt\r",
+          "#748\r",
+          "```\r",
+          "After CRLF #749",
+          "- ```",
+          "  #750",
+          "  ```",
+          "",
+          "After list fence #751",
+        ].join("\n"),
+      },
+    ];
+    const app = await open("./App.tsx", { storage: STORAGE, network: hub([], thread), width: 1200, height: 800, platform: "macos" });
+    await app.waitFor("text:#746");
+    // Refs inside fences stay plain text (rendered, not pressable); refs outside still link.
+    expect(app.shows("text:#748")).toBe(true);
+    let pressedFenceRef = false;
+    try { await app.press("text:#748"); pressedFenceRef = true; } catch {}
+    expect(pressedFenceRef).toBe(false);
+    await app.press("text:#746");
+    await app.press("text:#749");
+    await app.press("text:#751");
+    expect(app.openedUrls()).toEqual(["https://github.com/acme/nsh/issues/746", "https://github.com/acme/nsh/issues/749", "https://github.com/acme/nsh/issues/751"]);
+  });
+
   test("a paragraph links each PR once: the bare URL after its ref is dropped", async () => {
     const thread = [
       { id: "e10", ts: ts(10), from: "reviewer@linux-box", kind: "notice", text: "已评审 NSH #1394 https://github.com/acme/nsh/pull/1394 ，没发现问题。" },

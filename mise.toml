@@ -306,6 +306,8 @@ else echo '```json
 F
 chmod +x "$W/fake-agent"
 cat > config.local.toml <<F
+[host]
+unattended = true  # a developer typing on a loaded Mac must not hold the ticks below
 [fleet]
 primary = "pc"
 [clis.claude]

@@ -666,7 +666,7 @@ export function onlineWorkers(cfg: Cfg): HostBeat[] {
   return onlineHosts(cfg).filter((h) => h.host === local ? !workerDisabled(cfg) : !h.worker_disabled);
 }
 
-const reqList = (s?: string) => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+export const reqList = (s?: string) => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);
 
 /** Should this host leave the task for a preferred, currently-online host? */
 function yieldToPreferred(meta: Record<string, string>, caps: string[], cfg: Cfg): boolean {

@@ -794,7 +794,7 @@ const LABEL = /(?:^|[\n。；;，,])[\s*+\-\d.)]*([A-Za-z][\w.-]*)\**\s*[:：](?
 /**
  * A "#746" is a GitHub PR or issue: "nsh #747" / "NSH#747" links to that repository when the channel has linked it
  * before; a bare "#747" to the one repository the message, or what it is about (`context`: a card's options, the
- * thread it belongs to), names. Code spans and existing Markdown links are left alone.
+ * thread it belongs to), names. Fenced code blocks, code spans and existing Markdown links are left alone.
  */
 function linkRepoRefs(text: string, context = ""): string {
   const known = reposIn(`${text}\n${context}`, new Map(knownRepos()));
@@ -825,17 +825,44 @@ function linkRepoRefs(text: string, context = ""): string {
   marks.sort((a, b) => a[0] - b[0]);
   const near = (at: number) => { let s: string | null = null; for (const [i, slug] of marks) { if (i >= at) break; s = slug; } return s; };
   const url = (slug: string, n: string) => `https://github.com/${slug}/issues/${n}`;
-  let base = 0;
-  return text.split(/(`[^`\n]*`|\[[^\]\n]*\]\([^)\n]*\))/).map((part, i) => { const off = base; base += part.length; return i % 2 ? part : part.replace(
-    REF,
-    (all, pre: string, name: string | undefined, sp: string, n: string, at: number) => {
-      const slug = name && slugOf(name);
-      if (slug) return `${pre}[${name}${sp}#${n}](${url(slug, n)})`;
-      const repo = near(off + at + pre.length) ?? only;
-      if (!repo || (name && repoWord(name, sp))) return all;
-      return `${pre}${name ? name + sp : ""}[#${n}](${url(repo, n)})`;
-    },
-  ); }).join("");
+  const linkPlain = (seg: string, segBase: number) => {
+    let b = segBase;
+    return seg.split(/(`[^`\n]*`|\[[^\]\n]*\]\([^)\n]*\))/).map((part, i) => {
+      const off = b;
+      b += part.length;
+      return i % 2 ? part : part.replace(
+        REF,
+        (all, pre: string, name: string | undefined, sp: string, n: string, at: number) => {
+          const slug = name && slugOf(name);
+          if (slug) return `${pre}[${name}${sp}#${n}](${url(slug, n)})`;
+          const repo = near(off + at + pre.length) ?? only;
+          if (!repo || (name && repoWord(name, sp))) return all;
+          return `${pre}${name ? name + sp : ""}[#${n}](${url(repo, n)})`;
+        },
+      );
+    }).join("");
+  };
+  let fence: { ch: string; len: number } | null = null;
+  let out = "", pos = 0;
+  for (let at = 0; at < text.length; ) {
+    const nl = text.indexOf("\n", at);
+    const end = nl < 0 ? text.length : nl + 1;
+    const line = text.slice(at, nl < 0 ? text.length : nl);
+    const m = /^[ \t]{0,3}(?:(?:[-*+]|\d+[.)])[ \t]+)?(`{3,}|~{3,})([^\r\n]*)\r?$/.exec(line);
+    if (!fence) {
+      if (m && (m[1][0] !== "`" || !m[2].includes("`"))) {
+        if (at > pos) out += linkPlain(text.slice(pos, at), pos);
+        fence = { ch: m[1][0], len: m[1].length };
+        pos = at;
+      }
+    } else if (m && m[1][0] === fence.ch && m[1].length >= fence.len && /^[ \t]*$/.test(m[2])) {
+      out += text.slice(pos, end);
+      fence = null;
+      pos = end;
+    }
+    at = end;
+  }
+  return pos < text.length ? out + (fence ? text.slice(pos) : linkPlain(text.slice(pos), pos)) : out;
 }
 
 /** Texts inside a pressable chip: a pointer, not the I-beam selectable texts force (per view on Linux). */

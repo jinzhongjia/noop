@@ -20,7 +20,7 @@ import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, 
 import { loadedRules, maybeCompactMemory, writeRules } from "./rules";
 import { answersFollowUp, backoffMinutes, CHECKED_FALLBACK_MIN, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta } from "./waits";
 import { benchCmd, leaseHeld, recoverLease, resetAgents } from "./bench";
-import { allowedParallel, budget, canRunHeavy, ensureDisk, openTaskIds, pressureOf, sample } from "./resources";
+import { allowedParallel, budget, canRunHeavy, ensureDisk, heldForOwner, openTaskIds, pressureOf, sample, settling } from "./resources";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { init } from "./setup";
@@ -1241,8 +1241,8 @@ export async function tick(cfg: Cfg, background = false) {
   for (;;) {
     if (draining || coordinatorOnly) break; // stopping or coordinator-only host: start nothing new
     const s = sample(cfg);
-    const max = allowedParallel(s, cfg, running);
-    if (running >= max) { stall = `${L("resources", "资源")}: ${running} running, ${max} allowed (mem free ${s.memFreePct}%, disk ${s.diskFreeGB}GB, load ${s.load1}/${s.cores})`; break; }
+    const max = allowedParallel(s, cfg, running, settling(runStarted.values()));
+    if (running >= max) { stall = `${L("resources", "资源")}: ${running} running, ${max} allowed (mem free ${s.memFreePct}%, disk ${s.diskFreeGB}GB, load ${s.load1}/${s.cores}${s.ownerActive ? L(", owner at this Mac", "，老板正在用这台机器") : ""})`; break; }
     if (!pickAccount(cfg, AGENT_CLIS.filter((c) => Bun.which(c)))) { stall = L("no usable AI account", "没有可用的 AI 账户"); break; }
     if ((await githubStarved(cfg)).starved && list(P("tasks", "inbox"), /^T-.*\.md$/).every((p) => GH_HEAVY.has(readDoc(p).meta.agent))) { stall = L("GitHub quota too low for these agents", "GitHub 配额过低，跑不了这些 agent"); break; }
     const excl = running > 0 ? exclusiveRunning(host, runningIds) : null;
@@ -1261,9 +1261,10 @@ export async function tick(cfg: Cfg, background = false) {
     // a task still running here can be queued again by a host that thinks this one is offline: never start it twice
     // An excluded exclusive task waits until the tasks started after it finish; its claim just failed anyway.
     const untried = (m: Record<string, string>) => !tried.has(m.id);
-    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, (m) => !runningIds.has(m.id) && untried(m) && (wake?.mayStart(m) ?? true) && canStart(m), benchBusy);
+    const t = pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, (m) => !runningIds.has(m.id) && untried(m) && (wake?.mayStart(m) ?? true) && !heldForOwner(s, cfg, m) && canStart(m), benchBusy);
     if (!t && tried.size) break; // keep the "could not claim" stall below
     if (!t && wake?.justWoke()) { stall = L("this machine has just woken from sleep; it starts queued tasks once it stays awake", "本机刚从睡眠中醒来，保持清醒后才启动排队的任务"); break; }
+    if (!t && s.ownerActive && pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running, (m) => heldForOwner(s, cfg, m))) { stall = L("the queued tasks wait until the owner has left this Mac for ten minutes", "排队的任务要等老板离开这台机器十分钟后再开始"); break; }
     if (!t && running === 0 && pickTask(cfg, pressureOf(s), canRunHeavy(s, cfg, running), running)) { stall = L("no usable AI account for the queued tasks' CLIs", "排队任务允许的 CLI 在本机都没有可用账户"); break; }
     if (!t) { stall = running > 0 ? L("no queued task this host can run now (an exclusive task may be waiting for this host to drain)", "队列里没有本机现在能跑的任务（可能有独占任务在等本机空闲）") : L("no queued task this host can run now", "队列里没有本机现在能跑的任务"); break; }
     const active = await claim(t, host);
