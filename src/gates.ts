@@ -22,6 +22,17 @@ export function defaultBranchPushGates(branches = PROTECTED_PUSH_BRANCHES): stri
     branches.flatMap((b) => refs(b).flatMap((r) => [`Bash(${push}${r})`, `Bash(${push}${r} *)`])));
 }
 
+/** A push that rewrites history or takes every branch, with the flag anywhere: `git push origin x --force`,
+ *  `git -C dir push -f`, `git push origin +x`. ` --force*` also covers --force-with-lease. A `+` names a refspec only
+ *  after a space, so `git push origin feat+x` still goes. */
+export function restrictedPushGates(flags = RESTRICTED_PUSH_FLAGS): string[] {
+  return ["git push", "git -C * push"].flatMap((push) => [
+    ...flags.flatMap((f) => f === "--force" ? [`Bash(${push} ${f}*)`, `Bash(${push} * ${f}*)`]
+      : [`Bash(${push} ${f})`, `Bash(${push} ${f} *)`, `Bash(${push} * ${f})`, `Bash(${push} * ${f} *)`]),
+    `Bash(${push} * +*)`,
+  ]);
+}
+
 const OTHER_APPROVABLE_GATES = [
   "Bash(gh pr merge:*)",
   "Bash(gh pr review --approve:*)",
@@ -36,7 +47,7 @@ const OTHER_APPROVABLE_GATES = [
 export const APPROVABLE_GATES = [
   ...OTHER_APPROVABLE_GATES,
   ...defaultBranchPushGates(),
-  ...RESTRICTED_PUSH_FLAGS.map((flag) => `Bash(git push ${flag}:*)`),
+  ...restrictedPushGates(),
 ];
 
 /** Never a legitimate outcome of a decision card: denied even under gate_override. */

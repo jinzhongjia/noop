@@ -915,11 +915,16 @@ test("every way of pushing to main or master is gated; agent branches and noop p
     "git push upstream main", "git -C /tmp/repo push origin HEAD:main", "git -C /tmp/repo push origin main",
     "git push origin HEAD:refs/heads/master --no-verify", "git push origin +refs/heads/main", "git push --all origin",
     "git push --mirror origin", "git push --force origin agent/x", "git push -f origin agent/x",
+    // the flag at the end, behind -C, or as a `+` refspec
+    "git push origin agent/x --force", "git push origin agent/x -f", "git push origin agent/x --force-with-lease=agent/x",
+    "git push -u -f origin agent/x", "git push -f", "git -C /tmp/repo push -f origin agent/x", "git -C /tmp/repo push --force",
+    "git -C /tmp/repo push origin agent/x --force", "git push origin +agent/x", "git push origin --all",
   ]) expect([c, gated(c)]).toEqual([c, true]);
   for (const c of [
     "git push origin agent/T-J0438-push-gate", "git push -u origin agent/fix-main", "git push origin HEAD:agent/main-docs",
     "git push origin HEAD:refs/heads/agent/x", "git push origin main-docs", "git -C /tmp/repo push origin agent/x",
-    "git push", "git pull --rebase origin main", "noop push", "noop push --dry-run", "git log origin/main",
+    "git push", "git push origin agent/T-1-fast-force", "git push origin agent/T-1-f", "git push origin feat+x", "git push --follow-tags origin agent/x",
+    "git pull --rebase origin main", "noop push", "noop push --dry-run", "git log origin/main",
   ]) expect([c, gated(c)]).toEqual([c, false]);
   // a `*` rule must never end in the legacy `:*`, or Claude Code would read its `*` literally
   for (const r of rules) expect(r.includes("*") && /:\*\)$/.test(r) && r.slice(0, -3).includes("*")).toBe(false);
