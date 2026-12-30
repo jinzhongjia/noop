@@ -848,7 +848,7 @@ function linkRepoRefs(text: string, context = ""): string {
     const nl = text.indexOf("\n", at);
     const end = nl < 0 ? text.length : nl + 1;
     const line = text.slice(at, nl < 0 ? text.length : nl);
-    const m = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const m = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?$/.exec(line);
     if (!fence) {
       if (m && (m[1][0] !== "`" || !m[2].includes("`"))) {
         if (at > pos) out += linkPlain(text.slice(pos, at), pos);
