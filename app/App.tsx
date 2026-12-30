@@ -1918,8 +1918,9 @@ function Message(props: {
 }) {
   const e = props.event;
   const ask = isAsk(e);
-  // a decision card shows an agent's openui material (tables, charts) read-only, hub-relayed or not: only its native option buttons answer it
-  const ui: UiHost | undefined = hasUi(e.text) && (ask || !isHub(e.from)) ? {
+  // a decision card shows an agent's openui material (tables, charts) read-only, hub-relayed or not: only its native option buttons answer it.
+  // Any other hub message (the chat brain replies as "system") may send: a click goes back as a [ui:] reply, which never answers a decision.
+  const ui: UiHost | undefined = hasUi(e.text) ? {
     id: e.id,
     send: props.onCardReply && !ask ? (t) => props.onCardReply!(t, e) : undefined,
     answers: () => answersOf(props.events?.() ?? props.hub.events()),
@@ -1956,7 +1957,7 @@ function Message(props: {
     return (
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, paddingVertical: 4, paddingLeft: wide() ? 50 : 0 }}>
         <Text style={{ fontSize: 12, lineHeight: 19, paddingTop: 1, color: colors.faint, fontVariant: ["tabular-nums"] }}>{timeOf(e.ts)}</Text>
-        <View selectable style={{ flex: 1, minWidth: 0 }}><Rich text={e.text} quiet /></View>
+        <View selectable style={{ flex: 1, minWidth: 0 }}><Rich text={e.text} quiet ui={ui} /></View>
       </View>
     );
   return (
