@@ -14,6 +14,7 @@ import { acpMessages } from "./acp-run";
 import { agyEvent, agyInput, agyMessages } from "./agy-output";
 import { AGENT_CONFIG_ENTRIES, devinRunConfig } from "./devin-config";
 import { selfCommand } from "./self";
+import { hubFetch } from "./hub";
 
 /** The CLIs a guest can run tasks with. */
 export const GUEST_CLIS = ["claude", "codex", "opencode", "devin", "agy"];
@@ -157,7 +158,7 @@ export const safe = (s: unknown) => String(s ?? "").replace(/[\u0000-\u0008\u000
 async function admin(cfg: any, path: string, init: RequestInit = {}) {
   const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
   if (!url || !cfg.server?.token) throw new Error("this machine isn't connected to a Noop cloud");
-  const r = await fetch(url + path, { ...init, headers: { Authorization: `Bearer ${cfg.server.token}`, "Content-Type": "application/json" } });
+  const r = await hubFetch(cfg, url + path, { ...init, headers: { "Content-Type": "application/json" } });
   const b = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(`${path}: ${r.status} ${(b as any).error ?? ""}`);
   return b as any;

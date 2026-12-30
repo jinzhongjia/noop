@@ -11,3 +11,5 @@ dist/
 
 # temporary files of bun build --compile
 .*.bun-build
+dpop-key.json
+dpop-key.json.*.tmp

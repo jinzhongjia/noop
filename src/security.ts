@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { okRedirect } from "../cloud/src/mcp";
 import { parseAllowList } from "../cloud/src/ipallow";
 import { type Cfg, HOME_DIR, L, P } from "./core";
+import { FileKeyStore, keyStore } from "./dpop";
+import { dpopRefusal, hubFetch, tokenState } from "./hub";
 
 /** [cloud] allow_ips (a string or a list of IPs / CIDRs), normalised to a comma-separated list.
  *  undefined when config.toml has no allow_ips at all. */
@@ -27,24 +29,18 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
   if (!url) add("warn", "Worker", L("[cloud] url is not configured: no cloud deployment to check", "没有配置 [cloud] url：没有云端部署可查"));
   else {
     // A dead or unroutable Worker must fail this check quickly, not hang the whole command.
-    const call = (path: string) =>
-      fetch(`${url}${path}`, { headers: { Authorization: `Bearer ${token}`, "x-noop-host": host }, signal: AbortSignal.timeout(15_000) });
-    const tf = await call("/api/host/2fa").catch((e) => e as Error);
-    if (tf instanceof Error) add("bad", "Worker", L(`Cannot reach ${url}: ${tf.message}`, `连不上 ${url}：${tf.message}`));
-    else if (tf.status === 403 && (await tf.clone().json().catch(() => ({})) as { error?: string }).error === "ip_blocked") {
-      const { ip } = await tf.json().catch(() => ({})) as { ip?: string };
-      add("bad", "Worker", L(`This machine's public IP is blocked by HUB_ALLOW_IPS: ${ip}`, `本机出口 IP 被 HUB_ALLOW_IPS 挡住了：${ip}`));
-    } else if (tf.status === 404) add("bad", "Worker", L("The Worker runs old code (no 2FA): redeploy the Worker", "Worker 运行的是旧代码（没有两步验证）：请重新部署 Worker"));
-    else if (tf.status === 401) add("bad", "Worker", L("The Worker rejected the machine key (401): this machine's [server] token does not match the Worker's HUB_TOKEN", "机器密钥被 Worker 拒绝（401）：本机的 [server] token 和 Worker 的 HUB_TOKEN 不一致"));
-    else if (!tf.ok) add("bad", "Worker", L(`Checking 2FA failed: HTTP ${tf.status}`, `查询两步验证失败：HTTP ${tf.status}`));
-    else {
-      const d = (await tf.json()) as { bound: boolean; since: number | null; allow_ips?: number | null };
-      live = d.allow_ips;
-      add(d.bound ? "ok" : "bad", "Worker", d.bound ? L(`2FA is bound (${new Date(d.since ?? 0).toISOString().slice(0, 10)})`, `两步验证已绑定（${new Date(d.since ?? 0).toISOString().slice(0, 10)}）`) : L("2FA is not bound: nobody can log in. Run noop 2fa setup", "两步验证还没绑定：任何人都无法登录。运行 noop 2fa setup"));
+    // The table exports are root-only (credential tables are never open to a step-up): a HUB_TOKEN in the environment is
+    // used for this run only (key: null, not saved); otherwise the saved credentials.
+    const envRoot = process.env.HUB_TOKEN?.trim();
+    const call = (path: string, root = false) =>
+      hubFetch(cfg, `${url}${path}`, { headers: { "x-noop-host": host }, signal: AbortSignal.timeout(15_000) }, root && envRoot ? { token: envRoot, key: null } : {});
+    let audited = false;
+    const audit = async () => {
+      audited = true;
       let noRoot = false;
       const rows = async (table: string) => {
-        const r = await call(`/api/host/export?table=${table}&after=0&limit=200`).catch(() => null);
-        if (r?.status === 403 && !noRoot) { noRoot = true; add("warn", "Worker", L("Sessions, OAuth clients and login failures were not audited: a joined machine's token cannot export tables. Run noop security with the root key (HUB_TOKEN)", "未审计登录会话、OAuth 客户端和登录失败：加入的机器的凭据不能导出表。请用根密钥（HUB_TOKEN）运行 noop security")); }
+        const r = await call(`/api/host/export?table=${table}&after=0&limit=200`, true).catch(() => null);
+        if (r?.status === 403 && !noRoot) { noRoot = true; add("warn", "Worker", L("Sessions, OAuth clients and login failures were not audited: a joined machine's token cannot export tables. Run HUB_TOKEN=<root key> noop security (the value is used for that run only)", "未审计登录会话、OAuth 客户端和登录失败：加入的机器的凭据不能导出表。请用 HUB_TOKEN=<根密钥> noop security 运行（只用于这一次）")); }
         return r?.ok ? ((await r.json()) as { rows: Record<string, any>[] }).rows : null;
       };
       const ownerList = owners(cfg).map((e) => e.toLowerCase());
@@ -67,7 +63,25 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
         const f = JSON.parse(String(fails.v));
         if (f.day === new Date().toISOString().slice(0, 10) && f.n > 0) add(f.n >= 10 ? "warn" : "ok", "Worker", L(`${f.n} failed verification(s) today (locks at 20)`, `今天验证失败 ${f.n} 次（20 次锁定）`));
       }
+    };
+    const tf = await call("/api/host/2fa").catch((e) => e as Error);
+    if (tf instanceof Error) add("bad", "Worker", L(`Cannot reach ${url}: ${tf.message}`, `连不上 ${url}：${tf.message}`));
+    else if (tf.status === 403 && (await tf.clone().json().catch(() => ({})) as { error?: string }).error === "ip_blocked") {
+      const { ip } = await tf.json().catch(() => ({})) as { ip?: string };
+      add("bad", "Worker", L(`This machine's public IP is blocked by HUB_ALLOW_IPS: ${ip}`, `本机出口 IP 被 HUB_ALLOW_IPS 挡住了：${ip}`));
+    } else if (tf.status === 404) add("bad", "Worker", L("The Worker runs old code (no 2FA): redeploy the Worker", "Worker 运行的是旧代码（没有两步验证）：请重新部署 Worker"));
+    else if (tf.status === 401 && await dpopRefusal(tf)) add("bad", "Worker", L(`${await dpopRefusal(tf)}`, `Worker 拒绝了 DPoP 证明：${await dpopRefusal(tf)}（若与时钟有关，请校准本机时间）`));
+    else if (tf.status === 401) add("bad", "Worker", L("The Worker rejected the machine key (401): this machine's [server] token does not match the Worker's HUB_TOKEN", "机器密钥被 Worker 拒绝（401）：本机的 [server] token 和 Worker 的 HUB_TOKEN 不一致"));
+    else if (!tf.ok) add("bad", "Worker", L(`Checking 2FA failed: HTTP ${tf.status}`, `查询两步验证失败：HTTP ${tf.status}`));
+    else {
+      const skew = Date.parse(tf.headers.get("date") ?? "") - Date.now();
+      if (Math.abs(skew) > 45_000) add("warn", "本机", L(`This machine's clock is ${Math.round(Math.abs(skew) / 1000)}s ${skew > 0 ? "behind" : "ahead of"} the Worker's: DPoP proofs are rejected beyond about 60s. Turn on automatic time`, `本机时钟与 Worker 相差 ${Math.round(Math.abs(skew) / 1000)} 秒（${skew > 0 ? "慢了" : "快了"}）：超过约 60 秒 DPoP 证明会被拒绝。请开启自动校时`));
+      const d = (await tf.json()) as { bound: boolean; since: number | null; allow_ips?: number | null };
+      live = d.allow_ips;
+      add(d.bound ? "ok" : "bad", "Worker", d.bound ? L(`2FA is bound (${new Date(d.since ?? 0).toISOString().slice(0, 10)})`, `两步验证已绑定（${new Date(d.since ?? 0).toISOString().slice(0, 10)}）`) : L("2FA is not bound: nobody can log in. Run noop 2fa setup", "两步验证还没绑定：任何人都无法登录。运行 noop 2fa setup"));
+      await audit(); // the exports below
     }
+    if (!audited && envRoot) await audit(); // saved credentials refused: the root key from the environment can still audit
     // configuration that belongs on the Worker
     add(owners(cfg).length ? "ok" : "bad", "Worker", owners(cfg).length ? L(`Owner email allow-list: ${owners(cfg).join(", ")}`, `owner 邮箱白名单：${owners(cfg).join(", ")}`) : L("[email] to is not configured: no owner allow-list, and login notices cannot be sent", "没有配置 [email] to：没有 owner 白名单，登录通知也发不出去"));
     add(cfg.email?.host || cfg.email?.from ? "ok" : "warn", "Worker", cfg.email?.host || cfg.email?.from ? L("Email sending is configured (codes, login notices)", "发信已配置（验证码、登录通知）") : L("Email sending is not configured: no new-login notices", "没有配置发信：收不到新登录通知"));
@@ -82,6 +96,19 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
   }
 
   // ---- this machine's Noop setup
+  const ts = tokenState(cfg);
+  if (ts === "bound") add("ok", "本机", L(`This machine's token is bound to a device key (jkt ${String(cfg.server?.jkt).slice(0, 12)}…)`, `本机令牌已绑定设备密钥（jkt ${String(cfg.server?.jkt).slice(0, 12)}…）`));
+  else if (ts === "unbound") add("warn", "本机", L("This machine's token is not bound to a device key (made before DPoP, or the key file is missing): run noop init to log in again", "本机令牌没有绑定设备密钥（DPoP 之前签发的，或密钥文件丢了）：运行 noop init 重新登录"));
+  else if (ts === "root") add("bad", "本机", L("A root-style key (HUB_TOKEN) is saved on this machine in plain text and is not bound to a device key: log in with noop init (it removes the saved key), keep the root key only in the Worker secret and your password manager", "本机明文保存着根密钥（HUB_TOKEN），且没有绑定设备密钥：运行 noop init 登录（会删除已保存的密钥），根密钥只放在 Worker secret 和密码管理器里"));
+  const ks = keyStore();
+  let keyHere = false, m: number | null = null;
+  try { keyHere = ks instanceof FileKeyStore && ks.exists(); if (keyHere) m = (ks as FileKeyStore).mode(); }
+  catch (e) { add("warn", "本机", L(`The device key location could not be checked: ${(e as Error).message}`, `无法检查设备密钥的位置：${(e as Error).message}`)); }
+  if (keyHere) {
+    if (m === null) add("ok", "本机", L(`The device key file ${ks.describe()} exists; its permissions are not checked on this platform`, `设备密钥文件 ${ks.describe()} 存在；本平台不检查其权限`));
+    else if (m & 0o077) add("bad", "本机", L(`The device key file ${ks.describe()} has mode ${m.toString(8)}, readable by other users: chmod 600`, `设备密钥文件 ${ks.describe()} 权限是 ${m.toString(8)}，其他用户可读：chmod 600`));
+    else add("ok", "本机", L("The device key is a 0600 file (a file only protects against a leaked token string, not a copied disk or a process running as you; Keychain/TPM storage is not available yet)", "设备密钥是 0600 文件（只能防 token 字符串泄露，防不了整盘被拷或同用户进程；Keychain/TPM 存储暂未支持）"));
+  }
   if (token.length < 32) add("bad", "本机", L("The machine key is too short (< 32 characters)", "机器密钥太短（< 32 个字符）"));
   for (const f of [join(HOME_DIR, "noop.toml"), P("config.local.toml")]) {
     if (!existsSync(f) || process.platform === "win32") continue;
