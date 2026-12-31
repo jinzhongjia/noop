@@ -1039,9 +1039,11 @@ export const readMemory = (loaded = "") => readAll(P("memory"), MEMORY_BUDGET, l
 
 /** policies/ for every task and judge prompt. autonomy.md holds the must-ask list and the hard limits, and it sorts first by
  *  name, so once the folder outgrew the old 12000-character window it was the file cut away whole (15.5k on 2026-12-20,
- *  T-16282): keep it, and give the folder room for the rest (22.5k on 2026-12-28, when nsh-docs.md was cut away). */
+ *  T-16282): keep it. Every policy is in force for every task, so the budget only guards against a runaway file: raised
+ *  just past the folder's size it was outgrown again within days (22.5k on 2026-12-28, 27.8k on 2026-12-31), and each time
+ *  whole rules were missing from every prompt. */
 export const POLICY_KEEP = ["autonomy.md"];
-export const POLICY_BUDGET = 26000;
+export const POLICY_BUDGET = 40000;
 export const readPolicies = (loaded = "") => readAll(P("policies"), POLICY_BUDGET, POLICY_KEEP, loaded);
 
 /** Append-only logs (merged by line union across hosts) and archives of superseded entries: never inlined into a prompt

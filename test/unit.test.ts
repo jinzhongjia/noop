@@ -1102,13 +1102,13 @@ test("policies keep autonomy.md, the alphabetically first file, when the folder 
   const dir = mkdtempSync(join(tmpdir(), "noop-policies-"));
   try {
     writeFileSync(join(dir, "autonomy.md"), "MUST ASK\n" + "A".repeat(4000));
-    for (const f of ["experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), f + "\n" + "x".repeat(6000));
+    for (const f of ["experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), f + "\n" + "x".repeat(10_000));
     const out = readAll(dir, POLICY_BUDGET, POLICY_KEEP);
     expect(out).toContain("### autonomy.md\nMUST ASK"); // was the file cut away whole at 12000 (T-16282)
-    expect(out).toContain("cut to the last"); // 28k: something else is cut, and named
+    expect(out).toContain("cut to the last"); // 44k: something else is cut, and named
     expect(out).not.toContain("not shown: autonomy.md");
-    // five files of 4.5k, the 22.5k the hub had on 2026-12-28: all of it fits (T-17529)
-    for (const f of ["autonomy.md", "experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), "y".repeat(4500));
+    // five files of 6k, a little over the 27.8k the hub had on 2026-12-31: all of it fits (T-17529, T-18088)
+    for (const f of ["autonomy.md", "experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), "y".repeat(6000));
     expect(readAll(dir, POLICY_BUDGET, POLICY_KEEP)).not.toContain("cut to the last");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
