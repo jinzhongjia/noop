@@ -17,7 +17,7 @@ import {
   type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, executionModel, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
-import { claudeDisallowed, opencodeDenies } from "./gates";
+import { approvalPrompt, claudeDisallowed, opencodeDenies } from "./gates";
 import { devinRunConfig, devinUserConfig, type DevinPolicy } from "./devin-config";
 import { selfCommand } from "./self";
 import { beginRunSnapshot } from "./snapshot";
@@ -39,6 +39,8 @@ export type Result = {
   wait_kind?: "human" | "ci" | "event";
   wait_reason?: WaitReason;
   wait_until?: string;
+  /** An approved task that needs another machine continues there (backend/src/waits.ts `moveTarget`). */
+  move_to?: string;
   summary: string;
   question?: string;
   options?: string[];
@@ -171,6 +173,8 @@ Working directory: ${workspaceNote(meta, ROOT)}   Host capabilities: ${meta.host
 Priority: ${meta.priority}   Source: ${meta.source}
 
 ${body}
+
+${approvalPrompt(meta.gate_override)}
 
 ${RESULT_SPEC()}${atFollowupLimit(meta, cfg) ? FOLLOWUP_LIMIT_NOTE : ""}`;
 }

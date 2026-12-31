@@ -1,7 +1,7 @@
 // Wait tiers, routine silence and merge cards: pure rules the daemon applies (kept here so they are unit-tested).
 
 /** A wait on a person (owner clicks merge, answers a card, publishes by hand) vs. a wait on a machine (CI, a deploy). */
-import { L } from "./core";
+import { type HostBeat, L, matches, reqList } from "./core";
 
 /** event: a days-long external event (a stable release, someone else merging upstream); wait_check wakes it, the clock is a daily fallback. */
 export type WaitKind = "human" | "ci" | "event";
@@ -122,3 +122,23 @@ export const sameWaitAgain = (meta: { resumed?: string; waiting_on?: string; wak
 
 /** Capabilities only a specific machine has: a followup that needs one is a check the fleet can still run elsewhere. */
 export const VERIFY_CAP = /^(os:macos|os:windows|windows-vm|ios|android)$/;
+
+/** Three moves are plenty to find the machine that has the login; more is a task going round in circles. */
+const MAX_MOVES = 3;
+
+/** Where an approved task that returned "waiting" with `move_to` continues, or why it stays. Undefined: it did not ask, or
+ *  holds no approval, and then a followup does the same job. A machine that sleeps between two heartbeats is fine, the task
+ *  queues for it; one not seen for a day may be gone for good, and nothing would ever take the task there. */
+export function moveTarget(meta: Record<string, string | undefined>, res: { status: string; move_to?: unknown }, from: string, workers: HostBeat[], now = Date.now()):
+  { host: string; requires: string } | { refused: string } | undefined {
+  const to = typeof res.move_to === "string" ? res.move_to.trim().replace(/^host:/, "") : "";
+  if (res.status !== "waiting" || !to || !meta.gate_override) return undefined;
+  if (to === from) return { refused: `it already runs on ${to}` };
+  const target = workers.find((h) => h.host === to);
+  if (!target) return { refused: `no machine named "${to}" runs tasks` };
+  if (!(now - Date.parse(target.seen) < 24 * 3600_000)) return { refused: `${to} has not been online for a day` };
+  if (Number(meta.moves ?? 0) >= MAX_MOVES) return { refused: `it has moved ${MAX_MOVES} times already` };
+  const requires = reqList(meta.requires).filter((r) => !r.startsWith("host:")).join(","); // the old pin would leave it on no machine
+  const caps = [...target.caps, ...Object.keys(target.paused ?? {})];
+  return matches({ ...meta, host: to, requires } as Record<string, string>, caps) ? { host: to, requires } : { refused: `${to} lacks what this task requires` };
+}
