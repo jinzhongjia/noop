@@ -9,6 +9,15 @@ export function stallCheck(state: { lastActivity: number; lastTick: number }, no
   return now - state.lastActivity > stallMs;
 }
 
+/** Quiet minutes before a run is stopped. Claude ends its turn once it has put a build or a test into the background and
+ *  prints nothing until that command finishes, so such a run waits for work that is going on. At 20 minutes all 57 runs
+ *  stopped on jason-macmini-sg on 2026-12-30 and 31 were of this kind, and the build died with each of them (T-18088).
+ *  5 of 3003 completed background commands ran longer than 45 minutes. A command that never ends is still stopped. */
+export function quietLimitMinutes(clis: { stall_minutes?: number; stall_background_minutes?: number } | undefined, backgroundTasks: number): number {
+  const quiet = clis?.stall_minutes ?? 20;
+  return backgroundTasks > 0 ? Math.max(quiet, clis?.stall_background_minutes ?? 45) : quiet;
+}
+
 /** How long the host was suspended between two ticks of a `tickMs` timer; 0 when the tick was on time or merely late. */
 export function suspendedMs(lastTick: number, now: number, tickMs: number): number {
   const gap = now - lastTick;
