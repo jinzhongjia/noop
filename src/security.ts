@@ -109,7 +109,7 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
     try { keyHere = ks instanceof FileKeyStore && ks.exists(); if (keyHere) m = (ks as FileKeyStore).mode(); }
     catch (e) { add("warn", "本机", L(`The device key location could not be checked: ${(e as Error).message}`, `无法检查设备密钥的位置：${(e as Error).message}`)); }
     if (keyHere) {
-      const note = L("the key is a PLAIN-TEXT file: anyone who copies this disk has it. This host has no OS secret store (macOS Keychain, or secret-tool on Linux); install one", "密钥是明文文件：整盘被拷走就泄露。本机没有可用的系统密钥库（macOS Keychain，或 Linux 的 secret-tool），请安装");
+      const note = L("the key is a PLAIN-TEXT file: anyone who copies this disk has it. This host has no OS secret store (macOS Keychain, Windows DPAPI, or secret-tool on Linux); install one", "密钥是明文文件：整盘被拷走就泄露。本机没有可用的系统密钥库（macOS Keychain、Windows DPAPI 或 Linux 的 secret-tool），请安装");
       add("bad", "本机", L(`The device key file ${ks.describe()}${m !== null ? ` (mode ${m.toString(8)})` : ""}: `, `设备密钥文件 ${ks.describe()}${m !== null ? `（权限 ${m.toString(8)}）` : ""}：`) + note);
     }
   }

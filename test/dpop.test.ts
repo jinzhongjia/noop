@@ -158,7 +158,7 @@ test("hubFetch rejects (not throws) on a bad URL", async () => {
 });
 
 // ---- OS secret store (fake backend: no real Keychain in the suite)
-import { OsKeyStore, type SecretBackend, macKeychain, shredFile } from "../src/dpop";
+import { OsKeyStore, type SecretBackend, defaultKeyStore, macKeychain, shredFile, winDpapi } from "../src/dpop";
 const fakeBackend = (): SecretBackend & { items: Map<string, string> } => {
   const items = new Map<string, string>();
   return { name: "fake", items, get: (a) => items.get(a) ?? null, set: (a, v) => (items.has(a) ? false : (items.set(a, v), true)) };
@@ -237,4 +237,22 @@ test.skipIf(process.platform !== "darwin")("real macOS Keychain round trip (thro
     expect(macKeychain.set(acct, "other")).toBe(false);
     expect(macKeychain.get(acct)).toBe(v);
   } finally { Bun.spawnSync(["security", "delete-generic-password", "-s", "noop-dpop-key", "-a", acct]); }
+});
+
+test("defaultKeyStore never falls back to a plain file on Linux without secret-tool", () => {
+  if (process.platform !== "linux" || Bun.which("secret-tool")) return;
+  const prev = process.env.NOOP_KEY_STORE; delete process.env.NOOP_KEY_STORE;
+  try { expect(() => defaultKeyStore()).toThrow(/no secret store/); } finally { if (prev !== undefined) process.env.NOOP_KEY_STORE = prev; }
+});
+
+test("Windows DPAPI backend round-trips and never replaces (Windows only)", () => {
+  if (process.platform !== "win32") return;
+  const dir = mkdtempSync(join(tmpdir(), "dpop-win-"));
+  try {
+    const acct = join(dir, "dpop-key.json");
+    expect(winDpapi.get(acct)).toBeNull();
+    expect(winDpapi.set(acct, "abc")).toBe(true);
+    expect(winDpapi.set(acct, "def")).toBe(false);
+    expect(winDpapi.get(acct)).toBe("abc");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

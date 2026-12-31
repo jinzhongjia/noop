@@ -128,6 +128,34 @@ export const libsecret: SecretBackend = {
   },
 };
 
+
+/** Windows: the value is encrypted with DPAPI (CurrentUser scope, the same protection Credential Manager uses: only this
+ *  Windows user on this machine can decrypt it) by Windows PowerShell; only the ciphertext is stored, in a file next to the
+ *  account path. The secret goes in on stdin. */
+const PS_COMMON = "Add-Type -AssemblyName System.Security;$f=$env:NOOP_BLOB;";
+const psBlob = (account: string) => join(dirname(account), "dpop-key.dpapi");
+const ps = (script: string, account: string, input?: string) => {
+  const r = Bun.spawnSync(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", PS_COMMON + script], {
+    stdin: input === undefined ? "ignore" : Buffer.from(input), stdout: "pipe", stderr: "pipe", env: { ...process.env, NOOP_BLOB: psBlob(account) },
+  });
+  return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString().trim() };
+};
+export const winDpapi: SecretBackend = {
+  name: "Windows DPAPI (current user)",
+  get(account) {
+    const r = ps("if(-not(Test-Path -LiteralPath $f)){exit 44};$b=[IO.File]::ReadAllBytes($f);$p=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser');[Console]::Out.Write([Text.Encoding]::UTF8.GetString($p))", account);
+    if (r.code === 0) return r.out.trim();
+    if (r.code === 44) return null;
+    throw new Error(`the Windows DPAPI key could not be read (${r.err.slice(0, 160) || `exit ${r.code}`})`);
+  },
+  set(account, value) {
+    const r = ps("$v=[Console]::In.ReadToEnd().Trim();$e=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($v),$null,'CurrentUser');try{$s=[IO.File]::Open($f,'CreateNew','Write')}catch [IO.IOException]{exit 45};try{$s.Write($e,0,$e.Length)}finally{$s.Close()}", account, value);
+    if (r.code === 0) return true;
+    if (r.code === 45) return false;
+    throw new Error(`Windows DPAPI refused to store the device key (${r.err.slice(0, 160) || `exit ${r.code}`})`);
+  },
+};
+
 /** Overwrite a file with zeros, flush, delete. On SSD/APFS this cannot promise the old blocks are gone (copy-on-write,
  *  wear levelling); it removes the plain-text file and its easy recovery, nothing more. */
 export function shredFile(f: string) {
@@ -188,13 +216,18 @@ export class OsKeyStore implements KeyStore {
   plainLeft() { return this.legacy.exists(); }
 }
 
-/** The store this machine uses: the OS secret store where there is one; NOOP_KEY_STORE=file forces the 0600 file (tests,
- *  hosts with no secret service). */
+/** The store this machine uses: always the OS secret store (macOS Keychain, Windows DPAPI, Linux Secret Service); the key
+ *  is never written to disk in plain text. NOOP_KEY_STORE=file forces the 0600 file (tests only). A Linux host with no
+ *  `secret-tool` fails loudly instead of falling back to a plain file. */
 export function defaultKeyStore(): KeyStore {
   if (process.env.NOOP_KEY_STORE === "file") return new FileKeyStore();
   if (process.platform === "darwin") return new OsKeyStore(macKeychain);
-  if (process.platform === "linux" && Bun.which("secret-tool")) return new OsKeyStore(libsecret);
-  return new FileKeyStore();
+  if (process.platform === "win32") return new OsKeyStore(winDpapi);
+  if (process.platform === "linux") {
+    if (!Bun.which("secret-tool")) throw new Error("no secret store on this Linux host: install libsecret's secret-tool and run a Secret Service (gnome-keyring or KWallet); the device key is never kept in a plain file");
+    return new OsKeyStore(libsecret);
+  }
+  throw new Error(`no OS secret store support for ${process.platform}; the device key is never kept in a plain file`);
 }
 
 let store: KeyStore | null = null;
