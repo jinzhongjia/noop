@@ -11,7 +11,7 @@ import type { InputRef, JSX, ViewStyle } from "nsh";
 import { signal, Text, View } from "nsh";
 import { Input as BaseInput, NumberInput as BaseNumberInput, OtpInput, type OtpInputRef, Switch as BaseSwitch } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import { hasLiquidGlass, liquidGlassButton } from "./glass";
+import { glassSuccessInk, hasLiquidGlass, liquidGlassButton } from "./glass";
 import { alpha, colors, fieldFocus, focusRing, isDark, motion, tints } from "./theme";
 import { controlFont, controlMetrics, corner, duration, edge, fill, font, leading, press as give, size, space, touch } from "./tokens";
 import { follow, Spinner } from "./index";
@@ -69,7 +69,7 @@ export function Button(props: {
       case "primary":
         return colors.onAccent;
       case "success":
-        return colors.prApprovedFg;
+        return props.glass ? glassSuccessInk() : colors.prApprovedFg;
       case "tinted":
         return colors.accent;
       case "danger":
