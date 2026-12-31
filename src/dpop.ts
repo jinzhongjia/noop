@@ -3,7 +3,7 @@
 // (node:crypto) because WebSocket upgrades build their headers synchronously.
 // Never log the key, the tokens or a proof.
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { hubTomlPath } from "./sync";
 
@@ -11,7 +11,7 @@ export type PublicJwk = { kty: "EC"; crv: "P-256"; x: string; y: string };
 export type PrivateJwk = PublicJwk & { d: string };
 export type DpopKey = { jwk: PrivateJwk; pub: PublicJwk; jkt: string };
 
-/** Where the private key lives. A Keychain / TPM backend implements the same two methods later. */
+/** Where the private key lives: the OS secret store (OsKeyStore) or, where there is none, a 0600 file (FileKeyStore). */
 export interface KeyStore {
   load(): PrivateJwk | null;
   /** Persist a new key without ever replacing an existing one. Returns the key that is in place: the given one, or (when
@@ -69,8 +69,136 @@ export class FileKeyStore implements KeyStore {
   }
 }
 
-let store: KeyStore = new FileKeyStore();
-export const keyStore = (): KeyStore => store;
+const SERVICE = "noop-dpop-key";
+const parseJwk = (txt: string): PrivateJwk | null => {
+  try {
+    const j = JSON.parse(txt);
+    if (!(j?.kty === "EC" && j.crv === "P-256" && j.x && j.y && j.d)) return null;
+    createPrivateKey({ key: j, format: "jwk" });
+    return j;
+  } catch { return null; }
+};
+
+/** A place the OS protects secrets: get() is null only when nothing is stored, and throws when the store cannot be read
+ *  (locked, no service); set() never replaces and reports false when a value is already there. The value is base64url, so
+ *  it needs no quoting anywhere. */
+export interface SecretBackend {
+  name: string;
+  get(account: string): string | null;
+  set(account: string, value: string): boolean;
+}
+
+const run = (cmd: string[], input?: string) => {
+  const r = Bun.spawnSync(cmd, { stdin: input === undefined ? "ignore" : Buffer.from(input), stdout: "pipe", stderr: "pipe" });
+  return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString().trim() };
+};
+
+/** macOS login Keychain via /usr/bin/security. The secret goes in on stdin (`security -i`), never on a command line that
+ *  `ps` could show. Exit 44 = item not found, 45 = already exists. */
+export const macKeychain: SecretBackend = {
+  name: "macOS Keychain",
+  get(account) {
+    const r = run(["security", "find-generic-password", "-s", SERVICE, "-a", account, "-w"]);
+    if (r.code === 0) return r.out.trim();
+    if (r.code === 44) return null;
+    throw new Error(`the macOS Keychain could not be read (security exit ${r.code}: ${r.err.slice(0, 160)}); unlock it with: security unlock-keychain`);
+  },
+  set(account, value) {
+    const r = run(["security", "-i"], `add-generic-password -s ${SERVICE} -a ${JSON.stringify(account)} -j "noop device key (DPoP)" -w ${value}\n`);
+    if (r.code === 0 && !/error|already exists/i.test(r.err + r.out)) return true;
+    if (/already exists|duplicate/i.test(r.err + r.out)) return false;
+    throw new Error(`the macOS Keychain refused to store the device key (${r.err.slice(0, 160) || `exit ${r.code}`})`);
+  },
+};
+
+/** Linux: libsecret's secret-tool (GNOME Keyring / KWallet over D-Bus). Needs a running secret service. */
+export const libsecret: SecretBackend = {
+  name: "Secret Service (libsecret)",
+  get(account) {
+    const r = run(["secret-tool", "lookup", "service", SERVICE, "account", account]);
+    if (r.code === 0 && r.out.trim()) return r.out.trim();
+    if (r.code === 1 && !r.err) return null;
+    throw new Error(`the secret service could not be read (${r.err.slice(0, 160) || `exit ${r.code}`})`);
+  },
+  set(account, value) {
+    if (libsecret.get(account) !== null) return false;
+    const r = run(["secret-tool", "store", "--label=noop device key (DPoP)", "service", SERVICE, "account", account], value);
+    if (r.code !== 0) throw new Error(`the secret service refused to store the device key (${r.err.slice(0, 160) || `exit ${r.code}`})`);
+    return true;
+  },
+};
+
+/** Overwrite a file with zeros, flush, delete. On SSD/APFS this cannot promise the old blocks are gone (copy-on-write,
+ *  wear levelling); it removes the plain-text file and its easy recovery, nothing more. */
+export function shredFile(f: string) {
+  try {
+    const n = statSync(f).size;
+    const fd = openSync(f, "r+");
+    try { writeFileSync(fd, Buffer.alloc(Math.max(n, 1))); fsyncSync(fd); } finally { closeSync(fd); }
+  } catch {}
+  try { unlinkSync(f); } catch {}
+}
+
+/** The device key in the OS secret store; never written to disk. A plain key file left by an older version is moved in
+ *  (same key, so the machine token stays valid) and shredded once the stored copy reads back identical. */
+export class OsKeyStore implements KeyStore {
+  private cached: PrivateJwk | null = null;
+  private warned = false;
+  constructor(private backend: SecretBackend, private legacy: FileKeyStore = new FileKeyStore(), private account: () => string = keyFilePath) {}
+  private read(): PrivateJwk | null {
+    const raw = this.backend.get(this.account());
+    return raw === null ? null : parseJwk(Buffer.from(raw, "base64url").toString("utf8"));
+  }
+  load(): PrivateJwk | null {
+    if (this.cached) return this.cached;
+    try {
+      let k = this.read();
+      if (!k && this.legacy.exists()) k = this.migrate();
+      else if (k && this.legacy.exists()) { // already in the store: the plain copy only adds risk, but only a matching one is safe to remove
+        const old = this.legacy.load();
+        if (old && old.d === k.d) shredFile(this.legacy.describe());
+        else if (!this.warned) { this.warned = true; console.error(`warning: ${this.legacy.describe()} holds a different plain-text key than the ${this.backend.name}; it was left alone: move it away`); }
+      }
+      return (this.cached = k);
+    } catch (e) {
+      if (!this.warned) { this.warned = true; console.error(`warning: ${(e as Error).message}`); }
+      return null;
+    }
+  }
+  private migrate(): PrivateJwk | null {
+    const old = this.legacy.load();
+    if (!old) return null; // unreadable file: leave it for the owner, never delete what cannot be moved
+    const put = this.save(old);
+    if (put.d !== old.d) return put;
+    shredFile(this.legacy.describe());
+    return put;
+  }
+  save(jwk: PrivateJwk): PrivateJwk {
+    const there = this.read();
+    if (there) return (this.cached = there);
+    if (this.legacy.exists() && !this.legacy.load()) throw new Error(`${this.legacy.describe()} exists but is not a usable device key: move it aside and run again`);
+    const value = b64u(JSON.stringify(jwk));
+    if (!this.backend.set(this.account(), value)) { const won = this.read(); if (won) return (this.cached = won); throw new Error("the device key store is in an unexpected state"); }
+    const back = this.read(); // never trust a write that cannot be read back
+    if (!back || back.d !== jwk.d) throw new Error(`the ${this.backend.name} accepted the device key but did not return it`);
+    return (this.cached = back);
+  }
+  describe() { return `${this.backend.name} (item ${SERVICE})`; }
+  /** A plain-text key file is still on disk (moved at the next load, or unreadable). */
+  plainLeft() { return this.legacy.exists(); }
+}
+
+/** The store this machine uses: the OS secret store where there is one; NOOP_KEY_STORE=file forces the 0600 file (tests,
+ *  hosts with no secret service). */
+export function defaultKeyStore(): KeyStore {
+  if (process.env.NOOP_KEY_STORE === "file") return new FileKeyStore();
+  if (process.platform === "darwin") return new OsKeyStore(macKeychain);
+  if (process.platform === "linux" && Bun.which("secret-tool")) return new OsKeyStore(libsecret);
+  return new FileKeyStore();
+}
+
+let store: KeyStore | null = null;
+export const keyStore = (): KeyStore => (store ??= defaultKeyStore());
 export function setKeyStore(s: KeyStore) { store = s; }
 
 const pubOf = (j: PublicJwk): PublicJwk => ({ kty: "EC", crv: "P-256", x: j.x, y: j.y });
@@ -93,13 +221,13 @@ export function generateJwk(): PrivateJwk {
 
 /** The saved key, or null. */
 export function loadKey(): DpopKey | null {
-  const j = store.load();
+  const j = keyStore().load();
   return j ? toKey(j) : null;
 }
 
 /** Make a fresh key and save it; when a key is already saved (another process won the race) that one is returned. */
 export function createKey(): DpopKey {
-  return toKey(store.save(generateJwk()));
+  return toKey(keyStore().save(generateJwk()));
 }
 
 /** Normalise a URL for the proof's htu: origin + path, no query or fragment; ws→http, wss→https (what the Worker sees). */

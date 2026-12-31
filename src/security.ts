@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { okRedirect } from "../cloud/src/mcp";
 import { parseAllowList } from "../cloud/src/ipallow";
 import { type Cfg, HOME_DIR, L, P } from "./core";
-import { FileKeyStore, keyStore } from "./dpop";
+import { FileKeyStore, OsKeyStore, keyStore } from "./dpop";
 import { dpopRefusal, hubFetch, tokenState } from "./hub";
 
 /** [cloud] allow_ips (a string or a list of IPs / CIDRs), normalised to a comma-separated list.
@@ -101,13 +101,17 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
   else if (ts === "unbound") add("warn", "本机", L("This machine's token is not bound to a device key (made before DPoP, or the key file is missing): run noop init to log in again", "本机令牌没有绑定设备密钥（DPoP 之前签发的，或密钥文件丢了）：运行 noop init 重新登录"));
   else if (ts === "root") add("bad", "本机", L("A root-style key (HUB_TOKEN) is saved on this machine in plain text and is not bound to a device key: log in with noop init (it removes the saved key), keep the root key only in the Worker secret and your password manager", "本机明文保存着根密钥（HUB_TOKEN），且没有绑定设备密钥：运行 noop init 登录（会删除已保存的密钥），根密钥只放在 Worker secret 和密码管理器里"));
   const ks = keyStore();
-  let keyHere = false, m: number | null = null;
-  try { keyHere = ks instanceof FileKeyStore && ks.exists(); if (keyHere) m = (ks as FileKeyStore).mode(); }
-  catch (e) { add("warn", "本机", L(`The device key location could not be checked: ${(e as Error).message}`, `无法检查设备密钥的位置：${(e as Error).message}`)); }
-  if (keyHere) {
-    if (m === null) add("ok", "本机", L(`The device key file ${ks.describe()} exists; its permissions are not checked on this platform`, `设备密钥文件 ${ks.describe()} 存在；本平台不检查其权限`));
-    else if (m & 0o077) add("bad", "本机", L(`The device key file ${ks.describe()} has mode ${m.toString(8)}, readable by other users: chmod 600`, `设备密钥文件 ${ks.describe()} 权限是 ${m.toString(8)}，其他用户可读：chmod 600`));
-    else add("ok", "本机", L("The device key is a 0600 file (a file only protects against a leaked token string, not a copied disk or a process running as you; Keychain/TPM storage is not available yet)", "设备密钥是 0600 文件（只能防 token 字符串泄露，防不了整盘被拷或同用户进程；Keychain/TPM 存储暂未支持）"));
+  if (ks instanceof OsKeyStore) {
+    if (ks.plainLeft()) add("bad", "本机", L(`A plain-text device key file is still on disk next to noop.toml (it could not be moved into ${ks.describe()}): run noop init, or delete dpop-key.json`, `磁盘上仍有明文设备密钥文件 dpop-key.json（没能迁入 ${ks.describe()}）：运行 noop init，或手动删除该文件`));
+    else add("ok", "本机", L(`The device key lives in the ${ks.describe()}; no plain-text copy on disk`, `设备密钥存在 ${ks.describe()} 中，磁盘上没有明文副本`));
+  } else {
+    let keyHere = false, m: number | null = null;
+    try { keyHere = ks instanceof FileKeyStore && ks.exists(); if (keyHere) m = (ks as FileKeyStore).mode(); }
+    catch (e) { add("warn", "本机", L(`The device key location could not be checked: ${(e as Error).message}`, `无法检查设备密钥的位置：${(e as Error).message}`)); }
+    if (keyHere) {
+      const note = L("the key is a PLAIN-TEXT file: anyone who copies this disk has it. This host has no OS secret store (macOS Keychain, or secret-tool on Linux); install one", "密钥是明文文件：整盘被拷走就泄露。本机没有可用的系统密钥库（macOS Keychain，或 Linux 的 secret-tool），请安装");
+      add("bad", "本机", L(`The device key file ${ks.describe()}${m !== null ? ` (mode ${m.toString(8)})` : ""}: `, `设备密钥文件 ${ks.describe()}${m !== null ? `（权限 ${m.toString(8)}）` : ""}：`) + note);
+    }
   }
   if (token.length < 32) add("bad", "本机", L("The machine key is too short (< 32 characters)", "机器密钥太短（< 32 个字符）"));
   for (const f of [join(HOME_DIR, "noop.toml"), P("config.local.toml")]) {
