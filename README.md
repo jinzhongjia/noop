@@ -5,8 +5,8 @@ Your own AI team, so your day can be a no-op.
 > [!NOTE]
 > **This is a fork.** `jinzhongjia/noop` is a fork of [huacnlee/noop](https://github.com/huacnlee/noop), developed
 > on its own. It adds OpenCode v2, Devin CLI and Antigravity CLI (`agy`) as agent CLIs next to Claude Code and Codex:
-> tasks, MCP servers, guests, routing and review, `noop learn`, in-app sign-in, several accounts and
-> gateways. It has no installer scripts and no prebuilt releases: the Worker, the daemon binary and the native
+> tasks, MCP servers, guests, routing and review, `noop learn`, in-app sign-in for each machine's own CLI logins
+> (including gateways), and a per-machine CLI switch. It has no installer scripts and no prebuilt releases: the Worker, the daemon binary and the native
 > clients are each deployed from source, step by step, as [docs/deploy.md](docs/deploy.md) describes. Issues and pull
 > requests go to [jinzhongjia/noop](https://github.com/jinzhongjia/noop/issues).
 

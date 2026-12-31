@@ -11,6 +11,7 @@ offline_after_minutes = 8             # no heartbeat for this long → host cons
 reap_after_minutes = 20               # active task on an offline host → requeued
 prefer_wait_minutes = 10              # soft 'prefer' waits at most this long for an online preferred host
 # host_priority = { "my-linux-pc" = 10, "my-laptop" = -5 }  # higher-priority machines take tasks first while online with free CPU/memory; unlisted = 0
+# host_clis = { "my-laptop" = ["claude", "codex"] }  # CLIs allowed on a machine; absent = all installed (also editable in Settings → AI accounts)
 
 [host]
 tick_seconds = 60
@@ -82,33 +83,12 @@ after_minutes = 20                    # queue empty this long → Chief of Staff
 cooldown_minutes = 180                # re-offer an unanswered menu after this
 quiet_hours = "23:30-08:30"           # no menus at night (tasks keep running)
 
-# ------------------------------------------------------------------ AI accounts (put these in config.local.toml per machine)
-# Multiple accounts rotate automatically: usage limit → cooldown + next account; expired login → link sent to you.
-# [[accounts]]
-# cli = "claude"
-# name = "work"          # isolated CLAUDE_CONFIG_DIR at ~/.agent-hub/accounts/claude-work
-# [[accounts]]
-# cli = "claude"
-# name = "personal"
-# [[accounts]]
-# cli = "codex"
-# name = "chatgpt-pro"   # isolated CODEX_HOME
-# [[accounts]]
-# cli = "opencode"       # also "devin": its own XDG_DATA_HOME at ~/.noop/accounts/<cli>-<name> (Devin runs it in-process)
-# name = "work"
-# [[accounts]]
-# cli = "agy"            # one Google login per machine; more accounts are Gemini API keys
-# name = "gemini-key"
-# auth = "api"
-# api_key = "AIza…"      # config.local.toml only, never config.toml (keep it `chmod 600`; Noop creates it so)
-# base_url = "https://llm-gateway.example.com"   # optional: GOOGLE_GEMINI_BASE_URL, a gateway
-# [[accounts]]
-# cli = "opencode"
-# name = "zen-key"
-# auth = "api"
-# api_key = "sk-…"
-# key_env = "OPENCODE_API_KEY"   # the variable OpenCode reads it from (OPENROUTER_API_KEY, …)
-# Listing accounts for a CLI replaces its own login; keep it with `name = "default"` and `default = true`.
+# ------------------------------------------------------------------ AI accounts
+# Each machine uses one account per CLI: the CLI's own login on that machine (`claude /login` or `claude setup-token`,
+# `codex login`, `opencode auth login`, `devin auth login`, `agy login`), including a machine-local API key or gateway
+# configured in that CLI's own settings (~/.claude/settings.json env, ~/.codex/config.toml model_provider).
+# Log in from the app (Settings → AI accounts, or a machine's page): Noop sends the link / device code and saves the result.
+# Usage limit → cooldown until reset; expired login → needs a fresh sign-in. No per-machine account files are needed.
 
 [judge]
 enabled = true

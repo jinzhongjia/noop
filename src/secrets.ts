@@ -4,7 +4,7 @@
 // agent runs whose MCP servers name them.
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ACCOUNT_SECRET, type SecretInfo, seal, secretProblem, unseal } from "../cloud/src/secrets";
+import { type SecretInfo, seal, secretProblem, unseal } from "../cloud/src/secrets";
 import { type Cfg, HOME_DIR } from "./core";
 import { hubFetch } from "./hub";
 
@@ -28,18 +28,6 @@ export async function localSecretPut(cfg: Cfg, name: unknown, value: unknown): P
   writeFileSync(FILE(), JSON.stringify(all, null, 2) + "\n", { mode: 0o600 });
   chmodSync(FILE(), 0o600);
   return { secrets: localSecretList() };
-}
-
-/** Local server (no Worker): the AI-account credentials the owner's account editor shows (cloud /api/secrets/reveal). */
-export async function localSecretReveal(cfg: Cfg, names: unknown): Promise<{ error: string } | { values: Record<string, string> }> {
-  if (!Array.isArray(names) || names.length > 200 || !names.every((n) => typeof n === "string" && ACCOUNT_SECRET.test(n))) return { error: "AI account credential names only" };
-  const token = String(cfg.server?.token ?? "");
-  const all = readFile(), values: Record<string, string> = {};
-  for (const n of new Set(names as string[])) {
-    const v = all[n] && token ? await unseal(token, n, all[n].sealed) : null;
-    if (v !== null) values[n] = v;
-  }
-  return { values };
 }
 
 let cache: { at: number; values: Record<string, string> } = { at: 0, values: {} };

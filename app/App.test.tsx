@@ -30,7 +30,7 @@ const status = {
   hosts: [{
     host: "linux-box", caps: ["os:linux", "arch:x64", "cli:claude"], primary: true, seen: ts(59), busy: 1,
     stats: { loadRatio: 0.42, cores: 8, memFreePct: 40, diskFreeGB: 120, diskFreePct: 60 },
-    os: "linux", arch: "x64", lan: "192.168.1.20", clis: ["claude"], accounts: [{ cli: "claude", name: "default", state: "ok" }],
+    os: "linux", arch: "x64", lan: "192.168.1.20", clis: ["claude"], accounts: [{ cli: "claude", name: "default", enabled: true, state: "ok" }],
     running: [{ id: "T-0007", title: "截图检查 gallery", agent: "dev", started: ts(50) }],
     recent: [{ id: "T-0005", title: "修复登录页", state: "done", finished: ts(30) }],
     rev: "c1cc0851234567890abcdef1234567890abcdef0", rev_url: "https://github.com/acme/noop/commit/c1cc0851234567890abcdef1234567890abcdef0",
@@ -1523,48 +1523,7 @@ describe("channel", () => {
     expect(app.shows("id:term-waiting-linux-box")).toBe(false);
   });
 
-  test("pinning an account shows the pin at once and holds the other Use until the machine takes it", async () => {
-    const pins: unknown[] = [];
-    const withAccounts = (mode: string) => ({ ...status, hosts: [{ ...status.hosts[0], accounts: [
-      { cli: "claude", name: "default", auth: "oauth", mode, identity: "setup-token (shared)", state: "login" },
-      { cli: "claude", name: "api", auth: "api", mode, identity: "gateway · shared key", state: "cooldown", until: ts(90) },
-    ] }] });
-    const app = await open("./App.tsx", {
-      storage: STORAGE, width: 1200, height: 800, platform: "macos",
-      network: { ...hub([]), [`GET ${URL}/api/status`]: { body: withAccounts("auto") },
-        [`POST ${URL}/api/fleet/auth`]: (r: { body?: string | null }) => { pins.push(JSON.parse(r.body!)); return { body: { ok: true } }; } },
-    });
-    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
-    await app.waitFor("id:auth-use-claude-default");
-    expect(app.shows("id:auth-stuck-claude")).toBe(false);
-    await app.press("id:auth-use-claude-default");
-    await app.waitUntil(() => pins.length === 1);
-    expect(pins[0]).toEqual({ host: "linux-box", cli: "claude", mode: "oauth" });
-    // the click shows at once: the subscription reads Pinned, the other Use waits for the machine
-    await app.waitFor("id:auth-badge-claude-default");
-    expect(app.shows("Pinned")).toBe(true);
-    expect(app.shows("Switching… the machine picks it up with its next sync.")).toBe(true);
-    const again = await app.press("id:auth-use-claude-api").then(() => "pressed", (e: Error) => e.message);
-    expect(again).toContain("is disabled");
-    // the machine took the pin, but the pinned login cannot run: say so instead of looking idle
-    expect(app.shows("id:auth-stuck-claude")).toBe(false);
-  });
 
-  test("a machine pinned to an account that cannot run says it is stuck", async () => {
-    const withAccounts = (mode: string) => ({ ...status, hosts: [{ ...status.hosts[0], accounts: [
-      { cli: "claude", name: "default", auth: "oauth", mode, identity: "setup-token (shared)", state: "login" },
-      { cli: "claude", name: "api", auth: "api", mode, identity: "gateway · shared key", state: "cooldown", until: ts(90) },
-    ] }] });
-    const taken = await open("./App.tsx", {
-      storage: STORAGE, width: 1200, height: 800, platform: "macos",
-      network: { ...hub([]), [`GET ${URL}/api/status`]: { body: withAccounts("oauth") } },
-    });
-    await taken.press("label:Load 42% · Disk 120 GB free · 1 running");
-    await taken.waitFor("id:auth-stuck-claude");
-    expect(taken.shows("id:auth-badge-claude-default")).toBe(true);
-    expect(taken.shows("id:auth-use-claude-api")).toBe(true);
-    expect(taken.shows("Switching… the machine picks it up with its next sync.")).toBe(false);
-  });
 
   test("while an update runs, each machine shows its progress", async () => {
     const at = new Date(Date.now() - 60_000).toISOString();
@@ -3426,191 +3385,16 @@ describe("commands", () => {
     // AI accounts live in their own tab, not under MCP
     await app.press("id:settings-tab-claude");
     expect(app.count("id:secret-row-GITHUB_TOKEN")).toBe(0);
-    // no fixed Claude login / API Key / Base URL rows: an account is added like any other, Codex sits beside it
-    expect(app.count("id:account-api")).toBe(0);
-    await app.waitFor("id:account-codex.default");
-    // no machine reports OpenCode here, so its row stays hidden
-    expect(app.count("id:account-opencode.default")).toBe(0);
-    await app.press("id:account-new");
-    await app.waitFor("id:account-editor");
-    await app.type("id:account-name", "gateway");
-    await app.press("text:Claude API Key");
-    await app.type("id:account-key", "sk-ant-live");
-    await app.type("id:account-base", "https://gw.example.com");
-    await app.press("id:account-save");
-    await app.waitUntil(() => sent.length === 4);
-    expect(sent.slice(2)).toEqual([{ name: "CLAUDE_ACCOUNT_GATEWAY_API_KEY", value: "sk-ant-live" }, { name: "CLAUDE_ACCOUNT_GATEWAY_BASE_URL", value: "https://gw.example.com" }]);
-    await app.waitFor("id:account-gateway");
-    expect(app.count("id:secret-row-CLAUDE_ACCOUNT_GATEWAY_API_KEY")).toBe(0);
   });
 
-  test("settings edits a Claude API account's one key and one host in place", async () => {
-    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
-    const sent: any[] = [], asked: any[] = [];
-    let keys: { name: string; updated: string }[] = [
-      { name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" },
-      { name: "CLAUDE_ACCOUNT_GW_BASE_URL", updated: "2026-12-01T00:00:00Z" },
-    ];
-    const vals: Record<string, string> = { CLAUDE_ACCOUNT_GW_API_KEY: "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz", CLAUDE_ACCOUNT_GW_BASE_URL: "https://a.example.com" };
-    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
-      ...server(posts, puts, updates),
-      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
-      [`POST ${URL}/api/secrets/reveal`]: (r: { body?: string | null }) => {
-        const b = JSON.parse(r.body!); asked.push(b.names);
-        return { body: { values: Object.fromEntries((b.names as string[]).filter((n) => vals[n]).map((n) => [n, vals[n]])) } };
-      },
-      [`PUT ${URL}/api/secrets`]: (r: { body?: string | null }) => {
-        const b = JSON.parse(r.body!); sent.push(b);
-        keys = keys.filter((k) => k.name !== b.name);
-        if (b.value) { keys.push({ name: b.name, updated: "2026-12-07T00:00:00Z" }); vals[b.name] = b.value; }
-        return { body: { secrets: keys } };
-      },
-    } });
-    await app.press("id:user-menu");
-    await app.press("id:settings");
-    await app.press("id:settings-tab-claude");
-    await app.waitFor("text:Claude · API Key · Host · priority 0");
-    // the list row shows the key's first and last characters, only the middle hidden, so accounts can be told apart
-    await app.waitFor("id:account-peek-gw");
-    expect(app.shows("text:sk-ant-api03-AbCd••••wxyz")).toBe(true);
-    expect(asked[0]).toEqual(["CLAUDE_ACCOUNT_GW_API_KEY"]);
-    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/account-peek.png`);
-    await app.press("id:account-gw");
-    await app.waitFor("id:account-keys");
-    // stored values come back as labels: the host in full, the key masked until shown
-    await app.waitFor("text:https://a.example.com");
-    expect(asked.at(-1).sort()).toEqual(["CLAUDE_ACCOUNT_GW_API_KEY", "CLAUDE_ACCOUNT_GW_BASE_URL"]);
-    expect(app.count("text:sk-ant-api03-AbCd••••wxyz")).toBe(2); // the list row and the editor
-    expect(app.shows("text:sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz")).toBe(false);
-    await app.press("id:account-cred-claude_account_gw_api_key-show");
-    await app.waitFor("text:sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz");
-    // the only key cannot be deleted on its own (Delete removes the account)
-    expect(app.count("id:account-cred-claude_account_gw_api_key-delete")).toBe(0);
-    // one key and one host per account: nothing to add beside them
-    expect(app.count("id:account-add-key")).toBe(0);
-    expect(app.count("id:account-add-base")).toBe(0);
-    // Edit turns the key into a field showing the full stored value, not dots
-    await app.press("id:account-cred-claude_account_gw_api_key-edit");
-    expect(app.value("id:account-cred-claude_account_gw_api_key-input")).toBe("sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-wxyz");
-    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/account-key-edit.png`);
-    // Edit turns the host into a field holding its old value
-    await app.press("id:account-cred-claude_account_gw_base_url-edit");
-    expect(app.value("id:account-cred-claude_account_gw_base_url-input")).toBe("https://a.example.com");
-    await app.clear("id:account-cred-claude_account_gw_base_url-input");
-    await app.type("id:account-cred-claude_account_gw_base_url-input", "https://a2.example.com");
-    await app.press("id:account-save");
-    await app.waitUntil(() => sent.length === 1);
-    expect(sent).toEqual([{ name: "CLAUDE_ACCOUNT_GW_BASE_URL", value: "https://a2.example.com" }]);
-    await app.waitUntil(() => app.count("id:account-editor") === 0);
-    // an untouched editor writes no credential
-    await app.press("id:account-gw");
-    await app.waitFor("text:https://a2.example.com");
-    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/one-key-editor.png`);
-    await app.press("id:account-save");
-    await app.waitUntil(() => app.count("id:account-editor") === 0);
-    expect(sent.length).toBe(1);
-  });
 
-  test("saving an account left with numbered keys from 1.2.11 keeps one key under the plain name", async () => {
-    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
-    const sent: any[] = [];
-    let keys: { name: string; updated: string }[] = [
-      { name: "CLAUDE_ACCOUNT_SE_API_KEY_2", updated: "2026-12-07T00:00:00Z" },
-      { name: "CLAUDE_ACCOUNT_SE_API_KEY_3", updated: "2026-12-07T00:00:00Z" },
-      { name: "CLAUDE_ACCOUNT_SE_BASE_URL", updated: "2026-12-07T00:00:00Z" },
-    ];
-    const vals: Record<string, string> = { CLAUDE_ACCOUNT_SE_API_KEY_2: "sk-two", CLAUDE_ACCOUNT_SE_API_KEY_3: "sk-three", CLAUDE_ACCOUNT_SE_BASE_URL: "https://gw.example.com" };
-    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
-      ...server(posts, puts, updates),
-      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
-      [`POST ${URL}/api/secrets/reveal`]: (r: { body?: string | null }) => {
-        const b = JSON.parse(r.body!);
-        return { body: { values: Object.fromEntries((b.names as string[]).filter((n) => vals[n]).map((n) => [n, vals[n]])) } };
-      },
-      [`PUT ${URL}/api/secrets`]: (r: { body?: string | null }) => {
-        const b = JSON.parse(r.body!); sent.push(b);
-        keys = keys.filter((k) => k.name !== b.name);
-        if (b.value) { keys.push({ name: b.name, updated: "2026-12-07T00:00:00Z" }); vals[b.name] = b.value; }
-        return { body: { secrets: keys } };
-      },
-    } });
-    await app.press("id:user-menu");
-    await app.press("id:settings");
-    await app.press("id:settings-tab-claude");
-    await app.waitFor("text:Claude · API Key · Host · priority 0");
-    await app.press("id:account-se");
-    // the key in use (the lowest number) is the one shown
-    await app.waitFor("id:account-cred-claude_account_se_api_key_2-show");
-    expect(app.count("id:account-cred-claude_account_se_api_key_3-show")).toBe(0);
-    await app.waitFor("text:https://gw.example.com");
-    await app.press("id:account-save");
-    await app.waitUntil(() => sent.length === 3);
-    expect(sent).toEqual([
-      { name: "CLAUDE_ACCOUNT_SE_API_KEY", value: "sk-two" },
-      { name: "CLAUDE_ACCOUNT_SE_API_KEY_2", value: null },
-      { name: "CLAUDE_ACCOUNT_SE_API_KEY_3", value: null },
-    ]);
-    expect(keys.map((k) => k.name).sort()).toEqual(["CLAUDE_ACCOUNT_SE_API_KEY", "CLAUDE_ACCOUNT_SE_BASE_URL"]);
-  });
 
-  test("AI accounts show what the machines report, and a machine lists its accounts by the same names", async () => {
-    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
-    const keys = [{ name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" }];
-    const st = { ...status, hosts: [{ ...status.hosts[0], accounts: [
-      { cli: "claude", name: "gw", label: "Gateway", auth: "api", mode: "auto", identity: "gw.example.com", state: "cooldown", until: ts(90) },
-      { cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok", active: true },
-    ] }] };
-    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
-      ...server(posts, puts, updates),
-      [`GET ${URL}/api/status`]: { body: st },
-      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
-    } });
-    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
-    await app.waitFor("id:auth-row-claude-gw");
-    // the name from Settings, then how it signs in; no "Available" badge on every idle row
-    expect(app.shows("text:Gateway")).toBe(true);
-    expect(app.shows("text:API Key · gw.example.com")).toBe(true);
-    expect(app.shows("text:Available")).toBe(false);
-    await app.press("id:user-menu");
-    await app.press("id:settings");
-    await app.press("id:settings-tab-claude");
-    await app.waitFor("id:account-status-gw-cooldown");
-    await app.waitFor("id:account-status-codex.default-ok");
-    expect(app.shows("text:Ready")).toBe(true);
-    // multi-account Claude shows Active when a host marks one active; single-account Codex shows Ready instead of In use
-    expect(app.shows("text:In use · linux-box")).toBe(false);
-    // no switch on the rows: pausing lives in the editor
-    expect(app.count("id:account-enabled-gw")).toBe(0);
-  });
 
-  test("local Claude login appears in AI accounts without a shared token, and priority is hidden for single-account CLIs", async () => {
-    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
-    const st = { ...status, hosts: [{ ...status.hosts[0], caps: [...status.hosts[0].caps, "cli:claude", "cli:opencode"], accounts: [
-      { cli: "claude", name: "default", auth: "oauth", mode: "auto", state: "cooldown", until: ts(120) },
-      { cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok", active: true },
-      { cli: "opencode", name: "default", auth: "oauth", mode: "auto", state: "ok", active: true },
-    ] }] };
-    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
-      ...server(posts, puts, updates),
-      [`GET ${URL}/api/status`]: { body: st },
-      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [] } }),
-    } });
-    await app.press("id:user-menu");
-    await app.press("id:settings");
-    await app.press("id:settings-tab-claude");
-    await app.waitFor("id:account-default");
-    await app.waitFor("id:account-status-default-cooldown");
-    await app.waitFor("id:account-status-codex.default-ok");
-    await app.waitFor("id:account-status-opencode.default-ok");
-    expect(app.shows("text:Add Claude account")).toBe(true);
-    expect(app.shows("text:OpenCode · each machine's own login")).toBe(true);
-    expect(app.shows("text:/priority 0/")).toBe(false);
-  });
 
   test("Models & fallback configures fallback order and models for all four roles", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
     let view: Record<string, any> = {
-      current: { claude_accounts: { "codex.default": { enabled: false } } },
+      current: {},
       effective: {
         agents: [],
         autonomy: "onboarding",
@@ -3635,9 +3419,9 @@ describe("commands", () => {
     const st = { ...status, hosts: [{ ...status.hosts[0], caps: [...status.hosts[0].caps, "cli:claude", "cli:codex", "cli:agy", "cli:opencode", "cli:devin"], models: {
       claude: [{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" }, { id: "claude-special-9" }],
     }, accounts: [
-      { cli: "claude", name: "default", auth: "oauth", mode: "auto", state: "cooldown", until: ts(120) },
-      { cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok" },
-      { cli: "agy", name: "default", auth: "oauth", mode: "auto", state: "ok" },
+      { cli: "claude", name: "default", enabled: true, auth: "oauth", state: "cooldown", until: ts(120) },
+      { cli: "codex", name: "default", enabled: false, auth: "oauth", state: "ok" },
+      { cli: "agy", name: "default", enabled: true, auth: "oauth", state: "ok" },
     ] }] };
     const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
       ...server(posts, puts, updates),
@@ -3743,7 +3527,7 @@ describe("commands", () => {
         caps: [...status.hosts[0].caps, "cli:claude", "cli:codex", "cli:agy", "cli:opencode"],
         accounts: [
           {
-            cli: "claude", name: "default", auth: "oauth", mode: "auto", state: "ok", active: true,
+            cli: "claude", name: "default", enabled: true, auth: "oauth", state: "ok", active: true,
             cooling_models: [{ model: "claude-haiku-5-5", until: new Date(ts(90)).toISOString() }],
             quota: {
               source: "api", updated_at: new Date().toISOString(), status: "warning",
@@ -3754,7 +3538,7 @@ describe("commands", () => {
             },
           },
           {
-            cli: "codex", name: "default", auth: "oauth", mode: "auto", state: "ok",
+            cli: "codex", name: "default", enabled: true, auth: "oauth", state: "ok",
             quota: {
               source: "api", updated_at: new Date().toISOString(), status: "ok",
               windows: [
@@ -3764,7 +3548,7 @@ describe("commands", () => {
             },
           },
           {
-            cli: "agy", name: "default", auth: "oauth", mode: "auto", state: "ok",
+            cli: "agy", name: "default", enabled: true, auth: "oauth", state: "ok",
             quota: {
               source: "cli", updated_at: new Date().toISOString(), status: "ok",
               windows: [
@@ -3774,7 +3558,7 @@ describe("commands", () => {
             },
           },
           {
-            cli: "opencode", name: "default", auth: "oauth", mode: "auto", state: "ok",
+            cli: "opencode", name: "default", enabled: true, auth: "oauth", state: "ok",
             quota: {
               source: "cli", updated_at: new Date().toISOString(), plan: "Go", status: "ok",
               windows: [
@@ -3797,13 +3581,13 @@ describe("commands", () => {
     await app.press("id:user-menu");
     await app.press("id:settings");
     await app.press("id:settings-tab-claude");
-    await app.waitFor("id:account-quota-default");
-    expect(app.shows("id:account-default >> text:/5h 27% left/")).toBe(true);
-    expect(app.shows("id:account-default >> text:/7d 10% left/")).toBe(true);
-    expect(app.shows("id:account-default >> text:/claude-haiku-5-5/")).toBe(true);
-    expect(app.shows("id:account-codex.default >> text:/5h 64% left/")).toBe(true);
-    expect(app.shows("id:account-agy.default >> text:/Gemini 3 Pro 45% left/")).toBe(true);
-    expect(app.shows("id:account-opencode.default >> text:/Go · 5h 100% left · 7d 88% left · 30d 60% left/")).toBe(true);
+    await app.waitFor("id:account-quota-linux-box-claude");
+    expect(app.shows("id:account-linux-box-claude >> text:/5h 27% left/")).toBe(true);
+    expect(app.shows("id:account-linux-box-claude >> text:/7d 10% left/")).toBe(true);
+    expect(app.shows("id:account-linux-box-claude >> text:/claude-haiku-5-5/")).toBe(true);
+    expect(app.shows("id:account-linux-box-codex >> text:/5h 64% left/")).toBe(true);
+    expect(app.shows("id:account-linux-box-agy >> text:/Gemini 3 Pro 45% left/")).toBe(true);
+    expect(app.shows("id:account-linux-box-opencode >> text:/Go · 5h 100% left · 7d 88% left · 30d 60% left/")).toBe(true);
     await app.press("id:account-refresh-quota");
     await app.waitUntil(() => quotaRefreshes === 1);
     await app.press("id:settings-tab-models");
@@ -3813,149 +3597,182 @@ describe("commands", () => {
     expect(app.shows("id:fallback-badge-execution-0 >> text:Active")).toBe(true);
   });
 
-  test("OpenCode's account row appears when a machine reports it in its capabilities, ordered after Codex", async () => {
-    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
-    const h = status.hosts[0];
-    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
-      ...server(posts, puts, updates),
-      [`GET ${URL}/api/status`]: { body: { ...status, hosts: [{ ...h, caps: [...h.caps, "cli:opencode"] }] } },
-      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [] } }),
-    } });
-    await app.press("id:user-menu");
-    await app.press("id:settings");
-    await app.press("id:settings-tab-claude");
-    await app.waitFor("id:account-opencode.default");
-    expect(app.shows("text:OpenCode · each machine's own login")).toBe(true);
-    expect(app.shows("text:/priority 0/")).toBe(false);
-    expect(app.layout("id:account-codex.default")!.y).toBeLessThan(app.layout("id:account-opencode.default")!.y);
-    await app.press("id:account-opencode.default");
-    await app.waitFor("id:account-editor");
-    expect(app.shows("text:/opencode auth login/")).toBe(true);
-    await app.clear("id:account-priority");
-    await app.type("id:account-priority", "-1");
-    await app.press("id:account-save");
-    await app.waitUntil(() => puts.some((p) => p.claude_accounts?.["opencode.default"]));
-    expect(puts.find((p) => p.claude_accounts?.["opencode.default"]).claude_accounts).toEqual({ "opencode.default": { label: "", priority: -1 } });
+
+
+
+  test("Escape in a settings dialog's field closes the dialog, not the page", async () => {
+    for (const platform of ["macos", "windows", "linux"] as const) {
+      const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform, network: server([], [], { n: 0 }) });
+      await app.press("id:user-menu");
+      await app.press("id:settings");
+      await app.press("id:settings-tab-commands");
+      await app.press("id:command-new");
+      await app.waitFor("id:command-name");
+      await app.type("id:command-name", "x");
+      await app.keyboard.press("Escape");
+      await app.waitUntil(() => app.count("id:command-name") === 0);
+      expect(app.count("id:command-new")).toBe(1);
+    }
   });
 
-  test("a machine reporting an OpenCode account shows it on the machine page and in AI accounts", async () => {
+  test("AI accounts are grouped by machine: per-CLI switch saves fleet.host_clis, identity and state show", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
-    const h = status.hosts[0];
-    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
-      ...server(posts, puts, updates),
-      [`GET ${URL}/api/status`]: { body: { ...status, hosts: [{ ...h, accounts: [...h.accounts, { cli: "opencode", name: "default", state: "ok", active: true }] }] } },
-      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [] } }),
-    } });
-    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
-    await app.waitFor("id:auth-opencode");
-    expect(app.shows("id:auth-opencode >> text:OpenCode")).toBe(true);
-    expect(app.shows("id:auth-row-opencode-default")).toBe(true);
-    await app.press("id:user-menu");
-    await app.press("id:settings");
-    await app.press("id:settings-tab-claude");
-    await app.waitFor("id:account-opencode.default");
-    await app.waitFor("id:account-status-opencode.default-ok");
-  });
-
-  test("an account's cooldown names the machines cooling and drops one already over", async () => {
-    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
-    const keys = [{ name: "CLAUDE_ACCOUNT_GW_API_KEY", updated: "2026-12-01T00:00:00Z" }, { name: "CLAUDE_ACCOUNT_OLD_API_KEY", updated: "2026-12-01T00:00:00Z" }];
     const h = status.hosts[0];
     const st = { ...status, hosts: [
       { ...h, accounts: [
-        { cli: "claude", name: "gw", auth: "api", mode: "auto", state: "cooldown", until: ts(90) },
-        { cli: "claude", name: "old", auth: "api", mode: "auto", state: "cooldown", until: ts(30) },
+        { cli: "claude", name: "default", enabled: true, state: "ok", identity: "claude@example.com" },
+        { cli: "codex", name: "default", enabled: true, state: "cooldown", until: ts(90), identity: "gw.example.com" },
       ] },
-      { ...h, host: "mac-box", accounts: [
-        { cli: "claude", name: "gw", auth: "api", mode: "auto", state: "ok", active: true },
-        { cli: "claude", name: "old", auth: "api", mode: "auto", state: "ok" },
+      { ...h, host: "mac-mini", primary: false, accounts: [
+        { cli: "claude", name: "default", enabled: false, state: "ok", identity: "mini@example.com" },
       ] },
     ] };
     const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
       ...server(posts, puts, updates),
       [`GET ${URL}/api/status`]: { body: st },
-      [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
     } });
     await app.press("id:user-menu");
     await app.press("id:settings");
     await app.press("id:settings-tab-claude");
-    await app.waitFor("id:account-status-gw-cooldown");
-    expect(app.shows("text:Active · mac-box")).toBe(true);
-    expect(app.shows("text:/^Cooling down · linux-box until /")).toBe(true);
-    // the heartbeat still says "cooldown" but its time is over: no badge claiming a past time
-    expect(app.count("id:account-status-old-cooldown")).toBe(0);
+    await app.waitFor("id:machine-accounts-linux-box");
+    await app.waitFor("id:machine-accounts-mac-mini");
+    await app.waitFor("id:account-linux-box-claude");
+    await app.waitFor("id:account-linux-box-codex");
+    await app.waitFor("id:account-mac-mini-claude");
+    expect(app.shows("id:account-linux-box-codex >> text:gw.example.com")).toBe(true);
+    expect(app.shows("id:account-state-linux-box-codex >> text:/Cooling down/")).toBe(true);
+    expect(app.shows("id:account-login-linux-box-claude")).toBe(true);
+    expect(app.accessibility("id:account-enabled-linux-box-claude")?.checked).toBe("true");
+    expect(app.accessibility("id:account-enabled-mac-mini-claude")?.checked).toBe("false");
+    // no add/edit/delete/priority/pin UI remains
+    expect(app.count("id:account-new")).toBe(0);
+    expect(app.count("id:account-editor")).toBe(0);
+    // turning a CLI off saves the remaining allowed CLIs for that machine
+    await app.press("id:account-enabled-linux-box-codex");
+    await app.waitUntil(() => puts.some((p) => p.fleet?.host_clis?.["linux-box"]));
+    expect(puts.find((p) => p.fleet?.host_clis?.["linux-box"]).fleet.host_clis).toEqual({ "linux-box": ["claude"] });
+    await app.waitUntil(() => app.shows("id:account-enabled-linux-box-codex"));
+    expect(app.accessibility("id:account-enabled-linux-box-codex")?.checked).toBe("false");
+    // the switch stays off after leaving and re-entering the tab, before the host reports a new heartbeat
+    await app.wait(50);
+    await app.press("id:settings-tab-models");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-enabled-linux-box-codex");
+    expect(app.accessibility("id:account-enabled-linux-box-codex")?.checked).toBe("false");
   });
 
-  test("Escape in a settings dialog's field closes the dialog, not the page", async () => {
-    for (const platform of ["macos", "windows", "linux"] as const) {
-      const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform, network: {
-        ...server([], [], { n: 0 }),
-        [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: [{ name: "CLAUDE_ACCOUNT_HUACNLEE_APPLY_TOKEN", updated: "2026-12-05T00:00:00Z" }] } }),
-      } });
-      await app.press("id:user-menu");
-      await app.press("id:settings");
-      await app.press("id:settings-tab-claude");
-      await app.press("id:account-huacnlee_apply");
-      await app.waitFor("id:account-label");
-      await app.type("id:account-label", "x");
-      await app.keyboard.press("Escape");
-      await app.waitUntil(() => app.count("id:account-label") === 0);
-      expect(app.count("id:account-huacnlee_apply")).toBe(1);
-    }
-  });
-
-  test("settings renames a Claude account and sets its priority", async () => {
+  test("Log in posts start, then shows the link/device code, accepts a code and cancels", async () => {
     const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
-    const keys = [{ name: "CLAUDE_ACCOUNT_HUACNLEE_APPLY_TOKEN", updated: "2026-12-05T00:00:00Z" }];
+    const calls: unknown[] = [];
+    const h = status.hosts[0];
+    const st = { ...status, hosts: [{ ...h, accounts: [
+      { cli: "claude", name: "default", enabled: true, state: "login", identity: "claude@example.com" },
+      { cli: "codex", name: "default", enabled: true, state: "login", identity: "codex@example.com",
+        login: { id: "L-0042", url: "https://login.example/auth", code: "ABCD-1234", needs_code: true, started: Date.now() } },
+    ] }] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: st },
+      [`POST ${URL}/api/fleet/login`]: (r: { body?: string | null }) => { calls.push(JSON.parse(r.body!)); return { body: { ok: true } }; },
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-login-linux-box-claude");
+    await app.press("id:account-login-linux-box-claude");
+    await app.waitUntil(() => calls.length === 1);
+    expect(calls[0]).toEqual({ host: "linux-box", cli: "claude", action: "start" });
+    await app.waitFor("id:account-login-waiting-linux-box-claude");
+    expect(app.shows("id:account-login-waiting-linux-box-claude >> text:/Waiting for linux-box/")).toBe(true);
+    // a running login shows the link, device code and code field; submitting and cancelling post their actions
+    await app.waitFor("id:account-login-panel-linux-box-codex");
+    expect(app.shows("id:account-login-link-linux-box-codex")).toBe(true);
+    expect(app.shows("text:https://login.example/auth")).toBe(true);
+    expect(app.shows("id:account-login-code-value-linux-box-codex")).toBe(true);
+    expect(app.shows("text:/ABCD-1234/")).toBe(true);
+    await app.type("id:account-login-code-linux-box-codex", "MY-CODE");
+    await app.press("id:account-login-submit-linux-box-codex");
+    await app.waitUntil(() => calls.length === 2);
+    expect(calls[1]).toEqual({ host: "linux-box", cli: "codex", action: "code", id: "L-0042", code: "MY-CODE" });
+    await app.press("id:account-login-cancel-linux-box-codex");
+    await app.waitUntil(() => calls.length === 3);
+    expect(calls[2]).toEqual({ host: "linux-box", cli: "codex", action: "cancel", id: "L-0042" });
+    // the link opens in the browser
+    await app.press("id:account-login-link-linux-box-codex");
+    await app.waitUntil(() => app.openedUrls().includes("https://login.example/auth"));
+  });
+
+  test("a login panel updates live when the link and device code arrive", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const h = status.hosts[0];
+    let login: { id: string; url: string; code?: string; needs_code: boolean; started: number } = { id: "L-0042", url: "", needs_code: true, started: Date.now() };
+    const statusBody = () => ({ ...status, hosts: [{ ...h, accounts: [
+      { cli: "claude", name: "default", enabled: true, state: "login", identity: "claude@example.com", login },
+    ] }] });
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", clock: {}, network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: () => ({ body: statusBody() }),
+    } });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-claude");
+    await app.waitFor("id:account-login-panel-linux-box-claude");
+    expect(app.shows("text:Waiting for the sign-in link…")).toBe(true);
+    expect(app.count("id:account-login-link-linux-box-claude")).toBe(0);
+    login = { ...login, url: "https://login.example/auth", code: "ABCD-1234" };
+    await app.clock!.fastForward(120_000);
+    await app.waitFor("id:account-login-link-linux-box-claude");
+    expect(app.shows("text:https://login.example/auth")).toBe(true);
+    expect(app.shows("text:/ABCD-1234/")).toBe(true);
+  });
+
+  test("settings shows legacy AI-account secrets under Keys so the owner can delete them", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const sent: any[] = [];
+    let keys: { name: string; updated: string }[] = [{ name: "CLAUDE_ACCOUNT_WORK_TOKEN", updated: "2026-12-01T00:00:00Z" }];
     const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
       ...server(posts, puts, updates),
       [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
+      [`PUT ${URL}/api/secrets`]: (r: { body?: string | null }) => {
+        const b = JSON.parse(r.body!); sent.push(b);
+        keys = keys.filter((k) => k.name !== b.name);
+        return { body: { secrets: keys } };
+      },
     } });
     await app.press("id:user-menu");
     await app.press("id:settings");
-    await app.press("id:settings-tab-claude");
-    await app.press("id:account-huacnlee_apply");
-    await app.waitFor("id:account-label");
-    // the token shows as a label (masked when its value can be read, else when it was saved), not as an empty field
-    expect(app.count("id:account-token")).toBe(0);
-    await app.waitFor("id:account-cred-claude_account_huacnlee_apply_token");
-    // the on/off switch lives in the editor, not on the list row
-    expect(app.count("id:account-enabled")).toBe(1);
-    // the current name and priority are filled in, not only shown as placeholders
-    expect(app.value("id:account-label")).toBe("huacnlee_apply");
-    expect(app.value("id:account-priority")).toBe("0");
-    // Escape closes the dialog and stays on the settings page
-    await app.keyboard.press("escape");
-    await app.waitUntil(() => app.count("id:account-label") === 0);
-    expect(app.count("id:account-huacnlee_apply")).toBe(1);
-    await app.press("id:account-huacnlee_apply");
-    await app.waitFor("id:account-label");
-    await app.clear("id:account-label");
-    await app.type("id:account-label", "Longbridge");
-    await app.clear("id:account-priority");
-    await app.type("id:account-priority", "5");
-    await app.press("id:account-save");
-    await app.waitUntil(() => puts.some((p) => p.claude_accounts));
-    expect(puts.find((p) => p.claude_accounts).claude_accounts).toEqual({ huacnlee_apply: { label: "Longbridge", priority: 5 } });
-    // Codex is configured the same way
-    await app.press("id:account-codex.default");
-    await app.clear("id:account-priority");
-    await app.type("id:account-priority", "-1");
-    await app.press("id:account-save");
-    await app.waitUntil(() => puts.some((p) => p.claude_accounts?.["codex.default"]));
-    expect(puts.find((p) => p.claude_accounts?.["codex.default"]).claude_accounts).toEqual({ "codex.default": { label: "", priority: -1 } });
-    // pausing an account is done in its editor and saved with it; the list row only says "Paused"
-    await app.waitUntil(() => app.count("id:account-editor") === 0);
-    expect(app.count("id:account-enabled-huacnlee_apply")).toBe(0);
-    await app.press("id:account-huacnlee_apply");
-    await app.waitFor("id:account-enabled");
-    await app.press("id:account-enabled");
-    await app.press("id:account-save");
-    await app.waitUntil(() => puts.some((p) => p.claude_accounts?.huacnlee_apply?.enabled === false));
-    expect(puts.find((p) => p.claude_accounts?.huacnlee_apply?.enabled === false).claude_accounts.huacnlee_apply.enabled).toBe(false);
-    await app.waitFor("id:account-status-huacnlee_apply-paused");
-    if (process.env.NOOP_SHOT) await app.screenshot(`${process.env.NOOP_SHOT}/accounts.png`);
+    await app.press("id:settings-tab-mcp");
+    await app.waitFor("id:secret-row-CLAUDE_ACCOUNT_WORK_TOKEN");
+    await app.press("id:secret-row-CLAUDE_ACCOUNT_WORK_TOKEN");
+    await app.press("id:secret-delete");
+    await app.waitUntil(() => sent.length === 1);
+    expect(sent[0]).toEqual({ name: "CLAUDE_ACCOUNT_WORK_TOKEN", value: null });
   });
+
+  test("machine page shows the same AI accounts block", async () => {
+    const posts: { text: string; reply_to?: string }[] = [], puts: any[] = [], updates = { n: 0 };
+    const h = status.hosts[0];
+    const st = { ...status, hosts: [{ ...h, accounts: [
+      { cli: "claude", name: "default", enabled: true, state: "ok", identity: "claude@example.com" },
+      { cli: "codex", name: "default", enabled: true, state: "login" },
+    ] }] };
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 800, platform: "macos", network: {
+      ...server(posts, puts, updates),
+      [`GET ${URL}/api/status`]: { body: st },
+    } });
+    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await app.waitFor("id:machine-accounts-linux-box");
+    await app.waitFor("id:account-linux-box-claude");
+    await app.waitFor("id:account-enabled-linux-box-claude");
+    expect(app.shows("id:account-login-linux-box-codex")).toBe(true);
+    expect(app.shows("id:account-state-linux-box-codex >> text:/Sign-in needed/")).toBe(true);
+    await app.press("id:account-enabled-linux-box-claude");
+    await app.waitUntil(() => puts.some((p) => p.fleet?.host_clis?.["linux-box"]));
+    expect(puts.find((p) => p.fleet?.host_clis?.["linux-box"]).fleet.host_clis).toEqual({ "linux-box": ["codex"] });
+    await app.wait(50);
+    expect(app.accessibility("id:account-enabled-linux-box-claude")?.checked).toBe("false");
+  });
+
 
   test("settings connects Slack: turn it on, paste the two tokens, and set what Noop may answer", async () => {
     const puts: any[] = [], sent: any[] = [];

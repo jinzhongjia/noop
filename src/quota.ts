@@ -9,18 +9,15 @@ import {
   type QuotaBackoff,
   type QuotaWindow,
   accountEnv,
+  accountGateway,
   accounts,
   claudeOAuthToken,
   codexGatewayAuth,
-  enabled,
   getQuotaBackoff,
   recordObservedQuota,
   setQuotaBackoff,
-  sharedValue,
-  usesGateway,
 } from "./accounts";
 import { AGENT_CLIS, type Cfg, L } from "./core";
-import { cachedSecrets } from "./secrets";
 
 export { parseAgyTurnError } from "./acp-run";
 
@@ -229,22 +226,17 @@ function parseClaudeCredToken(raw: string): string | null {
 }
 
 export function readLocalClaudeOAuthToken(a: Account): string | null {
-  if (a.auth === "api" || (!a.auth && usesGateway(a))) return null;
-  if (a.shared) {
-    if (a.auth !== "oauth") return null;
-    return sharedValue(cachedSecrets(), `CLAUDE_ACCOUNT_${a.shared}_TOKEN`) || null;
-  }
+  if (accountGateway(a)) return null;
   const saved = claudeOAuthToken(a);
   if (saved) return saved;
-  const dir = a.default ? join(homedir(), ".claude") : a.dir;
-  const credFile = join(dir, ".credentials.json");
+  const credFile = join(homedir(), ".claude", ".credentials.json");
   if (existsSync(credFile)) {
     try {
       const tok = parseClaudeCredToken(readFileSync(credFile, "utf8"));
       if (tok) return tok;
     } catch {}
   }
-  if (a.default && process.platform === "darwin") {
+  if (process.platform === "darwin") {
     try {
       const r = Bun.spawnSync(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"], { stdout: "pipe", stderr: "pipe" });
       if (r.exitCode === 0) return parseClaudeCredToken(r.stdout.toString().trim());
@@ -446,7 +438,7 @@ export async function fetchAgyQuota(
   a: Account,
   opts?: { spawn?: typeof Bun.spawn; now?: () => number },
 ): Promise<{ ok: boolean; quota?: AccountQuota; error?: string }> {
-  if (a.auth === "api" || usesGateway(a)) return { ok: false, error: "API key account has no subscription quota" };
+  if (accountGateway(a)) return { ok: false, error: "API key account has no subscription quota" };
   const spawn = opts?.spawn ?? Bun.spawn;
   const nowMs = (opts?.now ?? Date.now)();
   try {
@@ -600,8 +592,7 @@ export function parseOpenCodeZenGo(body: unknown, now = new Date()): AccountQuot
 }
 
 export function readLocalOpenCodeGoKey(a: Account): string | null {
-  if (a.auth === "api" && a.api_key) return a.api_key;
-  const dataHome = a.default ? (process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")) : a.dir;
+  const dataHome = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share");
   const authFile = join(dataHome, "opencode", "auth.json");
   if (!existsSync(authFile)) return null;
   try {
@@ -623,34 +614,32 @@ export async function fetchOpenCodeQuota(
   const nowMs = (opts?.now ?? Date.now)();
   const fallbackKey = opts?.key ?? readLocalOpenCodeGoKey(a);
 
-  if (a.auth !== "api") {
-    try {
-      const proc = spawn(["opencode", "api", "--standalone", "experimental.usage.limits"], {
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        env: { ...process.env, ...accountEnv(a), NO_COLOR: "1" },
-      });
-      const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 15_000);
-      const [out, , code] = await Promise.all([
-        new Response(proc.stdout as ReadableStream<Uint8Array>).text(),
-        new Response(proc.stderr as ReadableStream<Uint8Array>).text(),
-        proc.exited,
-      ]);
-      clearTimeout(timer);
-      if (code === 0) {
-        let doc: any = undefined;
-        try { doc = JSON.parse(out); } catch {}
-        if (doc !== undefined) {
-          const quota = parseOpenCodeUsageLimits(doc, new Date(nowMs));
-          if (quota) return { ok: true, quota };
-          if (doc?.data !== undefined && !fallbackKey) {
-            return { ok: false, skipped: "no OpenCode Go subscription" };
-          }
+  try {
+    const proc = spawn(["opencode", "api", "--standalone", "experimental.usage.limits"], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, ...accountEnv(a), NO_COLOR: "1" },
+    });
+    const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 15_000);
+    const [out, , code] = await Promise.all([
+      new Response(proc.stdout as ReadableStream<Uint8Array>).text(),
+      new Response(proc.stderr as ReadableStream<Uint8Array>).text(),
+      proc.exited,
+    ]);
+    clearTimeout(timer);
+    if (code === 0) {
+      let doc: any = undefined;
+      try { doc = JSON.parse(out); } catch {}
+      if (doc !== undefined) {
+        const quota = parseOpenCodeUsageLimits(doc, new Date(nowMs));
+        if (quota) return { ok: true, quota };
+        if (doc?.data !== undefined && !fallbackKey) {
+          return { ok: false, skipped: "no OpenCode Go subscription" };
         }
       }
-    } catch {}
-  }
+    }
+  } catch {}
 
   if (!fallbackKey) return { ok: false, skipped: "no OpenCode Go subscription" };
 
@@ -684,11 +673,11 @@ export async function fetchOpenCodeQuota(
 export async function refreshAllQuotas(cfg: Cfg, which: (cli: string) => boolean = (c) => !!Bun.which(c)): Promise<QuotaRefreshResult[]> {
   const targets = ["claude", "codex", "agy", "opencode"]
     .filter((c) => AGENT_CLIS.includes(c) && which(c))
-    .flatMap((cli) => accounts(cfg, cli).filter((a) => enabled(a, cfg)));
+    .flatMap((cli) => accounts(cfg, cli));
 
   const settled = await Promise.allSettled(targets.map(async (a): Promise<QuotaRefreshResult> => {
     if (a.cli === "claude") {
-      if (a.auth === "api" || (!a.auth && usesGateway(a))) return { cli: a.cli, name: a.name, ok: false, skipped: "api/gateway" };
+      if (accountGateway(a)) return { cli: a.cli, name: a.name, ok: false, skipped: "api/gateway" };
       const r = await fetchClaudeQuota(a);
       if (r.ok && r.quota) recordObservedQuota(a, r.quota, { authoritative: true });
       return { cli: a.cli, name: a.name, ...r };
@@ -700,7 +689,7 @@ export async function refreshAllQuotas(cfg: Cfg, which: (cli: string) => boolean
       return { cli: a.cli, name: a.name, ...r };
     }
     if (a.cli === "agy") {
-      if (a.auth === "api" || usesGateway(a)) return { cli: a.cli, name: a.name, ok: false, skipped: "api/gateway" };
+      if (accountGateway(a)) return { cli: a.cli, name: a.name, ok: false, skipped: "api/gateway" };
       const r = await fetchAgyQuota(a);
       if (r.ok && r.quota) recordObservedQuota(a, r.quota, { authoritative: true });
       return { cli: a.cli, name: a.name, ...r };

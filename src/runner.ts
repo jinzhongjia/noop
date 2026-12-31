@@ -14,7 +14,7 @@ import { acpMessages } from "./acp-run";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, executionModel, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
 import { claudeDisallowed, opencodeDenies } from "./gates";
@@ -24,7 +24,7 @@ import { beginRunSnapshot } from "./snapshot";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
 import { acpMcpServers, claudeMcpConfig, codexMcpLaunch, mcpServers, opencodeMcpLaunch, usableMcp, withOAuth } from "../app/mcp-servers";
-import { type Account, accountEnv, accounts, claudeAuthArgs, classify, networkBlocked, onAccounts, recordObservedQuota, usable } from "./accounts";
+import { type Account, accountEnv, accounts, classify, networkBlocked, onAccounts, recordObservedQuota, usable } from "./accounts";
 import { parseClaudeRateLimitEvent } from "./quota";
 import { sharedSecrets } from "./secrets";
 import { slackDir } from "./slack";
@@ -396,22 +396,14 @@ export function agyPrintCommand(rules: string[] | null, model = ""): string[] {
 
 /** The private files of one Devin or Antigravity run, in a 0700 folder removed when it ends: the gate list the adapter
  *  checks permission requests against, and Devin's own run config (src/devin-config.ts) whose hook enforces `policy`. */
-/** What the account changes on the command line (accountEnv marks it): Antigravity's Gemini API-key mode is a
- *  `modelProvider` setting in print mode and an ACP sign-in method over ACP, and Devin's other accounts run
- *  in-process, away from the background daemon that holds the machine's own login. A custom command is left alone. */
+/** What the CLI's own sign-in changes on the command line: over ACP, Antigravity's sign-in is picked in the session
+ *  (acp-run --auth) and put back for the owner's editor afterwards. A custom command is left alone. */
 export function accountArgv(cmd: string[], env: Record<string, string | undefined>): string[] {
   const out = [...cmd];
   const bin = (name: string) => out.findIndex((c) => c === name);
-  if (env.NOOP_AGY_PROVIDER && bin("agy") >= 0) {
-    const i = bin("agy"), s = out.indexOf("--settings", i);
-    if (s < 0) out.splice(i + 1, 0, "--settings", JSON.stringify({ modelProvider: env.NOOP_AGY_PROVIDER }));
-    else { try { out[s + 1] = JSON.stringify({ ...JSON.parse(out[s + 1]!), modelProvider: env.NOOP_AGY_PROVIDER }); } catch {} }
-  }
-  // over ACP, the sign-in is picked in the session (acp-run --auth), and put back for the owner's editor afterwards
   const acp = acpRunIndex(out);
   if (env.NOOP_AGY_AUTH && acp >= 0 && bin("agy") > acp && !out.includes("--auth"))
     out.splice(acp + 1, 0, "--auth", env.NOOP_AGY_AUTH, "--auth-state", join(homedir(), ".gemini", "antigravity-cli", "cache", "acp-auth-state.json"));
-  if (env.NOOP_DEVIN_IN_PROCESS && bin("devin") >= 0 && !out.includes("--process-model")) out.splice(bin("devin") + 1, 0, "--process-model", "in-process");
   return out;
 }
 
@@ -541,7 +533,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   extraEnv: Record<string, string> = {}, retryEmpty = true, account?: Account): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const acp = cli === "devin" || cli === "agy" ? acpLaunch(cli, cfg, gateOverride) : { args: [] as string[], dir: undefined };
-  const cmd = accountArgv(cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]), extraEnv);
+  const cmd = accountArgv(cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args]), extraEnv);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
@@ -915,7 +907,7 @@ export async function runOneShot(o: {
   const env = accountEnv(o.account);
   const model = o.model.trim();
   const cmd = o.cli === "claude"
-    ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : []), ...claudeAuthArgs(env)]
+    ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : [])]
     : o.cli === "codex"
       ? ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), ...(o.lowReasoning ? ["-c", 'model_reasoning_effort="low"'] : []), "-"]
       // no read-only sandbox in OpenCode: the built-in plan agent is read-only
@@ -950,7 +942,7 @@ export async function runOneShot(o: {
  * `onFail` sees each failed attempt's output: the planner runs every tick, often while no task can start, so a network
  *  the model API refuses has to be reported from here too or a whole outage passes without a word. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string, onFail?: (output: string) => void): Promise<any> {
-  const steps = roleChain(cfg, "planner").filter((s) => Bun.which(s.cli));
+  const steps = roleChain(cfg, "planner").filter((s) => hostAllowsCli(cfg, s.cli) && Bun.which(s.cli));
   const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
   const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
   let log = "";
@@ -971,7 +963,7 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string, onFail
 
 /** One-shot structured call (used by the judge). Walks the judge's configured fallback chain in order. */
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const steps = roleChain(cfg, "judge").filter((s) => Bun.which(s.cli));
+  const steps = roleChain(cfg, "judge").filter((s) => hostAllowsCli(cfg, s.cli) && Bun.which(s.cli));
   const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
   const timeoutMs = (cfg.judge?.timeout_minutes ?? 10) * 60_000;
   let log = "";
