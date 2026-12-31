@@ -21,7 +21,8 @@ export type WriteOp =
   | { tool: "remember"; text: string; file: string }
   | { tool: "edit_memory"; file: string; match: string; text: string }
   | { tool: "answer_decision"; id: string; answer: string }
-  | { tool: "propose_model_config"; role?: string; steps?: { cli: string; model: string }[]; cli?: string; enabled?: boolean; reason?: string };
+  | { tool: "propose_model_config"; role?: string; steps?: { cli: string; model: string }[]; cli?: string; enabled?: boolean; reason?: string }
+  | { tool: "propose_work_dirs"; dirs: string[]; host?: string; reason: string };
 
 export interface ToolStore {
   /** One data-repo file (path relative to the data root), or null. */
@@ -39,6 +40,8 @@ export interface ToolStore {
   github?(repo: string, number: number): Promise<Record<string, unknown>>;
   /** Which model each role uses and the fallback order (only where the config lives: the daemon). Whitelisted fields only. */
   models?(): Record<string, unknown>;
+  /** Configured and effective repo directories (global + per-host). The daemon only. */
+  workDirs?(): Record<string, unknown>;
   /** The interactive card guide (app/genui, docs/genui.md): all components, or only the named ones. The daemon only. */
   uiGuide?(components: string[]): string;
 }
@@ -305,6 +308,8 @@ export const TOOLS: Tool[] = [
     description: "Live state of a GitHub PR or issue (state, merged, review decision, checks, last commits/comments). Use it for any status question about a PR or issue." },
   { name: "get_model_config", title: "Models and fallback order", annotations: RO, only: "brain", inputSchema: obj({}),
     description: "Which CLI and model each stage uses (chat, execution = tasks/routines/PR review/reports, planner, judge), in fallback order, and which are cooling down now. Read-only; use it for any question about models or fallbacks." },
+  { name: "get_work_dirs", title: "Configured repository directories", annotations: RO, only: "brain", inputSchema: obj({}),
+    description: "Returns the global resources.work_dirs, per-host fleet.host_work_dirs overrides, and the effective work_dirs on the primary host. Read-only; read it before propose_work_dirs." },
   { name: "ui_guide", title: "Interactive card guide", annotations: RO, only: "brain",
     inputSchema: obj({ components: { type: "array", items: { type: "string" }, description: "Optional: only these components (e.g. [\"Table\", \"Compare\"]); omit for the overview of all" } }),
     description: "How to write an interactive card (OpenUI Lang) for the reply's optional ```openui block: syntax, components, rules. Read it before writing a card." },
@@ -352,6 +357,12 @@ export const TOOLS: Tool[] = [
       cli: str("A CLI to turn on or off everywhere (with enabled)"), enabled: { type: "boolean", description: "true adds the CLI to every chain, false removes it" },
       reason: str("Why, one or two sentences for the owner") }, ["reason"]), additionalProperties: false },
     description: "Propose a change to a fallback chain, or to which CLIs are on. This ONLY opens a decision card with the before/after; nothing changes until the owner approves it on the card, and you can never answer that card yourself. Read get_model_config first." },
+  { name: "propose_work_dirs", title: "Propose a work_dirs change", annotations: RW, write: true, only: "brain",
+    inputSchema: { ...obj({
+      dirs: { type: "array", maxItems: 8, description: "New directory list (e.g. [\"~/code\"]). Empty array [] clears a host override (only when host is given).", items: str("Absolute or ~/ directory path") },
+      host: str("Optional machine name from get_status/get_work_dirs; omit to change global resources.work_dirs"),
+      reason: str("Why, one or two sentences for the owner") }, ["dirs", "reason"]), additionalProperties: false },
+    description: "Opens a decision card with the before/after work_dirs (global or for one host). Nothing changes until the owner approves it on the card; you can never answer that card yourself." },
   { name: "answer_decision", title: "Answer a decision", annotations: RW, write: true,
     inputSchema: obj({ id: str("Decision id, e.g. D-0025"), answer: str("An option letter (A, B, …) or a free-text answer") }, ["id", "answer"]),
     description: "Answer a decision card (or change the answer the owner gave minutes ago), exactly like tapping an option in the Noop app. For a proposals card (P-…) the answer must start with the item numbers to do, all or none, then a colon and the owner's words: \"1,3: skip the rest\", \"2: not 1\"." },
@@ -439,7 +450,7 @@ export function writeOp(name: string, a: any, st: ToolStore): WriteOp | string {
       if (!DECISION_ID.test(id) || !answer) return "id (D-…) and answer required";
       const card = st.read(`decisions/open/${id}.md`) ?? st.read(`decisions/closed/${id}.md`);
       if (!card) return `decision ${id} not found`;
-      if (/^source: brain:propose-model-config$/m.test(card.text)) return `${id} changes settings: only the owner answers it, on the card itself`;
+      if (/^source: brain:propose-(?:model-config|work-dirs)$/m.test(card.text)) return `${id} changes settings: only the owner answers it, on the card itself`;
       return { tool: name, id, answer: answer.slice(0, 5000) };
     }
     case "propose_model_config": {
@@ -465,6 +476,24 @@ export function writeOp(name: string, a: any, st: ToolStore): WriteOp | string {
         op.cli = s(a.cli); op.enabled = a.enabled;
       } else return "give role+steps, or cli+enabled";
       return op;
+    }
+    case "propose_work_dirs": {
+      const allowed = ["dirs", "host", "reason"];
+      const extra = Object.keys(a).filter((k) => !allowed.includes(k));
+      if (extra.length) return `not allowed: ${extra.join(", ")} (only ${allowed.join(", ")})`;
+      const reason = s(a.reason);
+      if (!reason) return "reason required";
+      if (!Array.isArray(a.dirs) || a.dirs.length > 8 || a.dirs.some((x: unknown) => typeof x !== "string")) return "dirs must be an array of at most 8 strings";
+      let host: string | undefined;
+      if (a.host !== undefined) {
+        if (typeof a.host !== "string" || !/^[\w.-]{1,64}$/.test(a.host)) return "host must be a valid machine name";
+        const h = a.host;
+        const hosts: string[] = (st.status().hosts ?? []).map((x: any) => x?.host).filter((x: unknown): x is string => typeof x === "string" && !!x);
+        if (hosts.length && !hosts.includes(h)) return `unknown host ${h} (${hosts.join(", ")})`;
+        host = h;
+      }
+      if (a.host === undefined && a.dirs.length === 0) return "dirs cannot be empty for global resources.work_dirs";
+      return { tool: name, dirs: a.dirs.map((x: string) => x.trim()), ...(host ? { host } : {}), reason: reason.slice(0, 300) };
     }
   }
   return `unknown tool: ${name}`;
@@ -497,6 +526,7 @@ export async function runTool(st: ToolStore, name: string, a: any, base = ""): P
       try { return ok(await st.github(r.repo, r.number)); } catch (e) { return bad(`github_status failed: ${e instanceof Error ? e.message : e}`); }
     }
     case "get_model_config": return st.models ? ok(st.models()) : bad("model config is not reachable here");
+    case "get_work_dirs": return st.workDirs ? ok(st.workDirs()) : bad("work_dirs config is not reachable here");
     case "ui_guide": return st.uiGuide ? ok({ guide: st.uiGuide(Array.isArray(a.components) ? a.components.map(String).slice(0, 12) : []) }) : bad("cards are not available here");
     case "list_tasks": return ok({ tasks: listTasks(st, s(a.state) || "open", s(a.query), Number(a.limit) || 50, Number(a.offset) || 0) });
     case "get_task": {

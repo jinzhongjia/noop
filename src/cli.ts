@@ -4,13 +4,13 @@ import { plannerPins, relaxablePins } from "./pins";
 import { usageHeartbeat } from "./telemetry";
 import { guestCmd } from "./guest";
 import { $ } from "bun";
-import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
   type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, atFollowupLimit, fileId, guardMemory, heartbeat, hostCaps, hostAllowsCli, hostName, journal,
   list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, benchSlots, benchTasks, isBench, pull, readDoc, reconcileMoved, remember, workerDisabled, writeDoc,
 } from "./core";
-import { applyApprovedConfig, expireConfigCards, isConfigCard, proposeModelConfig } from "./model-proposal";
+import { applyApprovedConfig, expireConfigCards, isConfigCard, proposeModelConfig, proposeWorkDirs } from "./model-proposal";
 import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openCardIds, openDecision, returnIncomplete, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, judge, tellWithdrawn, withdrawDecision, tryDirectAction, isReplyCard, type DirectActionResult } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
@@ -35,7 +35,7 @@ import { prMergeCmd, pushCmd } from "./merge";
 import { prCarryCmd, prReviewCmd } from "./review";
 import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, localAttachments, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onAnswer, onSettingsSaved, startServer, status as hubStatus } from "./server";
-import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, logBrain, think } from "./brain";
+import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, workDirsView, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
 import { cloudMedia, startCloudBridge } from "./cloud";
 import { type HubOpts, dpopRefusal, hubFetch, rootAuth, stepUpSource, takeTotpFlag, tokenState } from "./hub";
@@ -60,6 +60,20 @@ import * as discord from "./discord";
 import { rollbackTask } from "./snapshot";
 import { strayWorkspaces, taskWorkspace, workspaceRoot } from "./workspaces";
 import { acquireCargoTarget, hasCargoProject, releaseCargoTarget, sccacheEnv, type CargoLease } from "./build-cache";
+
+/** Owner-facing result of applying an approved config proposal card. */
+export function formatConfigApplied(id: string, applied: string): string {
+  if (applied.startsWith("applied ")) return L(`${id}: ${applied}`, `${id}：已应用 ${applied.slice("applied ".length)}`);
+  if (applied.startsWith("not applied: ")) return L(`${id}: ${applied}`, `${id}：未应用：${applied.slice("not applied: ".length)}`);
+  return L(`${id}: ${applied}`, `${id}：未应用`);
+}
+
+/** Known machine names from the fleet/hosts heartbeats, plus this host. */
+export function knownHostNames(host: string): string[] {
+  const dir = P("fleet", "hosts");
+  const names = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)) : [];
+  return [...new Set([host, ...names])];
+}
 
 // ------------------------------------------------------------------ routines (scheduled task generators)
 const STATE = P("logs", "routine-state.json");
@@ -801,8 +815,9 @@ async function answerReplies(cfg: Cfg, host: string, queued: ReturnType<typeof p
     } else if (open.has(r.id) && await settle(r.id, () => closeDecision(r.id, r.answer, `owner(${r.source})`), `✔ ${r.id} owner answered via ${r.source}: ${r.answer}`,
       async () => { direct = await tryDirectAction(r.id, r.answer, cfg, host); })) {
       const applied = await applyApprovedConfig(r.id, host).catch((e) => { journal(host, `⚠️ ${r.id} config not applied: ${e}`); return "not applied"; });
-      if (applied) await notify(L(`${r.id}: ${applied}`, `${r.id}：${applied === "not applied" ? "未应用" : "已应用 " + applied.replace(/^applied /, "")}`), cfg);
-      if (direct?.handled) {
+      if (applied) {
+        await notify(formatConfigApplied(r.id, applied), cfg);
+      } else if (direct?.handled) {
         await notify(L(`Got ${r.id}: ${direct.summary}${direct.completed ? " — done" : " — task continues"}`, `收到 ${r.id}：${direct.summary}${direct.completed ? " — 已完成" : " — 任务继续"}`), cfg);
         if (!direct.completed) wakeDaemon();
       } else {
@@ -1780,6 +1795,7 @@ async function daemon(cfg: Cfg) {
   const store = localStore({
     status: hubStatus, feed: () => feed("", 2000), github: githubItem,
     uiGuide: (names) => uiGuide(names),
+    workDirs: () => workDirsView(loadConfig(), host),
     models: () => {
       const c = loadConfig();
       return modelConfigView(c, accountsInfo(c).flatMap((a) => [...(a.state === "cooldown" ? [{ cli: a.cli, until: a.until }] : []), ...(a.cooling_models ?? []).map((m) => ({ cli: a.cli, model: m.model, until: m.until }))]));
@@ -1794,7 +1810,8 @@ async function daemon(cfg: Cfg) {
       },
       amend_task: async (op) => { const title = await appendFollowUp(op.id, op.text); return title ? { ok: true, id: op.id, title } : { ok: false, error: `${op.id} cannot be continued` }; },
       cancel_task: async (op) => { const r = await cancelTask(op.id); return { ok: r === "cancelled", id: op.id, result: r }; },
-      propose_model_config: async (op) => proposeModelConfig(op, host),
+      propose_model_config: async (op) => { const res = proposeModelConfig(op, host); if (res.ok && res.card) wakeDaemon(); return res; },
+      propose_work_dirs: async (op) => { const res = proposeWorkDirs(op, host, loadConfig(), knownHostNames(host)); if (res.ok && res.card) wakeDaemon(); return res; },
       answer_decision: async (op) => {
         const open = existsSync(P("decisions", "open", `${op.id}.md`));
         if (isConfigCard(op.id)) return { ok: false, error: `${op.id} changes settings: only the owner answers it, on the card itself` };

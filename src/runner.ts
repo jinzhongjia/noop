@@ -14,7 +14,7 @@ import { acpMessages } from "./acp-run";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, taskJournal, signature,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, configuredWorkDirs, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, taskJournal, signature,
   promptStdin,
 } from "./core";
 import { approvalPrompt, claudeDisallowed, opencodeDenies } from "./gates";
@@ -258,7 +258,7 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     // non-interactive: workspace-write sandbox with network, never ask for approval
     const cmd = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write",
       "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.network_access=true"];
-    for (const dir of codexWritableDirs(homedir(), [...(cfg.resources?.work_dirs ?? []), ...(cfg.resources?.workspace_dir ? [cfg.resources.workspace_dir] : [])])) cmd.push("--add-dir", dir);
+    for (const dir of codexWritableDirs(homedir(), [...configuredWorkDirs(cfg), ...(cfg.resources?.workspace_dir ? [cfg.resources.workspace_dir] : [])])) cmd.push("--add-dir", dir);
     if (model) cmd.push("-m", model);
     cmd.push(...mcpArgs);
     return [...cmd, "-"];

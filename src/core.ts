@@ -87,6 +87,93 @@ export function loadConfig(): Cfg {
 export const hostName = (cfg: Cfg): string =>
   process.env.HUB_HOST || cfg.host?.name || machineName();
 
+const WORK_DIR_FORBIDDEN_ABS = [
+  ["etc"], ["var"], ["usr"], ["bin"], ["sbin"], ["lib"], ["boot"], ["dev"], ["proc"], ["sys"], ["tmp"],
+  ["private", "etc"], ["private", "var"], ["private", "tmp"],
+  ["system"], ["library"], ["applications"], ["volumes"],
+];
+const WORK_DIR_FORBIDDEN_HOME = ["library", ".ssh", ".gnupg", ".aws", ".config", ".noop", ".agent-hub"];
+
+/** One repository directory from config or a proposal. Must be an absolute path, `~/...`, or a Windows drive path;
+ *  rejects roots, home roots, traversal, control characters, and system or sensitive directories and their descendants. */
+export function sanitizeWorkDir(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  let s = raw.trim();
+  if (!s || s.length > 240) return null;
+  if (/[\x00-\x1f\x7f]/.test(s)) return null;
+  if (s.startsWith("//") || s.startsWith("\\\\")) return null;
+  const homeRelative = s.startsWith("~/");
+  const windows = /^[A-Za-z]:[\\/]/.test(s);
+  if (!homeRelative && !s.startsWith("/") && !windows) return null;
+  s = s.replace(/[\\/]+$/, "");
+  if (!s || s === "~" || /^[A-Za-z]:$/.test(s)) return null;
+  const segs = s.split(/[\\/]+/).filter(Boolean);
+  if (!segs.length || segs.some((seg) => seg === "." || seg === "..")) return null;
+  const low = segs.map((seg) => seg.toLowerCase());
+  if (s.startsWith("/")) {
+    if (low[0] === "private" && low.length === 1) return null;
+    if (low[0] === "users" || low[0] === "home") {
+      if (low.length <= 2 || (low.length >= 3 && WORK_DIR_FORBIDDEN_HOME.includes(low[2]))) return null;
+    }
+    if (WORK_DIR_FORBIDDEN_ABS.some((f) => low.length >= f.length && f.every((x, i) => low[i] === x))) return null;
+  }
+  if (homeRelative) {
+    if (low[1] && WORK_DIR_FORBIDDEN_HOME.includes(low[1])) return null;
+  }
+  if (windows) {
+    if (low[1] === "windows") return null;
+    if (low[1] === "users" && (low.length <= 3 || WORK_DIR_FORBIDDEN_HOME.includes(low[3]))) return null;
+  }
+  return s;
+}
+
+/** Read-side normalization of configured work_dirs: keeps local paths (including /tmp or /private/var), strips
+ *  trailing slashes except bare roots, ignores non-strings/control chars, deduplicates and caps at 8. */
+export function normalizeWorkDirList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    let s = item.trim();
+    if (!s || /[\x00-\x1f\x7f]/.test(s)) continue;
+    if (!/^[A-Za-z]:[\\/]+$/.test(s)) {
+      const stripped = s.replace(/[\\/]+$/, "");
+      if (stripped) s = stripped;
+    }
+    if (!s || out.includes(s)) continue;
+    out.push(s);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+/** A list of work_dirs for settings/proposals: a non-empty array unless `allowEmpty`, all entries valid, deduplicated, max 8. */
+export function sanitizeWorkDirs(raw: unknown, opts?: { allowEmpty?: boolean }): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  if (raw.length === 0) return opts?.allowEmpty ? [] : null;
+  const out: string[] = [];
+  for (const item of raw) {
+    const dir = sanitizeWorkDir(item);
+    if (!dir) return null;
+    if (!out.includes(dir)) out.push(dir);
+  }
+  if (out.length > 8) return null;
+  return out.length ? out : null;
+}
+
+/** Configured work_dirs for one host: fleet.host_work_dirs[host] first, then resources.work_dirs, else empty. */
+export function configuredWorkDirs(cfg: Cfg, host = hostName(cfg)): string[] {
+  const own = normalizeWorkDirList(cfg.fleet?.host_work_dirs?.[host]);
+  if (own.length) return own;
+  return normalizeWorkDirList(cfg.resources?.work_dirs);
+}
+
+/** Effective work_dirs for one host, defaulting to ["~/work"]. */
+export function workDirsFor(cfg: Cfg, host = hostName(cfg)): string[] {
+  const dirs = configuredWorkDirs(cfg, host);
+  return dirs.length ? dirs : ["~/work"];
+}
+
 export const now = () => new Date().toISOString().replace(/\.\d+Z$/, "Z");
 export const today = () => new Date().toLocaleDateString("sv-SE"); // YYYY-MM-DD local
 export const hhmm = () => new Date().toLocaleTimeString("sv-SE").slice(0, 5);

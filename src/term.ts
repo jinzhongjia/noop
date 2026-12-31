@@ -20,7 +20,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { readdirSync, realpathSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
-import { type Cfg } from "./core";
+import { type Cfg, configuredWorkDirs } from "./core";
 import { notify } from "./notify";
 import { hubWsHeaders } from "./hub";
 import { selfCommand } from "./self";
@@ -68,7 +68,7 @@ const TASK = /^[A-Za-z0-9._-]{1,64}$/;
  *  `open.cwd`: a folder. Either way the real path (symlinks and `..` resolved) must be an existing directory inside Home, the
  *  workspace root or a `[resources].work_dirs` entry; anything else, or nothing asked, is Home. `fellBack` says a request was not honoured. */
 export function termCwd(cfg: Cfg, open: { cwd?: unknown; task?: unknown; repo?: unknown }, home = homedir()): { dir: string; fellBack: boolean } {
-  const roots = [home, workspaceRoot(cfg, home), ...((cfg.resources?.work_dirs ?? []) as string[]).map((d) => expand(String(d), home))].map(real).filter(Boolean);
+  const roots = [home, workspaceRoot(cfg, home), ...configuredWorkDirs(cfg).map((d) => expand(String(d), home))].map(real).filter(Boolean);
   const allowed = (p: string) => { const r = real(p); return r && isDir(r) && roots.some((root) => r === root || r.startsWith(root.endsWith(sep) ? root : root + sep)) ? r : ""; };
   const text = (v: unknown) => (typeof v === "string" && v.length <= 512 && !/[\u0000-\u001f\u007f]/.test(v) ? v : "");
   const task = text(open.task), repo = text(open.repo), cwd = text(open.cwd);

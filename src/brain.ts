@@ -14,7 +14,7 @@ import { parseClaudeRateLimitEvent } from "./quota";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, hostAllowsCli, knownWorkers, matches, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, configuredWorkDirs, hostAllowsCli, hostName, knownWorkers, matches, normalizeWorkDirList, workDirsFor, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
 import { runOneShot } from "./runner";
 import { DevinProcessModel } from "./chat-devin";
 import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
@@ -24,7 +24,7 @@ import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecis
 /** What the daemon does for each write; injected so tests (and the cloud) can stand in. */
 export type Acts = { [K in WriteOp["tool"]]?: (op: Extract<WriteOp, { tool: K }>) => Promise<Record<string, unknown>> };
 
-export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts: string; [k: string]: any }[]; root?: string; github?: ToolStore["github"]; models?: ToolStore["models"]; uiGuide?: ToolStore["uiGuide"] }): ToolStore {
+export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts: string; [k: string]: any }[]; root?: string; github?: ToolStore["github"]; models?: ToolStore["models"]; workDirs?: () => Record<string, unknown>; uiGuide?: ToolStore["uiGuide"] }): ToolStore {
   const root = o.root ?? DATA;
   const row = (abs: string): FileRow => ({ path: relative(root, abs).replaceAll("\\", "/"), text: readFileSync(abs, "utf8"), updated: statSync(abs).mtime.toISOString() });
   const walk = (dir: string): string[] => {
@@ -40,6 +40,7 @@ export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts:
     lastSeq: () => o.feed().length,
     github: o.github,
     models: o.models,
+    workDirs: o.workDirs,
     uiGuide: o.uiGuide,
     act: async (op) => {
       const fn = o.acts[op.tool] as ((op: WriteOp) => Promise<Record<string, unknown>>) | undefined;
@@ -552,6 +553,10 @@ How to decide:
 - A memory is wrong, outdated or should go (${L(`"delete that one", "that is wrong"`, `"删掉那条", "记错了"`)}): find it with read_memory (query), then edit_memory; only when the
   owner asks. Without text it deletes the entry.
 - Changing a fallback chain or turning a CLI on/off: read get_model_config, then propose_model_config. It only opens a card; tell the owner to approve it there. Never claim the setting changed.
+- ${L(
+  `Changing repo directories (\`work_dirs\`, globally or for one machine): read \`get_work_dirs\`, then \`propose_work_dirs\`. Convert spoken locations like "the code folder under home" to \`"~/code"\` (or confirm if ambiguous between \`~/code\` and \`/code\`). It only opens a card; tell the owner to approve it there. Never claim the setting changed.`,
+  `修改仓库目录（\`work_dirs\`，全局或某台机器）：先读 \`get_work_dirs\`，再调用 \`propose_work_dirs\`。把口语位置如 "根目录下的 code 目录" / "code folder under home" 转换成 \`"~/code"\`（如果不确定是 \`~/code\` 还是 \`/code\` 就先确认）。它只会打开确认卡；请老板在卡上批准。永远不要说设置已经改好。`,
+)}
 - Answering or changing the answer to a decision card: answer_decision. Stop/drop a task only when clearly asked: cancel_task.
   Priority / who does it / which machine: set_priority / reassign_task (host when the owner names a machine; text in the task does not move it). A task in the wrong channel (${L(`"this does not belong here"`, `"这个不该在这个频道"`)}): set_task_channels.
 - Merging, releases, deploys, settings, money, messages to people: you cannot; create_task and the agent asks the owner
@@ -611,6 +616,22 @@ export function modelConfigView(cfg: Cfg, cooling: { cli: string; model?: string
     fallbacks: roles,
     note: "Each stage tries its steps in order; quota/rate-limit/overload/login failures cool a CLI or model down and the next step runs. Execution covers tasks, routines, PR review and reports.",
     cooling: cool,
+  };
+}
+
+/** The read-only view behind get_work_dirs: global resources.work_dirs, per-host overrides and effective dirs here. */
+export function workDirsView(cfg: Cfg, host = hostName(cfg)): Record<string, unknown> {
+  const hosts: Record<string, string[]> = {};
+  const table = cfg.fleet?.host_work_dirs;
+  if (table && typeof table === "object" && !Array.isArray(table)) {
+    for (const [h, v] of Object.entries(table)) if (/^[\w.-]{1,64}$/.test(h)) hosts[h] = normalizeWorkDirList(v);
+  }
+  const configured = configuredWorkDirs(cfg, host);
+  return {
+    global: normalizeWorkDirList(cfg.resources?.work_dirs),
+    hosts,
+    effective_here: { host, dirs: workDirsFor(cfg, host), using_default: configured.length === 0 },
+    note: "Resolution order: fleet.host_work_dirs[host] (per-host override) → resources.work_dirs (global) → [\"~/work\"] (default).",
   };
 }
 

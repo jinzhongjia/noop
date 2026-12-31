@@ -20,7 +20,7 @@ import { type AccountInfo, type LoginRequest, LOGIN_FILE, accountsInfo, handleLo
 import { refreshAllQuotas } from "./quota";
 import { loadModelCatalog, refreshModelCatalogs } from "./models";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, HOME_DIR, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, cleanFallbackSteps, defaultFallbacks, effectiveFallbacks, executionClis, fleetClis, hostName, hostPriority, ownerTags, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, watchClis } from "./core";
+import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, HOME_DIR, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, cleanFallbackSteps, configuredWorkDirs, defaultFallbacks, effectiveFallbacks, executionClis, fleetClis, hostName, hostPriority, normalizeWorkDirList, ownerTags, sanitizeWorkDirs, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, watchClis } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -381,7 +381,11 @@ export function settingsView() {
       installed_clis: [...new Set([...fleetClis(hosts.map(beatCaps)), ...AGENT_CLIS.filter((c) => Bun.which(c))])],
       slack: { ...slackStatus(), rules: slackRules(cfg.slack ?? {}, true), manifest: SLACK_MANIFEST },
       discord: { ...discordStatus(), rules: discordRules(cfg.discord ?? {}, true), permissions: DISCORD_PERMISSIONS },
-      hosts: hosts.map((host) => ({ host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host) })),
+      hosts: hosts.map((host) => {
+        const workDirs = configuredWorkDirs(cfg, host);
+        return { host, priority: hostPriority(cfg, host), primary: host === primaryHost(cfg), tags: ownerTags(cfg, host), caps: beatCaps(host), ...(workDirs.length ? { work_dirs: workDirs } : {}) };
+      }),
+      resources: { work_dirs: normalizeWorkDirList(cfg.resources?.work_dirs) },
       tag_glossary: TAG_GLOSSARY,
       github: { repos: configuredPrRepos(cfg), default_merge_method: defaultMergeMethodOf(cfg) },
     },
@@ -417,20 +421,41 @@ export async function saveSettings(patch: Record<string, unknown>) {
     return o;
   };
   const clean = Object.fromEntries(Object.entries(patch).filter(([k]) => SETTABLE.includes(k)));
+  if ("resources" in clean) {
+    const res = clean.resources;
+    if (res && typeof res === "object" && !Array.isArray(res) && "work_dirs" in res) {
+      const wd = sanitizeWorkDirs((res as any).work_dirs);
+      if (wd) clean.resources = { ...res, work_dirs: wd };
+      else {
+        const copy = { ...res };
+        delete copy.work_dirs;
+        if (Object.keys(copy).length) clean.resources = copy; else delete clean.resources;
+      }
+    }
+  }
   if ("fleet" in clean) {
-    // only the machine priority, tags and allowed CLIs are set from the app; other [fleet] keys stay in config.toml
+    // only the machine priority, tags, allowed CLIs and work_dirs overrides are set from the app; other [fleet] keys stay in config.toml
     const table = (clean.fleet as any)?.host_priority, tagTable = (clean.fleet as any)?.host_tags, cliTable = (clean.fleet as any)?.host_clis;
-    const prio: Record<string, number> = {}, tags: Record<string, string[]> = {}, clis: Record<string, string[]> = {};
+    const workDirTable = (clean.fleet as any)?.host_work_dirs;
+    const prio: Record<string, number> = {}, tags: Record<string, string[]> = {}, clis: Record<string, string[]> = {}, hostWorkDirs: Record<string, string[] | null> = {};
     for (const [h, v] of Object.entries(table && typeof table === "object" ? table : {})) if (/^[\w.-]+$/.test(h) && Number.isFinite(Number(v))) prio[h] = Math.max(-99, Math.min(99, Math.round(Number(v))));
     // a tag list replaces that machine's list; host:/os:/arch:/cli: are facts, not tags
     for (const [h, v] of Object.entries(tagTable && typeof tagTable === "object" ? tagTable : {})) if (/^[\w.-]+$/.test(h)) tags[h] = ownerTags({ fleet: { host_tags: { [h]: v } } }, h).filter((t) => !/^-?(host|os|arch|cli):/.test(t)).slice(0, 20);
     // host_clis: an explicit empty list disables every CLI on that machine; absent means all installed
     for (const [h, v] of Object.entries(cliTable && typeof cliTable === "object" ? cliTable : {})) if (/^[\w.-]{1,64}$/.test(h))
       clis[h] = [...new Set((Array.isArray(v) ? v : []).map((c) => String(c).trim()).filter((c) => AGENT_CLIS.includes(c)))];
+    for (const [h, v] of Object.entries(workDirTable && typeof workDirTable === "object" && !Array.isArray(workDirTable) ? workDirTable : {})) if (/^[\w.-]{1,64}$/.test(h)) {
+      if (v === null || (Array.isArray(v) && v.length === 0)) hostWorkDirs[h] = null;
+      else {
+        const wd = sanitizeWorkDirs(v);
+        if (wd) hostWorkDirs[h] = wd;
+      }
+    }
     const fleet: Record<string, unknown> = {};
     if (Object.keys(prio).length) fleet.host_priority = prio;
     if (Object.keys(tags).length) fleet.host_tags = tags;
     if (Object.keys(clis).length) fleet.host_clis = clis;
+    if (Object.keys(hostWorkDirs).length) fleet.host_work_dirs = hostWorkDirs;
     if (Object.keys(fleet).length) clean.fleet = fleet; else delete clean.fleet;
   }
   if ("slack" in clean) clean.slack = slackRules(clean.slack);
@@ -453,6 +478,14 @@ export async function saveSettings(patch: Record<string, unknown>) {
   if (next.fallbacks && typeof next.fallbacks === "object" && !Array.isArray(next.fallbacks)) {
     for (const [k, v] of Object.entries(next.fallbacks)) if (v === null) delete next.fallbacks[k];
     if (!Object.keys(next.fallbacks).length) delete next.fallbacks;
+  }
+  if (next.fleet && typeof next.fleet === "object" && !Array.isArray(next.fleet)) {
+    const table = next.fleet.host_work_dirs;
+    if (table && typeof table === "object" && !Array.isArray(table)) {
+      for (const [k, v] of Object.entries(table)) if (v === null) delete table[k];
+      if (!Object.keys(table).length) delete next.fleet.host_work_dirs;
+    }
+    if (!Object.keys(next.fleet).length) delete next.fleet;
   }
   writeFileSync(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
   await settingsHook?.(JSON.stringify(clean));

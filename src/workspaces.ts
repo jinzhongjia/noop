@@ -8,7 +8,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { $ } from "bun";
-import type { Cfg } from "./core";
+import { type Cfg, workDirsFor } from "./core";
 
 const expand = (p: string, home = homedir()) => resolve(p.replace(/^~(?=$|\/)/, home));
 // path.sep, not "/": on Windows resolved paths use backslashes
@@ -30,7 +30,7 @@ export function localCheckout(repo: string, cfg: Cfg): string {
   if (!bare && (existsSync(path) || !/^[\w.-]+\/[\w.-]+$/.test(repo))) return path; // a bare name never means the daemon's cwd
   const isMain = (d: string) => { try { return lstatSync(join(d, ".git")).isDirectory(); } catch { return false; } }; // a linked worktree has a .git file
   const children = (d: string) => { try { return readdirSync(d).map((n) => join(d, n)); } catch { return []; } };
-  const top = (cfg.resources?.work_dirs ?? ["~/work"]).flatMap((d: string) => children(expand(d)));
+  const top = workDirsFor(cfg).flatMap((d: string) => children(expand(d)));
   const name = basename(repo).toLowerCase();
   const nested = top.filter((d: string) => !isMain(d)).flatMap(children);
   if (bare) { // only an unambiguous folder: directly inside first, then one folder down
@@ -189,7 +189,7 @@ export type Stray = { path: string; kind: "worktree" | "claude-worktree" | "task
 export async function strayWorkspaces(cfg: Cfg, home = homedir()): Promise<Stray[]> {
   const keep = [workspaceRoot(cfg, home), ...(cfg.resources?.scratch_dirs ?? ["~/.agent-hub/work"]).map((d: string) => expand(d, home))];
   const managed = (p: string) => keep.some((k) => within(p, k));
-  const roots: string[] = (cfg.resources?.work_dirs ?? ["~/work"]).map((d: string) => expand(d, home)).filter(existsSync);
+  const roots: string[] = workDirsFor(cfg).map((d: string) => expand(d, home)).filter(existsSync);
   const out = new Map<string, Stray>();
   const dirs = roots.flatMap((root) => readdirSync(root).map((name) => ({ name, dir: join(root, name) })))
     .filter(({ dir }) => existsSync(join(dir, ".git")));
