@@ -37,10 +37,10 @@ import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, localAttachments, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onAnswer, onSettingsSaved, startServer, status as hubStatus } from "./server";
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, workDirsView, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
-import { cloudMedia, startCloudBridge } from "./cloud";
+import { cloudMedia, startCloudBridge, startWorkerBridge } from "./cloud";
 import { type HubOpts, dpopRefusal, hubFetch, rootAuth, stepUpSource, takeTotpFlag, tokenState } from "./hub";
 import { superviseTerm } from "./term";
-import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
+import { adoptCloudUrl, clearPullDebounce, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, judgeMayDecide, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
 import { AGENT_CLIS, L, cliName, allowedClis, cliPolicy, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, knownWorkers, pausedTags, unrunnableReason, whyUnservable, runningRev, runningRelease, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { acpRun } from "./acp-run";
@@ -1066,6 +1066,7 @@ let draining = false;
 const inflight = new Set<Promise<unknown>>();
 const track = <T,>(p: Promise<T>) => { inflight.add(p); void p.finally(() => inflight.delete(p)).catch(() => {}); return p; };
 let stopChatModel: (() => void) | null = null;
+let stopWorkerBridge: (() => void) | null = null;
 
 async function drainAndExit(why: string, host: string) {
   if (draining) return;
@@ -1081,6 +1082,7 @@ async function drainAndExit(why: string, host: string) {
     });
   } catch {}
   stopChatModel?.();
+  stopWorkerBridge?.();
   // cover the gap until the service manager has started the next daemon and it holds its own block
   bridgeRestart();
   process.exit(0);
@@ -1671,8 +1673,12 @@ export function planInbox(cfg: Cfg, host: string): Promise<number> {
 
 /** The daemon's sleep between ticks; `wakeDaemon` ends it early (a chat task just planned: claim it now, not next minute). */
 let wakeUp: (() => void) | null = null;
-const wakeDaemon = () => wakeUp?.();
-const nap = (ms: number) => Promise.race([Bun.sleep(ms), new Promise<void>((r) => { wakeUp = r; })]).finally(() => { wakeUp = null; });
+let wakePending = false;
+export const wakeDaemon = () => { if (wakeUp) wakeUp(); else wakePending = true; };
+export const nap = (ms: number) => {
+  if (wakePending) { wakePending = false; return Promise.resolve(); }
+  return Promise.race([Bun.sleep(ms), new Promise<void>((r) => { wakeUp = r; })]).finally(() => { wakeUp = null; });
+};
 
 async function planNow(cfg: Cfg, host: string): Promise<number> {
   await fastPlanInbox(cfg, host);
@@ -1812,6 +1818,7 @@ async function daemon(cfg: Cfg) {
     await _commitPush(`[${host}] settings: ${summary.slice(0, 60)}`);
   }));
   if (isPrimary(cfg, host)) startCloudBridge(cfg);
+  else stopWorkerBridge = startWorkerBridge(cfg, () => { clearPullDebounce(); wakeDaemon(); });
   superviseTerm(host, { load: loadConfig }); // remote terminal in Home: where config.local.toml or the owner (Settings → Machines) switched it on (src/term.ts)
   // optional Slack watch (Settings → Slack): one Socket Mode connection, no AI until a message concerns the owner (src/slack.ts)
   if (isPrimary(cfg, host)) superviseSlack(host, (fn) => locked(async () => { await _pull(); if (fn() !== null) await _commitPush(`[${host}] slack batch`); }));

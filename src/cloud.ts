@@ -3,7 +3,8 @@
 //   workers: forward events/media straight to the Worker (cfg.server.url points there).
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { type Cfg, _commitPush, loadConfig, locked, HOME_DIR } from "./core";
+import { type Cfg, _commitPush, hostName, loadConfig, locked, HOME_DIR } from "./core";
+import { currentRev } from "./sync";
 import { dpopRefusal, hubFetch, hubWsHeaders } from "./hub";
 import { updateChannel } from "./channels";
 import { briefFeedback } from "./briefing";
@@ -239,6 +240,109 @@ export function startCloudBridge(cfg: Cfg) {
   connect();
   setInterval(loop, (cfg.cloud?.poll_seconds ?? 3) * 1000);
   console.log(`cloud bridge → ${base(cfg)}`);
+}
+
+export const WORKER_WAKE_DEBOUNCE_MS = 300;
+export const WORKER_WAKE_MIN_MS = 2_000;
+
+/** Non-primary daemon: a hibernating socket that wakes the sync loop when the Worker sees changes worth pulling. */
+export function startWorkerBridge(
+  cfg: Cfg,
+  onWake: (info: { rev?: number; paths?: string[] }) => void,
+  opts: {
+    debounceMs?: number;
+    minIntervalMs?: number;
+    localRev?: () => number;
+    connectSocket?: (url: string, headers: Record<string, string>) => WebSocket;
+    buildHeaders?: () => Record<string, string>;
+    reconnectInitialMs?: number;
+    pingMs?: number;
+    pongTimeoutMs?: number;
+  } = {},
+): () => void {
+  if (!base(cfg) || !cfg.server?.token) return () => {};
+  const host = hostName(cfg);
+  const wsUrl = `${base(cfg).replace(/^http/i, "ws")}/api/host/stream?role=worker&host=${encodeURIComponent(host)}`;
+  const buildHeaders = opts.buildHeaders ?? (() => hubWsHeaders(cfg, wsUrl, { "x-noop-host": host }));
+  const reconnectInitialMs = opts.reconnectInitialMs ?? 5_000;
+  const debounceMs = opts.debounceMs ?? WORKER_WAKE_DEBOUNCE_MS;
+  const minIntervalMs = opts.minIntervalMs ?? WORKER_WAKE_MIN_MS;
+  const localRev = opts.localRev ?? currentRev;
+  const pingMs = opts.pingMs ?? 60_000;
+  const pongTimeoutMs = opts.pongTimeoutMs ?? 150_000;
+  const connect = opts.connectSocket ?? ((url: string, h: Record<string, string>) => new WebSocket(url, { headers: h } as any));
+
+  let stopped = false, ws: WebSocket | null = null;
+  let backoff = reconnectInitialMs;
+  let reconnect: ReturnType<typeof setTimeout> | undefined;
+  let ping: ReturnType<typeof setInterval> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let lastFire = 0, pong = Date.now();
+  let pending: { rev?: number; paths?: string[] } | null = null;
+
+  const fire = () => {
+    timer = undefined;
+    if (stopped) return;
+    lastFire = Date.now();
+    const info = pending;
+    pending = null;
+    if (info) onWake(info);
+  };
+  const schedule = () => {
+    const now = Date.now();
+    const due = Math.max(now + debounceMs, lastFire + minIntervalMs);
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(fire, Math.max(0, due - now));
+  };
+  const open = () => {
+    if (stopped) return;
+    const sock = connect(wsUrl, buildHeaders());
+    ws = sock;
+    pong = Date.now();
+    sock.onopen = () => {
+      if (stopped) return;
+      backoff = reconnectInitialMs;
+      pong = Date.now();
+      clearInterval(ping);
+      ping = setInterval(() => {
+        if (Date.now() - pong > pongTimeoutMs) { try { sock.close(); } catch {} return; }
+        try { sock.send("ping"); } catch {}
+      }, pingMs);
+    };
+    sock.onmessage = (m) => {
+      pong = Date.now();
+      let d: any; try { d = JSON.parse(String(m.data)); } catch { return; }
+      if (d?.type !== "wake") return;
+      const rev = typeof d.rev === "number" ? d.rev : undefined;
+      if (rev !== undefined && rev > 0 && rev <= localRev()) return;
+      pending = {
+        ...(rev !== undefined ? { rev } : {}),
+        ...(Array.isArray(d.paths) ? { paths: d.paths.map(String) } : {}),
+      };
+      schedule();
+    };
+    sock.onclose = () => {
+      if (ws !== sock) return;
+      clearInterval(ping); ping = undefined;
+      ws = null;
+      if (stopped) return;
+      clearTimeout(reconnect);
+      reconnect = setTimeout(open, backoff);
+      backoff = Math.min(backoff * 2, 5 * 60_000);
+    };
+    sock.onerror = () => {};
+  };
+  open();
+  return () => {
+    stopped = true;
+    clearTimeout(reconnect); reconnect = undefined;
+    clearTimeout(timer); timer = undefined;
+    clearInterval(ping); ping = undefined;
+    pending = null;
+    const sock = ws;
+    ws = null;
+    try { sock?.close(1000, "stopping"); } catch {}
+  };
 }
 
 /** Record an owner message id as handled; false when it was already handled (a replay after a restart or Worker switch). */
