@@ -40,6 +40,32 @@ async function worktreeRoot(cwd: string): Promise<string | undefined> {
   return real(top) === real(cwd) ? top : undefined;
 }
 
+/** When `cwd` is a clean checkout of a commit whose tree fits the snapshot limits, that tree id already describes
+ *  it exactly: the slow path would only write the same files back into the shadow repo. Anything unusual returns
+ *  undefined so the existing snapshot path keeps the same `skipped` and `truncated` results. */
+async function cleanHeadTree(cwd: string): Promise<string | undefined> {
+  const status = await git(["status", "--porcelain=v1", "--untracked-files=normal"], {}, cwd).catch(() => undefined);
+  if (!status || status.code !== 0 || status.out.toString().trim().length > 0) return undefined;
+  const tree = await git(["rev-parse", "--verify", "--quiet", "HEAD^{tree}"], {}, cwd).catch(() => undefined);
+  if (!tree || tree.code !== 0) return undefined;
+  const treeId = tree.out.toString().trim();
+  if (!treeId) return undefined;
+  const listed = await git(["ls-tree", "-r", "-l", "-z", "HEAD"], {}, cwd).catch(() => undefined);
+  if (!listed || listed.code !== 0) return undefined;
+  const records = listed.out.toString().split("\0").filter(Boolean);
+  if (records.length > MAX_FILES) return undefined;
+  for (const record of records) {
+    const tab = record.indexOf("\t");
+    if (tab < 0) return undefined;
+    const meta = record.slice(0, tab).trim().split(/\s+/);
+    const size = meta[meta.length - 1] ?? "";
+    if (size !== "-" && Number(size) > MAX_FILE_BYTES) return undefined;
+    const path = record.slice(tab + 1);
+    if (path === "node_modules" || path.startsWith("node_modules/") || path.includes("/node_modules/")) return undefined;
+  }
+  return treeId;
+}
+
 async function shadow(id: string, cwd: string): Promise<{ gitDir: string; env: Record<string, string> }> {
   const gitDir = join(taskDir(id), "git");
   if (!existsSync(join(gitDir, "HEAD"))) {
@@ -67,6 +93,8 @@ async function withIndex<T>(fn: (index: string) => Promise<T>): Promise<T> {
  *  index, refs or stash. */
 export async function snapshotTree(id: string, cwd: string): Promise<{ tree: string; skipped: string[]; truncated: boolean } | undefined> {
   if (!(await worktreeRoot(cwd))) return undefined;
+  const fast = await cleanHeadTree(cwd);
+  if (fast) return { tree: fast, skipped: [], truncated: false };
   const { env } = await shadow(id, cwd);
   return withIndex(async (index) => {
     const e = { ...env, GIT_INDEX_FILE: index };

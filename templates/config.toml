@@ -27,6 +27,7 @@ work_dirs = ["~/work"]                # where repo target/ and node_modules/ liv
 # cargo_cache_dir = "~/.noop/cache/cargo"  # shared per-repo Cargo target slots, kept across tasks
 # shared_cargo_target = true          # pre-configure CARGO_TARGET_DIR slots for Cargo tasks
 # sccache = true                      # use sccache as RUSTC_WRAPPER when it is installed
+# prewarm_js = true                   # pre-install JS/TS deps in fresh worktrees with package.json + bun.lock
 disk_min_gb = 30                      # below this → tiered cleanup
 disk_min_pct = 10
 disk_hard_min_gb = 5                  # below this → stop starting new agents

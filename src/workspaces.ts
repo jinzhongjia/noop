@@ -58,11 +58,86 @@ export type CachedBareOpts = {
   clone?: (repo: string, dest: string) => Promise<boolean>;
   fetch?: (bareDir: string) => Promise<boolean>;
   fetchCooldownMs?: number;
+  localFetch?: (repo: string) => Promise<boolean>;
+  prewarm?: (dir: string) => Promise<void>;
+  prewarmTimeoutMs?: number;
 };
+export type TaskWorkspaceOpts = CachedBareOpts;
 
 async function gitQuiet(args: string[]): Promise<boolean> {
   const r = await $`git ${args}`.quiet().nothrow();
   return r.exitCode === 0;
+}
+
+const localFetchAt = new Map<string, number>();
+const localFetchInFlight = new Map<string, Promise<void>>();
+
+/** Forget the in-memory fetch cooldown (tests and, if ever needed, a fresh start). */
+export function resetLocalFetchCache() {
+  localFetchAt.clear();
+  localFetchInFlight.clear();
+}
+
+/** Fetch the owner's local checkout at most once per cooldown, deduplicating parallel callers. Only reads the
+ *  checkout's FETCH_HEAD: never writes into the owner's `.git/`. */
+export async function fetchLocalRepo(repo: string, opts?: { fetchCooldownMs?: number; localFetch?: (repo: string) => Promise<boolean> }): Promise<void> {
+  const cooldown = opts?.fetchCooldownMs ?? 15_000;
+  if (Date.now() - (localFetchAt.get(repo) ?? 0) < cooldown) return;
+  let fetchHead = join(repo, ".git", "FETCH_HEAD");
+  try {
+    const r = await $`git -C ${repo} rev-parse --git-dir`.quiet().nothrow();
+    if (r.exitCode === 0) {
+      const gd = r.stdout.toString().trim();
+      if (gd) fetchHead = join(resolve(repo, gd), "FETCH_HEAD");
+    }
+  } catch {}
+  try {
+    const mtime = statSync(fetchHead).mtimeMs;
+    if (Date.now() - mtime < cooldown) {
+      localFetchAt.set(repo, mtime);
+      return;
+    }
+  } catch {}
+  const existing = localFetchInFlight.get(repo);
+  if (existing) { await existing; return; }
+  const p = (async () => {
+    try {
+      await (opts?.localFetch ? opts.localFetch(repo) : gitQuiet(["-C", repo, "fetch", "--quiet", "origin"]));
+    } catch {}
+    finally { localFetchAt.set(repo, Date.now()); }
+  })().finally(() => { localFetchInFlight.delete(repo); });
+  localFetchInFlight.set(repo, p);
+  await p;
+}
+
+/** Best-effort JS/TS dependency prewarm for a brand-new worktree: run `bun install --offline` behind the lockfile
+ *  so the agent's first build has node_modules ready. Never fails the workspace. */
+export async function prewarmWorktree(dir: string, cfg: Cfg, opts?: { prewarm?: (dir: string) => Promise<void>; prewarmTimeoutMs?: number }): Promise<void> {
+  if (cfg.resources?.prewarm_js === false) return;
+  if (!(existsSync(join(dir, "package.json")) && !existsSync(join(dir, "node_modules"))
+    && (existsSync(join(dir, "bun.lock")) || existsSync(join(dir, "bun.lockb"))))) return;
+  if (opts?.prewarm) {
+    await opts.prewarm(dir).catch(() => {});
+    return;
+  }
+  if (!Bun.which("bun")) return;
+  try {
+    const proc = Bun.spawn(["bun", "install", "--frozen-lockfile", "--offline"], { cwd: dir, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    const timeoutMs = opts?.prewarmTimeoutMs ?? 15_000;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGTERM"); } catch {}
+      killTimer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, 2000);
+      killTimer.unref();
+    }, timeoutMs);
+    timer.unref();
+    try {
+      await proc.exited.catch(() => 0);
+    } finally {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+    }
+  } catch {}
 }
 
 async function defaultBareClone(ownerRepo: string, dest: string): Promise<boolean> {
@@ -159,11 +234,11 @@ export async function taskWorkspace(meta: { id: string; repo?: string } | Record
   if (existsSync(dir) && readdirSync(dir).length) return dir; // an empty one is a worktree that could not be made: try again
   mkdirSync(root, { recursive: true });
   if (existsSync(join(repo, ".git"))) {
-    await $`git -C ${repo} fetch --quiet origin`.quiet().nothrow();
+    await fetchLocalRepo(repo, opts);
     const head = await $`git -C ${repo} rev-parse --verify --quiet origin/HEAD`.quiet().nothrow();
     const base = head.exitCode === 0 ? "origin/HEAD" : "HEAD";
     const add = await $`git -C ${repo} worktree add --detach ${dir} ${base}`.quiet().nothrow();
-    if (add.exitCode === 0) return dir;
+    if (add.exitCode === 0) { await prewarmWorktree(dir, cfg, opts); return dir; }
     log(`worktree add failed for ${repo}: ${add.stderr.toString().trim().split("\n").pop()}`);
   } else if (isOwnerRepo(meta.repo) && cfg.resources?.auto_clone !== false) {
     const bare = await cachedBareRepo(meta.repo, cfg, opts);
@@ -172,7 +247,7 @@ export async function taskWorkspace(meta: { id: string; repo?: string } | Record
       const head = await $`git -C ${bare} rev-parse --verify --quiet origin/HEAD`.quiet().nothrow();
       const base = head.exitCode === 0 ? "origin/HEAD" : "HEAD";
       const add = await $`git -C ${bare} worktree add --detach ${dir} ${base}`.quiet().nothrow();
-      if (add.exitCode === 0) return dir;
+      if (add.exitCode === 0) { await prewarmWorktree(dir, cfg, opts); return dir; }
       log(`worktree add failed for ${bare}: ${add.stderr.toString().trim().split("\n").pop()}`);
     }
     log(`auto-clone of ${meta.repo} failed; running in an empty folder`);

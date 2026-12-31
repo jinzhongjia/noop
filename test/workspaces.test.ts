@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { $ } from "bun";
 import { workspaceNote } from "../src/runner";
-import { cachedBareRepo, isOwnerRepo, localCheckout, repoCacheRoot, strayWorkspaces, taskWorkspace, workspaceName } from "../src/workspaces";
+import { cachedBareRepo, isOwnerRepo, localCheckout, prewarmWorktree, repoCacheRoot, resetLocalFetchCache, strayWorkspaces, taskWorkspace, workspaceName } from "../src/workspaces";
 
 const tmp = (prefix: string) => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 
@@ -161,6 +161,68 @@ test("parallel tasks for the same repo serialize on the bare mirror lock and clo
   expect(readFileSync(join(a, "README.md"), "utf8")).toBe("x");
   expect(readFileSync(join(b, "README.md"), "utf8")).toBe("x");
   expect(existsSync(join(home, ".noop", "repos", "acme", "concurrent.git", "HEAD"))).toBe(true);
+});
+
+test("local checkout fetches respect the cooldown and deduplicate parallel worktrees", async () => {
+  const home = tmp("noop-ws-");
+  const repo = await repoIn(join(home, "work", "nsh"));
+  const cfg = { resources: { workspace_dir: join(home, ".noop", "work") } };
+  let calls = 0;
+  const localFetch = async () => { calls++; return true; };
+  resetLocalFetchCache();
+  expect(await taskWorkspace({ id: "T-401", repo }, cfg, "/hub", () => {}, { localFetch })).toBe(join(home, ".noop", "work", "nsh-T-401"));
+  expect(await taskWorkspace({ id: "T-402", repo }, cfg, "/hub", () => {}, { localFetch })).toBe(join(home, ".noop", "work", "nsh-T-402"));
+  expect(calls).toBe(1);
+  resetLocalFetchCache();
+  const slowFetch = async () => { calls++; await Bun.sleep(50); return true; };
+  const [a, b] = await Promise.all([
+    taskWorkspace({ id: "T-403", repo }, cfg, "/hub", () => {}, { localFetch: slowFetch }),
+    taskWorkspace({ id: "T-404", repo }, cfg, "/hub", () => {}, { localFetch: slowFetch }),
+  ]);
+  expect(calls).toBe(2); // one more total: the two parallel worktrees shared one fetch
+  expect(readFileSync(join(a, "README.md"), "utf8")).toBe("x");
+  expect(readFileSync(join(b, "README.md"), "utf8")).toBe("x");
+});
+
+test("prewarm runs only for a fresh JS/TS worktree and can be turned off", async () => {
+  const home = tmp("noop-ws-");
+  const cfg = { resources: { workspace_dir: join(home, ".noop", "work") } };
+  const withLock = await repoIn(join(home, "work", "jsrepo"));
+  writeFileSync(join(withLock, "package.json"), "{}\n");
+  writeFileSync(join(withLock, "bun.lock"), "lock\n");
+  await $`git -C ${withLock} add package.json bun.lock && git -C ${withLock} -c user.email=t@t -c user.name=t commit -q --no-gpg-sign -m deps`.quiet();
+  let warmed: string[] = [];
+  const prewarm = async (dir: string) => { warmed.push(dir); };
+  const fresh = await taskWorkspace({ id: "T-501", repo: withLock }, cfg, "/hub", () => {}, { prewarm });
+  expect(warmed).toEqual([fresh]);
+  // resuming an existing non-empty worktree does not prewarm again
+  writeFileSync(join(fresh, "wip.txt"), "keep");
+  warmed = [];
+  expect(await taskWorkspace({ id: "T-501", repo: withLock }, cfg, "/hub", () => {}, { prewarm })).toBe(fresh);
+  expect(warmed).toEqual([]);
+  // resources.prewarm_js = false turns it off
+  const offCfg = { resources: { workspace_dir: join(home, ".noop", "work"), prewarm_js: false } };
+  await taskWorkspace({ id: "T-502", repo: withLock }, offCfg, "/hub", () => {}, { prewarm });
+  expect(warmed).toEqual([]);
+  // without a Bun lockfile there is nothing to prewarm with
+  const noLock = await repoIn(join(home, "work", "nolock"));
+  writeFileSync(join(noLock, "package.json"), "{}\n");
+  await $`git -C ${noLock} add package.json && git -C ${noLock} -c user.email=t@t -c user.name=t commit -q --no-gpg-sign -m pkg`.quiet();
+  await taskWorkspace({ id: "T-503", repo: noLock }, cfg, "/hub", () => {}, { prewarm });
+  expect(warmed).toEqual([]);
+});
+
+test("prewarmWorktree skips node_modules that already exist", async () => {
+  const dir = tmp("noop-prewarm-");
+  writeFileSync(join(dir, "package.json"), "{}\n");
+  writeFileSync(join(dir, "bun.lockb"), "lock\n");
+  mkdirSync(join(dir, "node_modules"));
+  let calls = 0;
+  await prewarmWorktree(dir, {}, { prewarm: async () => { calls++; } });
+  expect(calls).toBe(0);
+  rmSync(join(dir, "node_modules"), { recursive: true, force: true });
+  await prewarmWorktree(dir, {}, { prewarm: async () => { calls++; } });
+  expect(calls).toBe(1);
 });
 
 test("a failed auto-clone falls back to an empty folder and says so", async () => {

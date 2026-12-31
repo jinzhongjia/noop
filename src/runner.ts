@@ -30,6 +30,7 @@ import { sharedSecrets } from "./secrets";
 import { slackDir } from "./slack";
 import { discordDir } from "./discord";
 import { TASK_BRIEF } from "../app/genui/prompt";
+import type { OpenCodeEndpoint } from "./chat-opencode";
 
 export type Result = {
   status: "done" | "needs_decision" | "failed" | "delegated" | "waiting";
@@ -957,6 +958,13 @@ function oneShotAcp(cli: string, cfg: Cfg, model: string): { cmd: string[]; inpu
   return { cmd: cliCommand("devin", { ...cfg, clis: { ...cfg.clis, devin: { model } } }, false, run.args), input: (p) => p, read: acpMessages, dir: run.dir };
 }
 
+/** Argv for a one-shot OpenCode call, either against a warm server or a private standalone one. */
+export function opencodeOneShotArgs(model: string, server?: { url: string; password: string } | null): string[] {
+  return server
+    ? ["opencode", "run", "--server", server.url, "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])]
+    : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
+}
+
 /** Run one read-only / no-tools headless prompt on a specific CLI, model and account. */
 export async function runOneShot(o: {
   cli: string;
@@ -967,17 +975,20 @@ export async function runOneShot(o: {
   timeoutMs: number;
   cwd?: string;
   lowReasoning?: boolean;
+  opencodeServer?: OpenCodeEndpoint | null;
 }): Promise<{ out: string; err: string; exitCode: number; timedOut: boolean }> {
-  const env = accountEnv(o.account);
   const model = o.model.trim();
-  const cmd = o.cli === "claude"
+  const baseCmd = o.cli === "claude"
     ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : [])]
     : o.cli === "codex"
       ? ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), ...(o.lowReasoning ? ["-c", 'model_reasoning_effort="low"'] : []), "-"]
       // no read-only sandbox in OpenCode: the built-in plan agent is read-only
-      : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
+      : null;
   const acp = oneShotAcp(o.cli, o.cfg, model);
-  const once = async () => {
+  const once = async (server: OpenCodeEndpoint | null) => {
+    const env = server ? { ...accountEnv(o.account), OPENCODE_SERVER_PASSWORD: server.password } : accountEnv(o.account);
+    // no read-only sandbox in OpenCode: the built-in plan agent is read-only
+    const cmd = baseCmd ?? opencodeOneShotArgs(model, server);
     const input = promptStdin(acp ? acp.input(o.prompt) : o.prompt);
     const proc = Bun.spawn(prioritized(unshim(accountArgv(acp?.cmd ?? cmd, env)), o.cfg), {
       cwd: o.cwd ?? ROOT,
@@ -997,14 +1008,23 @@ export async function runOneShot(o: {
     const exitCode = timedOut ? -1 : (proc.exitCode ?? (typeof proc.exitCode === "number" ? proc.exitCode : 0));
     return { out, err, exitCode, timedOut };
   };
+  const initialServer = o.cli === "opencode" ? (o.opencodeServer ?? null) : null;
   try {
-    const first = await once();
-    const text = `${first.out}\n${first.err}`;
-    if (first.exitCode !== 0 && !first.timedOut && !classify(text) && !networkBlocked(text) && TRANSIENT_ROUTE.test(text)) {
-      await Bun.sleep(Math.max(0, Number(o.cfg.clis?.route_retry_ms ?? 2000)));
-      return await once();
+    let server = initialServer;
+    let result = await once(server);
+    let text = `${result.out}\n${result.err}`;
+    if (server && result.exitCode !== 0 && !result.timedOut
+      && /ECONNREFUSED|Unable to connect|ConnectionRefused|fetch failed/i.test(text)
+      && !classify(text) && !networkBlocked(text)) {
+      server = null;
+      result = await once(server);
+      text = `${result.out}\n${result.err}`;
     }
-    return first;
+    if (result.exitCode !== 0 && !result.timedOut && !classify(text) && !networkBlocked(text) && TRANSIENT_ROUTE.test(text)) {
+      await Bun.sleep(Math.max(0, Number(o.cfg.clis?.route_retry_ms ?? 2000)));
+      return await once(server);
+    }
+    return result;
   } finally {
     if (acp?.dir) rmSync(acp.dir, { recursive: true, force: true });
   }

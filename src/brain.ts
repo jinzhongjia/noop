@@ -14,9 +14,11 @@ import { parseClaudeRateLimitEvent } from "./quota";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, configuredWorkDirs, hostAllowsCli, hostName, knownWorkers, matches, normalizeWorkDirList, workDirsFor, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, configuredWorkDirs, hostAllowsCli, hostName, knownWorkers, matches, normalizeWorkDirList, unshim, workDirsFor, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { prioritized } from "./priority";
 import { runOneShot } from "./runner";
 import { DevinProcessModel } from "./chat-devin";
+import { OpenCodeWarmServer, type OpenCodeEndpoint, type WarmOpenCodeHandle } from "./chat-opencode";
 import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
 
 // ---------------------------------------------------------------- the local tool store (the data repo on this machine)
@@ -205,9 +207,10 @@ export class ClaudeProcessModel implements Model {
   private spawn(system: string) {
     mkdirSync(BRAIN_DIR, { recursive: true });
     const authEnv = this.account ? accountEnv(this.account) : {};
-    const proc = Bun.spawn([this.cli, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    const cmd = prioritized(unshim([this.cli, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       ...(this.model ? ["--model", this.model] : []), "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
-      "--no-session-persistence", "--system-prompt", system], { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...userSettingsEnv(), ...authEnv } });
+      "--no-session-persistence", "--system-prompt", system]), loadConfig());
+    const proc = Bun.spawn(cmd, { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...userSettingsEnv(), ...authEnv } });
     return { proc, system };
   }
   /** Spawn the next process now (the daemon calls this at start), so the first message is fast too. */
@@ -339,7 +342,10 @@ export class ClaudeModel implements Model {
 /** Multi-turn chat backed by a one-shot headless CLI (Codex, Antigravity, OpenCode, Devin). */
 export class OneShotCliModel implements Model {
   private run: typeof runOneShot;
-  constructor(private opts: { cli: string; model: string; timeoutMs: number; account: Account; cfg: Cfg; run?: typeof runOneShot }) {
+  constructor(private opts: {
+    cli: string; model: string; timeoutMs: number; account: Account; cfg: Cfg; run?: typeof runOneShot;
+    resolveOpencodeServer?: () => Promise<OpenCodeEndpoint | null>;
+  }) {
     this.run = opts.run ?? runOneShot;
   }
   async open(system: string) {
@@ -349,6 +355,8 @@ export class OneShotCliModel implements Model {
         mkdirSync(BRAIN_DIR, { recursive: true });
         const transcript = history.map((h) => `${h.role === "user" ? "User" : "Assistant"}:\n${h.text}`).join("\n\n");
         const prompt = `${system}${transcript ? `\n\n# Conversation so far\n${transcript}` : ""}\n\n# User message\n${text}`;
+        const opencodeServer = this.opts.cli === "opencode" && this.opts.resolveOpencodeServer
+          ? await this.opts.resolveOpencodeServer() : undefined;
         const { out, err, exitCode, timedOut } = await this.run({
           cli: this.opts.cli,
           model: this.opts.model,
@@ -358,6 +366,7 @@ export class OneShotCliModel implements Model {
           timeoutMs: this.opts.timeoutMs,
           cwd: BRAIN_DIR,
           lowReasoning: true,
+          ...(opencodeServer !== undefined ? { opencodeServer } : {}),
         });
         const combined = `${out}\n${err}`.trim();
         const kind = classify(combined);
@@ -387,17 +396,20 @@ export class ChatBrainModel implements Model {
   private run: typeof runOneShot;
   private hasCustomRun: boolean;
   private devinFactory?: (model: string, timeoutMs: number, account: Account) => DevinProcessModel;
+  private opencodeServer?: WarmOpenCodeHandle;
   constructor(opts?: {
     load?: () => Cfg;
     which?: (cli: string) => boolean;
     run?: typeof runOneShot;
     devin?: (model: string, timeoutMs: number, account: Account) => DevinProcessModel;
+    opencodeServer?: WarmOpenCodeHandle;
   }) {
     this.load = opts?.load ?? loadConfig;
     this.which = opts?.which ?? ((c) => !!Bun.which(c));
     this.hasCustomRun = !!opts?.run;
     this.run = opts?.run ?? runOneShot;
     this.devinFactory = opts?.devin;
+    this.opencodeServer = opts?.opencodeServer;
   }
   private process(modelName: string, a: Account, timeoutMs: number) {
     const k = `${modelName}:${a.name}:${a.auth ?? "default"}`;
@@ -423,21 +435,27 @@ export class ChatBrainModel implements Model {
   shutdown() {
     for (const p of this.processes.values()) p.shutdown();
     for (const p of this.devinProcesses.values()) p.shutdown();
+    this.opencodeServer?.shutdown();
     this.processes.clear();
     this.devinProcesses.clear();
+  }
+  private warmOpenCodeServer(): WarmOpenCodeHandle | null {
+    if (this.opencodeServer) return this.opencodeServer;
+    if (this.hasCustomRun) return null;
+    this.opencodeServer = new OpenCodeWarmServer({ cfg: this.load });
+    return this.opencodeServer;
   }
   warm(system: string) {
     const cfg = this.load();
     const steps = roleChain(cfg, "chat").filter((s) => hostAllowsCli(cfg, s.cli) && this.which(s.cli));
-    const first = steps[0];
-    if (!first) return;
     const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
-    if (first.cli === "claude") {
-      const acct = accounts(cfg, "claude").find((a) => usable(a, first.model));
-      if (acct) this.process(first.model, acct, timeoutMs).warm(system);
-    } else if (first.cli === "devin" && this.useDevinProcess()) {
-      const acct = accounts(cfg, "devin").find((a) => usable(a, first.model));
-      if (acct) this.devinProcess(first.model, acct, timeoutMs).warm(system);
+    for (const step of steps) {
+      const acct = accounts(cfg, step.cli).find((a) => usable(a, step.model));
+      if (!acct) continue;
+      if (step.cli === "claude") this.process(step.model, acct, timeoutMs).warm(system);
+      else if (step.cli === "devin" && this.useDevinProcess()) this.devinProcess(step.model, acct, timeoutMs).warm(system);
+      else if (step.cli === "opencode") this.warmOpenCodeServer()?.warm();
+      return;
     }
   }
   async open(system: string) {
@@ -473,7 +491,15 @@ export class ChatBrainModel implements Model {
             },
           });
         } else {
-          const oneShot = new OneShotCliModel({ cli: step.cli, model: step.model, timeoutMs, account: a, cfg, run: this.run });
+          const oneShot = new OneShotCliModel({
+            cli: step.cli, model: step.model, timeoutMs, account: a, cfg, run: this.run,
+            resolveOpencodeServer: step.cli === "opencode" ? () => {
+              const s = this.warmOpenCodeServer();
+              if (!s) return Promise.resolve(null);
+              s.warm();
+              return s.endpoint();
+            } : undefined,
+          });
           candidates.push({
             open: async (prompt: string) => {
               if (anyUsable && !usable(a, step.model)) throw new Error(`${step.cli}/${a.name} unavailable`);

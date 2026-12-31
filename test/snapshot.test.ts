@@ -110,6 +110,33 @@ test("a folder that is not a git work tree is not snapshotted and does not break
   await expect(rollbackTask("T-0004")).rejects.toThrow(/no snapshot/);
 });
 
+test("a clean repo uses the HEAD tree without creating the shadow repo", async () => {
+  sh(["add", "-A"]); sh(["commit", "-qm", "clean"]);
+  const finish = await beginRunSnapshot("T-0101", repo);
+  const run = snapshotRuns("T-0101")[0]!;
+  expect(run.pre).toBe(sh(["rev-parse", "HEAD^{tree}"]).trim());
+  expect(existsSync(join(root, "snaps", "T-0101", "git"))).toBe(false);
+  w("a.txt", "changed\n");
+  w("new.txt", "added\n");
+  await finish();
+  expect(snapshotRuns("T-0101")[0]!.post).not.toBe(run.pre);
+  await rollbackTask("T-0101");
+  expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("one\n");
+  expect(existsSync(join(repo, "new.txt"))).toBe(false);
+});
+
+test("a committed file over MAX_FILE_BYTES falls back to the slow path and is skipped", async () => {
+  writeFileSync(join(repo, "big.bin"), Buffer.alloc(8 * 1024 * 1024 + 1));
+  sh(["add", "-A"]); sh(["commit", "-qm", "big"]);
+  const finish = await beginRunSnapshot("T-0102", repo);
+  const run = snapshotRuns("T-0102")[0]!;
+  expect(run.skipped).toEqual(["big.bin"]);
+  expect(run.pre).not.toBe(sh(["rev-parse", "HEAD^{tree}"]).trim());
+  await finish();
+  await rollbackTask("T-0102");
+  expect(Bun.file(join(repo, "big.bin")).size).toBe(8 * 1024 * 1024 + 1);
+});
+
 test("skipSnapshot leaves no run snapshot behind", async () => {
   const block = '```json\n{"status":"done","summary":"read only"}\n```';
   const cfg = { clis: { fake: { command: [process.execPath, "-e", `process.stdout.write(${JSON.stringify(block)})`] } } } as any;

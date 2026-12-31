@@ -266,7 +266,12 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
   let acct: NonNullable<typeof first> = first;
   let cli = acct.cli, out = "", res!: ReturnType<typeof parseResult>, checkpointed = false;
   // a repo task works in its own worktree under ~/.noop/work, never in the owner's checkout
-  const cwd = await taskWorkspace(meta, cfg, P(), (line) => journal(host, `⚠️ ${meta.id} ${line}`));
+  const ghPromise = githubStarved(cfg);
+  const metricsPromise = agent === "architect" ? locked(async () => evolutionMetrics(meta.source)) : Promise.resolve(undefined);
+  const [cwd, metrics] = await Promise.all([
+    taskWorkspace(meta, cfg, P(), (line) => journal(host, `⚠️ ${meta.id} ${line}`)),
+    metricsPromise,
+  ]);
   const skipSnapshot = isReadOnlyTask(meta, cfg);
   const cargoLease = cfg.resources?.shared_cargo_target !== false && (meta.repo || hasCargoProject(cwd))
     ? acquireCargoTarget(meta.repo || basename(cwd), meta.id, cfg) : null;
@@ -283,7 +288,6 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
   try {
   const promptMeta = { ...meta, workspace: cwd };
   const recoveryNote = meta.requeue_note ? `\n\n> ${meta.requeue_note}\n` : "";
-  const metrics = agent === "architect" ? await locked(async () => evolutionMetrics(meta.source)) : undefined;
   const metricsNote = metrics ? `\n\nFleet metrics for this run, computed at task start. Use this snapshot for the current analysis:\n\`\`\`json\n${JSON.stringify(metrics, null, 2)}\n\`\`\`` : "";
   let hopNote = "";
   let unclassified: { cli: string; out: string; model: string; account: string } | null = null; // an earlier CLI failed before a result; counts if the next CLI hits quota
@@ -294,18 +298,24 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
     cli = acct.cli;
     const model = executionModel(cfg, cli) || "default";
     meta.cli_used = cli; meta.model = model; meta.account = acct.name;
+    let coldAttachPromise: Promise<string> | null = null;
     await locked(async () => {
       body += ownerAdded(); // this run starts with it
       if (existsSync(path)) writeDoc(path, meta, body); // the app shows which model runs it
       journal(host, `▶ ${meta.id} ${agentName(agent)}/${cli}: ${meta.title}`);
+      if (!(hop === 0 && canResumeSession(meta, { cli, host, cwd, model }, cfg))) {
+        const snapBody = body;
+        coldAttachPromise = localAttachments(snapBody, (p) => cloudMedia(cfg, p));
+        coldAttachPromise.catch(() => {}); // handled even if the run is cancelled before it is awaited
+      }
       await _commitPush(`[${host}] start ${meta.id}`);
     });
     // Built lazily: a resumed run only rewrites attachments in its new delta, never in the old full body.
     let promptBody = "";
-    const coldPromptBody = async () => `${await localAttachments(body, (p) => cloudMedia(cfg, p))}${recoveryNote}${metricsNote}`;
+    const coldPromptBody = async () => `${await (coldAttachPromise ?? localAttachments(body, (p) => cloudMedia(cfg, p)))}${recoveryNote}${metricsNote}`;
 
     const log = P("logs", "runs", `${meta.id}-${Date.now()}-${cli}.log`);
-    const gh = await githubStarved(cfg);
+    const gh = await ghPromise;
     const b = budget(sample(cfg), running, meta.weight === "heavy");
     b.note += gh.note ? `\n${gh.note}` : "";
     if (cargoPreconfigured.length) b.note += `\nShared build cache: ${cargoPreconfigured.join(" and ")} ${cargoPreconfigured.length > 1 ? "are" : "is"} pre-configured for incremental builds; do not manually copy target/ directories.`;
