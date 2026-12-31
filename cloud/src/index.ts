@@ -32,7 +32,7 @@ import { EmailMessage } from "cloudflare:email";
 import { MACHINE_TOKEN, initMachineSchema, machineCounts, machineJkt, machineWho, mintMachine, revokeMachinesOf, sweepMachines } from "./machines";
 import { DpopError, JTI_TTL_MS, JtiCache, checkRequest, dpopMode, thumbprint, cleanJwk } from "./dpop";
 import { GUEST_TOKEN, guestApi, guestJoin, guestWho, guestsAdmin, initGuestSchema } from "./guests";
-import { ACCOUNT_SECRET, isLegacySealed, seal, secretProblem, unseal } from "./secrets";
+import { isLegacySealed, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, freshTokens, oauthVar, pkceChallenge, randomToken, register, tokenRequest } from "./mcp-oauth";
 import { mcpServers } from "../../app/mcp-servers";
 
@@ -1216,20 +1216,6 @@ export class Hub extends DurableObject<Env> {
       else this.sql.exec("INSERT OR REPLACE INTO secrets (name, sealed, updated) VALUES (?, ?, ?)", name as string, await seal(this.keys(), name as string, value as string), new Date().toISOString());
       return json({ secrets: this.sql.exec("SELECT name, updated FROM secrets ORDER BY name").toArray() });
     }
-    // the owner's AI-account editor shows the stored keys (masked until asked) and hosts, so they can be edited in place;
-    // only AI-account credentials come back this way, never other shared secrets
-    if (p === "/api/secrets/reveal" && m === "POST") {
-      if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { names } = (await req.json().catch(() => ({}))) as { names?: unknown };
-      if (!Array.isArray(names) || names.length > 200 || !names.every((n) => typeof n === "string" && ACCOUNT_SECRET.test(n))) return json({ error: "AI account credential names only" }, 400);
-      const out: Record<string, string> = {};
-      for (const n of new Set(names as string[])) {
-        const r = this.sql.exec("SELECT sealed FROM secrets WHERE name = ?", n).toArray()[0];
-        const v = r ? await this.openSealed("secrets", n, n, r.sealed as string) : null;
-        if (v !== null) out[n] = v;
-      }
-      return Response.json({ values: out }, { headers: { "Cache-Control": "no-store" } });
-    }
     if (p === "/api/secrets/values" && m === "GET") {
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       const out: Record<string, string> = {};
@@ -1308,11 +1294,15 @@ export class Hub extends DurableObject<Env> {
       this.toInbox({ type: "slack_check" });
       return json({ ok: true });
     }
-    if (p === "/api/fleet/auth" && m === "POST") { // owner: pin how one machine signs in to a CLI (src/core.ts AGENT_CLIS); the primary writes fleet/auth.json
+    if (p === "/api/fleet/login" && m === "POST") { // owner: sign a machine's CLI in from the app; the primary routes it to that machine
       if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { host, cli, mode } = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; mode?: unknown };
-      if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host) || typeof cli !== "string" || !["claude", "codex", "agy", "opencode", "devin"].includes(cli) || typeof mode !== "string" || !/^[\w.-]{1,40}$/.test(mode)) return json({ error: "host, cli and mode required" }, 400);
-      this.toInbox({ type: "auth", host, cli, mode });
+      const { host, cli, action, id, code } = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; action?: unknown; id?: unknown; code?: unknown };
+      if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host) || typeof cli !== "string" || !["claude", "codex", "agy", "opencode", "devin"].includes(cli)) return json({ error: "host and cli required" }, 400);
+      if (action !== "start" && action !== "code" && action !== "cancel") return json({ error: "action must be start, code or cancel" }, 400);
+      if (id !== undefined && (typeof id !== "string" || !/^L-\d{4,}$/.test(id))) return json({ error: "bad login id" }, 400);
+      if (code !== undefined && (typeof code !== "string" || code.length > 512)) return json({ error: "code must be at most 512 characters" }, 400);
+      if (action === "code" && (typeof id !== "string" || !id || typeof code !== "string" || !code)) return json({ error: "code action needs id and code" }, 400);
+      this.toInbox({ type: "login", host, cli, action, ...(typeof id === "string" && id ? { id } : {}), ...(typeof code === "string" && code ? { code } : {}) });
       return json({ ok: true });
     }
     if (p === "/api/fleet/quota" && m === "POST") { // owner: manual remaining-quota refresh (zero background polling)

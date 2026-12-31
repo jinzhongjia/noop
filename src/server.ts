@@ -16,7 +16,7 @@ import { homedir } from "node:os";
 import { hubFetch } from "./hub";
 import { basename, dirname, join } from "node:path";
 import type { ServerWebSocket } from "bun";
-import { type AccountInfo, type AuthMode, AUTH_FILE, accountsInfo, validMode } from "./accounts";
+import { type AccountInfo, type LoginRequest, LOGIN_FILE, accountsInfo, handleLoginAction } from "./accounts";
 import { refreshAllQuotas } from "./quota";
 import { loadModelCatalog, refreshModelCatalogs } from "./models";
 import { cliCommand, startModel } from "./runner";
@@ -28,8 +28,7 @@ import { channelDigest, channelsView, parseTaskBody, taskHistory, taskInfo } fro
 import { channels, updateChannel } from "./channels";
 import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
-import { localSecretList, localSecretPut, localSecretReveal } from "./secrets";
-import { serverNow } from "./sync";
+import { localSecretList, localSecretPut } from "./secrets";
 import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { DISCORD_PERMISSIONS, discordRules, discordStatus } from "./discord";
 import { type McpServer, mcpProblem, mcpServers } from "../app/mcp-servers";
@@ -291,7 +290,7 @@ export function status() {
 }
 
 // ---------------------------------------------------------------- settings (UI-adjustable, shared via data repo)
-const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "discord", "claude_accounts", "fallbacks", "github"]; // claude_accounts: { <account>: { label, priority, enabled } }; fallbacks: { chat, execution, planner, judge }; github: repos & default_merge_method; whitelisted top-level keys
+const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "discord", "fallbacks", "github"]; // fallbacks: { chat, execution, planner, judge }; github: repos & default_merge_method; whitelisted top-level keys
 
 /** What an agent is for, from its profile's first line: "# Name (中文名) — what it does". */
 /** Chinese titles and one-liners for the built-in roles (a profile's own Chinese "(标题)" and text still win where present). */
@@ -398,22 +397,6 @@ const beatCaps = (host: string): string[] => { try { return JSON.parse(readFileS
 /** Every machine that has ever sent a heartbeat (fleet/hosts/<host>.json), online or not. */
 const knownHosts = () => (existsSync(P("fleet", "hosts")) ? readdirSync(P("fleet", "hosts")).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort() : []);
 
-/** Only a short label, a bounded integer priority and an on/off switch per account name; null clears that field (or the whole entry). */
-export function accountPrefsPatch(v: unknown): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [n, p] of Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {})) {
-    if (!/^[a-z0-9_.-]{1,40}$/.test(n)) continue;
-    const e: Record<string, unknown> = {};
-    const x = (p ?? {}) as Record<string, unknown>;
-    if (typeof x.label === "string") e.label = x.label.trim().slice(0, 40);
-    if (x.priority === null) e.priority = 0;
-    else if (x.priority !== undefined && Number.isFinite(Number(x.priority))) e.priority = Math.max(-99, Math.min(99, Math.round(Number(x.priority))));
-    if (typeof x.enabled === "boolean") e.enabled = x.enabled;
-    out[n] = e;
-  }
-  return out;
-}
-
 /** Sanitize a `fallbacks` settings patch: only known roles, valid CLIs/models, or null to reset a role to defaults. */
 export function fallbacksPatch(v: unknown): Record<string, FallbackStep[] | null> {
   const out: Record<string, FallbackStep[] | null> = {};
@@ -427,14 +410,7 @@ export function fallbacksPatch(v: unknown): Record<string, FallbackStep[] | null
   return out;
 }
 
-/** Stamp the accounts this save switches back on, so every machine forgets the limit each hit before (accounts.ts, dropOldLimits). */
-export function stampSwitchedOn(cur: unknown, patch: Record<string, any>, now = serverNow()): Record<string, any> {
-  const was = (cur ?? {}) as Record<string, any>;
-  return Object.fromEntries(Object.entries(patch).map(([n, p]) => [n, p.enabled === true && was[n]?.enabled === false ? { ...p, on_at: now.toISOString() } : p]));
-}
-
 export async function saveSettings(patch: Record<string, unknown>) {
-  const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
   const deep = (a: any, b: any): any => {
     const o = { ...a };
     for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v;
@@ -442,20 +418,23 @@ export async function saveSettings(patch: Record<string, unknown>) {
   };
   const clean = Object.fromEntries(Object.entries(patch).filter(([k]) => SETTABLE.includes(k)));
   if ("fleet" in clean) {
-    // only the machine priority and tags are set from the app; other [fleet] keys (primary, …) stay in config.toml
-    const table = (clean.fleet as any)?.host_priority, tagTable = (clean.fleet as any)?.host_tags;
-    const prio: Record<string, number> = {}, tags: Record<string, string[]> = {};
+    // only the machine priority, tags and allowed CLIs are set from the app; other [fleet] keys stay in config.toml
+    const table = (clean.fleet as any)?.host_priority, tagTable = (clean.fleet as any)?.host_tags, cliTable = (clean.fleet as any)?.host_clis;
+    const prio: Record<string, number> = {}, tags: Record<string, string[]> = {}, clis: Record<string, string[]> = {};
     for (const [h, v] of Object.entries(table && typeof table === "object" ? table : {})) if (/^[\w.-]+$/.test(h) && Number.isFinite(Number(v))) prio[h] = Math.max(-99, Math.min(99, Math.round(Number(v))));
     // a tag list replaces that machine's list; host:/os:/arch:/cli: are facts, not tags
     for (const [h, v] of Object.entries(tagTable && typeof tagTable === "object" ? tagTable : {})) if (/^[\w.-]+$/.test(h)) tags[h] = ownerTags({ fleet: { host_tags: { [h]: v } } }, h).filter((t) => !/^-?(host|os|arch|cli):/.test(t)).slice(0, 20);
+    // host_clis: an explicit empty list disables every CLI on that machine; absent means all installed
+    for (const [h, v] of Object.entries(cliTable && typeof cliTable === "object" ? cliTable : {})) if (/^[\w.-]{1,64}$/.test(h))
+      clis[h] = [...new Set((Array.isArray(v) ? v : []).map((c) => String(c).trim()).filter((c) => AGENT_CLIS.includes(c)))];
     const fleet: Record<string, unknown> = {};
     if (Object.keys(prio).length) fleet.host_priority = prio;
     if (Object.keys(tags).length) fleet.host_tags = tags;
+    if (Object.keys(clis).length) fleet.host_clis = clis;
     if (Object.keys(fleet).length) clean.fleet = fleet; else delete clean.fleet;
   }
   if ("slack" in clean) clean.slack = slackRules(clean.slack);
   if ("discord" in clean) clean.discord = discordRules(clean.discord); // rules only; the bot token is a shared key
-  if ("claude_accounts" in clean) clean.claude_accounts = stampSwitchedOn(cur.claude_accounts, accountPrefsPatch(clean.claude_accounts));
   if ("fallbacks" in clean) {
     const fb = fallbacksPatch(clean.fallbacks);
     if (Object.keys(fb).length) clean.fallbacks = fb; else delete clean.fallbacks;
@@ -469,6 +448,7 @@ export async function saveSettings(patch: Record<string, unknown>) {
     for (const s of mcpServers(clean.mcp_servers)) if (!mcpProblem(s, list)) list.push(s);
     clean.mcp_servers = list;
   }
+  const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
   const next = deep(cur, clean);
   if (next.fallbacks && typeof next.fallbacks === "object" && !Array.isArray(next.fallbacks)) {
     for (const [k, v] of Object.entries(next.fallbacks)) if (v === null) delete next.fallbacks[k];
@@ -517,22 +497,53 @@ let opHook: ((op: any) => Promise<unknown>) | null = null;
 export const setApplyOp = (fn: (op: any) => Promise<unknown>) => { opHook = fn; };
 /** A write the cloud MCP server handed over (create/amend/cancel a task, remember, …): performed here, where the data lives. */
 export const applyOp = async (op: any) => (opHook ? opHook(op) : null);
-/** The owner pins how a machine signs in to a CLI (machine page): written to fleet/auth.json, which every machine
- *  reads before picking an account, so the switch reaches it with its next pull. */
-export async function setHostAuth(host: unknown, cli: unknown, mode: unknown): Promise<string> {
+/** Validate an owner login request (the Worker has its own copy of this check). */
+export function loginRequestProblem(host: unknown, cli: unknown, action: unknown, id?: unknown, code?: unknown): string | null {
   if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host)) return "host required";
   if (typeof cli !== "string" || !AGENT_CLIS.includes(cli)) return `cli must be one of ${AGENT_CLIS.join(", ")}`;
-  if (!validMode(mode)) return "mode must be auto, oauth, api or an account name";
+  if (action !== "start" && action !== "code" && action !== "cancel") return "action must be start, code or cancel";
+  if (id !== undefined && (typeof id !== "string" || !/^L-\d{4,}$/.test(id))) return "id must be an L-<digits> login id";
+  if (code !== undefined && (typeof code !== "string" || code.length > 512)) return "code must be at most 512 characters";
+  if (action === "code" && (typeof id !== "string" || !id || typeof code !== "string" || !code)) return "code action needs id and code";
+  return null;
+}
+
+/** The owner's login request (from the Worker inbox or the local server): the target machine acts directly when it is
+ *  this machine, otherwise the primary writes it to fleet/login.json for that machine's next tick. */
+export async function requestHostLogin(cfg: Cfg, host: unknown, cli: unknown, action: unknown, id?: unknown, code?: unknown): Promise<string> {
+  const bad = loginRequestProblem(host, cli, action, id, code);
+  if (bad) return bad;
+  const h = host as string, c = cli as string, act = action as LoginRequest["action"];
+  const i = typeof id === "string" && id ? id : undefined;
+  const cd = typeof code === "string" && code ? code : undefined;
+  if (h === hostName(cfg)) {
+    await handleLoginAction(cfg, c, act, i, cd);
+    return "ok";
+  }
   await locked(async () => {
     await _pull().catch(() => {});
-    let all: Record<string, Record<string, string>> = {};
-    try { all = JSON.parse(readFileSync(AUTH_FILE(), "utf8")) ?? {}; } catch {}
-    all[host] = { ...(all[host] ?? {}), [cli]: mode as string };
-    if (mode === "auto") delete all[host][cli];
-    if (!Object.keys(all[host]).length) delete all[host];
-    mkdirSync(dirname(AUTH_FILE()), { recursive: true });
-    writeFileSync(AUTH_FILE(), JSON.stringify(all, null, 2));
-    await _commitPush(`fleet: ${host} ${cli} signs in with ${mode}`, { force: true });
+    let all: Record<string, Record<string, LoginRequest>> = {};
+    try { all = JSON.parse(readFileSync(LOGIN_FILE(), "utf8")) ?? {}; } catch {}
+    const cutoff = Date.now() - 30 * 60_000;
+    for (const [h0, row] of Object.entries(all)) {
+      if (!row || typeof row !== "object") { delete all[h0]; continue; }
+      for (const [c0, req] of Object.entries(row)) {
+        const at = Date.parse(String(req?.at ?? ""));
+        if (!Number.isFinite(at) || at < cutoff) delete row[c0];
+      }
+      if (!Object.keys(row).length) delete all[h0];
+    }
+    let maxSeq = 0;
+    for (const row of Object.values(all)) for (const req of Object.values(row)) {
+      const n = Number(req?.seq);
+      if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+    }
+    const seq = Math.max(Date.now(), maxSeq + 1);
+    const entry: LoginRequest = { seq, action: act, ...(i ? { id: i } : {}), ...(cd ? { code: cd } : {}), at: new Date().toISOString() };
+    all[h] = { ...(all[h] ?? {}), [c]: entry };
+    mkdirSync(dirname(LOGIN_FILE()), { recursive: true });
+    writeFileSync(LOGIN_FILE(), JSON.stringify(all, null, 2));
+    await _commitPush(`fleet: ${h} ${c} login ${act}`, { force: true });
   });
   return "ok";
 }
@@ -594,9 +605,31 @@ export function withAttachments(text: string, files: string[], missing = 0): str
     if (body.length > PASTED_MAX) body = `${body.slice(0, PASTED_MAX)}\n…(truncated, full text in ${f})`;
     return `\n\n--- pasted text (${basename(f)}) ---\n${body.trim()}\n--- end of pasted text ---`;
   }).join("");
-  return `${text.trim() || (pasted ? "(the owner pasted a long text, below)" : "(see the attached images)")}${pasted}\n\nAttached images from the owner (absolute paths on the primary host; open them to see; a .md is a long text the owner pasted, already included above):\n${lines.join("\n")}`;
+  return `${text.trim() || (pasted ? "(the owner pasted a long text, below)" : "(see the attached images)")}${pasted}\n\nAttached images from the owner (absolute paths; open them to see; a .md is a long text the owner pasted, already included above):\n${lines.join("\n")}`;
 }
 const PASTED_MAX = 60_000;
+
+/** A saved attachment as any machine's text names it: <home>/.noop/attachments/<message>/<media id>. */
+const ATTACHMENT = /(?<![\w.\-\/~])(?:~|(?:\/[\w.\-]+)+)\/\.(?:noop|agent-hub)\/attachments\/([\w\-][\w.\-]*)\/([\w](?:[\w.\-]*[\w\-])?)(?![\w.\-]*\/)/g;
+
+/** A task's text for the agent on this machine. The owner's attachments are saved on the primary, so the ones missing here
+ *  are downloaded, and their paths become this machine's. One that cannot be had is said in the text; it never stops the task.
+ *  Only for the prompt: the task file keeps the paths as written, since another machine may run it next. */
+export async function localAttachments(text: string, fetchOne: FetchAttachment, root = ATTACH_DIR): Promise<string> {
+  const files = new Map<string, Promise<boolean>>(); // by local path: is it here now?
+  const local = (key: string, name: string) => join(root, key, name);
+  for (const [, key, name] of text.matchAll(ATTACHMENT)) {
+    const f = local(key, name), media = `/media/${name}`;
+    if (files.has(f) || !ownerAttachments([media])) continue;
+    files.set(f, existsSync(f) ? Promise.resolve(true) : saveAttachments(key, [media], fetchOne, root).then((saved) => saved.length > 0, () => false));
+  }
+  const here = new Map(await Promise.all([...files].map(async ([f, saved]) => [f, await saved] as const)));
+  return text.replace(ATTACHMENT, (path, key, name) => {
+    const f = local(key, name);
+    if (!here.has(f)) return path;
+    return here.get(f) ? f : `${path} (could not be downloaded to this machine: say so, never guess what it shows)`;
+  });
+}
 
 export async function handleOwnerMessage(
   text: string, reply_to?: string, noAmend = false,
@@ -741,10 +774,6 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const r = await localSecretPut(loadConfig(), b.name, b.value);
         return "error" in r ? json(r, 400) : json(r);
       }
-      if (url.pathname === "/api/secrets/reveal" && req.method === "POST") {
-        const r = await localSecretReveal(loadConfig(), ((await req.json().catch(() => ({}))) as { names?: unknown }).names);
-        return "error" in r ? json(r, 400) : Response.json(r, { headers: { "Cache-Control": "no-store" } });
-      }
       if (url.pathname === "/api/settings" && req.method === "GET") return json(settingsView());
       if (url.pathname === "/api/settings" && req.method === "PUT") return json(await saveSettings((await req.json()) as Record<string, unknown>));
       if (url.pathname === "/api/tasks" && req.method === "GET") {
@@ -778,9 +807,9 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return json({ ok: true });
       }
       if (url.pathname === "/api/slack/check" && req.method === "POST") return json({ ok: true, check: await checkSlack(loadConfig()) });
-      if (url.pathname === "/api/fleet/auth" && req.method === "POST") {
-        const b = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; mode?: unknown };
-        const r = await setHostAuth(b.host, b.cli, b.mode);
+      if (url.pathname === "/api/fleet/login" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; action?: unknown; id?: unknown; code?: unknown };
+        const r = await requestHostLogin(loadConfig(), b.host, b.cli, b.action, b.id, b.code);
         return r === "ok" ? json({ ok: true }) : json({ error: r }, 400);
       }
       if (url.pathname === "/api/fleet/quota" && req.method === "POST") {

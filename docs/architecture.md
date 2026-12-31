@@ -37,8 +37,9 @@
 | `src/agy-output.ts`, `src/gate-match.ts` | Antigravity stream-json parsing and deny rules; gate rules as regexes |
 | `src/decisions.ts`, `src/autonomy.ts` | the judge, proposals, graduated autonomy |
 | `src/gates.ts`, `src/github.ts` | hard gates, GitHub quota etiquette |
-| `src/accounts.ts` | multiple AI accounts, quota cooldown, remote login links |
+| `src/accounts.ts` | one own login per CLI per machine, quota cooldown, login from the app / Slack / Discord, identity |
 | `src/resources.ts` | resource governor and disk cleanup |
+| `src/presence.ts` | macOS: whether the owner used this Mac in the last ten minutes; the governor then starts fewer agents (`[resources] owner_parallel`, `owner_max_load`, `owner_hold`), and heartbeats carry it as `stats.ownerActive` |
 | `src/priority.ts` | macOS: agents on all cores where `[host] unattended = true` in `config.local.toml`, else Background like the daemon |
 | `src/notify.ts`, `src/server.ts`, `src/cloud.ts` | events, local API (127.0.0.1 by default), Worker bridge |
 | `src/sessions.ts` | learning the owner from local Claude/Codex/OpenCode/Devin/Antigravity history (redacted, never uploaded raw) |
@@ -49,7 +50,7 @@
 | `app/genui/`, `src/genui.ts` | interactive cards in messages (OpenUI Lang via `@openuidev/lang-core`, drawn natively; Markdown elsewhere): see [genui.md](genui.md) |
 | `templates/` | default config, agents, policies and memory seeded into a new install |
 
-Machine-local files live in `HOME_DIR` (`$NOOP_HOME`, else `~/.noop`, falling back to an existing `~/.agent-hub`): `noop.toml` (Worker URL + machine token), `sync.json`, `sync-base/` (last synced content of each file), `memory-snapshots/<day>/` (one copy of the memory files per day, newest 14 kept, never synced), `data/` (the mirror), accounts, logs.
+Machine-local files live in `HOME_DIR` (`$NOOP_HOME`, else `~/.noop`, falling back to an existing `~/.agent-hub`): `noop.toml` (Worker URL + machine token), `sync.json`, `sync-base/` (last synced content of each file), `memory-snapshots/<day>/` (one copy of the memory files per day, newest 14 kept, never synced), `data/` (the mirror), `accounts/state.json` (login state, cooldowns, handled login requests), logs.
 
 On each tick a machine writes a heartbeat to `data/fleet/hosts/<host>.json` with its capabilities, running activity, AI accounts and the model lists its installed CLIs expose. Model lists are discovered locally only (cached in `HOME_DIR/run/models.json`), refreshed about every 30 minutes with at most one CLI per ~8-minute check and on CLI binary changes or manual refresh; the list rides the existing heartbeat/status push and is pushed only when it changes, with no extra Worker requests or polling.
 

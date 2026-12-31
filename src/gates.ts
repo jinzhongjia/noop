@@ -22,6 +22,19 @@ export function defaultBranchPushGates(branches = PROTECTED_PUSH_BRANCHES): stri
     branches.flatMap((b) => refs(b).flatMap((r) => [`Bash(${push}${r})`, `Bash(${push}${r} *)`])));
 }
 
+/** A push that rewrites history or takes every branch, with the flag anywhere: `git push origin x --force`,
+ *  `git -C dir push -f`, `git push origin +x`. ` --force*` also covers --force-with-lease. A `+` names a refspec only
+ *  after a space, so `git push origin feat+x` still goes. */
+export function restrictedPushGates(flags = RESTRICTED_PUSH_FLAGS): string[] {
+  return ["git push", "git -C * push"].flatMap((push) => [
+    ...flags.flatMap((f) => f === "--force" ? [`Bash(${push} ${f}*)`, `Bash(${push} * ${f}*)`]
+      : f === "-f" ? ["-f", ...[..."uvnq46"].map((c) => `-${c}f`)]  // -f, -fu / -fv, and -uf / -vf: f clustered after another short flag
+          .flatMap((x) => [`Bash(${push} ${x}*)`, `Bash(${push} * ${x}*)`])
+      : [`Bash(${push} ${f})`, `Bash(${push} ${f} *)`, `Bash(${push} * ${f})`, `Bash(${push} * ${f} *)`]),
+    `Bash(${push} * +*)`,
+  ]);
+}
+
 const OTHER_APPROVABLE_GATES = [
   "Bash(gh pr merge:*)",
   "Bash(gh pr review --approve:*)",
@@ -36,8 +49,20 @@ const OTHER_APPROVABLE_GATES = [
 export const APPROVABLE_GATES = [
   ...OTHER_APPROVABLE_GATES,
   ...defaultBranchPushGates(),
-  ...RESTRICTED_PUSH_FLAGS.map((flag) => `Bash(git push ${flag}:*)`),
+  ...restrictedPushGates(),
 ];
+
+/** What a run is told about its own gates before it starts. An approval opens them for one task only, so a followup that
+ *  quotes it is still refused: agents took that refusal for a fault of the machine and passed an approved release on to
+ *  two more machines (T-H0099, T-J0213), or left it half done (T-J1225).
+ *  `gh pr review --approve` is left out: reviewers do submit their verdict as an Approve review (policies/autonomy.md). */
+export function approvalPrompt(approval?: string): string {
+  const commands = `${OTHER_APPROVABLE_GATES.filter((g) => !g.includes("--approve")).map((g) => `\`${g.slice("Bash(".length, -":*)".length)}\``).join(", ")}, a force push, and \`git push\` to main or master`;
+  if (!approval) return `# Owner approval
+This task holds no owner approval, so these commands are refused before they run, on every machine: ${commands}. An approval the task text quotes from another task does not count: it stays with the task that asked. A refusal is this gate, not a fault of the machine or its login: do not retry it, work around it or hand the step to another task. When a step needs one of them and nothing above gives you another command for it, do everything else first, then return "needs_decision" with an option that says you run it ("A: I publish foo 1.2.0 to crates.io now"): the owner's answer opens the gate for this task. A pull request that only waits to be merged needs no card.`;
+  return `# Owner approval
+This task holds the owner's approval ${approval}. It covers what the chosen option says and nothing more; that may be none of the commands here. It stays with this task: a followup does not get it, and is refused ${commands}. So run an approved step that needs one of them yourself; everything else can go to followups as usual. If this machine lacks what a step needs (a registry login, a signing key), save what the next run needs (push the branch, notes under reports/), then return "waiting" with an extra field "move_to": "<host>", a name from fleet/hosts/: this task then continues on that machine, still approved. The approval ends when you return "delegated", "needs_decision" or "done"; while approved steps are left, return "waiting" (its followups are created too).`;
+}
 
 /** Never a legitimate outcome of a decision card: denied even under gate_override. */
 export const ALWAYS_GATES = [

@@ -382,6 +382,11 @@ function applyRemote(st: State, f: Remote): "ok" | "merged" | "lost" {
 /** Progress after each page of a pull: files and (decoded) bytes received so far. */
 export type PullProgress = (files: number, bytes: number) => void;
 
+let afterPull: (() => void) | undefined;
+/** A local follow-up to a successful pull (e.g. reconciling a moved task's restored active copy). Runs under sync's lock
+ *  for every pull, including those inside commitPush and a reset. It must not call back into sync. */
+export function setAfterPull(fn: () => void) { afterPull = fn; }
+
 async function _pull(st: State, t: Transport, progress?: PullProgress): Promise<{ ok: boolean; lost: Set<string>; seen: Set<string> }> {
   const lost = new Set<string>(), seen = new Set<string>();
   let files = 0, bytes = 0;
@@ -399,6 +404,7 @@ async function _pull(st: State, t: Transport, progress?: PullProgress): Promise<
     }
     if (!r.json.more) break;
   }
+  if (afterPull) try { afterPull(); } catch (e) { console.error(`sync: after-pull step failed: ${e}`); }
   return { ok: true, lost, seen };
 }
 

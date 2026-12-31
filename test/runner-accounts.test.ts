@@ -3,13 +3,13 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-test.skipIf(process.platform === "win32")("quickAsk injects shared Claude OAuth token via onAccounts", () => {
+test.skipIf(process.platform === "win32")("quickAsk injects this machine's Noop setup-token login via accountEnv", () => {
   const bin = mkdtempSync(join(tmpdir(), "noop-bin-"));
   const claude = join(bin, "claude");
   writeFileSync(claude, `#!/bin/sh
 cat >/dev/null
-if [ "$CLAUDE_CODE_OAUTH_TOKEN" = "sk-ant-oat01-shared" ]; then
-  printf '\`\`\`json\\n{"ok":true,"token":"shared"}\\n\`\`\`\\n'
+if [ "$CLAUDE_CODE_OAUTH_TOKEN" = "sk-ant-oat01-machine" ]; then
+  printf '\`\`\`json\\n{"ok":true,"token":"machine"}\\n\`\`\`\\n'
 else
   echo "Not logged in · Please run /login" >&2
   exit 1
@@ -19,19 +19,19 @@ fi
   try {
     const proc = Bun.spawnSync([process.execPath, "--preload", "./test/preload.ts", "--eval", `
       import assert from "node:assert/strict";
-      import { mkdirSync } from "node:fs";
-      import { _resetSecretCache, sharedSecrets } from "./src/secrets";
+      import { mkdirSync, writeFileSync } from "node:fs";
       import { quickAsk } from "./src/runner";
-      import { P, ROOT } from "./src/core";
+      import { HOME_DIR, P, ROOT } from "./src/core";
       mkdirSync(ROOT, { recursive: true });
-      _resetSecretCache();
-      const cfg = { cloud: { url: "https://hub.test" }, server: { token: "tok" }, router: { cli: "claude" } };
-      await sharedSecrets(cfg, (async () => Response.json({ values: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-shared" } })) as any);
+      mkdirSync(P("journal"), { recursive: true });
+      mkdirSync(HOME_DIR + "/accounts", { recursive: true });
+      writeFileSync(HOME_DIR + "/accounts/state.json", JSON.stringify({ seq: 0, accounts: { "claude-default": { token: "sk-ant-oat01-machine" } } }));
+      const cfg = { router: { cli: "claude" } };
       const res = await quickAsk("plan this", cfg, P("logs", "runs", "quick.log"));
-      assert.deepEqual(res, { ok: true, token: "shared" });
+      assert.deepEqual(res, { ok: true, token: "machine" });
     `], {
       cwd: resolve(import.meta.dir, ".."),
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      env: { ...process.env, HOME: join(bin, "home"), PATH: `${bin}:${process.env.PATH}` },
       stdout: "pipe",
       stderr: "pipe",
       timeout: 90_000,
@@ -75,7 +75,7 @@ printf '\`\`\`json\\n{"verdict":"hold","answer":"A","reason":"fallback claude ra
       assert.doesNotMatch(args, /gpt-custom-judge/);
     `], {
       cwd: resolve(import.meta.dir, ".."),
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      env: { ...process.env, HOME: join(bin, "home"), PATH: `${bin}:${process.env.PATH}` },
       stdout: "pipe",
       stderr: "pipe",
       timeout: 90_000,

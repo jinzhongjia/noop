@@ -22,8 +22,8 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 
 ## Upstream sync
 
-Upstream commits are reviewed up to **`29f0c26`** (huacnlee/noop `main`, 2026-12-29), except the Pull Requests page rewrite
-listed below. The next review starts from `git log 29f0c26..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
+Upstream commits are reviewed up to **`b73356a`** (huacnlee/noop `main`, 2026-12-31), except the Pull Requests page rewrite
+listed below. The next review starts from `git log b73356a..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
 (`Ported from upstream huacnlee/noop@<hash>`).
 
 From `5783df7..51b1a1b`, taken: `385e100`, `7c12221`, `c8cc933`, `b2eea3d`, `c63fbb8`, `975c646`, `cf0dfbb`,
@@ -52,6 +52,30 @@ detail, embedded task chat, instant merge/override state) with `3fd71ad` (#747) 
 focus guard, queued-op feedback, single in-flight snapshot upload); it needs one hand merge, not a cherry-pick chain.
 Skipped: `53c0956`, `921d871` (App Store release notes).
 
+From `29f0c26..7d42b4a`, taken: `2a601a7` (#780), `69b6fa0` (#788), `16c582a` (#770), `2ca0c67` (#777), `bc6b4f7` (#768). Already
+here from #39: `205eba3` (#764), `5c11f24` (#759), `8e42ab8` (#761), `f49cae0`. Skipped: `03047dc` (#775, patches of the
+removed self-update), `235bc17` (#772, Discord test), `449c0db` (#781, Windows Settings buttons; the fork's Settings window
+has no such offset). **Not ported, all on the Pull Requests page or the form sheets it needs** (the rewrite above is
+still open, and `merge-queue` and `form-sheet` do not exist here): `7d42b4a`, `9062a19`, `42bcbc1`, `ef4b54a`, `07930b2`,
+`88d5116`, `20fb78c`, `5c18f1e`, `dec2640`, `0535b61`, `5891de8`, `82dc4e5`, `e3f707d`, `e1dd9bb`, `33a7f1d`, `0cd9558`,
+`a022dd8`, and the merge-queue specs `9b7e3e5`, `58dc9a8`, `add7093`. Store notes `f49cae0` skipped.
+
+From `7d42b4a..a44a769`, taken: `8b7e812` (#792), `f562463` (#794, without `medic.ts`), `c49d9c8` (#793), `28c123b` (#798),
+`3a901c3` (#799), `3de6153` (#790, `noop pr review` with its record and label; new `review.ts`), `9c4bd82` (#796, `noop pr carry`),
+`69f6970` (#795) and `a44a769` (#806) (PR-description parsing that `review.ts` shares with the PR list), `1607a88` (#791, scheduler
+wait reasons and stray notes). In `prs.ts` the fork's own ledger parser got upstream's fixed-line reading, `apiSectionOf` /
+`changesNothing`, `runBounded` and `compareCheckout`; `headChange` lives in `head-change.ts` (upstream keeps it in the merge queue).
+Already here: `32d778d` (#802, the 120 s timeout). Skipped: `de47d6e` (#801, `install.sh` removed). **Not ported:**
+`01ea2e3` (#803, gateway 403 failover; needs `classifyFor`, which the fork's multi-CLI support does not have), `3bd8b60` (#804,
+Settings keeps edits until saved; rewrites `App.tsx` settings) and `9603dfd` (#797, keyboard-only focus ring; collides with the
+fork's restyle of `app/ui`).
+
+From `a44a769..b73356a`, taken: `84679f1` (#805), `7fc07d6` (#811), `7d24d89` (#812), `9c8ce08` (#813), `efaf573` (#814), `b73356a` (#815),
+and `7afd669` (#810) in part: `app/ui/glass.ts` (the composer, pills and Merge use tinted glass with no fill over it), the Button label ink and the
+fixture-based `app/glass.test.tsx`. Left out of #810: the rest of the Pull Requests page edits (the rewrite is not ported; only the Merge label ink is taken), the `App.tsx` test ids
+and the two App-level glass tests (the fork's `App.tsx` has no `id:composer-box`, `id:to-end` or `id:msg-pr-merge-*` hooks; its composer glass comes from `composerGlass` in `app/ui/tokens.ts`, which calls `clearComposerGlass`). Skipped: `fdd4332` (#808, store notes).
+`8a3edf4` (#807, NSH 0.11.1 → 0.12.0) is taken: `nsh.json` (`minRuntime` 0.12.0, `nsh-extra` ^0.12), `nsh.lock`, `mise.toml` (nsh 0.12.0) and the two tests that typed into a covered composer. The fork's CI reads the NSH version from `mise.toml`, so upstream's workflow/action edits do not apply.
+
 Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
 `backend/test/*.spec.ts` → `test/*.test.ts`, `App.tsx` and `src/state/` → `app/`, `src/ui/` → `app/ui/`;
 `backend/test/e2e.sh` is the `test:e2e` task in `mise.toml`.
@@ -59,7 +83,8 @@ Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/c
 ## What differs from upstream
 
 - OpenCode v2, Devin CLI and Antigravity CLI (`agy`) as agent CLIs, after Claude and Codex: tasks, MCP, guests,
-  router and judge, `noop learn`, sign-in links, several accounts and gateways, account pins.
+  router and judge, `noop learn`, sign-in links and logging in from the app, one own login per CLI per machine
+  (including gateways), and a per-machine CLI switch.
 - Split into independent parts. The Worker is standalone: it serves the web client built from this repository
   (`mise run build:web`) and its own deployment, deployed only with `wrangler deploy`; nothing is downloaded from a
   release. **No machine deploys the Worker**: not on `noop init`, not from the CLI or the apps. The daemon is a single

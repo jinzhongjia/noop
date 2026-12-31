@@ -79,34 +79,28 @@ test("roleChain, executionClis, and executionModel honor legacy config and custo
 
 test("failoverAccount respects custom fallbacks.execution order and omits excluded CLIs", () => {
   const cfg = {
-    accounts: [
-      { cli: "claude", name: "a", dir: "/tmp/a" },
-      { cli: "codex", name: "b", dir: "/tmp/b" },
-      { cli: "agy", name: "c", dir: "/tmp/c" },
-      { cli: "opencode", name: "d", dir: "/tmp/d" },
-    ],
     fallbacks: {
       execution: [{ cli: "claude", model: "" }, { cli: "opencode", model: "" }],
     },
   };
   const all = () => true;
-  expect(failoverAccount(cfg, { cli: "claude", name: "a", dir: "" }, ["claude"], all)?.cli).toBe("opencode");
-  expect(failoverAccount(cfg, { cli: "claude", name: "a", dir: "" }, ["claude"], (c) => c !== "opencode")).toBeNull();
+  expect(failoverAccount(cfg, { cli: "claude", name: "default", dir: "" }, ["claude"], all)?.cli).toBe("opencode");
+  expect(failoverAccount(cfg, { cli: "claude", name: "default", dir: "" }, ["claude"], (c) => c !== "opencode")).toBeNull();
   // accounts this run already tried are skipped, so a broken CLI cannot be picked again
-  expect(failoverAccount(cfg, { cli: "claude", name: "a", dir: "" }, ["claude"], all, undefined, (a) => a.cli === "opencode")).toBeNull();
-  const base = { accounts: cfg.accounts };
-  expect(failoverAccount(base, { cli: "claude", name: "a", dir: "" }, ["claude"], all, undefined, (a) => a.cli === "codex")?.cli).toBe("agy");
-  expect(failoverAccount(base, { cli: "claude", name: "a", dir: "" }, ["claude"], all, undefined, (a) => a.cli !== "claude")).toBeNull();
+  expect(failoverAccount(cfg, { cli: "claude", name: "default", dir: "" }, ["claude"], all, undefined, (a) => a.cli === "opencode")).toBeNull();
+  const base = {};
+  expect(failoverAccount(base, { cli: "claude", name: "default", dir: "" }, ["claude"], all, undefined, (a) => a.cli === "codex")?.cli).toBe("agy");
+  expect(failoverAccount(base, { cli: "claude", name: "default", dir: "" }, ["claude"], all, undefined, (a) => a.cli !== "claude")).toBeNull();
 });
 
 test("onAccounts skips cooling accounts immediately when onlyUsable is true", async () => {
   await withState({
     seq: 0,
-    accounts: { "claude-cool": { cooldown_until: new Date(Date.now() + 60_000).toISOString() } },
+    accounts: { "claude-default": { cooldown_until: new Date(Date.now() + 60_000).toISOString() } },
   }, async () => {
     let calls = 0;
     const res = await onAccounts(
-      { accounts: [{ cli: "claude", name: "cool", dir: "/tmp/c" }] },
+      {},
       "claude",
       async () => { calls++; return { result: "ok", output: "" }; },
       { onlyUsable: true },
@@ -172,29 +166,24 @@ test("OneShotCliModel replays history across turns and classifies quota failures
       cli: "codex",
       model: "gpt-6-luna",
       timeoutMs: 5000,
-      account: { cli: "codex", name: "quota-os", dir: "" },
+      account: { cli: "codex", name: "default", dir: "", default: true },
       cfg: {},
       run: async () => ({ out: "", err: "rate limit exceeded, try again in 10m", exitCode: 1, timedOut: false }),
     });
     const c2 = await failing.open("SYS");
     await expect(c2.send("ping")).rejects.toThrow("quota");
     const state = JSON.parse(readFileSync(STATE, "utf8"));
-    expect(state.accounts["codex-quota-os"]?.cooldown_until).toBeTruthy();
+    expect(state.accounts["codex-default"]?.cooldown_until).toBeTruthy();
   });
 });
 
 test("ChatBrainModel skips cooling Claude accounts, falls back across CLIs, replays turns, and reloads config live", async () => {
   await withState({
     seq: 0,
-    accounts: { "claude-cb-c": { cooldown_until: new Date(Date.now() + 60_000).toISOString() } },
+    accounts: { "claude-default": { cooldown_until: new Date(Date.now() + 60_000).toISOString() } },
   }, async () => {
     const calls: string[] = [];
     let cfg: Record<string, any> = {
-      accounts: [
-        { cli: "claude", name: "cb-c", dir: "/tmp/cb-c" },
-        { cli: "codex", name: "cb-x", dir: "/tmp/cb-x" },
-        { cli: "agy", name: "cb-a", dir: "/tmp/cb-a" },
-      ],
       fallbacks: {
         chat: [
           { cli: "claude", model: "claude-haiku-5-5" },
@@ -232,14 +221,14 @@ test("ChatBrainModel skips cooling Claude accounts, falls back across CLIs, repl
 });
 
 test("transient overload cools only the failed model for ~3m, leaving sibling models usable", async () => {
-  const acct = { cli: "claude", name: "ov-c", dir: "/tmp/ov-c" };
+  const acct = { cli: "claude", name: "default", dir: "" };
   await withState({ seq: 0, accounts: {} }, async () => {
     const t0 = Date.now();
     await reportFailure(acct, "quota", "API Error: 529 overloaded", {}, { model: "claude-haiku-5-5" });
     expect(usable(acct, "claude-haiku-5-5")).toBe(false);
     expect(usable(acct, "claude-sonnet-5-5")).toBe(true);
     expect(usable(acct)).toBe(true);
-    const st = JSON.parse(readFileSync(STATE, "utf8")).accounts["claude-ov-c"];
+    const st = JSON.parse(readFileSync(STATE, "utf8")).accounts["claude-default"];
     const until = Date.parse(st.models["claude-haiku-5-5"].cooldown_until);
     expect(until - t0).toBeGreaterThan(2 * 60_000);
     expect(until - t0).toBeLessThan(5 * 60_000);
@@ -248,7 +237,7 @@ test("transient overload cools only the failed model for ~3m, leaving sibling mo
 });
 
 test("multi-model CLI (agy) quota error cools only that model", async () => {
-  const acct = { cli: "agy", name: "mm-a", dir: "/tmp/mm-a" };
+  const acct = { cli: "agy", name: "default", dir: "" };
   await withState({ seq: 0, accounts: {} }, async () => {
     await reportFailure(acct, "quota", "RESOURCE_EXHAUSTED (code 429): quota exceeded", {}, { model: "gemini-3-pro" });
     expect(usable(acct, "gemini-3-pro")).toBe(false);

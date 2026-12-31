@@ -19,7 +19,7 @@ import type { InputRef, ViewStyle } from "nsh";
 import { cleanup, computed, effect, keymap, List, openUrl, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import { Dialog, Input as BaseInput, Menu, Submenu } from "nsh/base";
 import { layers } from "../layers";
-import { liquidGlassButton } from "../ui/glass";
+import { glassSuccessInk, liquidGlassButton } from "../ui/glass";
 import { menuBox, menuEnter, MenuPanel, menuRow, menuRowCorner, menuRowHover, MenuRow, MenuSep } from "../ui/menu";
 import { L } from "../i18n";
 import {
@@ -1214,9 +1214,9 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                   }}
                 >
                   <If when={busyOp() === "merge"}>
-                    <Spinner size={13} tint={ready() ? colors.prApprovedFg : colors.text} />
+                    <Spinner size={13} tint={ready() ? glassSuccessInk() : colors.text} />
                   </If>
-                  <Text style={{ fontSize: 13.5, fontWeight: "600", color: ready() ? colors.prApprovedFg : colors.text, numberOfLines: 1 }}>
+                  <Text style={{ fontSize: 13.5, fontWeight: "600", color: ready() ? glassSuccessInk() : colors.text, numberOfLines: 1 }}>
                     {L("Merge", "合并")}
                   </Text>
                 </View>

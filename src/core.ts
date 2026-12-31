@@ -1,13 +1,13 @@
 import "./test-isolation";
 // noop core — shared files as the world (stigmergy; synced via the owner's Worker, src/sync.ts), task queue, agent runner, journal, memory.
 import { OFFLINE_AFTER_MINUTES } from "../cloud/src/budget";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { homedir, networkInterfaces } from "node:os";
 import { machineName } from "./machine";
 import { simulatorFault, simulatorFaultSince } from "./simulator";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import * as sync from "./sync";
-import { recoverMemory, snapshotMemory } from "./integrity";
+import { isDamaged, recoverMemory, snapshotMemory } from "./integrity";
 import { BUILTIN_ROUTINES } from "./builtin-routines";
 import { COMPILED } from "./self";
 import { type ModelOption, loadModelCatalog } from "./models";
@@ -109,11 +109,88 @@ export const hasRemote = async () => (await sync.syncMode()) === "remote";
 
 export const pull = (opts?: Parameters<typeof sync.pull>[0]) => locked(() => _pull(opts));
 /** Apply remote changes to DATA (remote wins on paths edited on both sides, except mergeable appends). */
-export const _pull = (opts?: Parameters<typeof sync.pull>[0]): Promise<boolean> => sync.pull(opts);
+export const _pull = async (opts?: Parameters<typeof sync.pull>[0]): Promise<boolean> => {
+  collectNotes(); // first: the pull may bring the deletion of that path, and the remote side wins
+  const ok = await sync.pull(opts);
+  reconcileMoved(); // local only: a pull may have restored a moved task's active copy, even when the pull failed part-way
+  collectNotes(); // and those other machines pushed
+  return ok;
+};
+
+/** A move writes the queued copy (with its approval) and removes the active copy; when that push fails, the hub still
+ *  holds the active copy, and a later pull brings it back — as the owner amended it, without the approval they withdrew.
+ *  Fold what the active copy gained into the queued copy (their words, and the approval as it now stands) and drop it,
+ *  before the reaper or a claim on the target can lose the correction or run with the withdrawn approval. A move bumps
+ *  `moves` and keeps `started`; a requeue keeps `moves` unchanged, so a requeued task never matches. */
+export function reconcileMoved(host = hostName(loadConfig())): boolean {
+  let folded = false;
+  for (const p of list(P("tasks", "active"), /^T-.*\.md$/)) {
+    const id = fileId(p), queued = P("tasks", "inbox", `${id}.md`);
+    if (!existsSync(queued)) continue;
+    const active = readDoc(p), inbox = readDoc(queued);
+    if (!active.meta.id || active.meta.id !== inbox.meta.id) continue;
+    // a move bumps `moves` and keeps `started`; a requeue leaves `moves` unchanged. Some sync-restored copies lose
+    // their claim metadata (claimed_by is gone) but still carry the move note; those belong to the move too.
+    const movedAhead = inbox.meta.moves !== undefined && Number(inbox.meta.moves) === Number(active.meta.moves ?? 0) + 1;
+    const restoredBesideMove = !active.meta.claimed_by && inbox.body.includes("\nMoved here from ");
+    if (!movedAhead && !restoredBesideMove) continue;
+    if ((active.meta.started ?? "") !== (inbox.meta.started ?? "")) continue;
+    // the queued copy is the request plus the move note; the owner appends after the request, so split at the divergence
+    let i = 0;
+    const n = Math.min(inbox.body.length, active.body.length);
+    while (i < n && inbox.body.charCodeAt(i) === active.body.charCodeAt(i)) i++;
+    let added = "";
+    if (i < active.body.length) {
+      // both additions open with the same section marker; back up to that shared head so the heading stays whole
+      const SECTION = "\n\n## ";
+      const head = active.body.lastIndexOf(SECTION, i);
+      added = active.body.slice(head >= 0 && i - head <= SECTION.length ? head : i);
+    }
+    // notes already folded are a prefix of the active copy's additions (they only grow); append only what is beyond it,
+    // so a repeated correction keeps its own place and a restored copy of the same active file adds nothing twice
+    const seen = Number(inbox.meta.moved_owner_len ?? 0);
+    const body = added.length > seen ? inbox.body + added.slice(seen) : inbox.body;
+    // an approval withdrawn on the active copy is withdrawn for the move too; never grant one back from the stale copy
+    const gate_override = active.meta.gate_override === undefined ? undefined : inbox.meta.gate_override;
+    writeDoc(queued, { ...inbox.meta, gate_override, moved_owner_len: added.length > seen ? String(added.length) : inbox.meta.moved_owner_len }, body);
+    unlinkSync(p);
+    journal(host, L(`↩️ ${id}: folded the owner's late change into the moved copy (approval ${gate_override ?? "cleared"})`,
+      `↩️ ${id}：把老板后来的修改并入已移动的副本（审批 ${gate_override ?? "已清除"}）`));
+    folded = true;
+  }
+  return folded;
+}
+sync.setAfterPull(() => { reconcileMoved(); });
+
+/** Files among the open tasks that have no `id` are not tasks. An agent adds a note to a task that has just moved to another
+ *  folder, and its append creates a new file holding only that note. Requeued like a task, one became
+ *  tasks/inbox/undefined.md, which nothing reads (2026-12-29, T-17778). Set them aside as tasks/notes/<task>-<hash>.md before
+ *  anything walks these folders or writes the task's file there; joinNotes (cli.ts) adds them to the task. The name comes
+ *  from the text, so two machines that see the same file make the same note. */
+export function collectNotes() {
+  for (const folder of ["inbox", "active", "waiting", "blocked"]) for (const p of list(P("tasks", folder), /^T-.*\.md$/)) try {
+    const raw = readFileSync(p), note = raw.toString("utf8").trim();
+    if (/^---\n(?:[^\n]*\n)*?id:\s*\S[^\n]*\n(?:[^\n]*\n)*?---(?:\n|$)/.test(raw.toString("utf8"))) continue; // an id read from the same bytes that would be set aside
+    if (!note || isDamaged(p, raw)) continue; // being written, or torn by a crash: sync reports those
+    const name = `${fileId(p)}-${Bun.hash(note).toString(36)}.md`, dest = P("tasks", "notes", name);
+    const known = existsSync(dest);
+    mkdirSync(dirname(dest), { recursive: true });
+    renameSync(p, dest); // not a copy: a command still writing to the file goes on writing to the note
+    const first = note.split("\n").find((l) => l.trim() && l !== "---")?.slice(0, 120) ?? "";
+    if (!known) journal(hostName(loadConfig()), L(`📎 tasks/${folder}/${fileId(p)}.md is not a task (no id): kept as tasks/notes/${name}, not queued: ${first}`,
+      `📎 tasks/${folder}/${fileId(p)}.md 不是任务（没有编号），已存为 tasks/notes/${name}，不会排队执行：${first}`));
+  } catch (e) {
+    // moved by another process meanwhile, or held open by one (Windows): the next pass looks again
+    if (!["ENOENT", "EBUSY", "EPERM", "EACCES"].includes((e as { code?: string }).code ?? "")) throw e;
+  }
+}
 
 /** Commit every local change via the Worker's compare-and-swap; false if we lost a race (or are offline). */
 export const commitPush = (msg: string, opts?: { force?: boolean }) => locked(() => _commitPush(msg, opts));
-export const _commitPush = (msg: string, opts?: { force?: boolean }): Promise<boolean> => sync.commitPush(msg, opts);
+export const _commitPush = (msg: string, opts?: { force?: boolean }): Promise<boolean> => {
+  collectNotes(); // a conflict pulls inside the commit
+  return sync.commitPush(msg, opts);
+};
 
 /** Discard local edits and re-pull. */
 export const resetToUpstream = () => sync.resetToUpstream();
@@ -232,6 +309,18 @@ export const ownerTags = (cfg: Cfg, host: string): string[] => {
   const v = cfg.fleet?.host_tags?.[host];
   return (Array.isArray(v) ? v : typeof v === "string" ? v.split(/[\s,]+/) : []).map(tagWord).filter(Boolean);
 };
+/** The CLIs the owner allows on a machine (`fleet.host_clis`; absent = every installed CLI). */
+export function hostClis(cfg: Cfg, host = hostName(cfg)): string[] | undefined {
+  const v = cfg.fleet?.host_clis?.[host];
+  if (v === undefined || v === null) return undefined;
+  const raw = Array.isArray(v) ? v : typeof v === "string" ? v.split(/[\s,]+/) : [];
+  return [...new Set(raw.map((c) => String(c).trim()).filter((c) => AGENT_CLIS.includes(c)))];
+}
+/** One rule every CLI choice on this machine asks: is this CLI allowed here? */
+export const hostAllowsCli = (cfg: Cfg, cli: string, host = hostName(cfg)): boolean => {
+  const allowed = hostClis(cfg, host);
+  return !allowed || allowed.includes(cli);
+};
 let detected: { at: number; tags: string[] } | null = null;
 /** Tags found on this machine, re-checked every 10 minutes (installing Xcode or an emulator shows up without a restart). */
 export function detectedTags(): string[] {
@@ -255,7 +344,7 @@ export function detectedTags(): string[] {
  *  the simulators do not answer (backend/src/simulator.ts), even when the owner set it. */
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
-  const clis = [...AGENT_CLIS, "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
+  const clis = [...AGENT_CLIS.filter((c) => hostAllowsCli(cfg, c)), "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
   const owner = ownerTags(cfg, hostName(cfg));
   const hidden = owner.filter((t) => t.startsWith("-")).map((t) => t.slice(1));
   if (simulatorFault()) hidden.push("ios");
@@ -555,7 +644,7 @@ export function failoverAllowed(meta: Record<string, string>, cfg: Cfg): (cli: s
 }
 
 export function chooseCli(meta: Record<string, string>, cfg: Cfg): string | null {
-  return allowedClis(meta, cfg).find(which) ?? null;
+  return allowedClis(meta, cfg).find((c) => hostAllowsCli(cfg, c) && which(c)) ?? null;
 }
 
 // ------------------------------------------------------------------ fleet presence (heartbeats)
@@ -643,6 +732,13 @@ export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), paused_since: pausedSince(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), release: runningRelease(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
 }
 
+/** Rewrite this machine's heartbeat from its last busy/stats (a login state change made between ticks). */
+export function refreshHeartbeat(cfg: Cfg) {
+  let busy = 0, stats: unknown;
+  try { const h = JSON.parse(readFileSync(P("fleet", "hosts", `${hostName(cfg)}.json`), "utf8")); busy = Number(h.busy) || 0; stats = h.stats; } catch {}
+  heartbeat(cfg, busy, stats);
+}
+
 /** Caps of every machine that has ever written a heartbeat, paused ones included. Offline hosts stay listed, so a routine
  *  pinned to a capability only they have (a Linux build host that is asleep) is not mistaken for one nobody can satisfy. */
 export const knownHostCaps = (): string[][] => knownHosts().map((h) => (h.paused ? [...h.caps, ...Object.keys(h.paused)] : h.caps));
@@ -667,7 +763,7 @@ export function onlineWorkers(cfg: Cfg): HostBeat[] {
   return onlineHosts(cfg).filter((h) => h.host === local ? !workerDisabled(cfg) : !h.worker_disabled);
 }
 
-const reqList = (s?: string) => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+export const reqList = (s?: string) => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);
 
 /** Should this host leave the task for a preferred, currently-online host? */
 function yieldToPreferred(meta: Record<string, string>, caps: string[], cfg: Cfg): boolean {
@@ -764,7 +860,7 @@ export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0, canS
   const cands = list(P("tasks", "inbox"), /^T-.*\.md$/)
     .map((p) => ({ p, m: readDoc(p).meta }))
     // the planner decides where a task runs first; unplanned tasks wait for it (at most plan_wait_minutes)
-    .filter(({ m }) => (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk) && !(benchBusy && isBench(m)) && canStart(m))
+    .filter(({ m }) => m.id && (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk) && !(benchBusy && isBench(m)) && canStart(m))
     .sort((a, b) => (rank[a.m.priority] ?? 2) - (rank[b.m.priority] ?? 2) || a.p.localeCompare(b.p));
   const top = cands[0];
   if (!top) return null;
@@ -779,11 +875,14 @@ export const atFollowupLimit = (meta: Record<string, string | undefined>, cfg: C
 /** Move inbox → active and push. The Worker's compare-and-swap commit is the distributed lock between machines. */
 export const claim = (path: string, host: string) => locked(() => _claim(path, host));
 async function _claim(path: string, host: string): Promise<string | null> {
+  collectNotes(); // the claim writes active/<id>.md over whatever is there
+  if (!existsSync(path)) return null;
+  reconcileMoved(host); // a claim must never overwrite a restored active copy beside this queued one, or take its stale approval
   if (!existsSync(path)) return null;
   const raw = readFileSync(path);
   const { meta, body } = readDoc(path);
   const dest = P("tasks", "active", `${meta.id}.md`);
-  writeDoc(dest, { ...meta, parked: undefined, parked_noted: undefined, unservable_since: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
+  writeDoc(dest, { ...meta, parked: undefined, parked_noted: undefined, unservable_since: undefined, moved_owner_len: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
   unlinkSync(path);
   if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) {
     // The winner may have claimed the task and already moved it on (waiting, done). The commit then conflicts only on the
@@ -1008,9 +1107,11 @@ export const readMemory = (loaded = "") => readAll(P("memory"), MEMORY_BUDGET, l
 
 /** policies/ for every task and judge prompt. autonomy.md holds the must-ask list and the hard limits, and it sorts first by
  *  name, so once the folder outgrew the old 12000-character window it was the file cut away whole (15.5k on 2026-12-20,
- *  T-16282): keep it, and give the folder room for the rest (22.5k on 2026-12-28, when nsh-docs.md was cut away). */
+ *  T-16282): keep it. Every policy is in force for every task, so the budget only guards against a runaway file: raised
+ *  just past the folder's size it was outgrown again within days (22.5k on 2026-12-28, 27.8k on 2026-12-31), and each time
+ *  whole rules were missing from every prompt. */
 export const POLICY_KEEP = ["autonomy.md"];
-export const POLICY_BUDGET = 26000;
+export const POLICY_BUDGET = 40000;
 export const readPolicies = (loaded = "") => readAll(P("policies"), POLICY_BUDGET, POLICY_KEEP, loaded);
 
 /** Append-only logs (merged by line union across hosts) and archives of superseded entries: never inlined into a prompt

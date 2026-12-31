@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loginBackoffMs, pendingLoginIds, reportFailure, retryLogins, usable, type Account } from "../src/accounts";
 import { HOME_DIR, P } from "../src/core";
@@ -11,9 +12,13 @@ test("automatic OAuth login attempts share the parked account's persisted backof
   mkdirSync(dir, { recursive: true });
   mkdirSync(P("journal"), { recursive: true });
   const previous = existsSync(stateFile) ? readFileSync(stateFile) : undefined;
-  const account = { cli: "codex", name: "backoff", dir: mkdtempSync(join(dir, "backoff-")), auth: "oauth" } satisfies Account;
-  const cfg = { clis: { preference: ["codex"] }, accounts: [account, { ...account, name: "fallback" }] };
-  const accountKey = "codex-backoff";
+  const home = mkdtempSync(join(tmpdir(), "noop-home-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  mkdirSync(join(home, ".codex"), { recursive: true });
+  const account = { cli: "codex", name: "default", dir: "", default: true, auth: "oauth" } satisfies Account;
+  const cfg = { clis: { preference: ["codex"] } };
+  const accountKey = "codex-default";
   const loginTried = Date.now() - 60_000;
   const loginFails = 6;
   const readState = () => JSON.parse(readFileSync(stateFile, "utf8"));
@@ -44,7 +49,7 @@ test("automatic OAuth login attempts share the parked account's persisted backof
     finishLogin(1);
     await Promise.resolve();
 
-    writeFileSync(join(account.dir, "auth.json"), "{}");
+    writeFileSync(join(home, ".codex", "auth.json"), "{}");
     expect(usable(account)).toBe(true);
     clock.mockReturnValue(retryStarted + 1);
     await failAuth();
@@ -60,7 +65,8 @@ test("automatic OAuth login attempts share the parked account's persisted backof
     which.mockRestore();
     notify.mockRestore();
     spawn.mockRestore();
-    rmSync(account.dir, { recursive: true, force: true });
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    rmSync(home, { recursive: true, force: true });
     if (previous) writeFileSync(stateFile, previous);
     else rmSync(stateFile, { force: true });
   }
@@ -72,9 +78,13 @@ test("a login that fails after its backoff was reset still arms the next retry's
   mkdirSync(dir, { recursive: true });
   mkdirSync(P("journal"), { recursive: true });
   const previous = existsSync(stateFile) ? readFileSync(stateFile) : undefined;
-  const account = { cli: "codex", name: "race", dir: mkdtempSync(join(dir, "race-")), auth: "oauth" } satisfies Account;
-  const cfg = { clis: { preference: ["codex"] }, accounts: [account] };
-  const accountKey = "codex-race";
+  const home = mkdtempSync(join(tmpdir(), "noop-home-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  mkdirSync(join(home, ".codex"), { recursive: true });
+  const account = { cli: "codex", name: "default", dir: "", default: true, auth: "oauth" } satisfies Account;
+  const cfg = { clis: { preference: ["codex"] } };
+  const accountKey = "codex-default";
   const t0 = Date.now();
   const readState = () => JSON.parse(readFileSync(stateFile, "utf8"));
   const clock = spyOn(Date, "now").mockReturnValue(t0);
@@ -95,7 +105,7 @@ test("a login that fails after its backoff was reset still arms the next retry's
     await retryLogins(cfg);
     expect(spawn).toHaveBeenCalledTimes(1);
     // the owner signs in manually while L is pending: the fresh credential clears the flag
-    writeFileSync(join(account.dir, "auth.json"), "{}");
+    writeFileSync(join(home, ".codex", "auth.json"), "{}");
     expect(usable(account)).toBe(true);
 
     // a task fails auth before L exits: reportFailure resets login_tried and the pending guard records nothing
@@ -122,7 +132,8 @@ test("a login that fails after its backoff was reset still arms the next retry's
     which.mockRestore();
     notify.mockRestore();
     spawn.mockRestore();
-    rmSync(account.dir, { recursive: true, force: true });
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    rmSync(home, { recursive: true, force: true });
     if (previous) writeFileSync(stateFile, previous);
     else rmSync(stateFile, { force: true });
   }

@@ -82,10 +82,7 @@ export type HostInfo = {
   clis?: string[];
   /** Model ids each installed CLI reports on that machine (read from its heartbeat). */
   models?: Record<string, { id: string; name?: string }[]>;
-  accounts?: { cli: string; name: string; label?: string; state: "ok" | "cooldown" | "login" | "off"; until?: string; model?: string;
-    /** How it signs in, as whom (email or API host, never a secret), the owner's pinned mode, and whether the next run uses it. */
-    auth?: "oauth" | "api"; identity?: string; mode?: "auto" | "oauth" | "api"; active?: boolean;
-    quota?: AccountQuota; cooling_models?: { model: string; until: string }[] }[];
+  accounts?: HostAccount[];
   running?: { id: string; title: string; agent: string; started?: string; activity?: Activity }[];
   recent?: { id: string; title: string; state?: string; finished?: string }[];
   /** The code the machine runs: its git commit, and that commit on GitHub. */
@@ -96,6 +93,15 @@ export type HostInfo = {
   /** Its progress on the owner's latest "update every machine". */
   update?: { at: string; ts: string; state: string; detail?: string; from?: string };
 };
+
+/** One installed CLI's own login on a machine. */
+export type HostAccount = { cli: string; name?: string; enabled?: boolean; state: "ok" | "cooldown" | "login" | "off"; until?: string; model?: string;
+  /** How it signs in, as whom (email/user or API host, never a secret), and whether the next run uses it. */
+  auth?: "oauth" | "api"; identity?: string; active?: boolean;
+  quota?: AccountQuota; cooling_models?: { model: string; until: string }[];
+  /** A live assisted login while it is running. */
+  login?: { id: string; url: string; code?: string; needs_code: boolean; started: number };
+  login_error?: string };
 
 /** A running agent's latest sign of life, and (Claude) the step it took. */
 export type Activity = { at: string; step?: string; steps?: number; model?: string;
@@ -590,7 +596,7 @@ export function settingsShown(v: SettingsView): SettingsView {
     host?: { max_parallel?: number };
     media_days?: number;
     fallbacks?: Partial<Record<FallbackRole, FallbackStep[] | null>>;
-    fleet?: { host_priority?: Record<string, number>; host_tags?: Record<string, string[]> };
+    fleet?: { host_priority?: Record<string, number>; host_tags?: Record<string, string[]>; host_clis?: Record<string, string[]> };
     slack?: Partial<SlackRules>;
     discord?: Partial<DiscordRules>;
   };

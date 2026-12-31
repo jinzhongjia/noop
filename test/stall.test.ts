@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { WakeWatch, stallCheck, suspendedMs } from "../src/stall";
+import { WakeWatch, quietLimitMinutes, stallCheck, suspendedMs } from "../src/stall";
 
 const TICK = 30_000, STALL = 20 * 60_000;
 
@@ -22,6 +22,13 @@ test("host sleep is not counted as agent silence", () => {
 });
 
 const MIN = 60_000;
+
+test("a run waiting for its background command gets longer, but not forever", () => {
+  expect(quietLimitMinutes(undefined, 0)).toBe(20);
+  expect(quietLimitMinutes(undefined, 1)).toBe(45);
+  expect(quietLimitMinutes({ stall_minutes: 60 }, 1)).toBe(60); // never shorter than the plain limit
+  expect(quietLimitMinutes({ stall_minutes: 5, stall_background_minutes: 30 }, 2)).toBe(30);
+});
 
 test("a late tick is not a sleep, a missing hour is", () => {
   expect(suspendedMs(0, 80_000, TICK)).toBe(0);

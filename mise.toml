@@ -7,8 +7,8 @@
 
 [tools]
 bun = "1.4.5"
-nsh = "0.11.1"
-# the web client's runtime is compiled from source: Rust with the wasm target, and the wasm-bindgen that NSH 0.11.1 links
+nsh = "0.12.0"
+# the web client's runtime is compiled from source: Rust with the wasm target, and the wasm-bindgen that NSH 0.12.0 links
 rust = { version = "1.100.1", targets = ["wasm32-unknown-unknown"] }
 "cargo:wasm-bindgen-cli" = "0.2.130"
 
@@ -327,6 +327,8 @@ else echo '```json
 F
 chmod +x "$W/fake-agent"
 cat > config.local.toml <<F
+[host]
+unattended = true  # a developer typing on a loaded Mac must not hold the ticks below
 [fleet]
 primary = "pc"
 [clis.claude]

@@ -3,8 +3,9 @@ import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
 import { prioritized } from "./priority";
 import { scoped } from "./scope";
 import { usesTaskTmp } from "./tasktmp";
-import { stallCheck, suspendedMs } from "./stall";
+import { quietLimitMinutes, stallCheck, suspendedMs } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
+import type { WaitReason } from "./waits";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
 import { opencodeAgents, opencodeMessage, opencodeMessages, opencodePermissionDoc, opencodeStep, opencodeTurnError } from "./opencode-output";
@@ -13,17 +14,17 @@ import { acpMessages } from "./acp-run";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, executionModel, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
-import { claudeDisallowed, opencodeDenies } from "./gates";
+import { approvalPrompt, claudeDisallowed, opencodeDenies } from "./gates";
 import { devinRunConfig, devinUserConfig, type DevinPolicy } from "./devin-config";
 import { selfCommand } from "./self";
 import { beginRunSnapshot } from "./snapshot";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
 import { acpMcpServers, claudeMcpConfig, codexMcpLaunch, mcpServers, opencodeMcpLaunch, usableMcp, withOAuth } from "../app/mcp-servers";
-import { type Account, accountEnv, accounts, claudeAuthArgs, classify, networkBlocked, onAccounts, recordObservedQuota, usable } from "./accounts";
+import { type Account, accountEnv, accounts, classify, networkBlocked, onAccounts, recordObservedQuota, usable } from "./accounts";
 import { parseClaudeRateLimitEvent } from "./quota";
 import { sharedSecrets } from "./secrets";
 import { slackDir } from "./slack";
@@ -36,11 +37,16 @@ export type Result = {
   waiting_on?: string;
   wait_check?: string;
   wait_kind?: "human" | "ci" | "event";
+  wait_reason?: WaitReason;
   wait_until?: string;
+  /** An approved task that needs another machine continues there (backend/src/waits.ts `moveTarget`). */
+  move_to?: string;
   summary: string;
   question?: string;
   options?: string[];
   recommendation?: string;
+  /** What the card asks the owner to accept or to look at; src/decisions.ts `cardLacks` checks the evidence. */
+  about?: string[];
   lessons?: string[];
   attachments?: string[];
   /** Ask for a place in the owner's Briefing (src/briefing.ts); rationed per agent. */
@@ -85,6 +91,7 @@ const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACT
   "status": "done" | "needs_decision" | "failed" | "delegated" | "waiting",   // delegated = you split the work into followups and want to be woken up to consolidate when they finish; waiting = see below
   "waiting_on": "waiting only: what you wait for and how to check it, e.g. CI run https://github.com/o/r/actions/runs/123 (gh run view 123)",
   "wait_kind": "waiting only: human when it waits on a person (the owner merging, publishing, answering) — then it wakes only on an event, never on a timer; ci for machines (CI, deploys); event for days-long external events (a stable release, someone else merging) — wakes when wait_check changes, else once a day or at wait_until",
+  "wait_reason": "person" | "machine" | "ci" | "task" | "time",   // waiting only, required: what is missing. person = someone has to approve, answer, merge, review or release; machine = a host, device, simulator or bench slot that is off, locked or busy; ci = CI or a deploy; task = another Noop task's result; time = nothing outside, your own time ran out or a set time has to pass. For statistics: wait_kind still decides when you wake
   "wait_until": "event only, optional: ISO date the event is expected (e.g. the next release day); the latest fallback wake-up",
   "wait_minutes": 15,   // waiting only: latest time to wake you to check again (5-120)
   "wait_check": "waiting only: a quick read-only shell command whose exit code changes when the wait is over, e.g. gh pr checks 123 -R o/r (exits 8 while pending); the daemon runs it every few minutes and wakes you as soon as it changes",
@@ -92,7 +99,8 @@ const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACT
   "question": "needs_decision only: one short sentence (under 30 characters) naming what the PR or change does and what to decide, e.g. ${L("gpui-fast #97 (faster scrolling): take the new API?", "gpui-fast #97 滚动提速：收新接口吗？")}; the owner sees several cards in a row, so never a wording that would fit another card with only the number changed; name PRs/issues with their full URL in summary and options",
   "options": ["A: <recommended> — consequence", "B: ... — consequence"],
   "recommendation": "A",
-  "lessons": ["durable lesson for your own memory (optional)"],
+  "about": ["slower", "visible"],   // needs_decision only, leave out what does not apply. "slower": the card asks to accept a case that is slower or uses more memory; the summary then gives the peak memory and what main against main varies. "visible": the owner would see the difference on screen; attach the same scene before and after. A card that lacks these comes back to you once
+  "lessons": ["durable lesson for your own memory (optional): only if without it you would likely get it wrong next time, or it is needed often, or getting it wrong is costly; leave the field out otherwise"],
   "attachments": ["/abs/path/screenshot.png", "/abs/path/recording.mp4", "/abs/path/report.md"],   // optional: shown to the owner with the message; a long report goes as a .md file the owner opens in the chat, never as "see file"
   "attention": {"reason": "risk" | "milestone" | "blocker", "why": "one sentence"},   // optional, rare: see # Briefing below
   "channels": ["existing-slug", {"name": "New topic", "goal": "what it is for"}],   // see # Channels; [] when none fits
@@ -104,7 +112,7 @@ Only use needs_decision after doing all preparation that does not depend on the 
 When what you did makes an open card pointless (yours or another agent's: you closed, merged or replaced the PR it asks about), withdraw it so the owner does not answer it for nothing: \`noop withdraw D-0001 "<one-line reason in the owner's language>"\`. It approves nothing and wakes the task that asked.
 A verification gap another machine can close (macOS real window, iOS/Android emulator, Windows): add that check as a followup with its \`requires\` tag and a definition of done, and name the open check in one short clause of the summary.
 If this task is a followup of a task that is still open (source followup:<id>) and you find a code change is needed, do not open a parallel PR for the same change: check gh pr list --author @me for the parent's open PR, push to that branch or report the needed change in your summary; the parent may already be fixing it (T-13646: Noop #567 and #568 were the same commit from parent and followup).
-Never sit idle waiting on something slow (GitHub Actions/CI, a release, a review, a deploy): if the next step needs it, return "waiting" with waiting_on, wait_minutes and wait_check. If the PR's workflow runs are held for "Approve and run" (gh run list shows status waiting / action_required, gh pr checks shows nothing), CI will never start by itself: return wait_kind "human" and say in waiting_on that the owner must approve the run, with the PR link. Once the PR this task exists for is merged, the task is done: never return waiting for extra verification and never add post-merge verification followups (screenshots, device checks, re-measurements of a merged PR); name any unverified part in the summary and return done.
+Never sit idle waiting on something slow (GitHub Actions/CI, a release, a review, a deploy): if the next step needs it, return "waiting" with waiting_on, wait_reason, wait_minutes and wait_check. If the PR's workflow runs are held for "Approve and run" (gh run list shows status waiting / action_required, gh pr checks shows nothing), CI will never start by itself: return wait_kind "human" with wait_reason "person" and say in waiting_on that the owner must approve the run, with the PR link. Once the PR this task exists for is merged, the task is done: never return waiting for extra verification and never add post-merge verification followups (screenshots, device checks, re-measurements of a merged PR); name any unverified part in the summary and return done.
 The run ends as soon as your own turn ends with none of your own background tasks left: a sub-agent's background commands do not keep it alive and are killed then (T-14139 lost a whole review this way). Have sub-agents run builds and tests in the foreground and report only once they have the result, and never end a turn "waiting for" a sub-agent's background command without the json block.
 Before returning "waiting", do every part of the task that does not depend on the condition (other platforms, docs, tests, screenshots, the next PR): implement and let CI verify rather than wait for a host. Waiting on another PR to merge is not a reason to stop: build on its branch or merge it locally, and note the dependency.
 The machine then runs other work and wakes you later with your notes; check the condition first, then continue from where you left off.
@@ -165,6 +173,8 @@ Working directory: ${workspaceNote(meta, ROOT)}   Host capabilities: ${meta.host
 Priority: ${meta.priority}   Source: ${meta.source}
 
 ${body}
+
+${approvalPrompt(meta.gate_override)}
 
 ${RESULT_SPEC()}${atFollowupLimit(meta, cfg) ? FOLLOWUP_LIMIT_NOTE : ""}`;
 }
@@ -390,22 +400,14 @@ export function agyPrintCommand(rules: string[] | null, model = ""): string[] {
 
 /** The private files of one Devin or Antigravity run, in a 0700 folder removed when it ends: the gate list the adapter
  *  checks permission requests against, and Devin's own run config (src/devin-config.ts) whose hook enforces `policy`. */
-/** What the account changes on the command line (accountEnv marks it): Antigravity's Gemini API-key mode is a
- *  `modelProvider` setting in print mode and an ACP sign-in method over ACP, and Devin's other accounts run
- *  in-process, away from the background daemon that holds the machine's own login. A custom command is left alone. */
+/** What the CLI's own sign-in changes on the command line: over ACP, Antigravity's sign-in is picked in the session
+ *  (acp-run --auth) and put back for the owner's editor afterwards. A custom command is left alone. */
 export function accountArgv(cmd: string[], env: Record<string, string | undefined>): string[] {
   const out = [...cmd];
   const bin = (name: string) => out.findIndex((c) => c === name);
-  if (env.NOOP_AGY_PROVIDER && bin("agy") >= 0) {
-    const i = bin("agy"), s = out.indexOf("--settings", i);
-    if (s < 0) out.splice(i + 1, 0, "--settings", JSON.stringify({ modelProvider: env.NOOP_AGY_PROVIDER }));
-    else { try { out[s + 1] = JSON.stringify({ ...JSON.parse(out[s + 1]!), modelProvider: env.NOOP_AGY_PROVIDER }); } catch {} }
-  }
-  // over ACP, the sign-in is picked in the session (acp-run --auth), and put back for the owner's editor afterwards
   const acp = acpRunIndex(out);
   if (env.NOOP_AGY_AUTH && acp >= 0 && bin("agy") > acp && !out.includes("--auth"))
     out.splice(acp + 1, 0, "--auth", env.NOOP_AGY_AUTH, "--auth-state", join(homedir(), ".gemini", "antigravity-cli", "cache", "acp-auth-state.json"));
-  if (env.NOOP_DEVIN_IN_PROCESS && bin("devin") >= 0 && !out.includes("--process-model")) out.splice(bin("devin") + 1, 0, "--process-model", "in-process");
   return out;
 }
 
@@ -535,9 +537,8 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   extraEnv: Record<string, string> = {}, retryEmpty = true, account?: Account): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const acp = cli === "devin" || cli === "agy" ? acpLaunch(cli, cfg, gateOverride) : { args: [] as string[], dir: undefined };
-  const cmd = accountArgv(cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args, ...(cli === "claude" ? claudeAuthArgs(extraEnv) : [])]), extraEnv);
+  const cmd = accountArgv(cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args]), extraEnv);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
-  const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
   if (cli === "opencode" && !Array.isArray(cfg.clis?.opencode?.command))
     mcp.env = opencodeEnv(cfg, gateOverride, mcp.env, opencodeAgents(existsSync(dir) ? dir : ROOT, { ...process.env, ...mcp.env, ...extraEnv }));
@@ -570,6 +571,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   const json = cmd.includes("stream-json") || codexJson || opencodeJson || acpJson;
   const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined), plan: undefined as PlanItem[] | undefined };
   const inFlight = new Map<string, string>(); // tool_use id → tool name, until its result comes back
+  let background = 0; // commands and sub-agents Claude left running in the background: each event carries the full list
   let resultText: string | undefined, assistantText = "", turnErrors = "", seenTurnError = "";
   let promptBlocked = false;
   const touch = () => {
@@ -640,6 +642,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
       return line;
     }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
+    if (e.type === "system" && e.subtype === "background_tasks_changed" && Array.isArray(e.tasks)) background = e.tasks.length;
     if (e.type === "assistant") {
       if (e.message?.model && !e.parent_tool_use_id) act.model = String(e.message.model);
       if (typeof e.error === "string" && e.error) {
@@ -701,7 +704,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     return all;
   };
 
-  let stalled = false, timedOut = false;
+  let stalled: number | undefined, timedOut = false; // stalled: the quiet minutes it was stopped after (0 is a valid limit)
   // A work deadline is a checkpoint signal, not a quiet-process stall: the caller gets the reserved recovery window.
   // time spent paused by a measurement, or asleep with the host, is not the agent's: the deadline moves out by it
   const startedAt = Date.now();
@@ -730,9 +733,10 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     const lease = leaseHeld();
     if (lease) sleepState.lastActivity = Date.now(); // a measurement holds the host (src/bench.ts): quiet is expected
     if (lease?.paused.includes(proc.pid)) pausedMs += 30_000; // only time this agent was actually stopped moves its deadline
-    const quiet = stallCheck(sleepState, Date.now(), 30_000, stallMs);
+    const limit = quietLimitMinutes(cfg.clis, background);
+    const quiet = stallCheck(sleepState, Date.now(), 30_000, limit * 60_000);
     act.at = sleepState.lastActivity;
-    if (!slow && quiet) { stalled = true; proc.kill(); }
+    if (!slow && quiet) { stalled = limit; proc.kill(); }
   }, 30_000);
   const [raw, err] = await Promise.all([read(proc.stdout, json, true), read(proc.stderr, false)]);
   const code = await proc.exited;
@@ -747,7 +751,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     : response;
   const out = json ? text + turnErrors : raw;
   if (timedOut) return `${out}${RUN_LIMIT} hit the ${Math.round(timeoutMs / 60_000)}-minute work limit${act.step ? `; last step: ${act.step}` : ""}`;
-  if (stalled) return `${out}${STALLED} no output for ${Math.round(stallMs / 60_000)} minutes${act.step ? `; last step: ${act.step}` : ""}`;
+  if (stalled !== undefined) return `${out}${STALLED} no output for ${Math.round(stalled)} minutes${act.step ? `; last step: ${act.step}` : ""}`;
   // A provider occasionally answers with an empty completion (no text, no tool call, exit 0) and Claude Code's own
   // "no visible output" retry gets nothing either. That is a flake of the tool chain, not the task failing: rerun the
   // same prompt once, and never hand the empty run back to the caller as the task's result.
@@ -909,7 +913,7 @@ export async function runOneShot(o: {
   const env = accountEnv(o.account);
   const model = o.model.trim();
   const cmd = o.cli === "claude"
-    ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : []), ...claudeAuthArgs(env)]
+    ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : [])]
     : o.cli === "codex"
       ? ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), ...(o.lowReasoning ? ["-c", 'model_reasoning_effort="low"'] : []), "-"]
       // no read-only sandbox in OpenCode: the built-in plan agent is read-only
@@ -944,7 +948,7 @@ export async function runOneShot(o: {
  * `onFail` sees each failed attempt's output: the planner runs every tick, often while no task can start, so a network
  *  the model API refuses has to be reported from here too or a whole outage passes without a word. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string, onFail?: (output: string) => void): Promise<any> {
-  const steps = roleChain(cfg, "planner").filter((s) => Bun.which(s.cli));
+  const steps = roleChain(cfg, "planner").filter((s) => hostAllowsCli(cfg, s.cli) && Bun.which(s.cli));
   const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
   const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
   let log = "";
@@ -965,7 +969,7 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string, onFail
 
 /** One-shot structured call (used by the judge). Walks the judge's configured fallback chain in order. */
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const steps = roleChain(cfg, "judge").filter((s) => Bun.which(s.cli));
+  const steps = roleChain(cfg, "judge").filter((s) => hostAllowsCli(cfg, s.cli) && Bun.which(s.cli));
   const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
   const timeoutMs = (cfg.judge?.timeout_minutes ?? 10) * 60_000;
   let log = "";

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { accounts, classify, failoverAccount, loginHint, pendingLoginIds, startLogin } from "../src/accounts";
+import { accounts, classify, failoverAccount, loginHint, pendingLoginIds } from "../src/accounts";
 import { allowedClis, cliHintPatch, fleetClis, type Cfg, type PlanItem } from "../src/core";
 import { guestCommand, guestEnv } from "../src/guest";
 import { opencodeDenies } from "../src/gates";
@@ -92,18 +92,14 @@ test("opencode is an allowed CLI and planner hint, and fleetClis sees its cap", 
   expect(fleetClis([["os:macos", "cli:opencode"]])).toEqual(["opencode"]);
 });
 
-test("opencode account is the default account, failovers to claude, and never starts assisted login", async () => {
-  expect(accounts({ accounts: [] } as unknown as Cfg, "opencode").map((a) => a.name)).toEqual(["default"]);
-  const cfg = {
-    accounts: [{ cli: "opencode", name: "zz-test-open", dir: "" }, { cli: "claude", name: "zz-test-claude", dir: "" }],
-  } as unknown as Cfg;
-  const failed = { cli: "opencode", name: "zz-test-open", dir: "" };
+test("opencode account is the default account and failovers to claude", async () => {
+  expect(accounts({} as unknown as Cfg, "opencode").map((a) => a.name)).toEqual(["default"]);
+  const cfg = {} as unknown as Cfg;
+  const failed = { cli: "opencode", name: "default", dir: "" };
   expect(failoverAccount(cfg, failed, ["opencode"], () => true)?.cli).toBe("claude");
   expect(failoverAccount(cfg, failed, ["opencode"], () => true, () => false)).toBeNull();
   expect(loginHint("opencode")).toBe("opencode auth login");
-  const before = pendingLoginIds().size;
-  await startLogin({ cli: "opencode", name: "default", dir: "", default: true }, { accounts: [] } as unknown as Cfg);
-  expect(pendingLoginIds().size).toBe(before);
+  expect(pendingLoginIds().size).toBe(0);
 });
 
 test("mcpLaunch for opencode hands servers over OPENCODE_CONFIG_CONTENT with secrets only in env", async () => {

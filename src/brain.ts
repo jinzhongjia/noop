@@ -9,13 +9,12 @@
 // reply goes back as a normal feed event.
 import { BRAIN_BRIEF, hasUi, markdownFallback } from "../app/genui";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { type Account, accountEnv, accounts, claudeAuthArgs, classify, recordObservedQuota, reportFailure, sharedKeyId, usable } from "./accounts";
+import { type Account, accountEnv, accounts, classify, recordObservedQuota, reportFailure, usable } from "./accounts";
 import { parseClaudeRateLimitEvent } from "./quota";
-import { sharedSecrets } from "./secrets";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, knownWorkers, matches, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, hostAllowsCli, knownWorkers, matches, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
 import { runOneShot } from "./runner";
 import { DevinProcessModel } from "./chat-devin";
 import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
@@ -207,7 +206,7 @@ export class ClaudeProcessModel implements Model {
     const authEnv = this.account ? accountEnv(this.account) : {};
     const proc = Bun.spawn([this.cli, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       ...(this.model ? ["--model", this.model] : []), "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
-      "--no-session-persistence", "--system-prompt", system, ...claudeAuthArgs(authEnv)], { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...userSettingsEnv(), ...authEnv } });
+      "--no-session-persistence", "--system-prompt", system], { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...userSettingsEnv(), ...authEnv } });
     return { proc, system };
   }
   /** Spawn the next process now (the daemon calls this at start), so the first message is fast too. */
@@ -303,8 +302,7 @@ export class ClaudeModel implements Model {
     return accounts(loadConfig(), "claude").filter((a) => usable(a, this.model));
   }
   private process(a: Account) {
-    // The shared token is part of the key: a process spawned with an old (or no) token keeps that env for good.
-    const key = `${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}`;
+    const key = `${a.name}:${a.auth ?? "default"}`;
     let model = this.processes.get(key);
     if (!model) {
       model = new ClaudeProcessModel(this.model, this.cli, this.timeoutMs, a);
@@ -312,14 +310,12 @@ export class ClaudeModel implements Model {
     }
     return model;
   }
-  // Shared keys (Settings → Keys) come from the Worker: a process spawned before they arrive runs without the
-  // setup-token, fails "Not logged in", and parks the subscription as if the shared token were rejected.
   warm(system: string) {
-    void sharedSecrets(loadConfig()).catch(() => {}).then(() => { const a = this.candidates()[0]; if (a) this.process(a).warm(system); });
+    const a = this.candidates()[0];
+    if (a) this.process(a).warm(system);
   }
   async open(system: string) {
     const cfg = loadConfig();
-    await sharedSecrets(cfg).catch(() => {});
     const models: Model[] = this.candidates().map((a) => ({ open: async (prompt: string) => {
       const session = await this.process(a).open(prompt);
       return {
@@ -403,7 +399,7 @@ export class ChatBrainModel implements Model {
     this.devinFactory = opts?.devin;
   }
   private process(modelName: string, a: Account, timeoutMs: number) {
-    const k = `${modelName}:${a.name}:${a.auth ?? "default"}:${sharedKeyId(a)}`;
+    const k = `${modelName}:${a.name}:${a.auth ?? "default"}`;
     let p = this.processes.get(k);
     if (!p) {
       p = new ClaudeProcessModel(modelName, "claude", timeoutMs, a);
@@ -431,25 +427,22 @@ export class ChatBrainModel implements Model {
   }
   warm(system: string) {
     const cfg = this.load();
-    void sharedSecrets(cfg).catch(() => {}).then(() => {
-      const steps = roleChain(cfg, "chat").filter((s) => this.which(s.cli));
-      const first = steps[0];
-      if (!first) return;
-      const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
-      if (first.cli === "claude") {
-        const acct = accounts(cfg, "claude").find((a) => usable(a, first.model));
-        if (acct) this.process(first.model, acct, timeoutMs).warm(system);
-      } else if (first.cli === "devin" && this.useDevinProcess()) {
-        const acct = accounts(cfg, "devin").find((a) => usable(a, first.model));
-        if (acct) this.devinProcess(first.model, acct, timeoutMs).warm(system);
-      }
-    });
+    const steps = roleChain(cfg, "chat").filter((s) => hostAllowsCli(cfg, s.cli) && this.which(s.cli));
+    const first = steps[0];
+    if (!first) return;
+    const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
+    if (first.cli === "claude") {
+      const acct = accounts(cfg, "claude").find((a) => usable(a, first.model));
+      if (acct) this.process(first.model, acct, timeoutMs).warm(system);
+    } else if (first.cli === "devin" && this.useDevinProcess()) {
+      const acct = accounts(cfg, "devin").find((a) => usable(a, first.model));
+      if (acct) this.devinProcess(first.model, acct, timeoutMs).warm(system);
+    }
   }
   async open(system: string) {
     const cfg = this.load();
-    await sharedSecrets(cfg).catch(() => {});
     const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
-    const steps = roleChain(cfg, "chat").filter((s) => this.which(s.cli));
+    const steps = roleChain(cfg, "chat").filter((s) => hostAllowsCli(cfg, s.cli) && this.which(s.cli));
     const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
     const candidates: Model[] = [];
     const labels: string[] = [];
@@ -565,7 +558,7 @@ How to decide:
   with a decision card.
 
 The reply:
-- In the owner's language; one or two short sentences (a list only when asked for one); specific, like a person. Say what you did or found ${L(`("Noted: …", "T-0184 is running on the macbook,
+- In the owner's language; one or two short sentences of text (a list only when asked for one; structured content goes in an openui card after the text, see Cards below); specific, like a person. Say what you did or found ${L(`("Noted: …", "T-0184 is running on the macbook,
   writing tests")`, `("记下了：…", "T-0184 在 macbook 上跑，
   正在写测试")`)}. Never a template, never process promises ${L(`("will report back when done", "when you need to decide…")`, `("做完带结果回来", "需要你拍板时…")`)}, no filler.
 - Empty when there is nothing useful to say (a bare "A", ${L(`"ok", "thanks",`, `"ok", "好的",`)} or when the action speaks for itself).

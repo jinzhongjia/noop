@@ -11,6 +11,7 @@ offline_after_minutes = 8             # no heartbeat for this long → host cons
 reap_after_minutes = 20               # active task on an offline host → requeued
 prefer_wait_minutes = 10              # soft 'prefer' waits at most this long for an online preferred host
 # host_priority = { "my-linux-pc" = 10, "my-laptop" = -5 }  # higher-priority machines take tasks first while online with free CPU/memory; unlisted = 0
+# host_clis = { "my-laptop" = ["claude", "codex"] }  # CLIs allowed on a machine; absent = all installed (also editable in Settings → AI accounts)
 
 [host]
 tick_seconds = 60
@@ -26,8 +27,12 @@ disk_hard_min_gb = 5                  # below this → stop starting new agents
 mem_min_pct = 10                      # available memory below this → stop starting new agents
 mem_low_pct = 20                      # below this → add no agent to the ones already running
 mem_per_agent_gb = 6                  # the default for host.max_parallel also stays within total memory / this
+mem_reserve_gb = 4                    # Linux: memory set aside for each agent in its first 15 minutes, before it shows in a reading
 load_mid = 0.7                        # load/cores ratio → halve parallelism
 load_high = 0.9                       # → stop adding agents
+# owner_parallel = 4                  # agents at most while the owner uses this Mac; default = cores/2 within memory
+# owner_max_load = 4                  # load/cores above this while the owner uses it → start nothing new
+# owner_hold = ["ios"]                # tasks with these tags wait until the owner has been away for 10 minutes
 heavy_max_load = 0.5                  # heavy tasks (bench/full build) start only below this
 stale_repo_days = 7                   # target/ of repos (and, on macOS, Xcode DerivedData / ccache entries) untouched this long may be removed
 
@@ -78,33 +83,12 @@ after_minutes = 20                    # queue empty this long → Chief of Staff
 cooldown_minutes = 180                # re-offer an unanswered menu after this
 quiet_hours = "23:30-08:30"           # no menus at night (tasks keep running)
 
-# ------------------------------------------------------------------ AI accounts (put these in config.local.toml per machine)
-# Multiple accounts rotate automatically: usage limit → cooldown + next account; expired login → link sent to you.
-# [[accounts]]
-# cli = "claude"
-# name = "work"          # isolated CLAUDE_CONFIG_DIR at ~/.agent-hub/accounts/claude-work
-# [[accounts]]
-# cli = "claude"
-# name = "personal"
-# [[accounts]]
-# cli = "codex"
-# name = "chatgpt-pro"   # isolated CODEX_HOME
-# [[accounts]]
-# cli = "opencode"       # also "devin": its own XDG_DATA_HOME at ~/.noop/accounts/<cli>-<name> (Devin runs it in-process)
-# name = "work"
-# [[accounts]]
-# cli = "agy"            # one Google login per machine; more accounts are Gemini API keys
-# name = "gemini-key"
-# auth = "api"
-# api_key = "AIza…"      # config.local.toml only, never config.toml (keep it `chmod 600`; Noop creates it so)
-# base_url = "https://llm-gateway.example.com"   # optional: GOOGLE_GEMINI_BASE_URL, a gateway
-# [[accounts]]
-# cli = "opencode"
-# name = "zen-key"
-# auth = "api"
-# api_key = "sk-…"
-# key_env = "OPENCODE_API_KEY"   # the variable OpenCode reads it from (OPENROUTER_API_KEY, …)
-# Listing accounts for a CLI replaces its own login; keep it with `name = "default"` and `default = true`.
+# ------------------------------------------------------------------ AI accounts
+# Each machine uses one account per CLI: the CLI's own login on that machine (`claude /login` or `claude setup-token`,
+# `codex login`, `opencode auth login`, `devin auth login`, `agy login`), including a machine-local API key or gateway
+# configured in that CLI's own settings (~/.claude/settings.json env, ~/.codex/config.toml model_provider).
+# Log in from the app (Settings → AI accounts, or a machine's page): Noop sends the link / device code and saves the result.
+# Usage limit → cooldown until reset; expired login → needs a fresh sign-in. No per-machine account files are needed.
 
 [judge]
 enabled = true
@@ -140,6 +124,14 @@ on_failure = true
 [gates]
 extra = []                            # more Claude Code tool patterns to hard-block, e.g. "Bash(kubectl delete:*)"; an owner decision does not unlock these
 # agent_merge = ["owner/repo"]          # repos whose green PRs agents may merge with `noop pr merge` (gh pr merge stays denied)
+
+# [review]                              # `noop pr review`
+# approve = true                        # agents may submit a formal Approve with it; without this a ✅ goes out as a comment
+# comment_only = ["login"]              # authors who decide on their own PRs: a rejection stays a comment, new names need no decision card
+# carry = ["owner/repo"]                # repos where `noop pr carry` keeps a ✅ when only the default branch was merged in, without a conflict (never S2; needs a tool in [review.security])
+# labels = "tools/labels.sh"            # script in the data folder that sets a PR's review label: <owner/repo> <number>
+# [review.security]                     # per repo: a tool that prints {"tier": "S0|S1|S2", "head": "<sha>"}, the agent who clears S2, the team list
+# "owner/repo" = { tool = "tools/pr-security.py", reviewer = "whitehat", team = "memory/team.md" }
 
 # ------------------------------------------------------------------ routines (signal → task generators)
 # every: "15m" | "hourly" | "daily HH:MM" | "weekdays HH:MM" | "weekly MON HH:MM"
