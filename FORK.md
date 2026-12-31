@@ -22,8 +22,8 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 
 ## Upstream sync
 
-Upstream commits are reviewed up to **`a44a769`** (huacnlee/noop `main`, 2026-12-30), except the Pull Requests page rewrite
-listed below. The next review starts from `git log a44a769..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
+Upstream commits are reviewed up to **`b73356a`** (huacnlee/noop `main`, 2026-12-31), except the Pull Requests page rewrite
+listed below. The next review starts from `git log b73356a..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
 (`Ported from upstream huacnlee/noop@<hash>`).
 
 From `5783df7..51b1a1b`, taken: `385e100`, `7c12221`, `c8cc933`, `b2eea3d`, `c63fbb8`, `975c646`, `cf0dfbb`,
@@ -69,6 +69,13 @@ Already here: `32d778d` (#802, the 120 s timeout). Skipped: `de47d6e` (#801, `in
 `01ea2e3` (#803, gateway 403 failover; needs `classifyFor`, which the fork's multi-CLI accounts do not have), `3bd8b60` (#804,
 Settings keeps edits until saved; rewrites `App.tsx` settings) and `9603dfd` (#797, keyboard-only focus ring; collides with the
 fork's restyle of `app/ui`).
+
+From `a44a769..b73356a`, taken: `84679f1` (#805), `7fc07d6` (#811), `7d24d89` (#812), `9c8ce08` (#813), `efaf573` (#814), `b73356a` (#815),
+and `7afd669` (#810) in part: `app/ui/glass.ts` (the composer, pills and Merge use tinted glass with no fill over it), the Button label ink and the
+fixture-based `app/glass.test.tsx`. Left out of #810: the Pull Requests page edits (the rewrite is not ported), the `App.tsx` test ids
+and the two App-level glass tests (the fork's composer is drawn from `app/ui/tokens.ts`, not `clearComposerGlass`). Skipped: `fdd4332` (#808, store notes).
+**Not ported:** `8a3edf4` (#807, NSH 0.11.1 → 0.12.0: a toolchain bump that raises `minRuntime`; the fork pins NSH in `mise.toml` and would
+need the full app test run on 0.12).
 
 Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
 `backend/test/*.spec.ts` → `test/*.test.ts`, `App.tsx` and `src/state/` → `app/`, `src/ui/` → `app/ui/`;
