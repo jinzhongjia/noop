@@ -582,9 +582,31 @@ export function withAttachments(text: string, files: string[], missing = 0): str
     if (body.length > PASTED_MAX) body = `${body.slice(0, PASTED_MAX)}\n…(truncated, full text in ${f})`;
     return `\n\n--- pasted text (${basename(f)}) ---\n${body.trim()}\n--- end of pasted text ---`;
   }).join("");
-  return `${text.trim() || (pasted ? "(the owner pasted a long text, below)" : "(see the attached images)")}${pasted}\n\nAttached images from the owner (absolute paths on the primary host; open them to see; a .md is a long text the owner pasted, already included above):\n${lines.join("\n")}`;
+  return `${text.trim() || (pasted ? "(the owner pasted a long text, below)" : "(see the attached images)")}${pasted}\n\nAttached images from the owner (absolute paths; open them to see; a .md is a long text the owner pasted, already included above):\n${lines.join("\n")}`;
 }
 const PASTED_MAX = 60_000;
+
+/** A saved attachment as any machine's text names it: <home>/.noop/attachments/<message>/<media id>. */
+const ATTACHMENT = /(?<![\w.\-\/~])(?:~|(?:\/[\w.\-]+)+)\/\.(?:noop|agent-hub)\/attachments\/([\w\-][\w.\-]*)\/([\w](?:[\w.\-]*[\w\-])?)(?![\w.\-]*\/)/g;
+
+/** A task's text for the agent on this machine. The owner's attachments are saved on the primary, so the ones missing here
+ *  are downloaded, and their paths become this machine's. One that cannot be had is said in the text; it never stops the task.
+ *  Only for the prompt: the task file keeps the paths as written, since another machine may run it next. */
+export async function localAttachments(text: string, fetchOne: FetchAttachment, root = ATTACH_DIR): Promise<string> {
+  const files = new Map<string, Promise<boolean>>(); // by local path: is it here now?
+  const local = (key: string, name: string) => join(root, key, name);
+  for (const [, key, name] of text.matchAll(ATTACHMENT)) {
+    const f = local(key, name), media = `/media/${name}`;
+    if (files.has(f) || !ownerAttachments([media])) continue;
+    files.set(f, existsSync(f) ? Promise.resolve(true) : saveAttachments(key, [media], fetchOne, root).then((saved) => saved.length > 0, () => false));
+  }
+  const here = new Map(await Promise.all([...files].map(async ([f, saved]) => [f, await saved] as const)));
+  return text.replace(ATTACHMENT, (path, key, name) => {
+    const f = local(key, name);
+    if (!here.has(f)) return path;
+    return here.get(f) ? f : `${path} (could not be downloaded to this machine: say so, never guess what it shows)`;
+  });
+}
 
 export async function handleOwnerMessage(
   text: string, reply_to?: string, noAmend = false,

@@ -7,7 +7,7 @@
 // - Token-saving agent dispatch for conflicts (zero-token git merge-tree preflight + T-16383 hold-until-merged),
 //   stale Request Changes (>7d follow-up / close evaluation), review, and CI fixes.
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type {
   PrActionKind,
@@ -31,7 +31,7 @@ import { type Cfg, L, P, _commitPush, hostName, journal, list, loadConfig, locke
 import { githubStarved } from "./github";
 import { agentMergeRepos } from "./merge";
 import { mergeCardPrs } from "./waits";
-import { localCheckout } from "./workspaces";
+import { localCheckout, workspaceRoot } from "./workspaces";
 
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const MERGE_METHODS = new Set<PrMergeMethod>(["squash", "merge", "rebase"]);
@@ -42,11 +42,23 @@ const MAX_OPS = 20;
 export type GhRunner = (args: string[]) => Promise<{ code: number; out: string; err: string }>;
 export type GitRunner = (cwd: string, args: string[]) => Promise<{ code: number; out: string; err: string }>;
 
-async function defaultGh(args: string[]): Promise<{ code: number; out: string; err: string }> {
+/** Runs a command that may talk to the network. It always answers: one stalled connection must not stop what waits behind it. */
+export async function runBounded(cmd: string[], ms: number, cwd?: string): Promise<{ code: number; out: string; err: string }> {
+  const p = Bun.spawn(cmd, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<{ code: number; out: string; err: string }>((done) => {
+    timer = setTimeout(() => {
+      p.kill(); // a helper it started may hold the pipes open, so their end is not waited for
+      done({ code: 124, out: "", err: `${cmd.slice(0, 3).join(" ")} timed out after ${ms / 1000} s` });
+    }, ms);
+  });
+  const ended = Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]).then(([out, err, code]) => ({ code, out, err }));
+  try { return await Promise.race([ended, late]); } finally { clearTimeout(timer); }
+}
+
+export async function defaultGh(args: string[]): Promise<{ code: number; out: string; err: string }> {
   if (!Bun.which("gh")) return { code: 127, out: "", err: "gh CLI not found" };
-  const p = Bun.spawn(["gh", ...args], { stdout: "pipe", stderr: "pipe" });
-  const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-  return { code: await p.exited, out, err };
+  return runBounded(["gh", ...args], args[0] === "repo" ? 15 * 60_000 : 2 * 60_000);
 }
 
 async function defaultGit(cwd: string, args: string[]): Promise<{ code: number; out: string; err: string }> {
@@ -107,9 +119,19 @@ function shaMatches(recorded: string | undefined, current: string): boolean {
   return a.length >= 7 && (b.startsWith(a) || a.startsWith(b));
 }
 
-const NO_API_RE = /\bno\s+(?:public\s+)?api(?:\s+change)?\b|无\s*(?:public\s*)?api\s*(?:变更|改动)|api:\s*none/i;
+/** Ways a review says the public API stays as it is: "No new public API", "Public API: none", "no source/API change", "无公开 API 变化", "公开 API 不变". */
+export const NO_API_RE = new RegExp([
+  String.raw`\b(?:no|without)\s+(?:(?:any|new|added|other|further|additional|app-facing)\s+)*(?:[\w-]+\s*\/\s*)*(?:public\s+api|api|pub\s+(?:name|item)s?)\b`,
+  String.raw`\bapi\b[^\n:：]{0,24}[:：]\s*\**\s*(?:none\b(?!\s+of)|no(?=\s*(?:$|[\n.,;(—-]|changes?\b|new\b|additions?\b))|n\/a|unchanged|无|没有)`,
+  String.raw`\bapi\s+(?:is\s+|stays\s+)?unchanged\b|\bapi\s+does\s+not\s+change\b`,
+  String.raw`(?:无|没有|未)(?:新增|新的|新|变更|改动|改变|增加|引入|涉及|任何|公开|对外|public|[\s/、或])*api`,
+  String.raw`不(?:涉及|改变|影响)(?:任何|公开|对外|public|\s)*api`,
+  String.raw`api\s*(?:不变|没变|没有变|无变|未变)`,
+].join("|"), "i");
 const API_CHANGE_RE = /\bpublic\s+api\b|\bnew\s+pub\b|\bapi\s+(?:card|shape|change|addition|breaking)\b|新增\s*(?:public\s*)?api|公开\s*api/i;
-const PERF_REGRESSION_RE = /(?:regression|slower|性能回退|变慢|zero\s+regression|not\s+accepted|costs?\s*\+|peak\s+memory|instructions\s*\+|could\s+not\s+measure|未实测)/i;
+const PERF_REGRESSION_RE = /(?:important\s*\(perf|important:[^\n]*\+\d+(?:\.\d+)?\s*%|regression|slower|性能回退|变慢|zero\s+regression|not\s+accepted|costs?\s*\+|peak\s+memory|instructions\s*\+|could\s+not\s+measure|未实测)/i;
+/** Words that match PERF_REGRESSION_RE and report no slowdown: a "regression test", "not a regression", "没有变慢". */
+const PERF_HARMLESS_RE = /\bregression[\s-]+(?:pixel\s+)?(?:tests?|fixtures?|coverage)\b|\bnot\s+a\s+regression\b|\bzero[\s-]+regression\s+rule\b|\b(?:not|no(?:\s+(?:case|row|shape|file)s?)?)\s+slower\b|\bpeak\s+memory\s+(?:is\s+)?(?:equal|unchanged|the\s+same|level|at\s+or\s+below)\b|(?:无|没有|未见?)(?:任何|场景|性能|\s)*(?:变慢|回退)/gi;
 const PERF_CLEAN_RE = /\b0\s+of\s+\d+\s+files?\s+slower\b|\ball\s+shapes\s*[≤<=]\s*main\b|无性能回退|no\s+(?:perf(?:ormance)?\s+)?regression/i;
 
 /** Parse `reviews/<owner>__<repo>#<n>.md` into the latest entry, all rounds, private report paths, and API/perf/security signals. */
@@ -121,6 +143,8 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
   unreviewedHead?: boolean;
   /** Raw text of the entry that is authoritative for the current head (absent when no entry covers this head). */
   currentHeadText?: string;
+  /** Raw text of the latest decisive entry, whatever head it covers. */
+  latestText?: string;
 } {
   const risks: PrRiskFlags = { apiChange: false, perfRegression: false };
   const rawSections = content.split(/^##\s+/m).slice(1);
@@ -187,16 +211,25 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
   // Latest decisive entry (or latest entry if none decisive)
   const latest = [...entries].reverse().find((e) => e.verdict !== "note") ?? entries.at(-1);
   if (latest) {
-    const latestText = latest.raw;
-    if (API_CHANGE_RE.test(latestText) && !NO_API_RE.test(latestText)) {
-      risks.apiChange = true;
-      const line = latestText.split("\n").find((l) => API_CHANGE_RE.test(l) && !NO_API_RE.test(l));
-      risks.apiSummary = line?.replace(/^-\s*/, "").trim().slice(0, 140);
+    // The heading names the task, head and verdict, so it can raise a flag but is never the text shown for it.
+    const [heading = "", ...lines] = latest.raw.split("\n");
+    const saysApi = (l: string) => API_CHANGE_RE.test(l);
+    const saysSlower = (l: string) => PERF_REGRESSION_RE.test(l.replace(PERF_HARMLESS_RE, ""));
+    const shown = (l?: string) => l?.replace(/^-\s*/, "").trim().slice(0, 140);
+    const fixed = lines.some((l) => l.startsWith("- check: ")); // written by `noop pr review`: fixed lines, no guessing from words
+    if (fixed) {
+      const api = lines.find((l) => l.startsWith("- Public API: ")), lost = lines.find((l) => /^- perf: .* · slower\b/.test(l));
+      if (api) { risks.apiChange = true; risks.apiSummary = shown(api); }
+      if (lost) { risks.perfRegression = true; risks.perfSummary = shown(lost); }
+      latest.raw = `${heading}\n${api ?? "- api: none"}`; // all that `detectBodyRisks` may read out of it
     }
-    if (PERF_REGRESSION_RE.test(latestText) && !PERF_CLEAN_RE.test(latestText)) {
+    if (!fixed && !NO_API_RE.test(latest.raw) && [heading, ...lines].some(saysApi)) {
+      risks.apiChange = true;
+      risks.apiSummary = shown(lines.find(saysApi));
+    }
+    if (!fixed && !PERF_CLEAN_RE.test(latest.raw) && [heading, ...lines].some(saysSlower)) {
       risks.perfRegression = true;
-      const line = latestText.split("\n").find((l) => PERF_REGRESSION_RE.test(l) && !PERF_CLEAN_RE.test(l));
-      risks.perfSummary = line?.replace(/^-\s*/, "").trim().slice(0, 140);
+      risks.perfSummary = shown(lines.find(saysSlower));
     }
     if (latest.matchesHead && !/NOT REVIEWED YET/i.test(latest.raw)) unreviewedHead = false;
   }
@@ -207,19 +240,53 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
   const ownerLatest = [...entries].reverse().find((e) => e.ownerOverride && e.matchesHead && e.verdict !== "note");
   const chosen = ownerLatest ?? latest;
   const { raw: _, ...entry } = chosen;
-  return { entry, rounds, reportPaths: [...reportPaths], risks, unreviewedHead, ...(chosen.matchesHead ? { currentHeadText: chosen.raw } : {}) };
+  return { entry, rounds, reportPaths: [...reportPaths], risks, unreviewedHead, latestText: latest.raw, ...(chosen.matchesHead ? { currentHeadText: chosen.raw } : {}) };
 }
 
-/** Also inspect PR body for explicit `## Public API` sections or slower perf rows when ledger didn't explicitly clear them. */
+/** Text of the `## Public API` section of a PR description, up to the next heading of its level or above, "" without one. */
+export function apiSectionOf(body: string): string {
+  const text = body.replace(/\r/g, "").replace(/<!--[\s\S]*?-->/g, "").replace(/^```[\s\S]*?^```/gm, (code) => code.replace(/^#/gm, " #"));
+  const heading = text.match(/^(#{1,3})\s*Public API[^\n]*\n/im);
+  if (!heading) return "";
+  const rest = text.slice(heading.index! + heading[0].length);
+  const end = rest.search(new RegExp(`^#{1,${heading[1].length}}\\s`, "m"));
+  return (end < 0 ? rest : rest.slice(0, end)).trim();
+}
+const saysSomething = (text: string) => /[\p{L}\p{N}]/u.test(text);
+/**
+ * What a section says: the text before its first subheading, or without one the text under each ("### Rust", "### TSX").
+ * A subheading with nothing under it counts when it is itself a name: "### `Tree::on_press`", not "### `gpui-base`".
+ */
+function statementsOf(section: string): string[] {
+  const [intro, ...groups] = section.split(/^(?=#{2,6}\s)/m);
+  if (saysSomething(intro) && !/^#{2,6}\s/.test(intro)) return [intro];
+  return (/^#{2,6}\s/.test(intro) ? [intro, ...groups] : groups).flatMap((group) => {
+    const [heading, ...lines] = group.split("\n"), text = lines.join("\n");
+    return saysSomething(text) ? [text] : /`[^`]*(?:::|[(<.A-Z])[^`]*`/.test(heading) ? [heading.replace(/^#+\s*/, "")] : [];
+  });
+}
+/**
+ * The section opens with "None" or the like, and names nothing hidden after it: "None for apps. `x` is new and hidden from the docs".
+ * One that goes straight into headings ("### Rust", "### TSX") changes nothing only when that holds under each of them.
+ */
+export function changesNothing(section: string): boolean {
+  if (/doc\(hidden\)|hidden from the docs/i.test(section)) return false;
+  return statementsOf(section).every((text) => {
+    const first = text.trim().split("\n")[0].replace(/^[-*_`\s]+/, "").trim();
+    return NO_API_RE.test(first) || /^(?:none(?:\b|_)(?!\s+of)|n\/a|not applicable|unchanged|no(?:\s+(?:new\s+(?:public\s+)?names?|changes?))?\W*$|无|没有)/i.test(first);
+  });
+}
+
+/** Also flag a `## Public API` section of the PR body that lists a change, unless the review says there is none. */
 export function detectBodyRisks(body: string, base: PrRiskFlags, ledgerText = ""): PrRiskFlags {
   const risks: PrRiskFlags = { ...base };
-  const ledgerClearsApi = NO_API_RE.test(ledgerText);
-  if (!risks.apiChange && !ledgerClearsApi) {
-    const apiSec = body.match(/^#{1,3}\s*Public API[^\n]*\n([\s\S]*?)(?=^#{1,3}\s|(?![\s\S]))/im)?.[1]?.trim() ?? "";
-    if (apiSec && !/^(?:none|n\/a|无|no public api(?:\s+change)?\.?)$/i.test(apiSec.replace(/^[-*]\s*/, "").trim())) {
-      risks.apiChange = true;
-      risks.apiSummary = apiSec.split("\n").map((l) => l.trim()).find(Boolean)?.slice(0, 140);
-    }
+  const section = apiSectionOf(body);
+  // the first line that says something: no subheading, empty bullet, table rule, code fence, or "None" of an earlier group
+  const said = statementsOf(section);
+  const first = (said.find((text) => !changesNothing(text)) ?? said[0])?.split("\n").find((l) => saysSomething(l) && !/^\s*```/.test(l));
+  if (!risks.apiChange && first && !changesNothing(section) && !NO_API_RE.test(ledgerText)) {
+    risks.apiChange = true;
+    risks.apiSummary = first.replace(/^\s*[-*]\s+/, "").trim().slice(0, 140);
   }
   return risks;
 }
@@ -1263,4 +1330,20 @@ export function githubSettingsPatch(v: unknown): Record<string, unknown> {
     out.default_merge_method = o.default_merge_method.toLowerCase();
   }
   return out;
+}
+
+/** Where the commits of a PR are compared: the owner's checkout, else a clone without file contents kept for this only.
+ *  null when neither is there; asked again at the next try. */
+export async function compareCheckout(repo: string, cfg: Cfg): Promise<string | null> {
+  const own = localCheckout(repo, cfg);
+  if (existsSync(join(own, ".git"))) return own;
+  const dir = join(workspaceRoot(cfg), "pr-compare", repo.replace(/-/g, "--").replace("/", "-_"));
+  if (existsSync(join(dir, ".git"))) return dir;
+  const half = `${dir}.part`; // a clone cut off by a restart must not pass for a whole one
+  rmSync(half, { recursive: true, force: true });
+  mkdirSync(join(dir, ".."), { recursive: true });
+  const r = await ghExec(["repo", "clone", repo, half, "--", "--quiet", "--no-checkout", "--filter=blob:none"]);
+  if (r.code !== 0 || !existsSync(join(half, ".git"))) { console.error(`merge: clone ${repo}: ${r.err.trim().slice(0, 200)}`); return null; }
+  renameSync(half, dir);
+  return dir;
 }

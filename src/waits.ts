@@ -20,6 +20,17 @@ export function waitKind(res: { wait_kind?: string; waiting_on?: string }): Wait
   return HUMAN.test(on) ? "human" : "ci";
 }
 
+/** What a parked task waits for, picked by the agent; `tools/fleet-metrics.py` in the hub counts hours by it. It never
+ *  decides when a task wakes: that stays with `wait_kind`. */
+export const WAIT_REASONS = ["person", "machine", "ci", "task", "time"] as const;
+export type WaitReason = (typeof WAIT_REASONS)[number];
+/** The reason a result gave, or undefined when it is missing or not one of the five: the metrics count those apart
+ *  instead of guessing here. */
+export function waitReason(res: { wait_reason?: unknown }): WaitReason | undefined {
+  const said = String(res.wait_reason ?? "").trim().toLowerCase();
+  return WAIT_REASONS.find((r) => r === said);
+}
+
 /** Clock fallback for an event wait: the agent's expected date (wait_until) within 30 days, else 24 hours. */
 export const EVENT_FALLBACK_MIN = 24 * 60;
 

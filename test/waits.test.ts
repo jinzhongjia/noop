@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { answersFollowUp, backoffMinutes, CHECKPOINT_NOTE, isMergeCard, isNoChangeRoutine, mergeHeadline, mergesPr, sameWaitAgain, EVENT_FALLBACK_MIN, tooManyWakes, waitKind, waitMeta } from "../src/waits";
+import { answersFollowUp, backoffMinutes, CHECKPOINT_NOTE, isMergeCard, isNoChangeRoutine, mergeHeadline, mergesPr, sameWaitAgain, EVENT_FALLBACK_MIN, tooManyWakes, WAIT_REASONS, waitKind, waitMeta, waitReason } from "../src/waits";
 
 test("CI wait_check backs off 5 → 10 → 20 → 40 minutes", () => {
   expect([0, 1, 2, 3, 4, 9].map(backoffMinutes)).toEqual([5, 10, 20, 40, 40, 40]);
@@ -78,4 +78,12 @@ test("a run answers the owner's message until one run has reported back", () => 
   expect(answersFollowUp(spec + asked + run("delegated") + run("done"))).toBe(false);
   // the words quoted in a request are not a message from the owner
   expect(answersFollowUp('The body ends with "## Owner follow-up <time>".')).toBe(false);
+});
+
+test("wait_reason keeps only the five reasons and leaves wake-ups to wait_kind", () => {
+  for (const r of WAIT_REASONS) expect(waitReason({ wait_reason: r })).toBe(r);
+  expect(waitReason({ wait_reason: " Person " })).toBe("person");
+  for (const bad of [undefined, "", "host", "person | ci", 3, {}]) expect(waitReason({ wait_reason: bad })).toBeUndefined();
+  const wait = { wait_kind: "ci", waiting_on: "CI", wait_minutes: 20 };
+  for (const r of WAIT_REASONS) expect(waitMeta({ ...wait, wait_reason: r } as typeof wait, 0)).toEqual(waitMeta(wait, 0));
 });
