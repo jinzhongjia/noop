@@ -111,9 +111,43 @@ export const pull = (opts?: Parameters<typeof sync.pull>[0]) => locked(() => _pu
 export const _pull = async (opts?: Parameters<typeof sync.pull>[0]): Promise<boolean> => {
   collectNotes(); // first: the pull may bring the deletion of that path, and the remote side wins
   const ok = await sync.pull(opts);
+  if (ok) reconcileMoved();
   collectNotes(); // and those other machines pushed
   return ok;
 };
+
+/** A move writes the queued copy (with its approval) and removes the active copy; when that push fails, the hub still
+ *  holds the active copy, and a later pull brings it back — as the owner amended it, without the approval they withdrew.
+ *  Fold what the active copy gained into the queued copy (their words, and the approval as it now stands) and drop it,
+ *  before the reaper or a claim on the target can lose the correction or run with the withdrawn approval. A move bumps
+ *  `moves` and keeps `started`; a requeue keeps `moves` unchanged, so a requeued task never matches. */
+export function reconcileMoved(host = hostName(loadConfig())): boolean {
+  let folded = false;
+  for (const p of list(P("tasks", "active"), /^T-.*\.md$/)) {
+    const id = fileId(p), queued = P("tasks", "inbox", `${id}.md`);
+    if (!existsSync(queued)) continue;
+    const active = readDoc(p), inbox = readDoc(queued);
+    if (!active.meta.id || active.meta.id !== inbox.meta.id) continue;
+    if (inbox.meta.moves === undefined || Number(inbox.meta.moves) !== Number(active.meta.moves ?? 0) + 1) continue;
+    if ((active.meta.started ?? "") !== (inbox.meta.started ?? "")) continue;
+    // the queued copy is the request plus the move note; the owner appends after the request, so split at the divergence
+    let i = 0;
+    const n = Math.min(inbox.body.length, active.body.length);
+    while (i < n && inbox.body.charCodeAt(i) === active.body.charCodeAt(i)) i++;
+    let added = "";
+    if (i < active.body.length) {
+      // both additions open with "\n\n## "; back up to that shared head so the marker stays whole
+      const head = active.body.lastIndexOf("\n\n## ", i);
+      added = active.body.slice(head >= 0 && head + 6 <= i ? head : i);
+    }
+    writeDoc(queued, { ...inbox.meta, gate_override: active.meta.gate_override }, inbox.body + added);
+    unlinkSync(p);
+    journal(host, L(`↩️ ${id}: folded the owner's late change into the moved copy (approval ${active.meta.gate_override ?? "cleared"})`,
+      `↩️ ${id}：把老板后来的修改并入已移动的副本（审批 ${active.meta.gate_override ?? "已清除"}）`));
+    folded = true;
+  }
+  return folded;
+}
 
 /** Files among the open tasks that have no `id` are not tasks. An agent adds a note to a task that has just moved to another
  *  folder, and its append creates a new file holding only that note. Requeued like a task, one became

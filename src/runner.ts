@@ -712,7 +712,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     return all;
   };
 
-  let stalled = 0, timedOut = false; // stalled: the quiet minutes it was stopped after
+  let stalled: number | undefined, timedOut = false; // stalled: the quiet minutes it was stopped after (0 is a valid limit)
   // A work deadline is a checkpoint signal, not a quiet-process stall: the caller gets the reserved recovery window.
   // time spent paused by a measurement, or asleep with the host, is not the agent's: the deadline moves out by it
   const startedAt = Date.now();
@@ -759,7 +759,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     : response;
   const out = json ? text + turnErrors : raw;
   if (timedOut) return `${out}${RUN_LIMIT} hit the ${Math.round(timeoutMs / 60_000)}-minute work limit${act.step ? `; last step: ${act.step}` : ""}`;
-  if (stalled) return `${out}${STALLED} no output for ${Math.round(stalled)} minutes${act.step ? `; last step: ${act.step}` : ""}`;
+  if (stalled !== undefined) return `${out}${STALLED} no output for ${Math.round(stalled)} minutes${act.step ? `; last step: ${act.step}` : ""}`;
   // A provider occasionally answers with an empty completion (no text, no tool call, exit 0) and Claude Code's own
   // "no visible output" retry gets nothing either. That is a flake of the tool chain, not the task failing: rerun the
   // same prompt once, and never hand the empty run back to the caller as the task's result.

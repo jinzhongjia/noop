@@ -81,6 +81,24 @@ const cases: Record<string, string> = {
     assert.deepEqual([meta.gate_override, meta.host], [undefined, "macbook"]);
     assert.match(body, /do not publish/);
     assert.ok(!existsSync(file("active", "T-9704")));`,
+  "a correction restored by a later pull after a failed move push still moves with the task": `
+    let claimMeta;
+    put("T-9709", { gate_override: "D-9709" }, "Publish foo 1.2.0.");
+    onPush = (msg) => {
+      if (msg.includes("claim T-9709")) claimMeta = readDoc(file("active", "T-9709")).meta;
+      return !msg.includes("waiting T-9709");
+    };
+    await run({ status: "waiting", summary: "no login", waiting_on: "cargo publish", move_to: "macbook" });
+    assert.equal(readDoc(file("inbox", "T-9709")).meta.gate_override, "D-9709");
+    // the move's push failed offline; the owner amends the active copy that is still on the hub, taking the approval away
+    writeDoc(file("active", "T-9709"), { ...claimMeta, gate_override: undefined }, "Publish foo 1.2.0.\\n\\n## Owner correction to D-9709 (owner) — overrides the answer above\\ndo not publish\\nDo not act on the earlier answer where this contradicts it.\\n");
+    await core.locked(() => core._pull()); // the pull restores that active copy beside the moved one
+    const { meta, body } = readDoc(file("inbox", "T-9709"));
+    assert.deepEqual([meta.gate_override, meta.host], [undefined, "macbook"]);
+    assert.match(body, /do not publish/);
+    assert.ok(!existsSync(file("active", "T-9709")));
+    await run({ status: "done", summary: "not run here" });
+    assert.equal(prompts.length, 1, "the moved task ran on its origin host");`,
   "a changed answer reaches a parked task and closes its gate": `
     const { amendDecision } = await import("./src/decisions");
     for (const [id, extra] of [["T-9705", { wait_kind: "human" }], ["T-9706", { children: "T-1" }]]) {

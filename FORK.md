@@ -73,7 +73,7 @@ fork's restyle of `app/ui`).
 From `a44a769..b73356a`, taken: `84679f1` (#805), `7fc07d6` (#811), `7d24d89` (#812), `9c8ce08` (#813), `efaf573` (#814), `b73356a` (#815),
 and `7afd669` (#810) in part: `app/ui/glass.ts` (the composer, pills and Merge use tinted glass with no fill over it), the Button label ink and the
 fixture-based `app/glass.test.tsx`. Left out of #810: the rest of the Pull Requests page edits (the rewrite is not ported; only the Merge label ink is taken), the `App.tsx` test ids
-and the two App-level glass tests (the fork's composer is drawn from `app/ui/tokens.ts`, not `clearComposerGlass`). Skipped: `fdd4332` (#808, store notes).
+and the two App-level glass tests (the fork's `App.tsx` has no `id:composer-box`, `id:to-end` or `id:msg-pr-merge-*` hooks; its composer glass comes from `composerGlass` in `app/ui/tokens.ts`, which calls `clearComposerGlass`). Skipped: `fdd4332` (#808, store notes).
 `8a3edf4` (#807, NSH 0.11.1 → 0.12.0) is taken: `nsh.json` (`minRuntime` 0.12.0, `nsh-extra` ^0.12), `nsh.lock`, `mise.toml` (nsh 0.12.0) and the two tests that typed into a covered composer. The fork's CI reads the NSH version from `mise.toml`, so upstream's workflow/action edits do not apply.
 
 Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
