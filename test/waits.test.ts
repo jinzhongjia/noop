@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { answersFollowUp, backoffMinutes, CHECKPOINT_NOTE, isMergeCard, isNoChangeRoutine, mergeHeadline, mergesPr, sameWaitAgain, EVENT_FALLBACK_MIN, tooManyWakes, WAIT_REASONS, waitKind, waitMeta, waitReason } from "../src/waits";
 
-test("CI wait_check backs off 5 → 10 → 20 → 40 minutes", () => {
-  expect([0, 1, 2, 3, 4, 9].map(backoffMinutes)).toEqual([5, 10, 20, 40, 40, 40]);
+test("CI wait_check backs off 2 → 3 → 5 → 10 → 20 minutes", () => {
+  expect([0, 1, 2, 3, 4, 9].map(backoffMinutes)).toEqual([2, 3, 5, 10, 20, 20]);
 });
 
 test("human waits get no timed wake-up; CI waits do", () => {

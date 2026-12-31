@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accounts, classify, failoverAccount, loginHint, pendingLoginIds } from "../src/accounts";
@@ -213,4 +213,44 @@ test("when OpenCode's agents cannot be listed, the run is pinned to build with n
   const known = opencodePermissionDoc({ shell: "deny" }, [...OPENCODE_AGENTS, "mine"]) as any;
   expect(known.default_agent).toBeUndefined();
   expect(known.agent.mine.permission).toEqual({ shell: "deny" });
+});
+
+test("provider.no-route retries once on the same CLI and succeeds on the second attempt", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "noop-no-route-"));
+  const counter = join(dir, "n");
+  const errorLine = JSON.stringify(sample.error);
+  const okLine = JSON.stringify({ ...sample.text, part: { ...sample.text.part, text: result } });
+  const script = `const fs = require("node:fs");`
+    + `const p = ${JSON.stringify(counter)};`
+    + `const n = fs.existsSync(p) ? Number(fs.readFileSync(p, "utf8")) : 0;`
+    + `fs.writeFileSync(p, String(n + 1));`
+    + `if (n === 0) process.stdout.write(${JSON.stringify(errorLine + "\n")});`
+    + `else process.stdout.write(${JSON.stringify(okLine + "\n")});`;
+  const cfg = { clis: { opencode: { command: [process.execPath, "-e", script, "--format", "json"] }, route_retry_ms: 0 } } as unknown as Cfg;
+  const log = join(dir, "run.log");
+  try {
+    const res = parseResult(await runAgent("opencode", "", dir, cfg, log));
+    expect(res).toEqual({ status: "done", summary: "ok" });
+    expect(Number(readFileSync(counter, "utf8"))).toBe(2);
+    expect(readFileSync(log, "utf8")).toContain("[retried after transient provider routing error]");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("provider.no-route does not loop forever when the second attempt also fails", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "noop-no-route-fail-"));
+  const counter = join(dir, "n");
+  const errorLine = JSON.stringify(sample.error);
+  const script = `const fs = require("node:fs");`
+    + `const p = ${JSON.stringify(counter)};`
+    + `const n = fs.existsSync(p) ? Number(fs.readFileSync(p, "utf8")) : 0;`
+    + `fs.writeFileSync(p, String(n + 1));`
+    + `process.stdout.write(${JSON.stringify(errorLine + "\n")});`;
+  const cfg = { clis: { opencode: { command: [process.execPath, "-e", script, "--format", "json"] }, route_retry_ms: 0 } } as unknown as Cfg;
+  const log = join(dir, "run.log");
+  try {
+    const out = await runAgent("opencode", "", dir, cfg, log);
+    expect(out).toContain("ERROR: provider.no-route: Model unavailable: nope/bad");
+    expect(Number(readFileSync(counter, "utf8"))).toBe(2);
+    expect(readFileSync(log, "utf8").split("[retried after transient provider routing error]").length - 1).toBe(1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

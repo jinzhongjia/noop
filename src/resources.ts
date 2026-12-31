@@ -7,6 +7,7 @@ import { $ } from "bun";
 import { type Cfg, L, P, homeDir, journal, reqList } from "./core";
 import { ownerActive } from "./presence";
 import { simulatorFault } from "./simulator";
+import { staleCargoSlots } from "./build-cache";
 
 export type Stats = {
   cores: number; load1: number; loadRatio: number;
@@ -244,6 +245,10 @@ function cleanupSteps(cfg: Cfg, busyRepos: Set<string>): Step[] {
   const repos = () => workRepos(cfg).filter((r) => ![...busyRepos].some((b) => b === r || b.startsWith(r + "/")));
   return [
     { name: "scratch checkouts of closed tasks", run: async () => (await reapScratch(cfg, busyRepos, true)).bytes },
+    { name: "stale Cargo build cache slots", run: async () => {
+      let n = 0;
+      for (const d of staleCargoSlots(cfg, staleDays)) n += await rm(d);
+      return n; } },
     { name: "hub run logs > 14d", run: async () => {
       let n = 0; const d = P("logs", "runs");
       if (existsSync(d)) for (const f of readdirSync(d)) if (ageDays(join(d, f)) > 14) n += await rm(join(d, f));

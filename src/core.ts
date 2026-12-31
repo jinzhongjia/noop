@@ -1102,7 +1102,36 @@ export const MEMORY_KEEP = ["focus.md", "owner.md", "principles.md"];
  *  whole. At 16000 most of it was cut, and a machine whose Claude does not load rules.md broke rules nobody had shown it:
  *  12 of 47 NSH PRs from that machine named no model in their commits, 1 of 41 from one that loads it (T-17529, 2026-12-28). */
 export const MEMORY_BUDGET = 28000;
-export const readMemory = (loaded = "") => readAll(P("memory"), MEMORY_BUDGET, loaded ? [] : MEMORY_KEEP, loaded);
+/** Memory files that only the judge needs: execution prompts skip them and point at the file instead. */
+export const JUDGE_ONLY_MEMORY = new Set(["judge.md"]);
+/** Remove judge-calibration sections from a memory file before it reaches an execution prompt. */
+export function stripJudgeSections(text: string): string {
+  const JUDGE_SECTION = /judge\s*(calibration|rules)|per-category judge|判官校准|判官规则/i;
+  const out: string[] = [];
+  let skip = false, omitted = false;
+  for (const line of text.split("\n")) {
+    const h = line.match(/^#{1,2}\s+(.+)/);
+    if (h) {
+      if (/^##\s+/.test(line) && JUDGE_SECTION.test(h[1] ?? "")) {
+        skip = true;
+        if (!omitted) { out.push("[judge calibration sections omitted; read memory/principles.md if needed]"); omitted = true; }
+        continue;
+      }
+      skip = false;
+    }
+    if (!skip) out.push(line);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n");
+}
+/** memory/ for every task and judge prompt. `forJudge` includes judge.md and the judge sections of principles.md;
+ *  execution prompts skip judge.md (named as not inlined) and strip its sections from principles.md. */
+export const readMemory = (loaded = "", opts?: { forJudge?: boolean }) => {
+  const forJudge = opts?.forJudge === true;
+  return readAll(P("memory"), MEMORY_BUDGET, loaded ? [] : MEMORY_KEEP, loaded, forJudge ? {} : {
+    skip: JUDGE_ONLY_MEMORY,
+    transform: (name, text) => name === "principles.md" ? stripJudgeSections(text) : text,
+  });
+};
 
 /** policies/ for every task and judge prompt. autonomy.md holds the must-ask list and the hard limits, and it sorts first by
  *  name, so once the folder outgrew the old 12000-character window it was the file cut away whole (15.5k on 2026-12-20,
@@ -1125,19 +1154,28 @@ export const isMemoryArchive = (name: string) => /archive/i.test(name);
  *  with its standing rules, and a tail cut had left every prompt with only its closing statistics (T-12079).
  *  `loaded` is text the reader already has (rules.md, see loadedRules in rules.ts): a file found whole in it is named
  *  instead of repeated, except the kept ones. */
-export function readAll(dir: string, tail = 12000, keep: string[] = [], loaded = ""): string {
+export function readAll(dir: string, tail = 12000, keep: string[] = [], loaded = "",
+  opts: { skip?: Set<string>; transform?: (name: string, text: string) => string } = {}): string {
   const rank = (name: string) => keep.indexOf(name); // -1 for the rest: they stay first, in name order
   const skipped: string[] = [];
+  const extraSkipped: string[] = [];
   const known: string[] = [];
   const files = list(dir).filter((p) => {
     const name = basename(p);
+    if (opts.skip?.has(name)) { extraSkipped.push(name); return false; }
     if (!keep.includes(name) && (MEMORY_LOGS.has(name) || isMemoryArchive(name))) { skipped.push(name); return false; }
     if (loaded && !keep.includes(name) && loaded.includes(readFileSync(p, "utf8").trim())) { known.push(name); return false; }
     return true;
   });
-  const parts = files.map((p) => ({ name: basename(p), text: `### ${basename(p)}\n${readFileSync(p, "utf8").trim()}` }))
-    .sort((a, b) => rank(a.name) - rank(b.name));
-  const skipNote = (skipped.length ? `[not inlined (logs and archives): ${skipped.join(", ")}; read them in ${dir}]\n` : "")
+  const parts = files.map((p) => {
+    const name = basename(p);
+    const raw = readFileSync(p, "utf8").trim();
+    const text = opts.transform ? opts.transform(name, raw) : raw;
+    return { name, text: `### ${name}\n${text}` };
+  }).sort((a, b) => rank(a.name) - rank(b.name));
+  const skippedAll = [...skipped, ...extraSkipped];
+  const skipLabel = !extraSkipped.length ? "logs and archives" : skipped.length ? "logs, archives and judge-only files" : "judge-only files";
+  const skipNote = (skippedAll.length ? `[not inlined (${skipLabel}): ${skippedAll.join(", ")}; read them in ${dir}]\n` : "")
     + (known.length ? `[in force, already in your user instructions (~/.claude/CLAUDE.md imports rules.md, where each starts with its path in brackets): ${known.join(", ")}; if you do not see them there, read them in ${dir} before you start]\n` : "");
   const joined = parts.map((x) => x.text).join("\n\n");
   if (joined.length <= tail) return skipNote + joined;
@@ -1184,6 +1222,27 @@ export const recentJournal = (days = 2, tail = 3500) =>
     const end = text.slice(-tail);
     return end.slice(end.indexOf("\n") + 1) || end; // start on a whole line
   }).join("\n");
+
+/** Compact per-task journal for a prompt: at most `days` days and `tail` chars, preferring lines about this task
+ *  (repo / id / parent) plus the newest lines, followed by one pointer to the full journal folder. */
+export function taskJournal(meta: Record<string, string>, days = 1, tail = 1500): string {
+  const lines: string[] = [];
+  for (const p of list(P("journal"), JOURNAL_DAY).slice(-days))
+    for (const l of readFileSync(p, "utf8").split("\n")) if (l.trim() && !JOURNAL_NOISE.test(l)) lines.push(l);
+  const keys = [meta.repo, meta.id, meta.parent].filter((k): k is string => !!k && k.length > 1);
+  const chosen = new Set<number>();
+  let used = 0;
+  const pick = (i: number) => {
+    if (chosen.has(i)) return;
+    const cost = lines[i]!.length + 1;
+    if (used + cost > tail) return;
+    chosen.add(i); used += cost;
+  };
+  for (let i = 0; i < lines.length; i++) if (keys.some((k) => lines[i]!.includes(k))) pick(i);
+  for (let i = lines.length - 1; i >= 0; i--) pick(i);
+  const text = [...chosen].sort((a, b) => a - b).map((i) => lines[i]).join("\n");
+  return [text, `Full journal: ${P("journal")}`].filter(Boolean).join("\n");
+}
 
 export function precedents(n = 30): string {
   // the latest answers, not the last file names: by name every P-… batch and D-C… card sorts after every D-0… card

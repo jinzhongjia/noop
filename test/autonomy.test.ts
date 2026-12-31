@@ -363,6 +363,8 @@ test("read-only routines skip approval at onboarding; others and followups stay 
   expect(A.needsApproval(cfg, "routine:pr-review")).toBe(true);
   expect(A.needsApproval(cfg, "followup:T-0001")).toBe(true);
   expect(A.needsApproval({ ...cfg, autonomy: { level: "onboarding", auto_routines: ["pr-review"] } }, "routine:pr-review")).toBe(false);
+  expect(A.needsApproval({ ...cfg, routine: [...cfg.routine, { name: "auto-routine", auto_approve: true }] }, "routine:auto-routine")).toBe(false);
+  expect(A.needsApproval({ ...cfg, routine: [...cfg.routine, { name: "manual-routine" }] }, "routine:manual-routine")).toBe(true);
   expect(A.needsApproval(cfg, "routine:daily-report")).toBe(false); // housekeeping unchanged
   expect(A.needsApproval(cfg, "routine:evolve-deep")).toBe(false); // weekly deep evolution is housekeeping too
   expect(A.needsApproval(cfg, "routine:learn")).toBe(false);

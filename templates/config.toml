@@ -17,10 +17,16 @@ prefer_wait_minutes = 10              # soft 'prefer' waits at most this long fo
 tick_seconds = 60
 # max_parallel = 8                    # concurrent agents; default = cores/3 within memory (min 2), then throttled by the resource governor
 caps = []                             # extra capability tags, e.g. ["gpu", "docker", "home-lan"]
+# background = true                   # opt-in to throttle agents to macOS Background QoS; default is taskpolicy utility
 
 [resources]
 work_dirs = ["~/work"]                # where repo target/ and node_modules/ live (Codex may write there too)
 # workspace_dir = "~/.noop/work"      # every task's own worktree and scratch; delete it to clear all of Noop's copies
+# repo_cache_dir = "~/.noop/repos"    # local bare mirrors for owner/repo tasks; never reaped with scratch worktrees
+# auto_clone = true                   # clone owner/repo into the bare cache and make a worktree when no local checkout exists
+# cargo_cache_dir = "~/.noop/cache/cargo"  # shared per-repo Cargo target slots, kept across tasks
+# shared_cargo_target = true          # pre-configure CARGO_TARGET_DIR slots for Cargo tasks
+# sccache = true                      # use sccache as RUSTC_WRAPPER when it is installed
 disk_min_gb = 30                      # below this → tiered cleanup
 disk_min_pct = 10
 disk_hard_min_gb = 5                  # below this → stop starting new agents
@@ -45,6 +51,8 @@ stale_repo_days = 7                   # target/ of repos (and, on macOS, Xcode D
 timeout_minutes = 90
 # Runs of 30+ minutes reserve 10 minutes for checkpoint recovery by default. Set 0 to disable or another value to override.
 # checkpoint_minutes = 10
+# session_resume = false              # disable native Claude/OpenCode/Codex session resume for parked tasks
+# route_retry_ms = 2000               # backoff before one retry after a transient provider.no-route error
 [clis.agents]
 # reviewer = ["codex", "claude"]      # per-member order; ["codex"] = codex only (unless codex has no usable account)
 [clis.claude]
@@ -94,6 +102,7 @@ quiet_hours = "23:30-08:30"           # no menus at night (tasks keep running)
 enabled = true
 cli = "claude"
 model = "claude-opus-5-5"
+# shadow = false                      # onboarding: skip the shadow judge call (never auto-decides either way)
 
 [tunnel]                              # Cloudflare Tunnel → public HTTPS for the client, no LAN/VPN needed
 mode = "quick"                        # quick (no account, URL changes on restart) | named (stable: `cloudflared tunnel login` once) | off
@@ -139,6 +148,7 @@ extra = []                            # more Claude Code tool patterns to hard-b
 # new copies (each would only repeat the same report); the parked copy resumes when the owner answers.
 # More examples (PR review, CI, uptime, nightly builds): presets/routines.toml in the Noop code.
 # requires = hard capability (task waits for such a host) ; prefer = soft (falls back to anyone)
+# auto_approve = true                 # skip onboarding approval batching for this routine (same as auto_routines)
 
 [[routine]]
 name = "workflow-coach"

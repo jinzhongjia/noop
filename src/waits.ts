@@ -34,8 +34,8 @@ export function waitReason(res: { wait_reason?: unknown }): WaitReason | undefin
 /** Clock fallback for an event wait: the agent's expected date (wait_until) within 30 days, else 24 hours. */
 export const EVENT_FALLBACK_MIN = 24 * 60;
 
-/** Poll interval for a CI wait_check after `checks` earlier polls: 5 → 10 → 20 → 40 minutes, then stays at 40. */
-export const backoffMinutes = (checks: number) => 5 * 2 ** Math.min(3, Math.max(0, checks));
+/** Poll interval for a CI wait_check after `checks` earlier polls: 2 → 3 → 5 → 10 → 20 minutes, then stays at 20. */
+export const backoffMinutes = (checks: number) => [2, 3, 5, 10, 20][Math.min(4, Math.max(0, checks))]!;
 
 /** A CI wait whose wait_check the daemon polls wakes its agent on the clock only after this long without a change. */
 export const CHECKED_FALLBACK_MIN = 120;

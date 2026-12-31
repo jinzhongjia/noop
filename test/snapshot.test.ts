@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beginRunSnapshot, rollbackTask, snapshotRuns } from "../src/snapshot";
+import { parseResult, runAgent } from "../src/runner";
 
 let root: string, repo: string;
 const sh = (args: string[], cwd = repo) => {
@@ -107,4 +108,14 @@ test("a folder that is not a git work tree is not snapshotted and does not break
   await finish();
   expect(snapshotRuns("T-0004")).toEqual([]);
   await expect(rollbackTask("T-0004")).rejects.toThrow(/no snapshot/);
+});
+
+test("skipSnapshot leaves no run snapshot behind", async () => {
+  const block = '```json\n{"status":"done","summary":"read only"}\n```';
+  const cfg = { clis: { fake: { command: [process.execPath, "-e", `process.stdout.write(${JSON.stringify(block)})`] } } } as any;
+  const log = join(root, "T-0005-1234567890123.log");
+  const out = await runAgent("fake", "prompt", repo, cfg, log, false, {}, true, undefined, { skipSnapshot: true });
+  expect(parseResult(out).status).toBe("done");
+  expect(snapshotRuns("T-0005")).toEqual([]);
+  expect(existsSync(join(root, "snaps", "T-0005"))).toBe(false);
 });

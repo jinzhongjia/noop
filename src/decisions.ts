@@ -65,14 +65,48 @@ export function openDecision(task: Record<string, string>, res: Result, host: st
   // menu cards (D-0003…D-0007) sat open at once, all asking "what next?", with five blocked tasks behind them.
   if (task.kind === "menu") supersedeOlderMenus(task.id, id);
   const tasks = prior ? [...new Set([...cardTasks(prior), task.id])] : [];
+  const action = parseDirectAction(res.action);
   writeDoc(P("decisions", "open", `${id}.md`), {
     id, task: task.id, tasks: tasks.length > 1 ? tasks.join(",") : undefined, agent: task.agent, host,
     created: prior?.created ?? now(), source: task.source,
     question: res.question ?? "", recommendation: res.recommendation ?? "", options: opts.join(" | "),
     attachments: (res.attachments ?? []).join(" | ") || undefined,
     kind: task.kind === "menu" ? "menu" : undefined, about: Array.isArray(res.about) && res.about.length ? res.about.join(",") : undefined,
+    action: action ? JSON.stringify(action) : undefined,
   }, `## Context\n${res.summary}\n\n## Options\n${opts.map((o) => `- ${o}`).join("\n")}\n`);
   return id;
+}
+
+export type DirectAction = {
+  kind: "pr_merge";
+  repo: string;
+  pr: number;
+  head: string;
+  method?: "squash" | "merge" | "rebase";
+  option?: string;
+  done_after?: boolean;
+};
+
+/** Parse and validate a direct action stored on a card (meta object or raw action JSON/object). */
+export function parseDirectAction(input: unknown): DirectAction | null {
+  let raw: any = input;
+  if (typeof input === "string") {
+    try { raw = JSON.parse(input); } catch { return null; }
+  } else if (input && typeof input === "object" && "action" in (input as Record<string, unknown>)) {
+    const a = (input as Record<string, unknown>).action;
+    if (typeof a === "string") { try { raw = JSON.parse(a); } catch { return null; } } else raw = a;
+  }
+  if (!raw || typeof raw !== "object" || raw.kind !== "pr_merge") return null;
+  const repo = typeof raw.repo === "string" ? raw.repo : "";
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
+  const pr = raw.pr;
+  if (typeof pr !== "number" || !Number.isInteger(pr) || pr <= 0) return null;
+  const head = typeof raw.head === "string" ? raw.head : "";
+  if (!/^[0-9a-f]{40}$/i.test(head)) return null;
+  const method = raw.method === "squash" || raw.method === "merge" || raw.method === "rebase" ? raw.method : undefined;
+  const option = typeof raw.option === "string" && raw.option.trim() ? raw.option.trim() : undefined;
+  const done_after = typeof raw.done_after === "boolean" ? raw.done_after : undefined;
+  return { kind: "pr_merge", repo, pr, head, ...(method ? { method } : {}), ...(option ? { option } : {}), ...(done_after !== undefined ? { done_after } : {}) };
 }
 
 const SLOWER = /变慢|性能代价|剩余代价|slowdown|performance regression|perf regression|\bslower\b/i;
@@ -121,6 +155,9 @@ export async function judge(id: string, cfg: Cfg): Promise<Verdict | null> {
   const { meta, body } = readDoc(P("decisions", "open", `${id}.md`));
   if (meta.kind === "menu") return { verdict: "hold", reason: "next-steps menu is always the owner's call" };
   if (meta.config_patch) return { verdict: "hold", reason: "a settings change: only the owner approves it" };
+  if (isMergeCard(meta)) return { verdict: "hold", reason: "merge card is always the owner's call" };
+  if (isReplyCard(meta)) return { verdict: "hold", reason: "reply card is always the owner's call" };
+  if (!judgeMayDecide(cfg, meta.agent) && cfg.judge?.shadow === false) return { verdict: "hold", reason: "shadow judge disabled" };
   const shared = `You are the owner's JUDGE. You apply the owner's recorded taste and past rulings to questions raised by their AI agent fleet.
 Decide one of:
 - "decided": the owner has clearly answered this kind of question before (precedent or principle). Give the answer and cite where.
@@ -129,7 +166,7 @@ Decide one of:
 Be conservative: when in doubt, "hold". Never decide anything involving money, credentials, production data deletion, or messages committing the owner personally.
 
 # Owner principles & profile
-${readMemory()}
+${readMemory("", { forJudge: true })}
 
 # Fleet policy
 ${readPolicies()}
@@ -200,6 +237,109 @@ export function answerAccepts(options: string | undefined, recommendation: strin
   // a free-text recommendation is one token, like a free-text answer
   if (!/^([A-Z](?:,[A-Z])*|\d+(?:,\d+)*)$/.test(rec)) return picked.includes(rec);
   return rec.split(",").filter(Boolean).map((r) => mapLabel(labels, r)).every((r) => picked.includes(r));
+}
+
+/** True for a plain option pick like "A", "1", "A: merge" or the exact verbatim text of an offered option,
+ *  without extra conditional instructions attached. */
+export function isSimpleOptionReply(answer: string, options?: string): boolean {
+  const t = (answer ?? "").trim();
+  if (!t) return false;
+  if (options) {
+    const offered = options.split(" | ").map((o) => o.trim()).filter(Boolean);
+    if (offered.some((o) => o.toLowerCase() === t.toLowerCase())) return true;
+  }
+  const m = t.match(/^(?:[A-Za-z]|\d+)\s*(?:[:：.)、]\s*(.*))?$/);
+  if (!m) return false;
+  const rest = (m[1] ?? "").trim();
+  if (!rest) return true;
+  if (/[,，;；\n]/.test(rest)) return false;
+  if (/\b(?:but|also|and|then|first|instead|except|only|after|before|please|update|add|fix|remove|change|keep|wait)\b/i.test(rest)) return false;
+  if (/(?:但是|但|并且|而且|然后|先|再|还要|另外|同时|顺便|不要|必须|记得)/.test(rest)) return false;
+  return true;
+}
+
+export type DirectActionResult = { handled: boolean; completed?: boolean; summary?: string; error?: string };
+
+/** Execute a card's direct PR-merge action when the owner answered with a simple option pick; 0 LLM wakeups. */
+export async function tryDirectAction(id: string, answer: string, cfg: Cfg, host: string,
+  execGh?: (args: string[]) => Promise<{ code?: number; exitCode?: number; out?: string; stdout?: string; err?: string; stderr?: string }>): Promise<DirectActionResult> {
+  const closed = P("decisions", "closed", `${id}.md`);
+  if (!existsSync(closed)) return { handled: false };
+  const { meta } = readDoc(closed);
+  const action = parseDirectAction(meta);
+  if (!action) return { handled: false };
+  if (!/^owner/.test(meta.answered_by ?? "") || meta.ignored === "yes") return { handled: false };
+  if (!isSimpleOptionReply(answer, meta.options)) return { handled: false };
+  const option = choice(action.option ?? "A");
+  const picked = pickedLabels(meta.options, answer);
+  if (picked.length !== 1 || picked[0] !== option) return { handled: false };
+  const method = action.method ?? cfg.github?.default_merge_method ?? "squash";
+  const args = ["pr", "merge", String(action.pr), "-R", action.repo, `--${method}`, "--match-head-commit", action.head];
+  const timeoutMs = Number(cfg.github?.merge_timeout_ms) > 0 ? Number(cfg.github.merge_timeout_ms) : 30_000;
+  let r: { code?: number; exitCode?: number; out?: string; stdout?: string; err?: string; stderr?: string };
+  try {
+    if (execGh) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<{ code: number; err: string }>((resolve) => {
+        timer = setTimeout(() => resolve({ code: 1, err: "gh pr merge timed out" }), timeoutMs);
+      });
+      try { r = await Promise.race([execGh(args), timeout]); }
+      finally { if (timer) clearTimeout(timer); }
+    } else {
+      const proc = Bun.spawn(["gh", ...args], { stdout: "pipe", stderr: "pipe" });
+      let timedOut = false, timer: ReturnType<typeof setTimeout> | undefined, hardTimer: ReturnType<typeof setTimeout> | undefined;
+      const timed = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          try { proc.kill("SIGTERM"); } catch {}
+          hardTimer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch {} }, 2000);
+          hardTimer.unref?.();
+          resolve();
+        }, timeoutMs);
+      });
+      try {
+        const [out, err] = await Promise.race([
+          Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]),
+          timed.then(() => ["", ""] as [string, string]),
+        ]);
+        if (!timedOut) await proc.exited;
+        r = timedOut ? { code: 1, err: "gh pr merge timed out" } : { code: proc.exitCode ?? (typeof proc.exitCode === "number" ? proc.exitCode : 0), out, err };
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (hardTimer && !timedOut) clearTimeout(hardTimer);
+      }
+    }
+  } catch (e) { r = { code: 1, err: e instanceof Error ? e.message : String(e) }; }
+  const code = typeof r?.code === "number" ? r.code : typeof r?.exitCode === "number" ? r.exitCode : 0;
+  if (code !== 0) {
+    const error = String(r?.err ?? r?.stderr ?? r?.out ?? r?.stdout ?? "gh pr merge failed").trim() || `gh pr merge exited ${code}`;
+    for (const tid of cardTasks(meta)) {
+      const f = P("tasks", "inbox", `${tid}.md`);
+      if (!existsSync(f)) continue;
+      const { meta: tm, body: tb } = readDoc(f);
+      writeDoc(f, { ...tm, gate_override: id }, `${tb}\n\n## Direct merge failed (${id})\n\`gh pr merge\` failed: ${error}\nThe PR was not merged. Resolve the problem and continue; the owner's approval (${id}) still applies.\n`);
+    }
+    return { handled: false, error };
+  }
+  const summary = `merged ${action.repo}#${action.pr} at ${action.head.slice(0, 9)} (--${method})`;
+  const tasks = cardTasks(meta);
+  const doneAfter = action.done_after !== false;
+  for (const tid of tasks) {
+    const f = P("tasks", "inbox", `${tid}.md`);
+    if (!existsSync(f)) continue;
+    const { meta: tm, body: tb } = readDoc(f);
+    if (doneAfter) {
+      writeDoc(P("tasks", "done", `${tid}.md`), { ...tm, claimed_by: undefined, status: "done", finished: now(), gate_override: undefined },
+        `${tb}\n\n## Run ${now()} · ${host} · direct-merge\n**done** — ${summary}\n`);
+      unlinkSync(f);
+      journal(host, `✅ ${tid} ${summary}`);
+    } else {
+      writeDoc(f, { ...tm, gate_override: tm.gate_override ?? id },
+        `${tb}\n\n## Direct merge (${id})\n${summary}\nThe PR is already merged. Do not merge it again; continue with the post-merge steps.\n`);
+      journal(host, `✅ ${tid} ${summary}; continuing with post-merge steps`);
+    }
+  }
+  return { handled: true, completed: doneAfter, summary };
 }
 
 /** Owner answered: score the judge's shadow answer and, when the owner overrode the agent's recommendation, keep a lesson. */
@@ -463,8 +603,11 @@ export async function routeDecision(id: string, cfg: Cfg, host: string, judged: 
   const f = P("decisions", "open", `${id}.md`);
   if (!existsSync(f)) return; // answered or withdrawn while the judge read it
   let { meta, body } = readDoc(f);
-  // Every judge run is recorded (hold included) so closeDecision can score it against the owner's answer.
-  if (meta.kind !== "menu" && cfg.judge?.enabled !== false) {
+  // Every judge run is recorded (hold included) so closeDecision can score it against the owner's answer, except
+  // cards the judge never actually considered (menus, config patches, merge/reply cards, disabled shadow judge).
+  const skipped = meta.kind === "menu" || !!meta.config_patch || isMergeCard(meta) || isReplyCard(meta)
+    || (!judgeMayDecide(cfg, meta.agent) && cfg.judge?.shadow === false);
+  if (!skipped && cfg.judge?.enabled !== false) {
     meta = { ...meta, shadow_verdict: v?.verdict ?? "error", shadow_answer: v?.answer ?? (v?.verdict === "sent_back" ? `SENT BACK: ${v.reason}` : "") };
     writeDoc(f, meta, body); // persisted before any close below reads it back
   }

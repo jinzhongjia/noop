@@ -4,9 +4,9 @@
 // (.claude/worktrees). Now every task gets its own git worktree under one Noop folder, ~/.noop/work, so the owner's
 // checkouts stay untouched and all of Noop's working copies can be deleted in one go.
 
-import { existsSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { $ } from "bun";
 import type { Cfg } from "./core";
 
@@ -45,12 +45,112 @@ export function localCheckout(repo: string, cfg: Cfg): string {
       .match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/)?.[1]?.toLowerCase() === repo.toLowerCase()) ?? path;
 }
 
+/** Local cache of bare repos mirrored from GitHub by Noop: `[resources].repo_cache_dir`, default ~/.noop/repos. Kept
+ *  outside ~/.noop/work on purpose so `reapScratch` never deletes bare mirrors that worktrees depend on. */
+export const repoCacheRoot = (cfg: Cfg, home = homedir()): string =>
+  expand(cfg.resources?.repo_cache_dir ?? "~/.noop/repos", home);
+
+/** `owner/name` on GitHub (as opposed to a local path or a bare repo name). */
+export const isOwnerRepo = (repo: string): boolean => /^[\w.-]+\/[\w.-]+$/.test(repo);
+
+export type CachedBareOpts = {
+  home?: string;
+  clone?: (repo: string, dest: string) => Promise<boolean>;
+  fetch?: (bareDir: string) => Promise<boolean>;
+  fetchCooldownMs?: number;
+};
+
+async function gitQuiet(args: string[]): Promise<boolean> {
+  const r = await $`git ${args}`.quiet().nothrow();
+  return r.exitCode === 0;
+}
+
+async function defaultBareClone(ownerRepo: string, dest: string): Promise<boolean> {
+  try {
+    const gh = await $`gh repo clone ${ownerRepo} ${dest} -- --bare --quiet`.quiet().nothrow();
+    if (gh.exitCode === 0) return true;
+  } catch {}
+  const git = await $`git clone --bare --quiet ${`https://github.com/${ownerRepo}.git`} ${dest}`.quiet().nothrow();
+  return git.exitCode === 0;
+}
+
+/** A bare mirror of `owner/repo` in the shared repo cache, cloned or fetched at most once across parallel tasks.
+ *  Returns its path, or null when the repo cannot be cloned/fetched (callers then fall back to an empty folder). */
+export async function cachedBareRepo(ownerRepo: string, cfg: Cfg, opts: CachedBareOpts = {}): Promise<string | null> {
+  if (!isOwnerRepo(ownerRepo)) return null;
+  const [owner, name] = ownerRepo.split("/") as [string, string];
+  const bareDir = join(repoCacheRoot(cfg, opts.home), owner.toLowerCase(), `${name.toLowerCase()}.git`);
+  const part = `${bareDir}.part`;
+  const lock = `${bareDir}.lock`;
+  mkdirSync(dirname(bareDir), { recursive: true });
+  // atomic lock directory: parallel tasks for one repo wait their turn instead of racing clone/fetch
+  for (;;) {
+    try { mkdirSync(lock); break; } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return null;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 10 * 60_000) { rmSync(lock, { recursive: true, force: true }); continue; }
+      } catch { continue; }
+      await Bun.sleep(50);
+    }
+  }
+  try {
+    if (existsSync(join(bareDir, "HEAD"))) {
+      const fetch = opts.fetch ?? (async (d: string) => gitQuiet(["-C", d, "fetch", "--prune", "--quiet", "origin"]));
+      const fetchHead = join(bareDir, "FETCH_HEAD");
+      let fresh = false;
+      try { fresh = Date.now() - statSync(fetchHead).mtimeMs < (opts.fetchCooldownMs ?? 15_000); } catch {}
+      if (!fresh) {
+        await fetch(bareDir).catch(() => false); // offline is fine as long as the bare repo already has refs
+        try { writeFileSync(fetchHead, existsSync(fetchHead) ? readFileSync(fetchHead) : ""); } catch {}
+      }
+      return bareDir;
+    }
+    rmSync(part, { recursive: true, force: true }); // leftover of an interrupted clone
+    let ok = false;
+    try { ok = await (opts.clone ?? defaultBareClone)(ownerRepo, part); } catch { ok = false; }
+    if (!ok || !existsSync(join(part, "HEAD"))) { rmSync(part, { recursive: true, force: true }); return null; }
+    // make the bare mirror behave like a normal checkout: fetch refspec, remote-tracking refs and origin/HEAD
+    await gitQuiet(["-C", part, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+    let fetched = await gitQuiet(["-C", part, "fetch", "--prune", "--quiet", "origin"]);
+    const hasOriginRefs = (() => {
+      try { return readdirSync(join(part, "refs", "remotes", "origin")).length > 0; } catch { return false; }
+    })();
+    if (!fetched || !hasOriginRefs) {
+      // offline/local clone without a reachable origin: mirror the local branches as remote-tracking refs
+      const heads = await $`git -C ${part} for-each-ref --format=%(refname) refs/heads`.quiet().nothrow();
+      for (const ref of heads.stdout.toString().split("\n").map((s) => s.trim()).filter(Boolean)) {
+        const branch = ref.replace(/^refs\/heads\//, "");
+        const sha = await $`git -C ${part} rev-parse --verify --quiet ${ref}`.quiet().nothrow();
+        if (sha.exitCode === 0) await gitQuiet(["-C", part, "update-ref", `refs/remotes/origin/${branch}`, sha.stdout.toString().trim()]);
+      }
+    }
+    await gitQuiet(["-C", part, "remote", "set-head", "origin", "-a"]);
+    if (!existsSync(join(part, "refs", "remotes", "origin", "HEAD"))) {
+      // fall back to the bare repo's HEAD branch when origin/HEAD could not be set (no origin URL, offline local clone)
+      const head = await $`git -C ${part} symbolic-ref --quiet HEAD`.quiet().nothrow();
+      const ref = head.stdout.toString().trim();
+      const branch = ref.replace(/^refs\/heads\//, "");
+      if (head.exitCode === 0 && branch && existsSync(join(part, "refs", "remotes", "origin", branch))) {
+        await gitQuiet(["-C", part, "symbolic-ref", "refs/remotes/origin/HEAD", `refs/remotes/origin/${branch}`]);
+      }
+    }
+    try { if (!existsSync(join(part, "FETCH_HEAD"))) writeFileSync(join(part, "FETCH_HEAD"), ""); } catch {}
+    renameSync(part, bareDir);
+    return bareDir;
+  } catch {
+    rmSync(part, { recursive: true, force: true });
+    return null;
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
+}
+
 /** The directory a task runs in. A repo task gets a git worktree of that repo under the workspace root, detached at the
  *  remote's default branch (or the checkout's HEAD when there is no remote), so the agent starts clean and makes its
  *  own branch. A task that resumes finds the worktree it already had. When no worktree can be made, the task still runs
  *  under the workspace root, never in the owner's checkout. Tasks without a repo keep `fallback` (the hub). */
 export async function taskWorkspace(meta: { id: string; repo?: string } | Record<string, string>, cfg: Cfg, fallback: string,
-  log: (line: string) => void = () => {}): Promise<string> {
+  log: (line: string) => void = () => {}, opts?: CachedBareOpts): Promise<string> {
   if (!meta.repo) return fallback;
   const repo = localCheckout(meta.repo, cfg);
   const root = workspaceRoot(cfg);
@@ -65,6 +165,17 @@ export async function taskWorkspace(meta: { id: string; repo?: string } | Record
     const add = await $`git -C ${repo} worktree add --detach ${dir} ${base}`.quiet().nothrow();
     if (add.exitCode === 0) return dir;
     log(`worktree add failed for ${repo}: ${add.stderr.toString().trim().split("\n").pop()}`);
+  } else if (isOwnerRepo(meta.repo) && cfg.resources?.auto_clone !== false) {
+    const bare = await cachedBareRepo(meta.repo, cfg, opts);
+    if (bare) {
+      await $`git -C ${bare} worktree prune`.quiet().nothrow();
+      const head = await $`git -C ${bare} rev-parse --verify --quiet origin/HEAD`.quiet().nothrow();
+      const base = head.exitCode === 0 ? "origin/HEAD" : "HEAD";
+      const add = await $`git -C ${bare} worktree add --detach ${dir} ${base}`.quiet().nothrow();
+      if (add.exitCode === 0) return dir;
+      log(`worktree add failed for ${bare}: ${add.stderr.toString().trim().split("\n").pop()}`);
+    }
+    log(`auto-clone of ${meta.repo} failed; running in an empty folder`);
   } else log(`no local checkout of ${meta.repo}; running in an empty folder`);
   mkdirSync(dir, { recursive: true });
   return dir;

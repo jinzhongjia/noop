@@ -3,8 +3,12 @@
 Goal: less owner time per change without a higher revert rate.
 
 ## Before opening a PR (every code-writing agent)
-- Run the runnable check first (tests, build, screenshot vs. expectation) and keep the output.
-- Then one fresh-context subagent reviews the diff (given only the diff + intent). Fix its Important findings first.
+- Run the runnable check first (tests, build, screenshot vs. expectation) and keep the output. Prefer targeted tests during
+  iteration and one full-suite pass before pushing.
+- Risk-tiered review: small, narrow, low-risk changes (docs, tests, a single-file bugfix under ~100 lines, not touching
+  auth, security, release, CI or public API, in a repo with CI/CodeRabbit) may skip the fresh-context subagent review and
+  open the PR directly after the checks pass. Substantial or high-risk changes still get one fresh-context subagent review
+  of the diff (given only the diff + intent); fix its Important findings first.
 - The PR body has three short sections: **Testing** (what ran, links to media), **Risk** (what could break, blast radius;
   call out CI workflows, updaters, signing, release scripts, permissions and secrets explicitly), **How to revert**.
 

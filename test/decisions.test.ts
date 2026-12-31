@@ -6,9 +6,10 @@ import { join } from "node:path";
 
 const W = mkdtempSync(join(tmpdir(), "hub-decisions-"));
 let judgeReply: any = null;
+let askCalls = 0;
 const sent: string[] = [];
 const realRunner = await import("../src/runner");
-mock.module("../src/runner", () => ({ ...realRunner, ask: async () => judgeReply }));
+mock.module("../src/runner", () => ({ ...realRunner, ask: async () => { askCalls++; return judgeReply; } }));
 const realNotify = await import("../src/notify");
 mock.module("../src/notify", () => ({ ...realNotify, openDecisionIds: () => new Set<string>(), pollReplies: async () => [], notify: async (t: string) => { sent.push(t); return ["test"]; } }));
 
@@ -31,7 +32,7 @@ afterAll(() => { // the data dir is shared with every other test file: leave the
 });
 
 const cfg = { judge: { enabled: true } } as any; // autonomy level defaults to onboarding → shadow mode
-const open = (rec = "A", question = "Merge?") => dec.openDecision({ id: "T-0001", agent: "lead" }, { status: "blocked", summary: "ctx", question, recommendation: rec, options: ["A: merge", "B: wait"] } as any, "h");
+const open = (rec = "A", question = "Ship approach A?") => dec.openDecision({ id: "T-0001", agent: "lead" }, { status: "blocked", summary: "ctx", question, recommendation: rec, options: ["A: ship", "B: wait"] } as any, "h");
 const closed = (id: string) => core.readDoc(core.P("decisions", "closed", `${id}.md`)).meta;
 const lessons = () => (existsSync(core.P("memory", "lessons.md")) ? readFileSync(core.P("memory", "lessons.md"), "utf8") : "");
 
@@ -43,7 +44,7 @@ test("judge hold is still recorded and scored against the owner", async () => {
   expect(o.shadow_verdict).toBe("hold");
   expect(o.shadow_answer).toBe("B: wait");
   // the card: the question, the agent's account, its recommendation; never the judge's reason for asking
-  expect(sent.at(-1)).toContain("Merge?");
+  expect(sent.at(-1)).toContain("Ship approach A?");
   expect(sent.at(-1)).toContain("建议：*A*");
   expect(sent.at(-1)).not.toContain("release gate");
   dec.closeDecision(id, "B", "owner(chat)");
@@ -51,7 +52,7 @@ test("judge hold is still recorded and scored against the owner", async () => {
   // owner chose differently from the agent's recommendation → lesson appended (precedents() lists it too)
   expect(closed(id).overrode_recommendation).toBe("yes");
   expect(lessons()).toContain(`${id} [lead]`);
-  expect(core.precedents()).toContain(`${id} [lead] Q: Merge?`);
+  expect(core.precedents()).toContain(`${id} [lead] Q: Ship approach A?`);
 });
 
 test("shadow decided verdict feeds judgeAccuracy; agreeing with the recommendation adds no lesson", async () => {
@@ -85,6 +86,26 @@ test("judge failure is recorded as error; judge auto-decision keeps its shadow f
   expect(closed(id2).answered_by).toBe("judge");
   expect(closed(id2).shadow_verdict).toBe("decided");
   expect(closed(id2).shadow_agree).toBeUndefined();
+});
+
+test("merge cards, reply cards and disabled shadow judge short-circuit without an LLM call and store no shadow verdict", async () => {
+  const shadowOff = { judge: { enabled: true, shadow: false } } as any;
+  const cases: { meta: any; question: string; source?: string; cfg: any }[] = [
+    { meta: { id: "T-0101", agent: "lead", source: "owner" }, question: "Merge #42?", cfg },
+    { meta: { id: "T-0102", agent: "lead", source: "routine:slack-watch" }, question: "Reply to Alice?", cfg },
+    { meta: { id: "T-0103", agent: "lead", source: "owner" }, question: "Ship approach A?", cfg: shadowOff },
+  ];
+  for (const [i, c] of cases.entries()) {
+    const id = dec.openDecision(c.meta, { status: "needs_decision", summary: "ctx", question: c.question, recommendation: "A", options: ["A: yes", "B: no"] } as any, "h");
+    const before = askCalls;
+    await dec.routeDecision(id, c.cfg, "h");
+    expect(askCalls).toBe(before);
+    const card = core.readDoc(core.P("decisions", "open", `${id}.md`)).meta;
+    expect(card.shadow_verdict).toBeUndefined();
+    expect(card.shadow_answer).toBeUndefined();
+    expect(card.held).toBeTruthy();
+    expect(i).toBeGreaterThanOrEqual(0);
+  }
 });
 
 test("choice() normalises option answers", () => {
