@@ -72,7 +72,7 @@ fork's restyle of `app/ui`).
 
 From `a44a769..b73356a`, taken: `84679f1` (#805), `7fc07d6` (#811), `7d24d89` (#812), `9c8ce08` (#813), `efaf573` (#814), `b73356a` (#815),
 and `7afd669` (#810) in part: `app/ui/glass.ts` (the composer, pills and Merge use tinted glass with no fill over it), the Button label ink and the
-fixture-based `app/glass.test.tsx`. Left out of #810: the Pull Requests page edits (the rewrite is not ported), the `App.tsx` test ids
+fixture-based `app/glass.test.tsx`. Left out of #810: the rest of the Pull Requests page edits (the rewrite is not ported; only the Merge label ink is taken), the `App.tsx` test ids
 and the two App-level glass tests (the fork's composer is drawn from `app/ui/tokens.ts`, not `clearComposerGlass`). Skipped: `fdd4332` (#808, store notes).
 **Not ported:** `8a3edf4` (#807, NSH 0.11.1 → 0.12.0: a toolchain bump that raises `minRuntime`; the fork pins NSH in `mise.toml` and would
 need the full app test run on 0.12).
