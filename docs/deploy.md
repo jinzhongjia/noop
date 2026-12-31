@@ -18,7 +18,7 @@ Worker 负责 API、Durable Object（SQLite）存储、邮件登录和 Web Push�
 
 ### 准备
 
-构建工具全部由 mise 安装，版本锁定在 `mise.toml` 里：Bun、NSH v0.11.1、带 `wasm32-unknown-unknown` 目标的 Rust，以及和 NSH v0.11.1 匹配的 `wasm-bindgen-cli` 0.2.130。这个 App 用了 NSH 的额外模块，网页版的运行时要从源码编译，所以需要 Rust 和 wasm-bindgen。在仓库根目录运行：
+构建工具全部由 mise 安装，版本锁定在 `mise.toml` 里：Bun、NSH v0.12.0、带 `wasm32-unknown-unknown` 目标的 Rust，以及和 NSH v0.12.0 匹配的 `wasm-bindgen-cli` 0.2.130。这个 App 用了 NSH 的额外模块，网页版的运行时要从源码编译，所以需要 Rust 和 wasm-bindgen。在仓库根目录运行：
 
 ```bash
 mise trust          # 第一次使用这个仓库时信任 mise.toml
