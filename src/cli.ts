@@ -8,7 +8,7 @@ import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync, mkdir
 import { parseArgs } from "node:util";
 import {
   type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, atFollowupLimit, fileId, guardMemory, heartbeat, hostCaps, hostAllowsCli, hostName, journal,
-  list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, benchSlots, benchTasks, isBench, pull, readDoc, reconcileMoved, remember, workerDisabled, writeDoc,
+  list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, benchSlots, benchTasks, isBench, pull, readDoc, reconcileMoved, remember, which, workerDisabled, writeDoc,
 } from "./core";
 import { applyApprovedConfig, expireConfigCards, isConfigCard, proposeModelConfig, proposeWorkDirs } from "./model-proposal";
 import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openCardIds, openDecision, returnIncomplete, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, judge, tellWithdrawn, withdrawDecision, tryDirectAction, isReplyCard, type DirectActionResult } from "./decisions";
@@ -249,7 +249,7 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
     return added;
   };
   const wanted = allowedClis(meta, cfg);
-  const installed = (c: string) => hostAllowsCli(cfg, c) && !!Bun.which(c);
+  const installed = (c: string) => hostAllowsCli(cfg, c) && which(c);
   const crossOk = failoverAllowed(meta, cfg);
   const first = taskAccount(cfg, meta, installed); // the rule the picker checked before claiming
   const agent = meta.agent || "lead";
@@ -1545,7 +1545,7 @@ export async function tick(cfg: Cfg, background = false) {
     const s = sample(cfg);
     const max = allowedParallel(s, cfg, running, settling(runStarted.values()));
     if (running >= max) { stall = `${L("resources", "资源")}: ${running} running, ${max} allowed (mem free ${s.memFreePct}%, disk ${s.diskFreeGB}GB, load ${s.load1}/${s.cores}${s.ownerActive ? L(", owner at this Mac", "，老板正在用这台机器") : ""})`; break; }
-    if (!pickAccount(cfg, AGENT_CLIS.filter((c) => hostAllowsCli(cfg, c) && Bun.which(c)))) { stall = L("no usable AI account", "没有可用的 AI 账户"); break; }
+    if (!pickAccount(cfg, AGENT_CLIS.filter((c) => hostAllowsCli(cfg, c) && which(c)))) { stall = L("no usable AI account", "没有可用的 AI 账户"); break; }
     if ((await githubStarved(cfg)).starved && list(P("tasks", "inbox"), /^T-.*\.md$/).every((p) => GH_HEAVY.has(readDoc(p).meta.agent))) { stall = L("GitHub quota too low for these agents", "GitHub 配额过低，跑不了这些 agent"); break; }
     const excl = running > 0 ? exclusiveRunning(host, runningIds) : null;
     if (excl) { stall = L(`exclusive task ${excl} running`, `独占任务 ${excl} 运行中`); break; }

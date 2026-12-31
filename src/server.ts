@@ -20,7 +20,7 @@ import { type AccountInfo, type LoginRequest, LOGIN_FILE, accountsInfo, handleLo
 import { refreshAllQuotas } from "./quota";
 import { loadModelCatalog, refreshModelCatalogs } from "./models";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, HOME_DIR, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, cleanFallbackSteps, configuredWorkDirs, defaultFallbacks, effectiveFallbacks, executionClis, fleetClis, hostName, hostPriority, normalizeWorkDirList, ownerTags, sanitizeWorkDirs, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, watchClis } from "./core";
+import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, HOME_DIR, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, cleanFallbackSteps, configuredWorkDirs, defaultFallbacks, effectiveFallbacks, executionClis, fleetClis, hostName, hostPriority, normalizeWorkDirList, ownerTags, sanitizeWorkDirs, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, watchClis, which } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -378,7 +378,7 @@ export function settingsView() {
       media_days: mediaDays(cfg),
       fallbacks: effectiveFallbacks(cfg),
       fallback_defaults: defaultFallbacks(cfg),
-      installed_clis: [...new Set([...fleetClis(hosts.map(beatCaps)), ...AGENT_CLIS.filter((c) => Bun.which(c))])],
+      installed_clis: [...new Set([...fleetClis(hosts.map(beatCaps)), ...AGENT_CLIS.filter((c) => which(c))])],
       slack: { ...slackStatus(), rules: slackRules(cfg.slack ?? {}, true), manifest: SLACK_MANIFEST },
       discord: { ...discordStatus(), rules: discordRules(cfg.discord ?? {}, true), permissions: DISCORD_PERMISSIONS },
       hosts: hosts.map((host) => {

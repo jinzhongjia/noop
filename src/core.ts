@@ -414,12 +414,12 @@ export function detectedTags(): string[] {
   const tags: string[] = [];
   try {
     const home = homedir();
-    if (process.platform === "darwin" && Bun.which("xcodebuild") && existsSync("/Applications/Xcode.app")) tags.push("xcode", "ios");
+    if (process.platform === "darwin" && which("xcodebuild") && existsSync("/Applications/Xcode.app")) tags.push("xcode", "ios");
     const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT
       || [join(home, "Library/Android/sdk"), join(home, "Android/Sdk"), join(home, "AppData/Local/Android/Sdk")].find(existsSync);
     const avd = process.env.ANDROID_AVD_HOME || join(home, ".android", "avd");
-    if ((Bun.which("emulator") || (sdk && existsSync(join(sdk, "emulator")))) && existsSync(avd) && readdirSync(avd).some((f) => f.endsWith(".avd"))) tags.push("android");
-    if (Bun.which("docker")) tags.push("docker");
+    if ((which("emulator") || (sdk && existsSync(join(sdk, "emulator")))) && existsSync(avd) && readdirSync(avd).some((f) => f.endsWith(".avd"))) tags.push("android");
+    if (which("docker")) tags.push("docker");
   } catch {}
   detected = { at: Date.now(), tags };
   return tags;
@@ -430,7 +430,7 @@ export function detectedTags(): string[] {
  *  the simulators do not answer (backend/src/simulator.ts), even when the owner set it. */
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
-  const clis = [...AGENT_CLIS.filter((c) => hostAllowsCli(cfg, c)), "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
+  const clis = [...AGENT_CLIS.filter((c) => hostAllowsCli(cfg, c)), "gh", "cargo", "bun", "node"].filter((c) => which(c)).map((c) => `cli:${c}`);
   const owner = ownerTags(cfg, hostName(cfg));
   const hidden = owner.filter((t) => t.startsWith("-")).map((t) => t.slice(1));
   if (simulatorFault()) hidden.push("ios");
@@ -525,12 +525,14 @@ export function newTask(title: string, body = "", o: TaskOpts = {}): string {
   return id;
 }
 
-export const which = (bin: string) => Bun.which(bin) !== null;
+export const findBin = (bin: string): string | null =>
+  Bun.which(bin, process.env.PATH !== undefined ? { PATH: process.env.PATH } : undefined);
+export const which = (bin: string) => findBin(bin) !== null;
 
 /** The argv to spawn for `cmd`. On Windows an npm-installed CLI (`codex`) is a `.cmd` shim, and Bun refuses to pass an
  *  argument holding `"` (the TOML strings of `-c approval_policy="never"` or an MCP server) through cmd.exe, so every
  *  Codex run crashed before it started. Run the shim's Node entry point directly instead; anything else is unchanged. */
-export function unshim(cmd: string[], platform: string = process.platform, find: (bin: string) => string | null = Bun.which): string[] {
+export function unshim(cmd: string[], platform: string = process.platform, find: (bin: string) => string | null = findBin): string[] {
   if (platform !== "win32" || !cmd.length) return cmd;
   const bin = find(cmd[0]!);
   if (!bin || !/\.(cmd|bat)$/i.test(bin)) return cmd;

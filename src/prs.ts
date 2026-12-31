@@ -27,7 +27,7 @@ import type {
 } from "../app/prs";
 import { prExcerpt, sortPrs, STALE_RC_DAYS } from "../app/prs";
 import { parseTaskBody } from "../cloud/src/tools";
-import { type Cfg, L, P, _commitPush, hostName, journal, list, loadConfig, locked, newTask, now, readDoc, writeDoc } from "./core";
+import { type Cfg, L, P, _commitPush, hostName, journal, list, loadConfig, locked, newTask, now, readDoc, which, writeDoc } from "./core";
 import { githubStarved } from "./github";
 import { agentMergeRepos } from "./merge";
 import { mergeCardPrs } from "./waits";
@@ -57,7 +57,7 @@ export async function runBounded(cmd: string[], ms: number, cwd?: string): Promi
 }
 
 export async function defaultGh(args: string[]): Promise<{ code: number; out: string; err: string }> {
-  if (!Bun.which("gh")) return { code: 127, out: "", err: "gh CLI not found" };
+  if (!which("gh")) return { code: 127, out: "", err: "gh CLI not found" };
   return runBounded(["gh", ...args], args[0] === "repo" ? 15 * 60_000 : 2 * 60_000);
 }
 

@@ -8,7 +8,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { $ } from "bun";
-import { type Cfg, workDirsFor } from "./core";
+import { type Cfg, which, workDirsFor } from "./core";
 
 const expand = (p: string, home = homedir()) => resolve(p.replace(/^~(?=$|\/)/, home));
 // path.sep, not "/": on Windows resolved paths use backslashes
@@ -120,7 +120,7 @@ export async function prewarmWorktree(dir: string, cfg: Cfg, opts?: { prewarm?: 
     await opts.prewarm(dir).catch(() => {});
     return;
   }
-  if (!Bun.which("bun")) return;
+  if (!which("bun")) return;
   try {
     const proc = Bun.spawn(["bun", "install", "--frozen-lockfile", "--offline"], { cwd: dir, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     const timeoutMs = opts?.prewarmTimeoutMs ?? 15_000;

@@ -14,7 +14,7 @@ import { acpMessages } from "./acp-run";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, configuredWorkDirs, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, taskJournal, signature,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, configuredWorkDirs, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, taskJournal, signature, which,
   promptStdin,
 } from "./core";
 import { approvalPrompt, claudeDisallowed, opencodeDenies } from "./gates";
@@ -1038,7 +1038,7 @@ export async function runOneShot(o: {
  * `onFail` sees each failed attempt's output: the planner runs every tick, often while no task can start, so a network
  *  the model API refuses has to be reported from here too or a whole outage passes without a word. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string, onFail?: (output: string) => void): Promise<any> {
-  const steps = roleChain(cfg, "planner").filter((s) => hostAllowsCli(cfg, s.cli) && Bun.which(s.cli));
+  const steps = roleChain(cfg, "planner").filter((s) => hostAllowsCli(cfg, s.cli) && which(s.cli));
   const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
   const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
   let log = "";
@@ -1059,7 +1059,7 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string, onFail
 
 /** One-shot structured call (used by the judge). Walks the judge's configured fallback chain in order. */
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const steps = roleChain(cfg, "judge").filter((s) => hostAllowsCli(cfg, s.cli) && Bun.which(s.cli));
+  const steps = roleChain(cfg, "judge").filter((s) => hostAllowsCli(cfg, s.cli) && which(s.cli));
   const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
   const timeoutMs = (cfg.judge?.timeout_minutes ?? 10) * 60_000;
   let log = "";

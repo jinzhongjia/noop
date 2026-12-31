@@ -14,7 +14,7 @@ import { parseClaudeRateLimitEvent } from "./quota";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, configuredWorkDirs, hostAllowsCli, hostName, knownWorkers, matches, normalizeWorkDirList, unshim, workDirsFor, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, configuredWorkDirs, hostAllowsCli, hostName, knownWorkers, matches, normalizeWorkDirList, unshim, which, workDirsFor, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
 import { prioritized } from "./priority";
 import { runOneShot } from "./runner";
 import { DevinProcessModel } from "./chat-devin";
@@ -405,7 +405,7 @@ export class ChatBrainModel implements Model {
     opencodeServer?: WarmOpenCodeHandle;
   }) {
     this.load = opts?.load ?? loadConfig;
-    this.which = opts?.which ?? ((c) => !!Bun.which(c));
+    this.which = opts?.which ?? which;
     this.hasCustomRun = !!opts?.run;
     this.run = opts?.run ?? runOneShot;
     this.devinFactory = opts?.devin;

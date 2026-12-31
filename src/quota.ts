@@ -17,7 +17,7 @@ import {
   recordObservedQuota,
   setQuotaBackoff,
 } from "./accounts";
-import { AGENT_CLIS, type Cfg, L } from "./core";
+import { AGENT_CLIS, type Cfg, L, which as hasBin } from "./core";
 
 export { parseAgyTurnError } from "./acp-run";
 
@@ -670,7 +670,7 @@ export async function fetchOpenCodeQuota(
 }
 
 /** On-demand refresh across all installed, enabled Claude, Codex, Antigravity, and OpenCode accounts. */
-export async function refreshAllQuotas(cfg: Cfg, which: (cli: string) => boolean = (c) => !!Bun.which(c)): Promise<QuotaRefreshResult[]> {
+export async function refreshAllQuotas(cfg: Cfg, which: (cli: string) => boolean = hasBin): Promise<QuotaRefreshResult[]> {
   const targets = ["claude", "codex", "agy", "opencode"]
     .filter((c) => AGENT_CLIS.includes(c) && which(c))
     .flatMap((cli) => accounts(cfg, cli));

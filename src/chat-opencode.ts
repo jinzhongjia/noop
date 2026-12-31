@@ -2,7 +2,7 @@
 // stays up, so a turn only pays for the model call instead of spawning the CLI each time.
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { type Cfg, HOME_DIR, loadConfig, unshim } from "./core";
+import { type Cfg, HOME_DIR, loadConfig, unshim, which } from "./core";
 import { prioritized } from "./priority";
 
 export type OpenCodeEndpoint = { url: string; password: string };
@@ -42,7 +42,7 @@ export class OpenCodeWarmServer implements WarmOpenCodeHandle {
     const cur = this.current;
     if (cur && !cur.exited && cur.proc.exitCode === null) return;
     const custom = this.opts.command?.length ? this.opts.command : undefined;
-    if (!custom && !Bun.which("opencode")) return;
+    if (!custom && !which("opencode")) return;
     const cfg = this.opts.cfg ?? loadConfig;
     const cmd = custom ?? prioritized(unshim(DEFAULT_COMMAND), cfg());
     const cwd = this.opts.cwd ?? join(HOME_DIR, "brain");

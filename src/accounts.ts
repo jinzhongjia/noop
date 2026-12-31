@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, statSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type Cfg, AGENT_CLIS, L, P, allowedClis, cliName, commitPush, executionClis, executionModel, failoverAllowed, hm, hostAllowsCli, hostName, journal, refreshHeartbeat, setBeatAccounts, HOME_DIR } from "./core";
+import { type Cfg, AGENT_CLIS, L, P, allowedClis, cliName, commitPush, executionClis, executionModel, failoverAllowed, hm, hostAllowsCli, hostName, journal, refreshHeartbeat, setBeatAccounts, which, HOME_DIR } from "./core";
 import { notify } from "./notify";
 import { serverNow } from "./sync";
 
@@ -210,7 +210,7 @@ const OTHER_CLI: Record<string, string[]> = Object.fromEntries(AGENT_CLIS.map((c
 /** After `failed` hit a quota/login wall (or nothing in `wanted` is usable when failed is null):
  *  another usable account of the same CLI first, else the other CLI when `crossOk` allows it. `exclude` skips
  *  accounts this run already tried, so a CLI that dies before answering cannot bounce the run back to itself. */
-export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => hostAllowsCli(cfg, c) && !!Bun.which(c), crossOk: (cli: string) => boolean = () => true, exclude: (a: Account) => boolean = () => false, meta?: Record<string, string>): Account | null {
+export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => hostAllowsCli(cfg, c) && which(c), crossOk: (cli: string) => boolean = () => true, exclude: (a: Account) => boolean = () => false, meta?: Record<string, string>): Account | null {
   const same = failed ? [failed.cli] : wanted;
   const first = same.filter(installed);
   for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a, executionModel(cfg, cli, meta)) && !(failed && key(a) === key(failed)) && !exclude(a)) return a;
@@ -228,7 +228,7 @@ export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string
  *  rule. Before they shared it the picker only checked that the CLI was installed: a Claude-only task with every
  *  Claude account cooling, on a host whose Codex was usable, was claimed, found unrunnable and put back on every
  *  tick — T-J0506 went inbox ↔ active over 4,100 times in an evening, ~95% of the Durable Object's rows written. */
-export function taskAccount(cfg: Cfg, meta: Record<string, string>, installed: (cli: string) => boolean = (c) => hostAllowsCli(cfg, c) && !!Bun.which(c)): Account | null {
+export function taskAccount(cfg: Cfg, meta: Record<string, string>, installed: (cli: string) => boolean = (c) => hostAllowsCli(cfg, c) && which(c)): Account | null {
   const wanted = allowedClis(meta, cfg);
   return pickAccount(cfg, wanted.filter(installed), meta) ?? failoverAccount(cfg, null, wanted, installed, failoverAllowed(meta, cfg), undefined, meta);
 }
@@ -412,7 +412,7 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
       if (st.told !== st.cooldown_until) {
         st.told = st.cooldown_until;
         const same = accounts(cfg, a.cli).filter((other) => key(other) !== key(a) && usable(other)).map((other) => `${other.cli}/${other.name}`);
-        const others = [...same, ...executionClis(cfg).filter((c: string) => c !== a.cli && Bun.which(c) && accounts(cfg, c).some((other) => usable(other, executionModel(cfg, c))))];
+        const others = [...same, ...executionClis(cfg).filter((c: string) => c !== a.cli && which(c) && accounts(cfg, c).some((other) => usable(other, executionModel(cfg, c))))];
         const until = new Date(st.cooldown_until), loc = L("en-US", "zh-CN");
         // Include the date when the cooldown ends on a different day.
         const day = until.toDateString() === new Date().toDateString() ? "" : `${until.toLocaleDateString(loc, { month: "short", day: "numeric" })} `;
@@ -475,7 +475,7 @@ export async function reportNetworkBlock(cfg: Cfg, host: string) {
 
 async function alertIfAllExhausted(cfg: Cfg) {
   const clis: string[] = executionClis(cfg);
-  const installed = clis.filter((c) => hostAllowsCli(cfg, c) && Bun.which(c));
+  const installed = clis.filter((c) => hostAllowsCli(cfg, c) && which(c));
   if (pickAccount(cfg, installed)) return;
   // no allowed CLI is the owner's own pause, not an outage to report
   const on = installed.flatMap((c) => accounts(cfg, c));
@@ -571,7 +571,7 @@ async function loginCommand(a: Account, cfg?: Cfg): Promise<{ cmd: string[]; nee
  *   because Bun's stdin pipe is a socket and `script` exits 1 with "tcgetattr/ioctl: Operation not supported on socket".
  * - claude `setup-token` and devin `auth login` are TUIs that need a terminal: give them a real pseudo-terminal
  *   (Bun's `terminal` spawn option) on macOS, `script` on Linux, the bare command elsewhere. */
-export function loginSpawn(cli: string, cmd: string[], platform: string = process.platform, hasScript = !!Bun.which("script")): { argv: string[]; pty: boolean } {
+export function loginSpawn(cli: string, cmd: string[], platform: string = process.platform, hasScript = which("script")): { argv: string[]; pty: boolean } {
   // codex, opencode and agy print plain text and read a code from stdin; devin, like claude, needs a terminal
   // (from a pipe it reads EOF and cancels)
   if (cli === "codex" || cli === "opencode" || cli === "agy") return { argv: cmd, pty: false };
@@ -601,7 +601,7 @@ export async function startLogin(a: Account, cfg: Cfg, opts?: { manual?: boolean
     setLoginError(cfg, a, msg, `🔑 ${k} login refused: gateway/API-key account`);
     return;
   }
-  if (!Bun.which(a.cli)) {
+  if (!which(a.cli)) {
     const msg = L(`${cliName(a.cli)} is not installed on ${host}`, `${host} 上没有安装 ${cliName(a.cli)}`);
     setLoginError(cfg, a, msg, `🔑 ${k} login refused: CLI not installed`);
     return;
@@ -814,7 +814,7 @@ export async function retryLogins(cfg: Cfg) {
   const s = load();
   for (const cli of AGENT_CLIS) for (const a of accounts(cfg, cli)) {
     const st = s.accounts[key(a)];
-    if (!st?.needs_login || pending.size || !Bun.which(cli)) continue;
+    if (!st?.needs_login || pending.size || !which(cli)) continue;
     if (accountGateway(a)) {
       // A gateway account signs in with its gateway token; setup-token can never finish. Clear a stale flag
       // (left by an older build) and let the next task try instead of sending another dead link.
@@ -955,7 +955,7 @@ export async function refreshIdentities(cfg: Cfg, opts: { force?: boolean; spawn
   void cfg;
   const force = opts.force === true;
   const spawn = opts.spawn ?? Bun.spawn;
-  const installed = (c: string) => { try { return !!(opts.which ? opts.which(c) : Bun.which(c)); } catch { return false; } };
+  const installed = (c: string) => { try { return !!(opts.which ? opts.which(c) : which(c)); } catch { return false; } };
   const fresh = (cli: string) => !force && !!cliIdentityCache.get(cli) && Date.now() - cliIdentityCache.get(cli)!.at < IDENTITY_TTL_MS;
   const tasks: Promise<void>[] = [];
   const schedule = (cli: string, needed: boolean, probe: () => Promise<string | undefined>) => {
@@ -1134,7 +1134,7 @@ export type AccountInfo = { cli: string; name: string; auth: "oauth" | "api"; en
 export function accountsInfo(cfg: Cfg): AccountInfo[] {
   const s = load();
   const order = [...executionClis(cfg), ...AGENT_CLIS.filter((c) => !executionClis(cfg).includes(c))];
-  return order.filter((c) => Bun.which(c)).map((c): AccountInfo => {
+  return order.filter((c) => which(c)).map((c): AccountInfo => {
     const a = defaultAccount(c);
     const st = s.accounts[key(a)] ?? {};
     const cool = !!st.cooldown_until && Date.parse(st.cooldown_until) > Date.now();
@@ -1150,7 +1150,7 @@ export function accountsInfo(cfg: Cfg): AccountInfo[] {
 
 export function accountsStatus(cfg: Cfg): string[] {
   const s = load();
-  return AGENT_CLIS.filter((c) => Bun.which(c)).map((c) => {
+  return AGENT_CLIS.filter((c) => which(c)).map((c) => {
     const a = defaultAccount(c), st = s.accounts[key(a)] ?? {};
     const allowed = hostAllowsCli(cfg, c);
     const state = !allowed ? "off" : st.needs_login ? "needs login" : st.cooldown_until && Date.parse(st.cooldown_until) > Date.now()

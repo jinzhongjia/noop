@@ -10,9 +10,13 @@ import { cancelled, checkSteerRunning, processTask, runningBodyLen, steerRunning
 const tmp = (prefix: string) => mkdtempSync(join(tmpdir(), prefix));
 // Keep the test offline and isolated: processTask's GitHub quota check reads this fresh cache instead of calling gh.
 const GH_CACHE = join(HOME_DIR, "github-rate.json");
+const ACCOUNT_STATE = join(HOME_DIR, "accounts", "state.json");
 const seedGhCache = () => {
   mkdirSync(HOME_DIR, { recursive: true });
   writeFileSync(GH_CACHE, JSON.stringify({ core: 5000, graphql: 5000, reset: Date.now() + 3_600_000, checked: Date.now() }));
+};
+const resetAccountState = () => {
+  rmSync(ACCOUNT_STATE, { force: true });
 };
 const waitFor = async (cond: () => boolean, timeoutMs = 10_000) => {
   const start = Date.now();
@@ -40,6 +44,7 @@ function setupBin(dir: string, names: string[], script: string) {
 }
 
 function makeTask(id: string, title: string, body: string, extra: Record<string, string> = {}) {
+  resetAccountState();
   const host = "primary";
   for (const d of ["tasks/active", "tasks/inbox", "tasks/waiting", "tasks/done", "tasks/failed", "logs/runs", "journal", "agents/lead"]) mkdirSync(P(d), { recursive: true });
   const path = P("tasks", "active", `${id}.md`);
