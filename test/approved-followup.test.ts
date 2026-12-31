@@ -97,7 +97,14 @@ const cases: Record<string, string> = {
     assert.deepEqual([meta.gate_override, meta.host], [undefined, "macbook"]);
     assert.match(body, /do not publish/);
     assert.ok(!existsSync(file("active", "T-9709")));
+    // and a stale approved active copy never brings an approval back that the moved copy already lost
+    writeDoc(file("active", "T-9709"), claimMeta, "Publish foo 1.2.0.\\n\\n## Owner correction to D-9709 (owner) — overrides the answer above\\ndo not publish\\nDo not act on the earlier answer where this contradicts it.\\n");
+    const lost = readDoc(file("inbox", "T-9709"));
+    writeDoc(file("inbox", "T-9709"), { ...lost.meta, gate_override: undefined }, lost.body + "\\n\\n## Owner correction to D-9709 (owner) — overrides the answer above\\nstill do not publish\\n");
     await run({ status: "done", summary: "not run here" });
+    const folded = readDoc(file("inbox", "T-9709"));
+    assert.equal(folded.meta.gate_override, undefined);
+    assert.equal(folded.body.split("## Owner correction to D-9709").length - 1, 2, "a note already folded was appended again");
     assert.equal(prompts.length, 1, "the moved task ran on its origin host");`,
   "a changed answer reaches a parked task and closes its gate": `
     const { amendDecision } = await import("./src/decisions");

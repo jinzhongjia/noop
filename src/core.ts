@@ -140,10 +140,16 @@ export function reconcileMoved(host = hostName(loadConfig())): boolean {
       const head = active.body.lastIndexOf("\n\n## ", i);
       added = active.body.slice(head >= 0 && head + 6 <= i ? head : i);
     }
-    writeDoc(queued, { ...inbox.meta, gate_override: active.meta.gate_override }, inbox.body + added);
+    // a failed push can bring the same active copy back with notes already folded: append only the sections it lacks
+    let body = inbox.body;
+    for (const part of added ? added.split(/(?=\n\n## )/).filter(Boolean) : [])
+      if (!body.includes(part.trimEnd())) body += part;
+    // an approval withdrawn on the active copy is withdrawn for the move too; never grant one back from the stale copy
+    const gate_override = active.meta.gate_override === undefined ? undefined : inbox.meta.gate_override;
+    writeDoc(queued, { ...inbox.meta, gate_override }, body);
     unlinkSync(p);
-    journal(host, L(`↩️ ${id}: folded the owner's late change into the moved copy (approval ${active.meta.gate_override ?? "cleared"})`,
-      `↩️ ${id}：把老板后来的修改并入已移动的副本（审批 ${active.meta.gate_override ?? "已清除"}）`));
+    journal(host, L(`↩️ ${id}: folded the owner's late change into the moved copy (approval ${gate_override ?? "cleared"})`,
+      `↩️ ${id}：把老板后来的修改并入已移动的副本（审批 ${gate_override ?? "已清除"}）`));
     folded = true;
   }
   return folded;
