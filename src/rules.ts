@@ -12,13 +12,13 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { DATA, HOME_DIR, MEMORY_LOGS, P, isMemoryArchive, list, newTask, readDoc, writeDoc } from "./core";
+import { DATA, HOME_DIR, JUDGE_ONLY_MEMORY, MEMORY_LOGS, P, isMemoryArchive, list, newTask, readDoc, writeDoc } from "./core";
 
 export const RULES_FILE = join(HOME_DIR, "rules.md");
 /** Characters of rules.md, kept well under Claude Code's 150k warning so a day of new rules does not tip it over. */
 export const RULES_BUDGET = 120_000;
 /** A single memory file this large is due for compaction (principles.md was 28k, taste.md 22k on 2026-11-27). */
-export const FILE_BUDGET = 20_000;
+export const FILE_BUDGET = 12_000;
 
 /** Append-only logs: merged by line union across hosts (sync.ts appendOnly), so they are never rewritten or inlined. */
 const LOGS = MEMORY_LOGS;
@@ -28,7 +28,7 @@ const FIRST = ["principles.md", "owner.md", "focus.md", "taste.md", "work-style.
 const isArchive = isMemoryArchive;
 const mdFiles = (dir: string) => (existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".md")).sort() : []);
 
-export type Omitted = { path: string; chars: number; why: "log" | "archive" | "budget" };
+export type Omitted = { path: string; chars: number; why: "log" | "archive" | "judge" | "budget" };
 export type RulesBuild = { body: string; omitted: Omitted[]; oversized: { path: string; chars: number }[] };
 
 /** rules.md for a hub folder, plus what was left out and which memory files are due for compaction. */
@@ -45,6 +45,7 @@ export function buildRules(data = DATA, budget = RULES_BUDGET): RulesBuild {
       const text = readFileSync(join(data, dir, f), "utf8").trim();
       if (dir === "memory" && LOGS.has(f)) { omitted.push({ path, chars: text.length, why: "log" }); continue; }
       if (dir === "memory" && isArchive(f)) { omitted.push({ path, chars: text.length, why: "archive" }); continue; }
+      if (dir === "memory" && JUDGE_ONLY_MEMORY.has(f)) { omitted.push({ path, chars: text.length, why: "judge" }); continue; }
       if (dir === "memory" && text.length > FILE_BUDGET) oversized.push({ path, chars: text.length });
       const part = `[${path}]\n${text}`; // visible: Claude drops HTML comments, and a prompt names files it expects here
       if (used + part.length + 2 > budget) { omitted.push({ path, chars: text.length, why: "budget" }); continue; }
@@ -58,7 +59,7 @@ export function buildRules(data = DATA, budget = RULES_BUDGET): RulesBuild {
   add("memory", "Owner profile and preferences (memory/)",
     [...FIRST.filter((f) => mem.includes(f)), ...mem.filter((f) => !FIRST.includes(f))]);
   if (omitted.length) {
-    const why = { log: "append-only log", archive: "archived, superseded entries", budget: `left out to stay under ${budget} characters` };
+    const why = { log: "append-only log", archive: "archived, superseded entries", judge: "judge-only memory", budget: `left out to stay under ${budget} characters` };
     sections.push(`# Not inlined (open them when relevant)\n\n${omitted.map((o) =>
       `- ${join(data, o.path)} (${o.chars} chars): ${why[o.why]}`).join("\n")}\n`);
   }

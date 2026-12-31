@@ -149,3 +149,14 @@ test("a remembered line carries the owner's date once", () => {
   expect(memoryLine("Tabs stay left. (owner, 2026-12-27, via chat (T-1))", "2026-12-27")).not.toContain("_(owner");
   expect(memoryLine("Replaces the rule of (owner, 2026-11-01)", "2026-12-27")).toContain("_(owner, 2026-12-27, via chat)_");
 });
+
+test("buildRules keeps judge-only memory out of the shared system prompt", () => {
+  const d = hub({ "memory/judge.md": "JUDGE-ONLY", "memory/principles.md": "rule P" });
+  const { body, omitted } = buildRules(d);
+  expect(body).not.toContain("JUDGE-ONLY");
+  expect(body).toContain("rule P");
+  expect(omitted).toEqual([{ path: "memory/judge.md", chars: 10, why: "judge" }]);
+  expect(body).toContain("# Not inlined");
+  expect(body).toContain(join(d, "memory/judge.md"));
+  expect(body).toContain("judge-only memory");
+});

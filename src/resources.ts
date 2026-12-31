@@ -4,9 +4,10 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { $ } from "bun";
-import { type Cfg, L, P, homeDir, journal, reqList } from "./core";
+import { type Cfg, L, P, homeDir, journal, reqList, workDirsFor } from "./core";
 import { ownerActive } from "./presence";
 import { simulatorFault } from "./simulator";
+import { staleCargoSlots } from "./build-cache";
 
 export type Stats = {
   cores: number; load1: number; loadRatio: number;
@@ -162,7 +163,7 @@ const ageDays = (p: string) => (Date.now() - statSync(p).mtimeMs) / 86400e3;
 const gb = (b: number) => (b / 1e9).toFixed(1);
 
 function workRepos(cfg: Cfg): string[] {
-  const roots: string[] = (cfg.resources?.work_dirs ?? ["~/work"]).map((d: string) => d.replace(/^~/, homedir()));
+  const roots: string[] = workDirsFor(cfg).map((d: string) => d.replace(/^~/, homedir()));
   return roots.filter(existsSync).flatMap((r) => readdirSync(r).map((d) => join(r, d)))
     .filter((d) => existsSync(join(d, "target")) || existsSync(join(d, "node_modules")));
 }
@@ -244,6 +245,10 @@ function cleanupSteps(cfg: Cfg, busyRepos: Set<string>): Step[] {
   const repos = () => workRepos(cfg).filter((r) => ![...busyRepos].some((b) => b === r || b.startsWith(r + "/")));
   return [
     { name: "scratch checkouts of closed tasks", run: async () => (await reapScratch(cfg, busyRepos, true)).bytes },
+    { name: "stale Cargo build cache slots", run: async () => {
+      let n = 0;
+      for (const d of staleCargoSlots(cfg, staleDays)) n += await rm(d);
+      return n; } },
     { name: "hub run logs > 14d", run: async () => {
       let n = 0; const d = P("logs", "runs");
       if (existsSync(d)) for (const f of readdirSync(d)) if (ageDays(join(d, f)) > 14) n += await rm(join(d, f));
@@ -642,7 +647,7 @@ export function cleanupLine(total: number, steps: string[], freeGB: number, minB
 /** Why a cleanup pass can free nothing while the disk keeps filling: the growth is in a repo the cleanup never looked
  *  at. Naming it turns "needs your attention" into an action. */
 async function cleanupBlindSpot(cfg: Cfg): Promise<{ en: string; zh: string } | null> {
-  const dirs = (cfg.resources?.work_dirs ?? ["~/work"]).join(", ");
+  const dirs = workDirsFor(cfg).join(", ");
   const scanned = workRepos(cfg);
   if (scanned.length === 0) {
     return { en: `no repo with target/ or node_modules/ under work_dirs (${dirs})`, zh: `work_dirs（${dirs}）下没有带 target/ 或 node_modules/ 的仓库` };

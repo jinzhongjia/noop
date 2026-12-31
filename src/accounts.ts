@@ -196,8 +196,11 @@ export const loginHint = (cli: string) => LOGIN_HINTS[cli] ?? `${cli} login`;
 const LOGIN_HINTS: Record<string, string> = { claude: "claude /login", codex: "codex login", opencode: "opencode auth login", devin: "devin auth login", agy: "agy login" };
 
 /** Pick an available (cli, account) honoring preference order. */
-export function pickAccount(cfg: Cfg, clis: string[], model?: string): Account | null {
-  for (const cli of clis) for (const a of accounts(cfg, cli)) if (usable(a, model ?? executionModel(cfg, cli))) return a;
+export function pickAccount(cfg: Cfg, clis: string[], modelOrMeta?: string | Record<string, string>): Account | null {
+  for (const cli of clis) {
+    const model = typeof modelOrMeta === "string" ? modelOrMeta : executionModel(cfg, cli, modelOrMeta);
+    for (const a of accounts(cfg, cli)) if (usable(a, model)) return a;
+  }
   return null;
 }
 
@@ -207,16 +210,16 @@ const OTHER_CLI: Record<string, string[]> = Object.fromEntries(AGENT_CLIS.map((c
 /** After `failed` hit a quota/login wall (or nothing in `wanted` is usable when failed is null):
  *  another usable account of the same CLI first, else the other CLI when `crossOk` allows it. `exclude` skips
  *  accounts this run already tried, so a CLI that dies before answering cannot bounce the run back to itself. */
-export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => hostAllowsCli(cfg, c) && !!Bun.which(c), crossOk: (cli: string) => boolean = () => true, exclude: (a: Account) => boolean = () => false): Account | null {
+export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => hostAllowsCli(cfg, c) && !!Bun.which(c), crossOk: (cli: string) => boolean = () => true, exclude: (a: Account) => boolean = () => false, meta?: Record<string, string>): Account | null {
   const same = failed ? [failed.cli] : wanted;
   const first = same.filter(installed);
-  for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a, executionModel(cfg, cli)) && !(failed && key(a) === key(failed)) && !exclude(a)) return a;
+  for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a, executionModel(cfg, cli, meta)) && !(failed && key(a) === key(failed)) && !exclude(a)) return a;
   const execOrder = executionClis(cfg);
   const others = [...new Set([
     ...wanted.filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)),
     ...execOrder.filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)),
   ])];
-  for (const cli of others) for (const a of accounts(cfg, cli)) if (usable(a, executionModel(cfg, cli)) && !exclude(a)) return a;
+  for (const cli of others) for (const a of accounts(cfg, cli)) if (usable(a, executionModel(cfg, cli, meta)) && !exclude(a)) return a;
   return null;
 }
 
@@ -227,7 +230,7 @@ export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string
  *  tick — T-J0506 went inbox ↔ active over 4,100 times in an evening, ~95% of the Durable Object's rows written. */
 export function taskAccount(cfg: Cfg, meta: Record<string, string>, installed: (cli: string) => boolean = (c) => hostAllowsCli(cfg, c) && !!Bun.which(c)): Account | null {
   const wanted = allowedClis(meta, cfg);
-  return pickAccount(cfg, wanted.filter(installed)) ?? failoverAccount(cfg, null, wanted, installed, failoverAllowed(meta, cfg));
+  return pickAccount(cfg, wanted.filter(installed), meta) ?? failoverAccount(cfg, null, wanted, installed, failoverAllowed(meta, cfg), undefined, meta);
 }
 
 /** Runs `attempt` on the CLI's usable accounts in order, the first configured one when none is usable. An attempt that

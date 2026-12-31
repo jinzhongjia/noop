@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { type Account, accountEnv } from "./accounts";
 import { acpUpdate } from "./acp-run";
 import type { Model } from "./brain";
-import { HOME_DIR } from "./core";
+import { HOME_DIR, loadConfig, unshim } from "./core";
+import { prioritized } from "./priority";
 import { devinRunConfig } from "./devin-config";
 import { accountArgv } from "./runner";
 
@@ -32,7 +33,7 @@ export class DevinProcessModel implements Model {
       dir = join(HOME_DIR, "run", `devin-chat-${crypto.randomUUID()}`);
       cmd = ["devin", ...devinRunConfig({ kind: "none" }, dir), "acp", ...(this.model ? ["--model", this.model] : [])];
     }
-    cmd = accountArgv(cmd, authEnv);
+    cmd = prioritized(unshim(accountArgv(cmd, authEnv)), loadConfig());
     const group = process.platform !== "win32";
     const proc = Bun.spawn(cmd, {
       cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: group,

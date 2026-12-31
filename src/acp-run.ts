@@ -12,13 +12,13 @@
 //   --gates     Claude-style gate rules: a permission request that breaks one is rejected, any other is allowed
 //   --deny-all  every permission request is rejected (one-shot answers that need no tools)
 // Output, one object per line: {type:"text",text} {type:"tool",name,input} {type:"plan",entries} {type:"thought"}
-// {type:"result",stopReason} {type:"error",message}. No hub imports.
+// {type:"session",sessionId} {type:"result",stopReason} {type:"error",message}. No hub imports.
 import { mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { blockedBy } from "./gate-match";
 
 export type AcpEvent =
   | { type: "text"; text: string } | { type: "tool"; name: string; input?: unknown } | { type: "plan"; entries: unknown[] }
-  | { type: "thought" } | { type: "result"; stopReason?: string } | { type: "error"; message: string };
+  | { type: "thought" } | { type: "session"; sessionId: string } | { type: "result"; stopReason?: string } | { type: "error"; message: string };
 
 const RESULT_STATUSES = new Set(["done", "needs_decision", "failed", "delegated", "waiting"]);
 const AGY_TURN_ERROR_PATTERNS = [
@@ -263,6 +263,7 @@ export async function acpRun(argv: string[]) {
       await call("authenticate", { methodId: opts.auth });
     }
     const s = await call("session/new", { cwd: process.cwd(), mcpServers });
+    if (typeof s?.sessionId === "string" && s.sessionId) emit({ type: "session", sessionId: s.sessionId });
     if (opts.mode) await call("session/set_mode", { sessionId: s.sessionId, modeId: opts.mode });
     turnText = "";
     let r = await call("session/prompt", { sessionId: s.sessionId, prompt: [{ type: "text", text: prompt }] });

@@ -14,7 +14,7 @@ import { acpMessages } from "./acp-run";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, configuredWorkDirs, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, taskJournal, signature,
   promptStdin,
 } from "./core";
 import { approvalPrompt, claudeDisallowed, opencodeDenies } from "./gates";
@@ -30,6 +30,7 @@ import { sharedSecrets } from "./secrets";
 import { slackDir } from "./slack";
 import { discordDir } from "./discord";
 import { TASK_BRIEF } from "../app/genui/prompt";
+import type { OpenCodeEndpoint } from "./chat-opencode";
 
 export type Result = {
   status: "done" | "needs_decision" | "failed" | "delegated" | "waiting";
@@ -55,6 +56,8 @@ export type Result = {
   /** An optional interactive card (OpenUI Lang, docs/genui.md) added to the owner's message; checked before it is. */
   ui?: string;
   followups?: { title: string; body?: string; agent?: string; priority?: string; repo?: string; requires?: string; host?: string; channels?: unknown[] }[];
+  /** A zero-LLM direct action on a pure needs_decision card (owner approval executes it without waking an AI run). */
+  action?: { kind: "pr_merge"; repo: string; pr: number; head: string; method?: "squash" | "merge" | "rebase"; option?: string; done_after?: boolean };
 };
 
 export type RunLimits = {
@@ -88,20 +91,21 @@ If work may outlive that checkpoint deadline, save durable progress first, then 
 
 const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACTLY one fenced \`\`\`json block:
 {
-  "status": "done" | "needs_decision" | "failed" | "delegated" | "waiting",   // delegated = you split the work into followups and want to be woken up to consolidate when they finish; waiting = see below
+  "status": "done" | "needs_decision" | "failed" | "delegated" | "waiting",   // delegated = split into followups and wake me to consolidate; waiting = see below
   "waiting_on": "waiting only: what you wait for and how to check it, e.g. CI run https://github.com/o/r/actions/runs/123 (gh run view 123)",
-  "wait_kind": "waiting only: human when it waits on a person (the owner merging, publishing, answering) — then it wakes only on an event, never on a timer; ci for machines (CI, deploys); event for days-long external events (a stable release, someone else merging) — wakes when wait_check changes, else once a day or at wait_until",
-  "wait_reason": "person" | "machine" | "ci" | "task" | "time",   // waiting only, required: what is missing. person = someone has to approve, answer, merge, review or release; machine = a host, device, simulator or bench slot that is off, locked or busy; ci = CI or a deploy; task = another Noop task's result; time = nothing outside, your own time ran out or a set time has to pass. For statistics: wait_kind still decides when you wake
-  "wait_until": "event only, optional: ISO date the event is expected (e.g. the next release day); the latest fallback wake-up",
+  "wait_kind": "waiting only: human (waits on a person: owner merging/publishing/answering — wakes only on an event, never a timer); ci (machines: CI/deploys); event (days-long external events like a stable release — wakes when wait_check changes, else once a day or at wait_until)",
+  "wait_reason": "person" | "machine" | "ci" | "task" | "time",   // waiting only, required: what is missing. person = someone must approve/answer/merge/review/release; machine = a host/device/simulator/bench slot is off, locked or busy; ci = CI or deploy; task = another task's result; time = your own time ran out or a set time must pass. Statistics use this; wait_kind still decides when you wake
+  "wait_until": "event only, optional: ISO date expected (e.g. next release day); latest fallback wake-up",
   "wait_minutes": 15,   // waiting only: latest time to wake you to check again (5-120)
-  "wait_check": "waiting only: a quick read-only shell command whose exit code changes when the wait is over, e.g. gh pr checks 123 -R o/r (exits 8 while pending); the daemon runs it every few minutes and wakes you as soon as it changes",
-  "summary": "1-3 sentences: what you did / found (links to PRs, commits, files). For needs_decision this is all the owner reads before choosing: say what the PR / change does and what is at stake, the facts they need to choose (not why it needs them, they know)",
-  "question": "needs_decision only: one short sentence (under 30 characters) naming what the PR or change does and what to decide, e.g. ${L("gpui-fast #97 (faster scrolling): take the new API?", "gpui-fast #97 滚动提速：收新接口吗？")}; the owner sees several cards in a row, so never a wording that would fit another card with only the number changed; name PRs/issues with their full URL in summary and options",
+  "wait_check": "waiting only: quick read-only shell command whose exit code changes when the wait is over, e.g. gh pr checks 123 -R o/r (exits 8 while pending); daemon runs it every few minutes and wakes you as soon as it changes",
+  "summary": "1-3 sentences: what you did/found (links to PRs, commits, files). For needs_decision this is all the owner reads before choosing: say what the PR/change does and what is at stake and the facts they need to choose (not why it needs them, they know)",
+  "question": "needs_decision only: one short sentence (under 30 characters) naming the PR/change and what to decide, e.g. ${L("gpui-fast #97 (faster scrolling): take the new API?", "gpui-fast #97 滚动提速：收新接口吗？")}; several cards appear in a row, so never wording that fits another card with only the number changed; name PRs/issues with their full URL in summary and options",
   "options": ["A: <recommended> — consequence", "B: ... — consequence"],
   "recommendation": "A",
-  "about": ["slower", "visible"],   // needs_decision only, leave out what does not apply. "slower": the card asks to accept a case that is slower or uses more memory; the summary then gives the peak memory and what main against main varies. "visible": the owner would see the difference on screen; attach the same scene before and after. A card that lacks these comes back to you once
-  "lessons": ["durable lesson for your own memory (optional): only if without it you would likely get it wrong next time, or it is needed often, or getting it wrong is costly; leave the field out otherwise"],
-  "attachments": ["/abs/path/screenshot.png", "/abs/path/recording.mp4", "/abs/path/report.md"],   // optional: shown to the owner with the message; a long report goes as a .md file the owner opens in the chat, never as "see file"
+  "about": ["slower", "visible"],   // needs_decision only, omit what does not apply. "slower": asks to accept a case that is slower or uses more memory; summary then gives peak memory and main-against-main variation. "visible": owner would see a change on screen; attach the same scene before and after. A card lacking these comes back once
+  "action": {"kind": "pr_merge", "repo": "owner/repo", "pr": 12, "head": "<40-char head sha>", "method": "squash", "option": "A", "done_after": true},   // optional, only on a pure PR-merge needs_decision card: owner approval merges directly without waking an AI run; done_after false keeps the task queued for post-merge steps
+  "lessons": ["durable lesson for your own memory (optional): only if without it you would likely get it wrong next time, it is needed often, or getting it wrong is costly; omit otherwise"],
+  "attachments": ["/abs/path/screenshot.png", "/abs/path/recording.mp4", "/abs/path/report.md"],   // optional: shown to the owner; long report goes as a .md file, never "see file"
   "attention": {"reason": "risk" | "milestone" | "blocker", "why": "one sentence"},   // optional, rare: see # Briefing below
   "channels": ["existing-slug", {"name": "New topic", "goal": "what it is for"}],   // see # Channels; [] when none fits
   "ui": "optional: an interactive card for the owner (see # Interactive cards)",
@@ -111,7 +115,7 @@ Write summary, question, options in the owner's language (${L("English", "Simpli
 Only use needs_decision after doing all preparation that does not depend on the answer.
 When what you did makes an open card pointless (yours or another agent's: you closed, merged or replaced the PR it asks about), withdraw it so the owner does not answer it for nothing: \`noop withdraw D-0001 "<one-line reason in the owner's language>"\`. It approves nothing and wakes the task that asked.
 A verification gap another machine can close (macOS real window, iOS/Android emulator, Windows): add that check as a followup with its \`requires\` tag and a definition of done, and name the open check in one short clause of the summary.
-If this task is a followup of a task that is still open (source followup:<id>) and you find a code change is needed, do not open a parallel PR for the same change: check gh pr list --author @me for the parent's open PR, push to that branch or report the needed change in your summary; the parent may already be fixing it (T-13646: Noop #567 and #568 were the same commit from parent and followup).
+If this task is a followup of an open task (source followup:<id>) and a code change is needed, do not open a parallel PR: check gh pr list --author @me for the parent's open PR, push to that branch or report the needed change in your summary; the parent may already be fixing it (T-13646: Noop #567 and #568 were the same commit from parent and followup).
 Never sit idle waiting on something slow (GitHub Actions/CI, a release, a review, a deploy): if the next step needs it, return "waiting" with waiting_on, wait_reason, wait_minutes and wait_check. If the PR's workflow runs are held for "Approve and run" (gh run list shows status waiting / action_required, gh pr checks shows nothing), CI will never start by itself: return wait_kind "human" with wait_reason "person" and say in waiting_on that the owner must approve the run, with the PR link. Once the PR this task exists for is merged, the task is done: never return waiting for extra verification and never add post-merge verification followups (screenshots, device checks, re-measurements of a merged PR); name any unverified part in the summary and return done.
 The run ends as soon as your own turn ends with none of your own background tasks left: a sub-agent's background commands do not keep it alive and are killed then (T-14139 lost a whole review this way). Have sub-agents run builds and tests in the foreground and report only once they have the result, and never end a turn "waiting for" a sub-agent's background command without the json block.
 Before returning "waiting", do every part of the task that does not depend on the condition (other platforms, docs, tests, screenshots, the next PR): implement and let CI verify rather than wait for a host. Waiting on another PR to merge is not a reason to stop: build on its branch or merge it locally, and note the dependency.
@@ -126,6 +130,13 @@ export function buildPrompt(meta: Record<string, string>, body: string, cfg: Cfg
   skills = codexSkillNames(meta.workspace || ROOT), rules = ""): string {
   const agent = meta.agent || "lead";
   const host = meta.claimed_by || "?";
+  const precedentsSection = agent === "chief-of-staff" || agent === "architect"
+    ? `# Owner decision precedents (follow them; never re-ask a decided question)\n${precedents(25) || "(none yet)"}`
+    : `# Owner decision precedents\nPast owner decisions are in ${P("decisions", "closed")}; read them when a related question comes up.`;
+  const channelsSection = meta.channels
+    ? `# Channels\nAssigned: ${meta.channels}. Keep these unless work belongs elsewhere (full list in ${P("channels")}).`
+    : channelPrompt();
+  // Prompt-cache friendly order: static prefix → semi-static middle → per-run dynamic suffix.
   const shared = `You are **${agentName(agent)}**, a permanent member of ${cfg.owner?.name ?? "the owner"}'s AI agent fleet, running headless on host \`${host}\`.
 The fleet coordinates through the shared hub folder at ${ROOT} (tasks/, journal/, decisions/, agents/). Read it when you need context; you do not message other agents — you leave traces (commits in project repos, journal lines, follow-up tasks) that they pick up.
 The hub folder is not a git repository: files you write there (reports/, memory) are synced to the cloud by the daemon after your run. Never git add/commit them, and never report a task as failed because the hub has no git metadata.
@@ -133,39 +144,41 @@ The hub folder is not a git repository: files you write there (reports/, memory)
 # Your profile
 ${readTail(P("agents", agent, "profile.md"))}
 
-# Your memory
-${readTail(P("agents", agent, "memory.md"), 8000) || "(empty)"}
-
 # Fleet-wide policy
 ${readPolicies(rules)}
 
-# Owner profile & principles
-${readMemory(rules)}
+# Output contract
+${RESULT_SPEC()}
 
-# Owner decision precedents (follow them; never re-ask a decided question)
-${precedents(25) || "(none yet)"}
-
-# Recent fleet journal
-${recentJournal() || "(empty)"}
-
-# Fleet roster (for follow-up routing)
-${rosterLine()}
+${TASK_BRIEF}
 
 # External signature (MANDATORY)
 Anything you post outside the hub — GitHub PR/issue/review comments, PR descriptions, Slack, Discord, email, OKR entries — must end with this exact line, after a blank line:
 ${signature(agent, host, cfg)}
 Git commits you create must carry the trailer:  Agent: ${agent}
 Outside the hub you are Noop: never use your agent name (${agentName(agent)}) or any other agent's name in GitHub text, commits or messages.
+${mergePrompt(cfg)}
+# Fleet roster (for follow-up routing)
+${rosterLine()}
 
-${mergePrompt(cfg)}# Resource budget
+# Owner profile & principles
+${readMemory(rules, { forJudge: false })}
+
+# Your memory
+${readTail(P("agents", agent, "memory.md"), 4000) || "(empty)"}
+
+${precedentsSection}
+
+${channelsSection}
+
+# Recent fleet journal
+${taskJournal(meta, 1, 1500) || "(empty)"}
+
+# Resource budget
 ${resourceNote}
 
 # Run deadline
 ${deadlinePrompt(limits)}
-
-${TASK_BRIEF}
-
-${channelPrompt()}
 
 `;
   return `${unmentionSkills(shared, skills)}# Task ${meta.id}: ${meta.title}
@@ -176,9 +189,9 @@ ${body}
 
 ${approvalPrompt(meta.gate_override)}
 
-${RESULT_SPEC()}${atFollowupLimit(meta, cfg) ? FOLLOWUP_LIMIT_NOTE : ""}`;
+${atFollowupLimit(meta, cfg) ? FOLLOWUP_LIMIT_NOTE : ""}
+End your final reply with the single fenced \`\`\`json result block specified in # Output contract above.`;
 }
-
 const FOLLOWUP_LIMIT_NOTE = `
 
 # Follow-up limit
@@ -214,25 +227,39 @@ export function sharedMcp(cfg: Cfg, env: Record<string, string | undefined> = pr
 }
 
 /** `mcpArgs`: the MCP flags of this run (see `mcpLaunch`); none when left out (status views, model lookups). */
-export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs: string[] = []): string[] {
+export type CliCommandOpts = { systemPromptFile?: string; resumeSessionId?: string; model?: string };
+/** CLIs whose native session can be resumed on a later run (same machine, cwd, model and CLI). */
+export const supportsResume = (cli: string): boolean => cli === "claude" || cli === "opencode" || cli === "codex";
+
+export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs: string[] = [], opts: CliCommandOpts | string = {}): string[] {
+  const o: CliCommandOpts = typeof opts === "string" ? { systemPromptFile: opts } : opts;
   const c = cfg.clis?.[cli] ?? {};
   if (Array.isArray(c.command)) return c.command;
-  const model = executionModel(cfg, cli);
+  const model = o.model !== undefined ? o.model : executionModel(cfg, cli);
+  const resume = supportsResume(cli) && o.resumeSessionId ? o.resumeSessionId : "";
   if (cli === "claude") {
-    const cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", c.permission_mode ?? "bypassPermissions"];
+    const cmd = ["claude", "-p", ...(resume ? ["--resume", resume] : []), "--output-format", "stream-json", "--verbose", "--permission-mode", c.permission_mode ?? "bypassPermissions"];
     if (model) cmd.push("--model", model);
     // the agent signature is the only attribution; drop Claude Code's own "Generated with" / co-author lines
     cmd.push("--settings", JSON.stringify({ attribution: { commit: "", pr: "" }, includeCoAuthoredBy: false }));
+    if (!resume && o.systemPromptFile) cmd.push("--append-system-prompt-file", o.systemPromptFile);
     const deny = claudeDisallowed(cfg, gateOverride);
     if (deny.length) cmd.push("--disallowedTools", ...deny);
     cmd.push(...mcpArgs);
     return cmd;
   }
   if (cli === "codex") {
+    if (resume) {
+      // `codex exec resume` inherits sandbox/approval/add-dir from the saved thread and rejects unknown flags
+      const cmd = ["codex", "exec", "resume", "--json", "--skip-git-repo-check", "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.network_access=true"];
+      if (model) cmd.push("-m", model);
+      cmd.push(...mcpArgs, resume, "-");
+      return cmd;
+    }
     // non-interactive: workspace-write sandbox with network, never ask for approval
     const cmd = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write",
       "-c", 'approval_policy="never"', "-c", "sandbox_workspace_write.network_access=true"];
-    for (const dir of codexWritableDirs(homedir(), [...(cfg.resources?.work_dirs ?? []), ...(cfg.resources?.workspace_dir ? [cfg.resources.workspace_dir] : [])])) cmd.push("--add-dir", dir);
+    for (const dir of codexWritableDirs(homedir(), [...configuredWorkDirs(cfg), ...(cfg.resources?.workspace_dir ? [cfg.resources.workspace_dir] : [])])) cmd.push("--add-dir", dir);
     if (model) cmd.push("-m", model);
     cmd.push(...mcpArgs);
     return [...cmd, "-"];
@@ -241,6 +268,7 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
     // --standalone: private server (not the user's shared one); --archived keeps scripted sessions out of their lists;
     // --auto approves permissions not explicitly denied (required headless). The prompt arrives on stdin.
     const cmd = ["opencode", "run", "--standalone", "--archived", "--auto", "--format", "json"];
+    if (resume) cmd.push("--session", resume);
     if (model) cmd.push("-m", model);
     cmd.push(...mcpArgs);
     return cmd;
@@ -260,6 +288,10 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
   throw new Error(`unknown cli ${cli}`);
 }
 
+/** Build the argv for a native session resume (Claude, OpenCode or Codex). */
+export function resumeCommand(cli: string, cfg: Cfg, resumeSessionId: string, gateOverride = false, mcpArgs: string[] = [], systemPromptFile?: string): string[] {
+  return cliCommand(cli, cfg, gateOverride, mcpArgs, { resumeSessionId, systemPromptFile });
+}
 /** Codex loads every installed skill a `$name` token names, anywhere in its prompt and backticks or not
  *  (codex-rs/skills/src/mentions.rs). Hub text goes into every run, so one note quoting `$some-skill` would load that
  *  skill into every Codex task: drop the `$` before installed skill names there. Other `$` tokens (shell variables) stay. */
@@ -479,6 +511,8 @@ const CLAUDE_PROMPT_BLOCKED = "Claude’s prompt hook blocked the request before
 
 /** A run that died before reaching the provider — no tokens spent, no tool ran, so it is safe to spawn again. */
 const UNREACHABLE = /Can't reach the API server|workspace routing discovery (?:failed|timed out)|connection_failed|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|getaddrinfo/i;
+/** A provider-side route/model error that can succeed on one immediate retry on the same CLI/account. */
+export const TRANSIENT_ROUTE = /provider\.no-route|Model unavailable/i;
 
 /** Marker for a quiet process that should use the bounded stall-retry path. */
 export const STALLED = "\n[stalled]";
@@ -521,23 +555,38 @@ export function opencodeEnv(cfg: Cfg, gateOverride = false, env: Record<string, 
   return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...doc, ...opencodePermissionDoc(opencodeDenies(claudeDisallowed(cfg, gateOverride)), agents) }) };
 }
 
+export type RunAgentOutcome = { steps: number; hadAssistantText: boolean; exitCode: number };
+export type RunAgentOpts = {
+  resumeSessionId?: string;
+  onSessionId?: (id: string) => void;
+  skipSnapshot?: boolean;
+  systemPromptFile?: string;
+  model?: string;
+  /** True when the run was soft-interrupted for an owner follow-up or cancellation, so the caller handles the partial output. */
+  isInterrupted?: () => boolean;
+  /** Internal: final run statistics, used to tell a resumed run that did nothing from one that already worked. */
+  onOutcome?: (outcome: RunAgentOutcome) => void;
+};
+
 /** Runs the agent; for a task's run the work tree is snapshotted before and after (src/snapshot.ts, `noop rollback`).
  *  The empty-completion rerun (`retryEmpty` false) is the same run: no second snapshot. */
 export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
-  extraEnv: Record<string, string> = {}, retryEmpty = true, account?: Account): Promise<string> {
+  extraEnv: Record<string, string> = {}, retryEmpty = true, account?: Account, opts?: RunAgentOpts): Promise<string> {
   const id = retryEmpty ? logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1] : undefined;
   const dir = cwd.replace(/^~/, homedir());
-  const after = id && existsSync(dir) ? await beginRunSnapshot(id, dir) : undefined;
-  try { return await runAgentInner(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, retryEmpty, account); }
+  const after = id && !opts?.skipSnapshot && existsSync(dir) ? await beginRunSnapshot(id, dir) : undefined;
+  try { return await runAgentInner(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, retryEmpty, account, opts); }
   finally { await after?.(); }
 }
 
 /** `retryEmpty` is internal: an empty completion gets exactly one rerun (see the end of the function). */
 async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
-  extraEnv: Record<string, string> = {}, retryEmpty = true, account?: Account): Promise<string> {
+  extraEnv: Record<string, string> = {}, retryEmpty = true, account?: Account, opts?: RunAgentOpts): Promise<string> {
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const acp = cli === "devin" || cli === "agy" ? acpLaunch(cli, cfg, gateOverride) : { args: [] as string[], dir: undefined };
-  const cmd = accountArgv(cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args]), extraEnv);
+  const cmd = accountArgv(cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args], {
+    systemPromptFile: opts?.systemPromptFile, resumeSessionId: opts?.resumeSessionId, model: opts?.model,
+  }), extraEnv);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
   if (cli === "opencode" && !Array.isArray(cfg.clis?.opencode?.command))
@@ -574,6 +623,12 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   let background = 0; // commands and sub-agents Claude left running in the background: each event carries the full list
   let resultText: string | undefined, assistantText = "", turnErrors = "", seenTurnError = "";
   let promptBlocked = false;
+  let capturedSessionId: string | undefined;
+  const captureSession = (sid: unknown) => {
+    if (capturedSessionId || typeof sid !== "string" || !sid) return;
+    capturedSessionId = sid;
+    try { opts?.onSessionId?.(sid); } catch {}
+  };
   const touch = () => {
     act.at = Date.now();
     if (tid) agentActivity.set(tid, { at: new Date(act.at).toISOString(), step: act.step, steps: act.steps, model: act.model, plan: act.plan });
@@ -582,6 +637,10 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   const onLine = (line: string) => {
     let e: any;
     try { e = JSON.parse(line); } catch { return line; }
+    if (cli === "claude" && typeof e.session_id === "string" && e.session_id) captureSession(e.session_id);
+    else if (cli === "opencode" && typeof e.sessionID === "string" && e.sessionID) captureSession(e.sessionID);
+    else if (cli === "codex" && e.type === "thread.started" && typeof e.thread_id === "string" && e.thread_id) captureSession(e.thread_id);
+    else if ((cli === "devin" || cli === "agy") && e.type === "session" && typeof e.sessionId === "string" && e.sessionId) captureSession(e.sessionId);
     if (cli === "claude") {
       const field = e.type === "result" && e.num_turns === 0 ? "result"
         : e.type === "system" && e.subtype === "informational" && e.level === "warning" ? "content" : undefined;
@@ -750,6 +809,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     ? `\`\`\`json\n${JSON.stringify(blockedResult)}\n\`\`\``
     : response;
   const out = json ? text + turnErrors : raw;
+  if (opts?.isInterrupted?.()) return out;
   if (timedOut) return `${out}${RUN_LIMIT} hit the ${Math.round(timeoutMs / 60_000)}-minute work limit${act.step ? `; last step: ${act.step}` : ""}`;
   if (stalled !== undefined) return `${out}${STALLED} no output for ${Math.round(stalled)} minutes${act.step ? `; last step: ${act.step}` : ""}`;
   // A provider occasionally answers with an empty completion (no text, no tool call, exit 0) and Claude Code's own
@@ -764,13 +824,16 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   const nothingRan = !act.steps && !assistantText.trim();
   const hasCliErr = !!(turnErrors || classify(err) || networkBlocked(err));
   const unreachable = nothingRan && !hasCliErr && !!code && UNREACHABLE.test(`${out}\n${err}`);
-  if (retryEmpty && nothingRan && (unreachable || (!out.trim() && !code && !hasCliErr))) {
+  const transientRoute = retryEmpty && nothingRan && !classify(out) && !networkBlocked(out) && TRANSIENT_ROUTE.test(`${out}\n${err}`);
+  if (retryEmpty && (transientRoute || (nothingRan && (unreachable || (!out.trim() && !code && !hasCliErr))))) {
+    if (transientRoute) await Bun.sleep(Math.max(0, Number(cfg.clis?.route_retry_ms ?? 2000)));
     const first = readFileSync(logFile, "utf8");
-    const again = await runAgentInner(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, false, account);
-    const why = unreachable ? "an unreachable API" : "an empty response";
+    const again = await runAgentInner(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, false, account, opts);
+    const why = transientRoute ? "transient provider routing error" : unreachable ? "an unreachable API" : "an empty response";
     writeFileSync(logFile, `${first}\n\n[retried after ${why}]\n${readFileSync(logFile, "utf8")}`); // keep both attempts
     return again;
   }
+  try { opts?.onOutcome?.({ steps: act.steps, hadAssistantText: assistantText.trim().length > 0, exitCode: code }); } catch {}
   if (code) return `${out}${code === 137 ? KILLED : ""}\n[exit ${code}] ${err.slice(-2000)}`;
   if (err.trim() && !hasResultBlock(out) && (!out.trim() || classify(err) || networkBlocked(err)))
     return `${out}\n[stderr] ${err.slice(-2000)}`;
@@ -899,6 +962,13 @@ function oneShotAcp(cli: string, cfg: Cfg, model: string): { cmd: string[]; inpu
   return { cmd: cliCommand("devin", { ...cfg, clis: { ...cfg.clis, devin: { model } } }, false, run.args), input: (p) => p, read: acpMessages, dir: run.dir };
 }
 
+/** Argv for a one-shot OpenCode call, either against a warm server or a private standalone one. */
+export function opencodeOneShotArgs(model: string, server?: { url: string; password: string } | null): string[] {
+  return server
+    ? ["opencode", "run", "--server", server.url, "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])]
+    : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
+}
+
 /** Run one read-only / no-tools headless prompt on a specific CLI, model and account. */
 export async function runOneShot(o: {
   cli: string;
@@ -909,19 +979,22 @@ export async function runOneShot(o: {
   timeoutMs: number;
   cwd?: string;
   lowReasoning?: boolean;
+  opencodeServer?: OpenCodeEndpoint | null;
 }): Promise<{ out: string; err: string; exitCode: number; timedOut: boolean }> {
-  const env = accountEnv(o.account);
   const model = o.model.trim();
-  const cmd = o.cli === "claude"
+  const baseCmd = o.cli === "claude"
     ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : [])]
     : o.cli === "codex"
       ? ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), ...(o.lowReasoning ? ["-c", 'model_reasoning_effort="low"'] : []), "-"]
       // no read-only sandbox in OpenCode: the built-in plan agent is read-only
-      : ["opencode", "run", "--standalone", "--archived", "--format", "json", "--agent", "plan", ...(model ? ["-m", model] : [])];
+      : null;
   const acp = oneShotAcp(o.cli, o.cfg, model);
-  try {
+  const once = async (server: OpenCodeEndpoint | null) => {
+    const env = server ? { ...accountEnv(o.account), OPENCODE_SERVER_PASSWORD: server.password } : accountEnv(o.account);
+    // no read-only sandbox in OpenCode: the built-in plan agent is read-only
+    const cmd = baseCmd ?? opencodeOneShotArgs(model, server);
     const input = promptStdin(acp ? acp.input(o.prompt) : o.prompt);
-    const proc = Bun.spawn(unshim(accountArgv(acp?.cmd ?? cmd, env)), {
+    const proc = Bun.spawn(prioritized(unshim(accountArgv(acp?.cmd ?? cmd, env)), o.cfg), {
       cwd: o.cwd ?? ROOT,
       stdin: input.stdin,
       stdout: "pipe",
@@ -938,11 +1011,28 @@ export async function runOneShot(o: {
     const out = acp ? acp.read(raw) : o.cli === "opencode" ? opencodeMessages(raw) : raw;
     const exitCode = timedOut ? -1 : (proc.exitCode ?? (typeof proc.exitCode === "number" ? proc.exitCode : 0));
     return { out, err, exitCode, timedOut };
+  };
+  const initialServer = o.cli === "opencode" ? (o.opencodeServer ?? null) : null;
+  try {
+    let server = initialServer;
+    let result = await once(server);
+    let text = `${result.out}\n${result.err}`;
+    if (server && result.exitCode !== 0 && !result.timedOut
+      && /ECONNREFUSED|Unable to connect|ConnectionRefused|fetch failed/i.test(text)
+      && !classify(text) && !networkBlocked(text)) {
+      server = null;
+      result = await once(server);
+      text = `${result.out}\n${result.err}`;
+    }
+    if (result.exitCode !== 0 && !result.timedOut && !classify(text) && !networkBlocked(text) && TRANSIENT_ROUTE.test(text)) {
+      await Bun.sleep(Math.max(0, Number(o.cfg.clis?.route_retry_ms ?? 2000)));
+      return await once(server);
+    }
+    return result;
   } finally {
     if (acp?.dir) rmSync(acp.dir, { recursive: true, force: true });
   }
 }
-
 /** One quick structured call for routing (the planner's fallback chain in order); null when none answered.
  * Uses `onAccounts` so shared keys (Settings → Keys) and account failover apply here just as in chat and judge.
  * `onFail` sees each failed attempt's output: the planner runs every tick, often while no task can start, so a network

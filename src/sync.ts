@@ -159,6 +159,7 @@ export async function syncMode(): Promise<"remote" | "local"> { return (await ge
  *  detect races through compare-and-swap). lazyPushMs: journals/heartbeats go up at most this often (see pushable). */
 export const syncTiming = { now: () => Date.now(), pullMinMs: PULL_MIN_MS, lazyPushMs: LAZY_PUSH_MS };
 const lastPull = new Map<string, number>(), lastPush = new Map<string, number>(); // per mirror (tests switch between hosts)
+export function clearPullDebounce(): void { lastPull.delete(HOME()); }
 // when journals/heartbeats last went up, and when a commit with them was last tried (a 429 counts), per mirror
 const lastPeriodic = new Map<string, number>(), lastPeriodicTry = new Map<string, number>();
 
@@ -168,6 +169,7 @@ type State = { rev: number; files: Record<string, Entry> };
 function loadState(): State {
   try { return JSON.parse(readFileSync(STATE(), "utf8")); } catch { return { rev: 0, files: {} }; }
 }
+export function currentRev(): number { return loadState().rev; }
 function saveState(s: State) {
   mkdirSync(HOME(), { recursive: true });
   const tmp = `${STATE()}.tmp-${process.pid}`;

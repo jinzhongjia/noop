@@ -14,9 +14,11 @@ import { parseClaudeRateLimitEvent } from "./quota";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, hostAllowsCli, knownWorkers, matches, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, configuredWorkDirs, hostAllowsCli, hostName, knownWorkers, matches, normalizeWorkDirList, unshim, workDirsFor, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { prioritized } from "./priority";
 import { runOneShot } from "./runner";
 import { DevinProcessModel } from "./chat-devin";
+import { OpenCodeWarmServer, type OpenCodeEndpoint, type WarmOpenCodeHandle } from "./chat-opencode";
 import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecisions, parseDoc, listRoutines, listTasks, similarOpenTasks, editMemoryEntry, runTool, toolsFor, writeOp } from "../cloud/src/tools";
 
 // ---------------------------------------------------------------- the local tool store (the data repo on this machine)
@@ -24,7 +26,7 @@ import { type Ev, type FileRow, type ToolStore, type WriteOp, isWrite, listDecis
 /** What the daemon does for each write; injected so tests (and the cloud) can stand in. */
 export type Acts = { [K in WriteOp["tool"]]?: (op: Extract<WriteOp, { tool: K }>) => Promise<Record<string, unknown>> };
 
-export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts: string; [k: string]: any }[]; root?: string; github?: ToolStore["github"]; models?: ToolStore["models"]; uiGuide?: ToolStore["uiGuide"] }): ToolStore {
+export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts: string; [k: string]: any }[]; root?: string; github?: ToolStore["github"]; models?: ToolStore["models"]; workDirs?: () => Record<string, unknown>; uiGuide?: ToolStore["uiGuide"] }): ToolStore {
   const root = o.root ?? DATA;
   const row = (abs: string): FileRow => ({ path: relative(root, abs).replaceAll("\\", "/"), text: readFileSync(abs, "utf8"), updated: statSync(abs).mtime.toISOString() });
   const walk = (dir: string): string[] => {
@@ -40,6 +42,7 @@ export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts:
     lastSeq: () => o.feed().length,
     github: o.github,
     models: o.models,
+    workDirs: o.workDirs,
     uiGuide: o.uiGuide,
     act: async (op) => {
       const fn = o.acts[op.tool] as ((op: WriteOp) => Promise<Record<string, unknown>>) | undefined;
@@ -204,9 +207,10 @@ export class ClaudeProcessModel implements Model {
   private spawn(system: string) {
     mkdirSync(BRAIN_DIR, { recursive: true });
     const authEnv = this.account ? accountEnv(this.account) : {};
-    const proc = Bun.spawn([this.cli, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    const cmd = prioritized(unshim([this.cli, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       ...(this.model ? ["--model", this.model] : []), "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
-      "--no-session-persistence", "--system-prompt", system], { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...userSettingsEnv(), ...authEnv } });
+      "--no-session-persistence", "--system-prompt", system]), loadConfig());
+    const proc = Bun.spawn(cmd, { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...userSettingsEnv(), ...authEnv } });
     return { proc, system };
   }
   /** Spawn the next process now (the daemon calls this at start), so the first message is fast too. */
@@ -338,7 +342,10 @@ export class ClaudeModel implements Model {
 /** Multi-turn chat backed by a one-shot headless CLI (Codex, Antigravity, OpenCode, Devin). */
 export class OneShotCliModel implements Model {
   private run: typeof runOneShot;
-  constructor(private opts: { cli: string; model: string; timeoutMs: number; account: Account; cfg: Cfg; run?: typeof runOneShot }) {
+  constructor(private opts: {
+    cli: string; model: string; timeoutMs: number; account: Account; cfg: Cfg; run?: typeof runOneShot;
+    resolveOpencodeServer?: () => Promise<OpenCodeEndpoint | null>;
+  }) {
     this.run = opts.run ?? runOneShot;
   }
   async open(system: string) {
@@ -348,6 +355,8 @@ export class OneShotCliModel implements Model {
         mkdirSync(BRAIN_DIR, { recursive: true });
         const transcript = history.map((h) => `${h.role === "user" ? "User" : "Assistant"}:\n${h.text}`).join("\n\n");
         const prompt = `${system}${transcript ? `\n\n# Conversation so far\n${transcript}` : ""}\n\n# User message\n${text}`;
+        const opencodeServer = this.opts.cli === "opencode" && this.opts.resolveOpencodeServer
+          ? await this.opts.resolveOpencodeServer() : undefined;
         const { out, err, exitCode, timedOut } = await this.run({
           cli: this.opts.cli,
           model: this.opts.model,
@@ -357,6 +366,7 @@ export class OneShotCliModel implements Model {
           timeoutMs: this.opts.timeoutMs,
           cwd: BRAIN_DIR,
           lowReasoning: true,
+          ...(opencodeServer !== undefined ? { opencodeServer } : {}),
         });
         const combined = `${out}\n${err}`.trim();
         const kind = classify(combined);
@@ -386,17 +396,20 @@ export class ChatBrainModel implements Model {
   private run: typeof runOneShot;
   private hasCustomRun: boolean;
   private devinFactory?: (model: string, timeoutMs: number, account: Account) => DevinProcessModel;
+  private opencodeServer?: WarmOpenCodeHandle;
   constructor(opts?: {
     load?: () => Cfg;
     which?: (cli: string) => boolean;
     run?: typeof runOneShot;
     devin?: (model: string, timeoutMs: number, account: Account) => DevinProcessModel;
+    opencodeServer?: WarmOpenCodeHandle;
   }) {
     this.load = opts?.load ?? loadConfig;
     this.which = opts?.which ?? ((c) => !!Bun.which(c));
     this.hasCustomRun = !!opts?.run;
     this.run = opts?.run ?? runOneShot;
     this.devinFactory = opts?.devin;
+    this.opencodeServer = opts?.opencodeServer;
   }
   private process(modelName: string, a: Account, timeoutMs: number) {
     const k = `${modelName}:${a.name}:${a.auth ?? "default"}`;
@@ -422,21 +435,27 @@ export class ChatBrainModel implements Model {
   shutdown() {
     for (const p of this.processes.values()) p.shutdown();
     for (const p of this.devinProcesses.values()) p.shutdown();
+    this.opencodeServer?.shutdown();
     this.processes.clear();
     this.devinProcesses.clear();
+  }
+  private warmOpenCodeServer(): WarmOpenCodeHandle | null {
+    if (this.opencodeServer) return this.opencodeServer;
+    if (this.hasCustomRun) return null;
+    this.opencodeServer = new OpenCodeWarmServer({ cfg: this.load });
+    return this.opencodeServer;
   }
   warm(system: string) {
     const cfg = this.load();
     const steps = roleChain(cfg, "chat").filter((s) => hostAllowsCli(cfg, s.cli) && this.which(s.cli));
-    const first = steps[0];
-    if (!first) return;
     const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
-    if (first.cli === "claude") {
-      const acct = accounts(cfg, "claude").find((a) => usable(a, first.model));
-      if (acct) this.process(first.model, acct, timeoutMs).warm(system);
-    } else if (first.cli === "devin" && this.useDevinProcess()) {
-      const acct = accounts(cfg, "devin").find((a) => usable(a, first.model));
-      if (acct) this.devinProcess(first.model, acct, timeoutMs).warm(system);
+    for (const step of steps) {
+      const acct = accounts(cfg, step.cli).find((a) => usable(a, step.model));
+      if (!acct) continue;
+      if (step.cli === "claude") this.process(step.model, acct, timeoutMs).warm(system);
+      else if (step.cli === "devin" && this.useDevinProcess()) this.devinProcess(step.model, acct, timeoutMs).warm(system);
+      else if (step.cli === "opencode") this.warmOpenCodeServer()?.warm();
+      return;
     }
   }
   async open(system: string) {
@@ -472,7 +491,15 @@ export class ChatBrainModel implements Model {
             },
           });
         } else {
-          const oneShot = new OneShotCliModel({ cli: step.cli, model: step.model, timeoutMs, account: a, cfg, run: this.run });
+          const oneShot = new OneShotCliModel({
+            cli: step.cli, model: step.model, timeoutMs, account: a, cfg, run: this.run,
+            resolveOpencodeServer: step.cli === "opencode" ? () => {
+              const s = this.warmOpenCodeServer();
+              if (!s) return Promise.resolve(null);
+              s.warm();
+              return s.endpoint();
+            } : undefined,
+          });
           candidates.push({
             open: async (prompt: string) => {
               if (anyUsable && !usable(a, step.model)) throw new Error(`${step.cli}/${a.name} unavailable`);
@@ -552,6 +579,10 @@ How to decide:
 - A memory is wrong, outdated or should go (${L(`"delete that one", "that is wrong"`, `"删掉那条", "记错了"`)}): find it with read_memory (query), then edit_memory; only when the
   owner asks. Without text it deletes the entry.
 - Changing a fallback chain or turning a CLI on/off: read get_model_config, then propose_model_config. It only opens a card; tell the owner to approve it there. Never claim the setting changed.
+- ${L(
+  `Changing repo directories (\`work_dirs\`, globally or for one machine): read \`get_work_dirs\`, then \`propose_work_dirs\`. Convert spoken locations like "the code folder under home" to \`"~/code"\` (or confirm if ambiguous between \`~/code\` and \`/code\`). It only opens a card; tell the owner to approve it there. Never claim the setting changed.`,
+  `修改仓库目录（\`work_dirs\`，全局或某台机器）：先读 \`get_work_dirs\`，再调用 \`propose_work_dirs\`。把口语位置如 "根目录下的 code 目录" / "code folder under home" 转换成 \`"~/code"\`（如果不确定是 \`~/code\` 还是 \`/code\` 就先确认）。它只会打开确认卡；请老板在卡上批准。永远不要说设置已经改好。`,
+)}
 - Answering or changing the answer to a decision card: answer_decision. Stop/drop a task only when clearly asked: cancel_task.
   Priority / who does it / which machine: set_priority / reassign_task (host when the owner names a machine; text in the task does not move it). A task in the wrong channel (${L(`"this does not belong here"`, `"这个不该在这个频道"`)}): set_task_channels.
 - Merging, releases, deploys, settings, money, messages to people: you cannot; create_task and the agent asks the owner
@@ -611,6 +642,22 @@ export function modelConfigView(cfg: Cfg, cooling: { cli: string; model?: string
     fallbacks: roles,
     note: "Each stage tries its steps in order; quota/rate-limit/overload/login failures cool a CLI or model down and the next step runs. Execution covers tasks, routines, PR review and reports.",
     cooling: cool,
+  };
+}
+
+/** The read-only view behind get_work_dirs: global resources.work_dirs, per-host overrides and effective dirs here. */
+export function workDirsView(cfg: Cfg, host = hostName(cfg)): Record<string, unknown> {
+  const hosts: Record<string, string[]> = {};
+  const table = cfg.fleet?.host_work_dirs;
+  if (table && typeof table === "object" && !Array.isArray(table)) {
+    for (const [h, v] of Object.entries(table)) if (/^[\w.-]{1,64}$/.test(h)) hosts[h] = normalizeWorkDirList(v);
+  }
+  const configured = configuredWorkDirs(cfg, host);
+  return {
+    global: normalizeWorkDirList(cfg.resources?.work_dirs),
+    hosts,
+    effective_here: { host, dirs: workDirsFor(cfg, host), using_default: configured.length === 0 },
+    note: "Resolution order: fleet.host_work_dirs[host] (per-host override) → resources.work_dirs (global) → [\"~/work\"] (default).",
   };
 }
 
