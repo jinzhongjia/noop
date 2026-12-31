@@ -26,6 +26,7 @@ Bun.plugin({
   },
 });
 
+process.env.NOOP_KEY_STORE = "file"; // tests never touch the real Keychain
 const W = mkdtempSync(join(tmpdir(), "hub-test-"));
 process.env.NOOP_HOME = join(W, "home");
 process.env.HUB_DATA = join(W, "data");

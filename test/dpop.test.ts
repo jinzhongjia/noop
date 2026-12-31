@@ -156,3 +156,103 @@ test("hubFetch rejects (not throws) on a bad URL", async () => {
   const p = hubFetch({ cloud: { url: "bad-url" }, server: { token: "x".repeat(48) } } as any, "/x", {}, { key: toKey(generateJwk()) });
   await expect(p).rejects.toBeDefined();
 });
+
+// ---- OS secret store (fake backend: no real Keychain in the suite)
+import { OsKeyStore, type SecretBackend, defaultKeyStore, macKeychain, shredFile, winDpapi } from "../src/dpop";
+const fakeBackend = (): SecretBackend & { items: Map<string, string> } => {
+  const items = new Map<string, string>();
+  return { name: "fake", items, get: (a) => items.get(a) ?? null, set: (a, v) => (items.has(a) ? false : (items.set(a, v), true)) };
+};
+
+test("OsKeyStore keeps the key out of the filesystem and survives a second load", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dpop-os-"));
+  try {
+    const be = fakeBackend(), f = join(dir, "key.json");
+    const st = new OsKeyStore(be, new FileKeyStore(() => f), () => "acct");
+    const a = generateJwk();
+    expect(st.save(a).d).toBe(a.d);
+    expect(st.save(generateJwk()).d).toBe(a.d); // never replaces
+    expect(existsSync(f)).toBe(false);
+    expect(new OsKeyStore(be, new FileKeyStore(() => f), () => "acct").load()!.d).toBe(a.d);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a legacy plain key file is moved into the store with the same key, then shredded", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dpop-os-"));
+  try {
+    const be = fakeBackend(), f = join(dir, "key.json"), legacy = new FileKeyStore(() => f);
+    const a = generateJwk();
+    legacy.save(a);
+    const st = new OsKeyStore(be, legacy, () => "acct");
+    expect(st.load()!.d).toBe(a.d);
+    expect(existsSync(f)).toBe(false);
+    expect(readdirSync(dir)).toEqual([]);
+    expect(be.items.size).toBe(1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a plain file with a different key is left alone; an unreadable one blocks a new key", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dpop-os-"));
+  try {
+    const be = fakeBackend(), f = join(dir, "key.json"), legacy = new FileKeyStore(() => f);
+    const err = console.error; console.error = () => {};
+    const a = generateJwk();
+    be.set("acct", b64u(JSON.stringify(a)));
+    legacy.save(generateJwk());
+    expect(new OsKeyStore(be, legacy, () => "acct").load()!.d).toBe(a.d);
+    expect(existsSync(f)).toBe(true);
+    unlinkSync(f);
+    writeFileSync(f, "{ half");
+    const be2 = fakeBackend();
+    expect(() => new OsKeyStore(be2, legacy, () => "acct").save(generateJwk())).toThrow(/not a usable device key/);
+    expect(new OsKeyStore(be2, legacy, () => "acct").load()).toBeNull();
+    expect(existsSync(f)).toBe(true);
+    console.error = err;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a store that cannot be read is not mistaken for an empty one", () => {
+  const be: SecretBackend = { name: "locked", get: () => { throw new Error("locked"); }, set: () => true };
+  const err = console.error; console.error = () => {};
+  const st = new OsKeyStore(be, new FileKeyStore(() => "/nonexistent/x"), () => "a");
+  expect(st.load()).toBeNull();
+  expect(() => st.save(generateJwk())).toThrow(/locked/);
+  console.error = err;
+});
+
+test("shredFile removes the file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dpop-os-"));
+  const f = join(dir, "x"); writeFileSync(f, "secret");
+  shredFile(f);
+  expect(existsSync(f)).toBe(false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test.skipIf(process.platform !== "darwin")("real macOS Keychain round trip (throwaway account, removed afterwards)", () => {
+  const acct = `noop-test-${process.pid}-${Date.now()}`;
+  try {
+    expect(macKeychain.get(acct)).toBeNull();
+    const v = b64u(JSON.stringify(generateJwk()));
+    expect(macKeychain.set(acct, v)).toBe(true);
+    expect(macKeychain.set(acct, "other")).toBe(false);
+    expect(macKeychain.get(acct)).toBe(v);
+  } finally { Bun.spawnSync(["security", "delete-generic-password", "-s", "noop-dpop-key", "-a", acct]); }
+});
+
+test("defaultKeyStore never falls back to a plain file on Linux without secret-tool", () => {
+  if (process.platform !== "linux" || Bun.which("secret-tool")) return;
+  const prev = process.env.NOOP_KEY_STORE; delete process.env.NOOP_KEY_STORE;
+  try { expect(() => defaultKeyStore()).toThrow(/no secret store/); } finally { if (prev !== undefined) process.env.NOOP_KEY_STORE = prev; }
+});
+
+test("Windows DPAPI backend round-trips and never replaces (Windows only)", () => {
+  if (process.platform !== "win32") return;
+  const dir = mkdtempSync(join(tmpdir(), "dpop-win-"));
+  try {
+    const acct = join(dir, "dpop-key.json");
+    expect(winDpapi.get(acct)).toBeNull();
+    expect(winDpapi.set(acct, "abc")).toBe(true);
+    expect(winDpapi.set(acct, "def")).toBe(false);
+    expect(winDpapi.get(acct)).toBe("abc");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
