@@ -115,12 +115,11 @@ test("a stalled Devin prompt fails as a model timeout", async () => {
 test("ChatBrainModel routes devin steps to DevinProcessModel, warms them, and cools down on quota errors", async () => {
   const okFix = fixture("ok");
   const quotaFix = fixture("quota");
-  const acct = { cli: "devin", name: "dv-chat", dir: "/tmp/dv-chat" };
+  const acct = { cli: "devin", name: "default", dir: "", default: true };
   try {
     await withState({ seq: 0, accounts: {} }, async () => {
       const chat = new ChatBrainModel({
         load: () => ({
-          accounts: [acct],
           fallbacks: { chat: [{ cli: "devin", model: DEVIN_CHAT_MODEL }] },
         }),
         which: (c) => c === "devin",
@@ -135,7 +134,6 @@ test("ChatBrainModel routes devin steps to DevinProcessModel, warms them, and co
 
       const failing = new ChatBrainModel({
         load: () => ({
-          accounts: [acct],
           fallbacks: { chat: [{ cli: "devin", model: DEVIN_CHAT_MODEL }] },
         }),
         which: (c) => c === "devin",

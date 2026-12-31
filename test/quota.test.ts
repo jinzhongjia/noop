@@ -399,9 +399,15 @@ test("fetchOpenCodeQuota uses native CLI first and falls back to Console then Ze
   expect(nativeRes.quota!.plan).toBe("Go");
   expect(nativeRes.quota!.source).toBe("cli");
 
-  const apiAcct: Account = { cli: "opencode", name: "oc-api", dir: "/tmp/oc-api", auth: "api", api_key: "sk-go" };
+  const apiAcct: Account = { cli: "opencode", name: "default", dir: "", default: true };
   const seenUrls: string[] = [];
-  const fallbackRes = await fetchOpenCodeQuota(apiAcct, {
+  const fallbackRes = await fetchOpenCodeQuota(apiAcct, { key: "sk-go",
+    spawn: (() => ({
+      stdout: new Response("").body!,
+      stderr: new Response("").body!,
+      exited: Promise.resolve(1),
+      kill() {},
+    })) as unknown as typeof Bun.spawn,
     fetch: async (url) => {
       seenUrls.push(url);
       if (url.includes("/console/api/go/status")) return new Response("nope", { status: 502 });

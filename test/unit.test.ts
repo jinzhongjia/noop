@@ -231,40 +231,41 @@ test("repo language → host requirements (only when the repo is on disk)", asyn
   expect(matches({ repo: "/nonexistent/repo/xyz", requires: "cli:cargo" }, mac)).toBe(false); // stored at creation
 });
 
-test("quota/auth failover: same CLI's other account, then the other CLI, else nothing", async () => {
+test("quota/auth failover: one account per CLI, then the next CLI in order, else nothing", async () => {
   const { failoverAccount } = await import("../src/accounts");
   const all = () => true;
-  const a = { cli: "claude", name: "zz-test-a", dir: "" };
-  const two = { accounts: [{ cli: "claude", name: "zz-test-a" }, { cli: "claude", name: "zz-test-b" }] } as any;
-  expect(failoverAccount(two, a, ["claude"], all)?.name).toBe("zz-test-b");
-  const solo = { accounts: [{ cli: "claude", name: "zz-test-a" }, { cli: "codex", name: "zz-test-c" }] } as any;
-  expect(failoverAccount(solo, a, ["claude"], all)?.cli).toBe("codex"); // claude-only (owner/hard) work still falls back
-  expect(failoverAccount(solo, a, ["claude"], all, (c) => c === "claude")).toBeNull(); // member config is claude-only → wait
+  const a = { cli: "claude", name: "default", dir: "" };
+  const cfg = {} as any;
+  expect(failoverAccount(cfg, a, ["claude"], all)?.cli).toBe("codex"); // claude-only (owner/hard) work still falls back
+  expect(failoverAccount(cfg, a, ["claude"], all, (c) => c === "claude")).toBeNull(); // member config is claude-only → wait
   // Antigravity is next after Codex, then OpenCode: a Claude task goes there when the member allows it and Codex is not
-  expect(failoverAccount(solo, a, ["claude"], all, (c) => c !== "codex")?.cli).toBe("agy");
-  expect(failoverAccount(solo, a, ["claude"], all, (c) => c !== "codex" && c !== "agy")?.cli).toBe("opencode");
-  expect(failoverAccount(solo, a, ["claude"], (c) => c === "claude")).toBeNull(); // codex not installed → requeue
-  expect(failoverAccount(solo, { cli: "codex", name: "zz-test-c", dir: "" }, ["codex", "claude"], all)?.cli).toBe("claude");
+  expect(failoverAccount(cfg, a, ["claude"], all, (c) => c !== "codex")?.cli).toBe("agy");
+  expect(failoverAccount(cfg, a, ["claude"], all, (c) => c !== "codex" && c !== "agy")?.cli).toBe("opencode");
+  expect(failoverAccount(cfg, a, ["claude"], (c) => c === "claude")).toBeNull(); // codex not installed → requeue
+  expect(failoverAccount(cfg, { cli: "codex", name: "default", dir: "" }, ["codex", "claude"], all)?.cli).toBe("claude");
 });
 
-test("a switched-off account is skipped by every pick and by failover, and comes back when switched on", async () => {
-  const { accounts, allAccounts, failoverAccount, pickAccount } = await import("../src/accounts");
+test("host_clis and the host_allows rule keep a disabled CLI out of every pick and failover", async () => {
+  const { accounts, failoverAccount, pickAccount } = await import("../src/accounts");
+  const { hostAllowsCli, hostName } = await import("../src/core");
   const all = () => true;
-  const base = { accounts: [{ cli: "claude", name: "zz-test-a" }, { cli: "claude", name: "zz-test-b" }, { cli: "codex", name: "zz-test-c" }] } as any;
-  const off = { ...base, claude_accounts: { "zz-test-a": { enabled: false } } };
-  expect(accounts(off, "claude").map((a) => a.name)).toEqual(["zz-test-b"]);
-  expect(allAccounts(off, "claude").map((a) => a.name)).toEqual(["zz-test-a", "zz-test-b"]); // still listed on the machine page
-  expect(pickAccount(off, ["claude"])?.name).toBe("zz-test-b");
-  // failover from b never lands on the switched-off a
-  expect(failoverAccount(off, { cli: "claude", name: "zz-test-b", dir: "" }, ["claude"], all)?.cli).toBe("codex");
-  // every Claude account off: the CLI has none, a Claude-only member waits instead of running on one
-  const allOff = { ...base, claude_accounts: { "zz-test-a": { enabled: false }, "zz-test-b": { enabled: false } } };
-  expect(accounts(allOff, "claude")).toEqual([]);
-  expect(pickAccount(allOff, ["claude"])).toBeNull();
-  // Codex keys its switch as "codex.<name>", never a Claude account's same name
-  expect(accounts({ ...base, claude_accounts: { "zz-test-c": { enabled: false } } }, "codex").map((a) => a.name)).toEqual(["zz-test-c"]);
-  expect(accounts({ ...base, claude_accounts: { "codex.zz-test-c": { enabled: false } } }, "codex")).toEqual([]);
-  expect(pickAccount({ ...base, claude_accounts: { "zz-test-a": { enabled: true } } }, ["claude"])?.name).toBe("zz-test-a");
+  const cfg = { fleet: { host_clis: { "test-host": ["codex"] } } } as any;
+  const prevHost = process.env.HUB_HOST;
+  process.env.HUB_HOST = "test-host";
+  try {
+    expect(hostName(cfg)).toBe("test-host");
+    expect(hostAllowsCli(cfg, "codex")).toBe(true);
+    expect(hostAllowsCli(cfg, "claude")).toBe(false);
+    expect(accounts(cfg, "claude")).toEqual([]);
+    expect(accounts(cfg, "codex").map((a) => a.name)).toEqual(["default"]);
+    expect(pickAccount(cfg, ["claude"])).toBeNull();
+    expect(pickAccount(cfg, ["claude", "codex"])?.cli).toBe("codex");
+    // every other CLI is disabled on this host too: failover stays on this host's allowed set
+    expect(failoverAccount(cfg, { cli: "codex", name: "default", dir: "" }, ["codex"], all)).toBeNull();
+    expect(failoverAccount(cfg, { cli: "codex", name: "default", dir: "" }, ["codex"], all, (c) => c === "codex")).toBeNull();
+  } finally {
+    if (prevHost === undefined) delete process.env.HUB_HOST; else process.env.HUB_HOST = prevHost;
+  }
 });
 
 test("classify: OpenAI 'no credits remaining' is a quota wall, so codex work falls back", async () => {

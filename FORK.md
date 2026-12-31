@@ -66,7 +66,7 @@ From `7d42b4a..a44a769`, taken: `8b7e812` (#792), `f562463` (#794, without `medi
 wait reasons and stray notes). In `prs.ts` the fork's own ledger parser got upstream's fixed-line reading, `apiSectionOf` /
 `changesNothing`, `runBounded` and `compareCheckout`; `headChange` lives in `head-change.ts` (upstream keeps it in the merge queue).
 Already here: `32d778d` (#802, the 120 s timeout). Skipped: `de47d6e` (#801, `install.sh` removed). **Not ported:**
-`01ea2e3` (#803, gateway 403 failover; needs `classifyFor`, which the fork's multi-CLI accounts do not have), `3bd8b60` (#804,
+`01ea2e3` (#803, gateway 403 failover; needs `classifyFor`, which the fork's multi-CLI support does not have), `3bd8b60` (#804,
 Settings keeps edits until saved; rewrites `App.tsx` settings) and `9603dfd` (#797, keyboard-only focus ring; collides with the
 fork's restyle of `app/ui`).
 
@@ -83,7 +83,8 @@ Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/c
 ## What differs from upstream
 
 - OpenCode v2, Devin CLI and Antigravity CLI (`agy`) as agent CLIs, after Claude and Codex: tasks, MCP, guests,
-  router and judge, `noop learn`, sign-in links, several accounts and gateways, account pins.
+  router and judge, `noop learn`, sign-in links and logging in from the app, one own login per CLI per machine
+  (including gateways), and a per-machine CLI switch.
 - Split into independent parts. The Worker is standalone: it serves the web client built from this repository
   (`mise run build:web`) and its own deployment, deployed only with `wrangler deploy`; nothing is downloaded from a
   release. **No machine deploys the Worker**: not on `noop init`, not from the CLI or the apps. The daemon is a single

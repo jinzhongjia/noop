@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reportFailure, usable, type Account } from "../src/accounts";
 import { HOME_DIR, P, today } from "../src/core";
@@ -11,10 +12,14 @@ test("a parked account's repeated login refusals journal 'needs login' once per 
   mkdirSync(dir, { recursive: true });
   mkdirSync(P("journal"), { recursive: true });
   const previous = existsSync(stateFile) ? readFileSync(stateFile) : undefined;
-  const account = { cli: "codex", name: "quiet", dir: mkdtempSync(join(dir, "quiet-")), auth: "oauth" } satisfies Account;
-  const cfg = { clis: { preference: ["codex"] }, accounts: [account] };
+  const home = mkdtempSync(join(tmpdir(), "noop-home-"));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  mkdirSync(join(home, ".codex"), { recursive: true });
+  const account = { cli: "codex", name: "default", dir: "", default: true, auth: "oauth" } satisfies Account;
+  const cfg = { clis: { preference: ["codex"] } };
   const journalFile = P("journal", `${today()}.md`);
-  const count = () => existsSync(journalFile) ? readFileSync(journalFile, "utf8").split("\n").filter((l) => l.includes("codex-quiet needs login")).length : 0;
+  const count = () => existsSync(journalFile) ? readFileSync(journalFile, "utf8").split("\n").filter((l) => l.includes("codex-default needs login")).length : 0;
   const which = spyOn(Bun, "which").mockImplementation((cli) => cli === "codex" ? "/fake/codex" : null);
   const notify = spyOn(notifications, "notify").mockResolvedValue([]);
   const finishers: ((code: number) => void)[] = [];
@@ -28,10 +33,10 @@ test("a parked account's repeated login refusals journal 'needs login' once per 
     const before = count();
     for (let i = 0; i < 5; i++) await reportFailure(account, "auth", "unauthorized", cfg);
     expect(count() - before).toBe(1);
-    expect(JSON.parse(readFileSync(stateFile, "utf8")).accounts["codex-quiet"].needs_login).toBe(true);
+    expect(JSON.parse(readFileSync(stateFile, "utf8")).accounts["codex-default"].needs_login).toBe(true);
 
     // The owner signs in again (newer credentials file), the account is retried and refused once more: a new episode.
-    writeFileSync(join(account.dir, "auth.json"), "{}");
+    writeFileSync(join(home, ".codex", "auth.json"), "{}");
     expect(usable(account)).toBe(true);
     await reportFailure(account, "auth", "unauthorized", cfg);
     expect(count() - before).toBe(2);
@@ -41,7 +46,8 @@ test("a parked account's repeated login refusals journal 'needs login' once per 
     which.mockRestore();
     notify.mockRestore();
     spawn.mockRestore();
-    rmSync(account.dir, { recursive: true, force: true });
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    rmSync(home, { recursive: true, force: true });
     if (previous) writeFileSync(stateFile, previous);
     else rmSync(stateFile, { force: true });
   }

@@ -308,6 +308,18 @@ export const ownerTags = (cfg: Cfg, host: string): string[] => {
   const v = cfg.fleet?.host_tags?.[host];
   return (Array.isArray(v) ? v : typeof v === "string" ? v.split(/[\s,]+/) : []).map(tagWord).filter(Boolean);
 };
+/** The CLIs the owner allows on a machine (`fleet.host_clis`; absent = every installed CLI). */
+export function hostClis(cfg: Cfg, host = hostName(cfg)): string[] | undefined {
+  const v = cfg.fleet?.host_clis?.[host];
+  if (v === undefined || v === null) return undefined;
+  const raw = Array.isArray(v) ? v : typeof v === "string" ? v.split(/[\s,]+/) : [];
+  return [...new Set(raw.map((c) => String(c).trim()).filter((c) => AGENT_CLIS.includes(c)))];
+}
+/** One rule every CLI choice on this machine asks: is this CLI allowed here? */
+export const hostAllowsCli = (cfg: Cfg, cli: string, host = hostName(cfg)): boolean => {
+  const allowed = hostClis(cfg, host);
+  return !allowed || allowed.includes(cli);
+};
 let detected: { at: number; tags: string[] } | null = null;
 /** Tags found on this machine, re-checked every 10 minutes (installing Xcode or an emulator shows up without a restart). */
 export function detectedTags(): string[] {
@@ -331,7 +343,7 @@ export function detectedTags(): string[] {
  *  the simulators do not answer (backend/src/simulator.ts), even when the owner set it. */
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
-  const clis = [...AGENT_CLIS, "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
+  const clis = [...AGENT_CLIS.filter((c) => hostAllowsCli(cfg, c)), "gh", "cargo", "bun", "node"].filter((c) => Bun.which(c)).map((c) => `cli:${c}`);
   const owner = ownerTags(cfg, hostName(cfg));
   const hidden = owner.filter((t) => t.startsWith("-")).map((t) => t.slice(1));
   if (simulatorFault()) hidden.push("ios");
@@ -631,7 +643,7 @@ export function failoverAllowed(meta: Record<string, string>, cfg: Cfg): (cli: s
 }
 
 export function chooseCli(meta: Record<string, string>, cfg: Cfg): string | null {
-  return allowedClis(meta, cfg).find(which) ?? null;
+  return allowedClis(meta, cfg).find((c) => hostAllowsCli(cfg, c) && which(c)) ?? null;
 }
 
 // ------------------------------------------------------------------ fleet presence (heartbeats)
@@ -717,6 +729,13 @@ export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
   writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), paused_since: pausedSince(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), release: runningRelease(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
+}
+
+/** Rewrite this machine's heartbeat from its last busy/stats (a login state change made between ticks). */
+export function refreshHeartbeat(cfg: Cfg) {
+  let busy = 0, stats: unknown;
+  try { const h = JSON.parse(readFileSync(P("fleet", "hosts", `${hostName(cfg)}.json`), "utf8")); busy = Number(h.busy) || 0; stats = h.stats; } catch {}
+  heartbeat(cfg, busy, stats);
 }
 
 /** Caps of every machine that has ever written a heartbeat, paused ones included. Offline hosts stay listed, so a routine

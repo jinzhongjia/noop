@@ -7,7 +7,7 @@ import { $ } from "bun";
 import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
-  type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, atFollowupLimit, fileId, guardMemory, heartbeat, hostCaps, hostName, journal,
+  type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, atFollowupLimit, fileId, guardMemory, heartbeat, hostCaps, hostAllowsCli, hostName, journal,
   list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, benchSlots, benchTasks, isBench, pull, readDoc, reconcileMoved, remember, workerDisabled, writeDoc,
 } from "./core";
 import { applyApprovedConfig, expireConfigCards, isConfigCard, proposeModelConfig } from "./model-proposal";
@@ -33,7 +33,6 @@ import { collect, LEARN_PROMPT } from "./sessions";
 import { githubStarved } from "./github";
 import { prMergeCmd, pushCmd } from "./merge";
 import { prCarryCmd, prReviewCmd } from "./review";
-import { sharedSecrets } from "./secrets";
 import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, localAttachments, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onAnswer, onSettingsSaved, startServer, status as hubStatus } from "./server";
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, logBrain, think } from "./brain";
@@ -50,7 +49,7 @@ import { guide as uiGuide, isCardReply, withBlock } from "../app/genui";
 import { devinGate } from "./devin-gate";
 import { termHolderMain } from "./term-holder";
 import { versionLine } from "./version";
-import { accountEnv, accountsInfo, accountsStatus, classify, cliUnavailable, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
+import { accountEnv, accountsInfo, accountsStatus, classify, cliUnavailable, failoverAccount, networkBlocked, pendingLoginIds, pickAccount, processLoginRequests, refreshIdentities, reportFailure, reportNetworkBlock, retryLogins, submitLoginCode, taskAccount } from "./accounts";
 import { channelPrompt, channels, resolveChannels, taskChannels, updateChannel } from "./channels";
 import { shellBash } from "./shell";
 import { watchSimulator } from "./simulator";
@@ -233,9 +232,8 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     return added;
   };
   const wanted = allowedClis(meta, cfg);
-  const installed = (c: string) => !!Bun.which(c);
+  const installed = (c: string) => hostAllowsCli(cfg, c) && !!Bun.which(c);
   const crossOk = failoverAllowed(meta, cfg);
-  await sharedSecrets(cfg); // shared Claude keys decide which accounts exist
   const first = taskAccount(cfg, meta, installed); // the rule the picker checked before claiming
   const agent = meta.agent || "lead";
   if (!first) { // an account parked between the pick and now → put it back, don't fail it
@@ -291,7 +289,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     const rules = () => {
       if (cli !== "claude" || Array.isArray(cfg.clis?.claude?.command)) return "";
       try { writeRules(); } catch (e) { console.error(`rules.md: ${e}`); }
-      return loadedRules(accountEnv(acct).CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR);
+      return loadedRules(process.env.CLAUDE_CONFIG_DIR);
     };
     if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // the owner cancelled it while its attachments came down
     out = await runAgent(cli, buildPrompt({ ...promptMeta, gate_override: meta.gate_override }, `${promptBody}${hopNote}`, cfg, b.note, limits, undefined, rules()), cwd, workCfg, log, !!meta.gate_override,
@@ -1220,6 +1218,7 @@ export async function tick(cfg: Cfg, background = false) {
   await locked(async () => {
     const synced = await _pull();
     try { writeRules(); } catch (e) { console.error(`rules.md: ${e}`); }
+    await refreshIdentities(cfg).catch(() => {});
     heartbeat(cfg, running, sample(cfg));
     warnClockSkew(host);
     const back = takeBack(host);
@@ -1240,6 +1239,7 @@ export async function tick(cfg: Cfg, background = false) {
   });
   for (const { id, reason } of withdrawnCards.splice(0)) if (isWithdrawn(id)) void track(tellWithdrawn(id, reason, cfg));
   pruneMediaHourly(cfg);
+  await processLoginRequests(cfg);
   await retryLogins(cfg);
   if (primary || pendingLoginIds().size) await handleReplies(cfg, host);
   if (primary) await planInbox(cfg, host);
@@ -1266,10 +1266,7 @@ export async function tick(cfg: Cfg, background = false) {
   await ensureDisk(cfg, host, busyRepos, (t) => notify(t, cfg));
   const open = openTaskIds();
   void reapTaskTmp((id) => open.has(id) || runningIds.has(id)); // a run being parked is in no folder for a moment
-  // shared Claude keys decide which accounts the picker sees; a 15-minute-old set is fine for picking (processTask
-  // refreshes it before running), so an idle tick costs no extra request
   const queuedNow = list(P("tasks", "inbox"), /^T-.*\.md$/).length;
-  if (queuedNow) await sharedSecrets(cfg, fetch, 15 * 60_000).catch(() => {});
   const jobs: Promise<void>[] = [];
   const tried = new Set<string>(); // ids whose claim failed this tick: the next pick skips them
   let failedClaims = 0;
@@ -1281,7 +1278,7 @@ export async function tick(cfg: Cfg, background = false) {
     const s = sample(cfg);
     const max = allowedParallel(s, cfg, running, settling(runStarted.values()));
     if (running >= max) { stall = `${L("resources", "资源")}: ${running} running, ${max} allowed (mem free ${s.memFreePct}%, disk ${s.diskFreeGB}GB, load ${s.load1}/${s.cores}${s.ownerActive ? L(", owner at this Mac", "，老板正在用这台机器") : ""})`; break; }
-    if (!pickAccount(cfg, AGENT_CLIS.filter((c) => Bun.which(c)))) { stall = L("no usable AI account", "没有可用的 AI 账户"); break; }
+    if (!pickAccount(cfg, AGENT_CLIS.filter((c) => hostAllowsCli(cfg, c) && Bun.which(c)))) { stall = L("no usable AI account", "没有可用的 AI 账户"); break; }
     if ((await githubStarved(cfg)).starved && list(P("tasks", "inbox"), /^T-.*\.md$/).every((p) => GH_HEAVY.has(readDoc(p).meta.agent))) { stall = L("GitHub quota too low for these agents", "GitHub 配额过低，跑不了这些 agent"); break; }
     const excl = running > 0 ? exclusiveRunning(host, runningIds) : null;
     if (excl) { stall = L(`exclusive task ${excl} running`, `独占任务 ${excl} 运行中`); break; }
@@ -1912,7 +1909,6 @@ async function main() {
     case "metrics": return void console.log(JSON.stringify(computeMetrics(Number(rest[0] ?? 7)), null, 2));
     case "quota": {
       const { refreshAllQuotas, formatQuotaReport } = await import("./quota");
-      await sharedSecrets(cfg).catch(() => {});
       const results = await refreshAllQuotas(cfg);
       console.log(rest.includes("--json") ? JSON.stringify(results, null, 2) : formatQuotaReport(results));
       return;

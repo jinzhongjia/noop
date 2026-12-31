@@ -11,7 +11,7 @@ import { checkSlack, slackStatus } from "./slack";
 import { discordStatus } from "./discord";
 import { refreshAllQuotas } from "./quota";
 import { refreshModelCatalogs } from "./models";
-import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setTerminalHost, setMirror, settingsView, status, cancelTask, setHostAuth } from "./server";
+import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setTerminalHost, setMirror, settingsView, status, cancelTask, requestHostLogin } from "./server";
 import { dispatchPrAction, getPrSnapshot, onPrsChanged, ownerEditPrTitle, ownerMergePr, ownerOverridePr, refreshPrSnapshot, shouldAutoRefreshPrs } from "./prs";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -151,8 +151,9 @@ export function startCloudBridge(cfg: Cfg) {
       await cancelTask(it.id, it.done === true);
     } else if (it.type === "channel" && typeof it.slug === "string") {
       await locked(async () => { if (typeof updateChannel(it.slug, it) !== "string") await _commitPush(`channel ${it.slug}`); });
-    } else if (it.type === "auth") {
-      await setHostAuth(it.host, it.cli, it.mode);
+    } else if (it.type === "login") {
+      const r = await requestHostLogin(loadConfig(), it.host, it.cli, it.action, it.id, it.code);
+      if (r !== "ok") console.error(`login request: ${r}`);
     } else if (it.type === "quota") {
       const [quota, models] = await Promise.allSettled([
         refreshAllQuotas(loadConfig()),
