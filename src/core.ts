@@ -111,7 +111,7 @@ export const pull = (opts?: Parameters<typeof sync.pull>[0]) => locked(() => _pu
 export const _pull = async (opts?: Parameters<typeof sync.pull>[0]): Promise<boolean> => {
   collectNotes(); // first: the pull may bring the deletion of that path, and the remote side wins
   const ok = await sync.pull(opts);
-  if (ok) reconcileMoved();
+  reconcileMoved(); // local only: a pull may have restored a moved task's active copy, even when the pull failed part-way
   collectNotes(); // and those other machines pushed
   return ok;
 };
@@ -128,7 +128,11 @@ export function reconcileMoved(host = hostName(loadConfig())): boolean {
     if (!existsSync(queued)) continue;
     const active = readDoc(p), inbox = readDoc(queued);
     if (!active.meta.id || active.meta.id !== inbox.meta.id) continue;
-    if (inbox.meta.moves === undefined || Number(inbox.meta.moves) !== Number(active.meta.moves ?? 0) + 1) continue;
+    // a move bumps `moves` and keeps `started`; a requeue leaves `moves` unchanged. Some sync-restored copies lose
+    // their claim metadata (claimed_by is gone) but still carry the move note; those belong to the move too.
+    const movedAhead = inbox.meta.moves !== undefined && Number(inbox.meta.moves) === Number(active.meta.moves ?? 0) + 1;
+    const restoredBesideMove = !active.meta.claimed_by && inbox.body.includes("\nMoved here from ");
+    if (!movedAhead && !restoredBesideMove) continue;
     if ((active.meta.started ?? "") !== (inbox.meta.started ?? "")) continue;
     // the queued copy is the request plus the move note; the owner appends after the request, so split at the divergence
     let i = 0;
@@ -139,7 +143,7 @@ export function reconcileMoved(host = hostName(loadConfig())): boolean {
       // both additions open with the same section marker; back up to that shared head so the heading stays whole
       const SECTION = "\n\n## ";
       const head = active.body.lastIndexOf(SECTION, i);
-      added = active.body.slice(head >= 0 && head + SECTION.length <= i ? head : i);
+      added = active.body.slice(head >= 0 && i - head <= SECTION.length ? head : i);
     }
     // notes already folded are a prefix of the active copy's additions (they only grow); append only what is beyond it,
     // so a repeated correction keeps its own place and a restored copy of the same active file adds nothing twice
@@ -155,6 +159,7 @@ export function reconcileMoved(host = hostName(loadConfig())): boolean {
   }
   return folded;
 }
+sync.setAfterPull(() => { reconcileMoved(); });
 
 /** Files among the open tasks that have no `id` are not tasks. An agent adds a note to a task that has just moved to another
  *  folder, and its append creates a new file holding only that note. Requeued like a task, one became
@@ -851,6 +856,8 @@ export const atFollowupLimit = (meta: Record<string, string | undefined>, cfg: C
 export const claim = (path: string, host: string) => locked(() => _claim(path, host));
 async function _claim(path: string, host: string): Promise<string | null> {
   collectNotes(); // the claim writes active/<id>.md over whatever is there
+  if (!existsSync(path)) return null;
+  reconcileMoved(host); // a claim must never overwrite a restored active copy beside this queued one, or take its stale approval
   if (!existsSync(path)) return null;
   const raw = readFileSync(path);
   const { meta, body } = readDoc(path);

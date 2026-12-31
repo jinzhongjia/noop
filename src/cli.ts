@@ -8,7 +8,7 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "
 import { parseArgs } from "node:util";
 import {
   type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, atFollowupLimit, fileId, guardMemory, heartbeat, hostCaps, hostName, journal,
-  list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, benchSlots, benchTasks, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
+  list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, benchSlots, benchTasks, isBench, pull, readDoc, reconcileMoved, remember, workerDisabled, writeDoc,
 } from "./core";
 import { applyApprovedConfig, expireConfigCards, isConfigCard, proposeModelConfig } from "./model-proposal";
 import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openCardIds, openDecision, returnIncomplete, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, judge, tellWithdrawn, withdrawDecision } from "./decisions";
@@ -511,15 +511,8 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     if (res.status !== "done") void track(handleFailure(meta, body, res.summary, out, cfg, host, brief));
   }
   const sent = await _commitPush(`[${host}] ${res.status} ${meta.id}: ${meta.title}`);
-  const moved = P("tasks", "inbox", `${meta.id}.md`);
-  if (!sent && move && "host" in move && existsSync(path) && existsSync(moved)) {
-    // the owner changed the claim from another host meanwhile, and sync brought it back beside the moved copy: their words
-    // go along, and a changed answer takes the approval with it
-    const late = ownerAdded(), next = readDoc(moved);
-    writeDoc(moved, { ...next.meta, gate_override: meta.gate_override }, next.body + late);
-    unlinkSync(path);
-    await _commitPush(`[${host}] ${meta.id} moved with the owner's change`);
-  }
+  if (!sent && move && "host" in move && reconcileMoved(host))
+    await _commitPush(`[${host}] ${meta.id} moved with the owner's change`); // the owner changed the claim meanwhile; fold it in
   });
 }
 
