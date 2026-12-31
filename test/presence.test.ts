@@ -26,9 +26,19 @@ test("the owner counts as present for ten minutes after the last input, on a Mac
   expect(ownerActive({} as any, "darwin", at(10_000))).toBe(true);
   expect(ownerActive({} as any, "darwin", at(599_000))).toBe(true);
   expect(ownerActive({} as any, "darwin", at(600_000))).toBe(false);
-  expect(ownerActive({} as any, "darwin", at(null))).toBe(false); // unknown must not slow the fleet
   expect(ownerActive({ host: { unattended: true } } as any, "darwin", at(0))).toBe(false);
-  expect(ownerActive({} as any, "linux", at(0))).toBe(false);
+});
+
+test("where nobody can tell, the heartbeat has no ownerActive instead of a false one, and nothing is held back", () => {
+  const at = (ms: number | null) => () => ms;
+  const readings = [ownerActive({} as any, "linux", at(0)), ownerActive({ host: { unattended: true } } as any, "linux", at(0)),
+    ownerActive({} as any, "win32", at(0)), ownerActive({} as any, "darwin", at(null))];
+  for (const unknown of readings) {
+    const s = { ...mac, loadRatio: 29.39, ownerActive: unknown };
+    expect(JSON.parse(JSON.stringify(s))).not.toHaveProperty("ownerActive");
+    expect(allowedParallel(s, cfg, 0)).toBe(allowedParallel({ ...s, ownerActive: false }, cfg, 0));
+    expect(heldForOwner(s, { resources: { owner_hold: ["ios"] } } as any, { requires: "ios" })).toBe(false);
+  }
 });
 
 test("a fleet-wide max_parallel does not lift the hardware limit while the owner is at the Mac", () => {

@@ -14,7 +14,7 @@ export type Stats = {
   cpuBusyPct?: number | null;
   memFreePct: number; diskFreeGB: number; diskFreePct: number;
   memTotalGB?: number;
-  /** The owner used this Mac in the last ten minutes (presence.ts). */
+  /** The owner used this Mac in the last ten minutes (presence.ts). Absent = unknown, never "away". */
   ownerActive?: boolean;
 };
 
