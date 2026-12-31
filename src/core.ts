@@ -551,6 +551,24 @@ export const FALLBACK_ROLES: FallbackRole[] = ["chat", "execution", "planner", "
 export type FallbackStep = { cli: string; model: string };
 export type FallbacksMap = Record<FallbackRole, FallbackStep[]>;
 
+export const DEFAULT_LIGHT_AGENTS = ["chief-of-staff", "dispatcher", "ops-watcher"] as const;
+
+/** Agents that run light tasks on the fast model unless the owner overrides the list. */
+export function lightAgents(cfg: Cfg): string[] {
+  if (Array.isArray(cfg.clis?.light_agents))
+    return cfg.clis.light_agents.map((a: unknown) => String(a ?? "").trim()).filter(Boolean);
+  return [...DEFAULT_LIGHT_AGENTS];
+}
+
+/** Whether a task uses the light execution tier: the owner can disable it, heavy/hard tasks stay normal, and
+ *  explicit weight/difficulty "light" or the configured light agents opt in. */
+export function isLightTask(meta: Record<string, string> | undefined, cfg: Cfg): boolean {
+  if (!meta || cfg.clis?.light_tier === false) return false;
+  if (meta.difficulty === "hard" || meta.weight === "heavy") return false;
+  if (meta.weight === "light" || meta.difficulty === "light") return true;
+  return lightAgents(cfg).includes(meta.agent ?? "");
+}
+
 const MODEL_ID_RE = /^[\w.:/@+-]{0,80}$/;
 const DEFAULT_FAST: FallbackStep[] = [
   { cli: "claude", model: "claude-haiku-5-5" },
@@ -652,7 +670,24 @@ export function executionClis(cfg: Cfg): string[] {
   return [...new Set(roleChain(cfg, "execution").map((s) => s.cli))];
 }
 
-export function executionModel(cfg: Cfg, cli: string): string {
+/** The fast fallback chain for light tasks: explicit `fallbacks.execution_light`, else each execution CLI's
+ *  planner-chain fast model (then DEFAULT_FAST) when one is named, keeping the execution model otherwise. */
+export function lightChain(cfg: Cfg): FallbackStep[] {
+  const custom = cleanFallbackSteps(cfg.fallbacks?.execution_light, { uniqueCli: true });
+  if (custom) return custom;
+  const planner = roleChain(cfg, "planner");
+  return roleChain(cfg, "execution").map((step) => {
+    const fast = planner.find((s) => s.cli === step.cli) ?? DEFAULT_FAST.find((s) => s.cli === step.cli);
+    const model = fast?.model?.trim();
+    return { cli: step.cli, model: model ? model : step.model };
+  });
+}
+
+export function executionModel(cfg: Cfg, cli: string, meta?: Record<string, string>): string {
+  if (meta && isLightTask(meta, cfg)) {
+    const entry = lightChain(cfg).find((s) => s.cli === cli);
+    if (entry) return entry.model;
+  }
   const custom = cleanFallbackSteps(cfg.fallbacks?.execution, { uniqueCli: true });
   const entry = custom?.find((s) => s.cli === cli);
   if (entry) return entry.model;
