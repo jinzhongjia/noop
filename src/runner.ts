@@ -227,7 +227,7 @@ export function sharedMcp(cfg: Cfg, env: Record<string, string | undefined> = pr
 }
 
 /** `mcpArgs`: the MCP flags of this run (see `mcpLaunch`); none when left out (status views, model lookups). */
-export type CliCommandOpts = { systemPromptFile?: string; resumeSessionId?: string };
+export type CliCommandOpts = { systemPromptFile?: string; resumeSessionId?: string; model?: string };
 /** CLIs whose native session can be resumed on a later run (same machine, cwd, model and CLI). */
 export const supportsResume = (cli: string): boolean => cli === "claude" || cli === "opencode" || cli === "codex";
 
@@ -235,7 +235,7 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
   const o: CliCommandOpts = typeof opts === "string" ? { systemPromptFile: opts } : opts;
   const c = cfg.clis?.[cli] ?? {};
   if (Array.isArray(c.command)) return c.command;
-  const model = executionModel(cfg, cli);
+  const model = o.model !== undefined ? o.model : executionModel(cfg, cli);
   const resume = supportsResume(cli) && o.resumeSessionId ? o.resumeSessionId : "";
   if (cli === "claude") {
     const cmd = ["claude", "-p", ...(resume ? ["--resume", resume] : []), "--output-format", "stream-json", "--verbose", "--permission-mode", c.permission_mode ?? "bypassPermissions"];
@@ -561,6 +561,9 @@ export type RunAgentOpts = {
   onSessionId?: (id: string) => void;
   skipSnapshot?: boolean;
   systemPromptFile?: string;
+  model?: string;
+  /** True when the run was soft-interrupted for an owner follow-up or cancellation, so the caller handles the partial output. */
+  isInterrupted?: () => boolean;
   /** Internal: final run statistics, used to tell a resumed run that did nothing from one that already worked. */
   onOutcome?: (outcome: RunAgentOutcome) => void;
 };
@@ -582,7 +585,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   const mcp = await mcpLaunch(cli, cfg).catch(() => ({ args: [] as string[], env: {} as Record<string, string>, file: undefined }));
   const acp = cli === "devin" || cli === "agy" ? acpLaunch(cli, cfg, gateOverride) : { args: [] as string[], dir: undefined };
   const cmd = accountArgv(cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args], {
-    systemPromptFile: opts?.systemPromptFile, resumeSessionId: opts?.resumeSessionId,
+    systemPromptFile: opts?.systemPromptFile, resumeSessionId: opts?.resumeSessionId, model: opts?.model,
   }), extraEnv);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
@@ -806,6 +809,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     ? `\`\`\`json\n${JSON.stringify(blockedResult)}\n\`\`\``
     : response;
   const out = json ? text + turnErrors : raw;
+  if (opts?.isInterrupted?.()) return out;
   if (timedOut) return `${out}${RUN_LIMIT} hit the ${Math.round(timeoutMs / 60_000)}-minute work limit${act.step ? `; last step: ${act.step}` : ""}`;
   if (stalled !== undefined) return `${out}${STALLED} no output for ${Math.round(stalled)} minutes${act.step ? `; last step: ${act.step}` : ""}`;
   // A provider occasionally answers with an empty completion (no text, no tool call, exit 0) and Claude Code's own

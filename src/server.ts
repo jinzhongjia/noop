@@ -406,9 +406,9 @@ export function fallbacksPatch(v: unknown): Record<string, FallbackStep[] | null
   const out: Record<string, FallbackStep[] | null> = {};
   if (!v || typeof v !== "object" || Array.isArray(v)) return out;
   for (const [role, val] of Object.entries(v as Record<string, unknown>)) {
-    if (!(FALLBACK_ROLES as string[]).includes(role)) continue;
+    if (!(FALLBACK_ROLES as string[]).includes(role) && role !== "execution_light") continue;
     if (val === null) { out[role] = null; continue; }
-    const cleaned = cleanFallbackSteps(val, { uniqueCli: role === "execution" });
+    const cleaned = cleanFallbackSteps(val, { uniqueCli: role === "execution" || role === "execution_light" });
     if (cleaned) out[role] = cleaned;
   }
   return out;

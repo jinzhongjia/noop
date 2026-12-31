@@ -37,10 +37,10 @@ import { doctor, visual } from "./visual";
 import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, forwardEvent, handleOwnerMessage, localAttachments, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onAnswer, onSettingsSaved, startServer, status as hubStatus } from "./server";
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, workDirsView, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";
-import { cloudMedia, startCloudBridge } from "./cloud";
+import { cloudMedia, startCloudBridge, startWorkerBridge } from "./cloud";
 import { type HubOpts, dpopRefusal, hubFetch, rootAuth, stepUpSource, takeTotpFlag, tokenState } from "./hub";
 import { superviseTerm } from "./term";
-import { adoptCloudUrl, clockSkewMs, readHubToml } from "./sync";
+import { adoptCloudUrl, clearPullDebounce, clockSkewMs, readHubToml } from "./sync";
 import { judgeAccuracy, judgeMayDecide, level, needsApproval, newerParkedCopy, newestParkedCopies, noteStuckRoutine, proposeBatch, resolveProposals, retireParkedCopy, retireUnrunnableCopy, retireUnrunnableProposed, routineParkedOnDecision, routineQueued, routinesAwaitingApproval, supersedeProposed } from "./autonomy";
 import { AGENT_CLIS, L, cliName, allowedClis, cliPolicy, executionModel, failoverAllowed, cliHintPatch, fleetClis, idTagFor, isPrimary, knownHostCaps, knownWorkers, pausedTags, unrunnableReason, whyUnservable, runningRev, runningRelease, setApprovalGate, setIdTag, normalizeRequires, TAG_GLOSSARY } from "./core";
 import { acpRun } from "./acp-run";
@@ -235,7 +235,7 @@ function runRoutines(cfg: Cfg, host: string, primary: boolean) {
 // ------------------------------------------------------------------ task processing
 const pendingRoute: string[] = [];
 const judgingIds = new Set<string>(); // decision-card judge calls in flight across ticks
-const cancelled = new Set<string>(); // tasks the owner cancelled while their agent ran // decisions opened by workers, routed by the next tick
+export const cancelled = new Set<string>(); // tasks the owner cancelled while their agent ran // decisions opened by workers, routed by the next tick
 export async function processTask(path: string, cfg: Cfg, host: string) {
   let { meta, body } = readDoc(path);
   runStarted.set(meta.id, meta.started);
@@ -285,6 +285,8 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
     capturedSessionId = undefined;
     for (const k of SESSION_KEYS) delete meta[k];
   };
+  const addedRunning = !runningIds.has(meta.id);
+  if (addedRunning) runningIds.add(meta.id);
   try {
   const promptMeta = { ...meta, workspace: cwd };
   const recoveryNote = meta.requeue_note ? `\n\n> ${meta.requeue_note}\n` : "";
@@ -293,17 +295,24 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
   let unclassified: { cli: string; out: string; model: string; account: string } | null = null; // an earlier CLI failed before a result; counts if the next CLI hits quota
   const tried = new Set<string>(); // accounts this run already used, so a broken CLI cannot bounce the run back to itself
   const acctKey = (a: { cli: string; name: string }) => `${a.cli}\0${a.name}`;
-  for (let hop = 0; ; hop++) { // quota / login trouble or a CLI that dies before a result: switch account or CLI on this host instead of waiting it out
+  const interrupted = () => cancelled.has(meta.id) || steered.has(meta.id);
+  let failHops = 0, steers = 0, steeredResume = false;
+  for (;;) { // quota / login trouble or a CLI that dies before a result: switch account or CLI on this host instead of waiting it out
     if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // cancelled before this hop: do not start it
     cli = acct.cli;
-    const model = executionModel(cfg, cli) || "default";
+    const resolvedModel = executionModel(cfg, cli, meta);
+    const model = resolvedModel || "default";
     meta.cli_used = cli; meta.model = model; meta.account = acct.name;
     let coldAttachPromise: Promise<string> | null = null;
+    let allowResume = false;
     await locked(async () => {
       body += ownerAdded(); // this run starts with it
+      runningBodyLen.set(meta.id, body.length);
       if (existsSync(path)) writeDoc(path, meta, body); // the app shows which model runs it
       journal(host, `▶ ${meta.id} ${agentName(agent)}/${cli}: ${meta.title}`);
-      if (!(hop === 0 && canResumeSession(meta, { cli, host, cwd, model }, cfg))) {
+      allowResume = (failHops === 0 && steers === 0) || steeredResume;
+      const willResume = allowResume && canResumeSession(meta, { cli, host, cwd, model }, cfg);
+      if (!willResume) {
         const snapBody = body;
         coldAttachPromise = localAttachments(snapBody, (p) => cloudMedia(cfg, p));
         coldAttachPromise.catch(() => {}); // handled even if the run is cancelled before it is awaited
@@ -351,8 +360,9 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
     };
     const runEnv = { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent, ...cargoEnv };
     const rb = claudeRules();
-    const resumeAllowed = hop === 0 && canResumeSession(meta, { cli, host, cwd, model }, cfg);
-    if (hop === 0 && !resumeAllowed && meta.session_id) clearSession();
+    const resumeAllowed = allowResume && canResumeSession(meta, { cli, host, cwd, model }, cfg);
+    steeredResume = false;
+    if (allowResume && !resumeAllowed && meta.session_id) clearSession();
     if (resumeAllowed) {
       // The delta is sliced from the raw task body (never attachment-rewritten text or prior run notes), then only
       // that new delta gets attachment rewriting and the current budget/recovery notes.
@@ -364,22 +374,41 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
       const resumeDelta = delta || `Continue ${meta.id}: ${meta.title}. Check the current state and continue from where you left off.`;
       let outcome: RunAgentOutcome | undefined;
       out = await runAgent(cli, buildResumePrompt(resumeDelta, b.note, limits, meta.gate_override ? approvalPrompt(meta.gate_override) : ""), cwd, workCfg, log, !!meta.gate_override, runEnv, true, acct,
-        { resumeSessionId: meta.session_id, onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile, onOutcome: (o) => { outcome = o; } });
-      if (resumeRunFailed(out, outcome)) {
+        { resumeSessionId: meta.session_id, onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile, model: resolvedModel, isInterrupted: interrupted, onOutcome: (o) => { outcome = o; } });
+      if (!interrupted() && resumeRunFailed(out, outcome)) {
         clearSession();
         const coldLog = log;
         promptBody = await coldPromptBody();
         if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // cancelled while its attachments came down
         out = await runAgent(cli, buildPrompt({ ...promptMeta, gate_override: meta.gate_override }, `${promptBody}${hopNote}`, cfg, b.note, limits, undefined, rb.rules), cwd, workCfg, coldLog,
-          !!meta.gate_override, runEnv, true, acct, { onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile });
+          !!meta.gate_override, runEnv, true, acct, { onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile, model: resolvedModel, isInterrupted: interrupted });
       }
     } else {
       promptBody = await coldPromptBody();
       if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // cancelled while its attachments came down
       out = await runAgent(cli, buildPrompt({ ...promptMeta, gate_override: meta.gate_override }, `${promptBody}${hopNote}`, cfg, b.note, limits, undefined, rb.rules), cwd, workCfg, log, !!meta.gate_override,
-        runEnv, true, acct, { onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile });
+        runEnv, true, acct, { onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile, model: resolvedModel, isInterrupted: interrupted });
     }
-    if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // the owner cancelled it while it ran
+    if (cancelled.has(meta.id)) { cancelled.delete(meta.id); steered.delete(meta.id); return; } // the owner cancelled it while it ran
+    if (steered.delete(meta.id)) {
+      if (steers < MAX_MID_RUN_STEERS) {
+        steers++;
+        await locked(async () => {
+          await _pull();
+          journal(host, L(`⚡ ${meta.id} steered mid-run with the owner's follow-up; resuming immediately`, `⚡ ${meta.id} 运行中收到老板纠偏/追加，已中止旧轮并立即续跑`));
+        });
+        if (capturedSessionId && supportsResume(cli) && cfg.clis?.session_resume !== false) {
+          meta.session_body_len = String(body.length);
+          steeredResume = true;
+          hopNote = "";
+        } else {
+          clearSession();
+          steeredResume = false;
+          hopNote = "\n\n> The owner redirected this task mid-run (see their latest follow-up above). First check what is already in this workspace (`git status`, `git diff`) and follow their updated instructions.\n";
+        }
+        continue;
+      }
+    }
     if (out.includes(RUN_LIMIT)) {
       const partial = parseResult(out.slice(0, out.indexOf(RUN_LIMIT)));
       if (partial.status !== "failed") { res = partial; break; }
@@ -421,17 +450,17 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
           const delta = checkpointRecoveryBody("", log, resumeAt, resumeMinutes).trim();
           let checkpointOutcome: RunAgentOutcome | undefined;
           checkpointOut = await runAgent(cli, buildResumePrompt(delta, b.note, checkpointLimits, meta.gate_override ? approvalPrompt(meta.gate_override) : ""), cwd, checkpointCfg, checkpointLog, !!meta.gate_override, checkpointEnv, true, acct,
-            { resumeSessionId: checkpointSession, onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile, onOutcome: (o) => { checkpointOutcome = o; } });
-          if (resumeRunFailed(checkpointOut, checkpointOutcome)) {
+            { resumeSessionId: checkpointSession, onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile, model: resolvedModel, isInterrupted: interrupted, onOutcome: (o) => { checkpointOutcome = o; } });
+          if (!interrupted() && resumeRunFailed(checkpointOut, checkpointOutcome)) {
             clearSession();
             checkpointOut = await runAgent(cli, buildPrompt({ ...promptMeta, gate_override: meta.gate_override }, checkpointBody, checkpointCfg, b.note, checkpointLimits, undefined, rb.rules),
-              cwd, checkpointCfg, checkpointLog, !!meta.gate_override, checkpointEnv, true, acct, { onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile });
+              cwd, checkpointCfg, checkpointLog, !!meta.gate_override, checkpointEnv, true, acct, { onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile, model: resolvedModel, isInterrupted: interrupted });
           }
         } else {
           checkpointOut = await runAgent(cli, buildPrompt({ ...promptMeta, gate_override: meta.gate_override }, checkpointBody, checkpointCfg, b.note, checkpointLimits, undefined, rb.rules),
-            cwd, checkpointCfg, checkpointLog, !!meta.gate_override, checkpointEnv, true, acct, { onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile });
+            cwd, checkpointCfg, checkpointLog, !!meta.gate_override, checkpointEnv, true, acct, { onSessionId: capture, skipSnapshot, systemPromptFile: rb.systemPromptFile, model: resolvedModel, isInterrupted: interrupted });
         }
-        if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; }
+        if (cancelled.has(meta.id)) { cancelled.delete(meta.id); steered.delete(meta.id); return; }
         const checkpoint = parseResult(checkpointOut);
         const checkpointMove = !!meta.gate_override && typeof checkpoint.move_to === "string" && checkpoint.move_to.trim().replace(/^host:/, "") !== "";
         if (checkpoint.status !== "failed" && (checkpoint.status !== "waiting" || checkpoint.wait_check || checkpointMove)) {
@@ -474,7 +503,7 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
     if (!failure) unclassified = { cli, out, model, account: acct.name };
     tried.add(acctKey(acct));
     if (failure) await reportFailure(acct, failure, out, cfg, { model: model === "default" ? undefined : model }); // puts this account on cooldown / needs-login
-    const next: typeof first | null = hop < 4 ? failoverAccount(cfg, acct, wanted, installed, crossOk, (a) => tried.has(acctKey(a))) : null;
+    const next: typeof first | null = failHops < 4 ? failoverAccount(cfg, acct, wanted, installed, crossOk, (a) => tried.has(acctKey(a)), meta) : null;
     if (next) {
       const was = `${acct.cli}/${acct.name}`;
       const why = failure === "quota" ? "out of quota" : failure === "auth" ? "needs login" : "failed before a result";
@@ -487,6 +516,7 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
       hopNote = `\n\n> Previous attempt on ${was} stopped without a task result (${failure ?? "CLI error"}). First check what is already in this workspace (\`git status\`, \`git diff\`, existing commits/branches) and continue from where it left off without redoing completed work.\n`;
       clearSession();
       acct = next;
+      failHops++;
       continue;
     }
     if (!failure) break; // every allowed CLI was tried: leave a CLI failure to the normal retry/failure path
@@ -629,6 +659,9 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
   });
   } finally {
     if (cargoLease) releaseCargoTarget(cargoLease);
+    if (addedRunning) runningIds.delete(meta.id);
+    steered.delete(meta.id);
+    runningBodyLen.delete(meta.id);
   }
 }
 
@@ -1033,6 +1066,7 @@ let draining = false;
 const inflight = new Set<Promise<unknown>>();
 const track = <T,>(p: Promise<T>) => { inflight.add(p); void p.finally(() => inflight.delete(p)).catch(() => {}); return p; };
 let stopChatModel: (() => void) | null = null;
+let stopWorkerBridge: (() => void) | null = null;
 
 async function drainAndExit(why: string, host: string) {
   if (draining) return;
@@ -1048,6 +1082,7 @@ async function drainAndExit(why: string, host: string) {
     });
   } catch {}
   stopChatModel?.();
+  stopWorkerBridge?.();
   // cover the gap until the service manager has started the next daemon and it holds its own block
   bridgeRestart();
   process.exit(0);
@@ -1190,6 +1225,36 @@ export function wakeParents(host: string, ready = new Set<string>()) {
 const runningIds = new Set<string>();
 /** The claim time of each run alive here: tells its claim from another host's claim of the same task. */
 const runStarted = new Map<string, string>();
+export const steered = new Set<string>(); // tasks soft-interrupted mid-run for an owner follow-up
+export const runningBodyLen = new Map<string, number>(); // task body length when the active run started
+const MAX_MID_RUN_STEERS = 5;
+
+/** Soft-interrupt a running task so it resumes immediately with the owner's new follow-up. */
+export function steerRunningTask(tid: string): boolean {
+  if (!runningIds.has(tid) || cancelled.has(tid) || steered.has(tid)) return false;
+  const proc = agentProcs.get(tid);
+  if (!proc) return false;
+  steered.add(tid);
+  try { proc.kill("SIGTERM"); } catch {}
+  setTimeout(() => { if (agentProcs.get(tid) === proc) try { proc.kill("SIGKILL"); } catch {} }, 5000).unref();
+  return true;
+}
+
+/** Steer any running task whose active copy gained an owner follow-up or correction (remote workers learn it on sync). */
+export function checkSteerRunning(): string[] {
+  const out: string[] = [];
+  for (const tid of runningIds) {
+    if (cancelled.has(tid) || steered.has(tid) || !agentProcs.has(tid)) continue;
+    const startLen = runningBodyLen.get(tid);
+    if (startLen === undefined) continue;
+    const f = P("tasks", "active", `${tid}.md`);
+    if (!existsSync(f)) continue;
+    const latest = readDoc(f).body;
+    const added = latest.length > startLen ? latest.slice(startLen) : "";
+    if ((added.includes(FOLLOW_UP) || CORRECTION.test(added)) && steerRunningTask(tid)) out.push(tid);
+  }
+  return out;
+}
 
 /** Waits with a wait_check: the daemon runs it itself (no agent) with backoff 2 → 3 → 5 → 10 → 20 minutes; once its exit
  * code differs from the first run, the wait is over. Human waits are checked too: that is how an event (PR merged) wakes them. */
@@ -1387,6 +1452,7 @@ export async function tick(cfg: Cfg, background = false) {
   else await refreshIdentities(cfg).catch(() => {});
   await locked(async () => {
     const synced = await _pull();
+    checkSteerRunning();
     try { writeRules(); } catch (e) { console.error(`rules.md: ${e}`); }
     heartbeat(cfg, running, sample(cfg));
     warnClockSkew(host);
@@ -1607,8 +1673,12 @@ export function planInbox(cfg: Cfg, host: string): Promise<number> {
 
 /** The daemon's sleep between ticks; `wakeDaemon` ends it early (a chat task just planned: claim it now, not next minute). */
 let wakeUp: (() => void) | null = null;
-const wakeDaemon = () => wakeUp?.();
-const nap = (ms: number) => Promise.race([Bun.sleep(ms), new Promise<void>((r) => { wakeUp = r; })]).finally(() => { wakeUp = null; });
+let wakePending = false;
+export const wakeDaemon = () => { if (wakeUp) wakeUp(); else wakePending = true; };
+export const nap = (ms: number) => {
+  if (wakePending) { wakePending = false; return Promise.resolve(); }
+  return Promise.race([Bun.sleep(ms), new Promise<void>((r) => { wakeUp = r; })]).finally(() => { wakeUp = null; });
+};
 
 async function planNow(cfg: Cfg, host: string): Promise<number> {
   await fastPlanInbox(cfg, host);
@@ -1634,7 +1704,9 @@ For each task decide:
   Tags: ${Object.entries(TAG_GLOSSARY).map(([k, d]) => `${k} = ${d}`).join("; ")}.
 - cli: "claude" for engineering, debugging, design, UI or judgement; "codex" for routine triage, monitoring, reports, first-pass reviews${clis.filter((c) => !["claude", "codex"].includes(c)).map((c) => `; "${c}" only when the task asks for ${cliName(c)}`).join("")}.
   A suggestion only — never pick against an agent's fixed CLI below. Installed in this fleet: ${clis.join(", ") || "(unknown)"}; never suggest another.
-- difficulty: "hard" or "normal".
+- difficulty: "light" | "normal" | "hard".
+  "light" ONLY for quick read-only checks, status lookups, routine triage, or tiny doc/config tweaks.
+  "normal" for standard coding/PRs; "hard" for complex engineering/debugging.
 ${fixed.size ? `\nAgent CLI (the owner's setting — not yours to change):\n${[...fixed].map(([a, c]) => `- ${a}: fixed to ${c.join(" → ")} (leave cli out)`).join("\n")}\n` : ""}
 
 ${channelPrompt()}
@@ -1669,7 +1741,7 @@ Reply with exactly one fenced json block: {"<task id>": {"requires": "", "cli": 
       const channelSlugs = taskChannels(meta, v.channels);
       writeDoc(t.p, { ...meta, channels: channelSlugs, requires: req, ...(soft.length ? { soft_pins: soft.join(",") } : {}),
         ...cliHintPatch(meta, per, v.cli, clis),
-        ...(v.difficulty === "hard" ? { difficulty: "hard" } : {}), planned: now() }, body);
+        ...(v.difficulty === "hard" ? { difficulty: "hard" } : v.difficulty === "light" ? { difficulty: "light" } : {}), planned: now() }, body);
       // what will actually run — plus the planner's raw answer when the owner's policy overruled it, so it stays traceable
       const run = allowedClis(readDoc(t.p).meta, cfg);
       journal(host, `🧭 ${t.meta.id} planned: ${req || "any host"} · ${run.join(" → ")}${hint && hint !== run[0] ? ` (planner said ${hint})` : ""}`);
@@ -1694,7 +1766,7 @@ export const closeTask = (host: string, tid: string, done = false) => locked(asy
   const f = P("tasks", where, `${tid}.md`);
   const { meta, body } = readDoc(f);
   if (where === "active" && meta.claimed_by && meta.claimed_by !== host) return `running on ${meta.claimed_by}`;
-  if (runningIds.has(tid)) cancelled.add(tid); // with no run alive the mark would drop the next one after a reopen
+  if (runningIds.has(tid)) { cancelled.add(tid); steered.delete(tid); } // with no run alive the mark would drop the next one after a reopen
   agentProcs.get(tid)?.kill("SIGTERM");
   if (done) writeDoc(P("tasks", "done", `${tid}.md`), { ...meta, claimed_by: undefined, finished: now(), wake_at: undefined },
     `${body}\n\n## Done ${now()}\nThe owner marked this task done (finished it himself).\n`);
@@ -1746,6 +1818,7 @@ async function daemon(cfg: Cfg) {
     await _commitPush(`[${host}] settings: ${summary.slice(0, 60)}`);
   }));
   if (isPrimary(cfg, host)) startCloudBridge(cfg);
+  else stopWorkerBridge = startWorkerBridge(cfg, () => { clearPullDebounce(); wakeDaemon(); });
   superviseTerm(host, { load: loadConfig }); // remote terminal in Home: where config.local.toml or the owner (Settings → Machines) switched it on (src/term.ts)
   // optional Slack watch (Settings → Slack): one Socket Mode connection, no AI until a message concerns the owner (src/slack.ts)
   if (isPrimary(cfg, host)) superviseSlack(host, (fn) => locked(async () => { await _pull(); if (fn() !== null) await _commitPush(`[${host}] slack batch`); }));
@@ -1773,6 +1846,8 @@ async function daemon(cfg: Cfg) {
       addFollowUp(f, text, dir === "waiting"); // a waiting one is acted on now, not when its wait ends
       journal(host, `💬 ${tid} owner added${dir === "waiting" ? " (woken from waiting)" : ""}: ${text.slice(0, 80)}`);
       await _commitPush(`[${host}] chat follow-up ${tid}`);
+      if (dir === "waiting") wakeDaemon();
+      if (dir === "active") steerRunningTask(tid);
       return String(meta.title ?? tid);
     }
     return "";

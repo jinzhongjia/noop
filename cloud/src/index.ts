@@ -75,6 +75,8 @@ const json = (d: unknown, status = 200) => Response.json(d, { status });
 const CHUNK = 1_000_000; // SQLite row limit is 2 MB
 const MAX_MEDIA = 30_000_000;
 const STALE_MS = 3 * 60_000;
+export const isWorkerWakePath = (path: string): boolean =>
+  /^tasks\/(?:inbox|active)\/T-[^/]+\.md$/.test(path) || path === "fleet/login.json" || path === "settings.json";
 // Free-plan budget (cloud/src/budget.ts): every request and every row read/written is metered below.
 const SHEDDABLE = new Set(["system", "daemon", "notice"]);
 const HOT = new Set(["status", "host_seen", "prs"]), HOT_PERSIST_MS = 5 * 60_000;
@@ -402,7 +404,7 @@ export class Hub extends DurableObject<Env> {
   level(): "ok" | "lean" | "shed" { const f = this.used(); return f < LEAN ? "ok" : f < SHED ? "lean" : "shed"; }
   usageView() {
     return { ...this.today(), level: this.level(), dailyWriteBudget: this.writeBudget(), dbBytes: this.ctx.storage.sql.databaseSize, free: FREE, target: TARGET,
-      sockets: { owner: this.ctx.getWebSockets("owner").length, host: this.ctx.getWebSockets("host").length } };
+      sockets: { owner: this.ctx.getWebSockets("owner").length, host: this.ctx.getWebSockets("host").length, worker: this.ctx.getWebSockets("worker").length } };
   }
 
   get(k: string): any {
@@ -586,6 +588,17 @@ export class Hub extends DurableObject<Env> {
     for (const ws of this.ctx.getWebSockets("host")) try { ws.send(JSON.stringify({ type: "watchers", n })); } catch {}
   }
   /** Owner clients that asked for status frames (?v=2) get the dashboard pushed instead of polling for it. */
+  wakeWorkers(rev: number, paths: string[], excludeActor?: string) {
+    if (this.level() === "shed") return;
+    const wakePaths = paths.filter(isWorkerWakePath);
+    if (!wakePaths.length) return;
+    const msg = JSON.stringify({ type: "wake", rev, paths: wakePaths.slice(0, 10) });
+    const skipTag = excludeActor && HOST_NAME.test(excludeActor) ? `w:${excludeActor}` : "";
+    for (const ws of this.ctx.getWebSockets("worker")) {
+      if (skipTag && this.ctx.getTags(ws).includes(skipTag)) continue;
+      try { ws.send(msg); } catch {}
+    }
+  }
   pushStatus() {
     const s = JSON.stringify({ $status: this.statusView() });
     for (const ws of this.ctx.getWebSockets("v2")) try { ws.send(s); } catch {}
@@ -954,7 +967,9 @@ export class Hub extends DurableObject<Env> {
       const rev0 = Number(this.sql.exec("SELECT COALESCE(MAX(rev), 0) AS n FROM files").one().n);
       const r = await handleFiles(this.sql, req, url, actor);
       if (r && m === "POST") { // tasks / decisions changed → MCP resources/updated
-        const paths = this.sql.exec("SELECT path FROM files WHERE rev > ?", rev0).toArray().map((x) => String(x.path));
+        const rows = this.sql.exec("SELECT path, rev FROM files WHERE rev > ?", rev0).toArray();
+        const paths = rows.map((x) => String(x.path));
+        const rev1 = rows.reduce((max: number, x) => Math.max(max, Number(x.rev)), rev0);
         const uris = new Set<string>();
         for (const f of paths) {
           const t = f.match(/^tasks\/[^/]+\/(T-[^/]+)\.md$/)?.[1];
@@ -962,6 +977,7 @@ export class Hub extends DurableObject<Env> {
           if (f.startsWith("decisions/")) uris.add("noop://decisions");
         }
         if (uris.size) this.mcp.onChanged([...uris]);
+        if (paths.length) this.wakeWorkers(rev1, paths, actor);
       }
       if (r) return r;
     }
@@ -1356,6 +1372,14 @@ export class Hub extends DurableObject<Env> {
     if (p === "/api/host/stream") { // the daemon's hibernating socket: a nudge per inbox item instead of a long-poll
       if (who !== "machine") return json({ error: "forbidden" }, 403);
       if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
+      if (url.searchParams.get("role") === "worker") {
+        const hostName = (url.searchParams.get("host") || req.headers.get("x-noop-host") || "").trim();
+        if (!HOST_NAME.test(hostName)) return json({ error: "bad host name" }, 400);
+        for (const old of this.ctx.getWebSockets(`w:${hostName}`)) try { old.close(1000, "replaced"); } catch {}
+        const [client, server] = Object.values(new WebSocketPair());
+        this.ctx.acceptWebSocket(server, ["worker", `w:${hostName}`]);
+        return new Response(null, { status: 101, webSocket: client });
+      }
       const [client, server] = Object.values(new WebSocketPair());
       this.ctx.acceptWebSocket(server, ["host"]);
       this.touchHost();
