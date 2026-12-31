@@ -28,7 +28,8 @@ test("language = en gives English prompts and cards", () => {
   const prompt = buildPrompt({ id: "T-1", title: "x", agent: "lead" }, "b", loadConfig());
   expect(prompt).toContain("(English unless the owner writes otherwise)");
   expect(prompt).not.toContain("Simplified Chinese");
-  expect(prompt.slice(prompt.indexOf("Finish the work"))).not.toMatch(HAN); // the journal above it is data other tests wrote
+  const withoutJournal = prompt.replace(/\n# Recent fleet journal[\s\S]*?(?=\n# Resource budget)/, "");
+  expect(withoutJournal.slice(withoutJournal.indexOf("Finish the work"))).not.toMatch(HAN); // the journal is data other tests wrote
   const sys = systemPrompt();
   expect(sys).toContain("(Sabin, CEO)");
   expect(sys).not.toContain("Jason");

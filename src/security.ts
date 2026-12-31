@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { okRedirect } from "../cloud/src/mcp";
 import { parseAllowList } from "../cloud/src/ipallow";
 import { type Cfg, HOME_DIR, L, P } from "./core";
-import { FileKeyStore, OsKeyStore, keyStore } from "./dpop";
+import { FileKeyStore, type KeyStore, OsKeyStore, keyStore } from "./dpop";
 import { dpopRefusal, hubFetch, tokenState } from "./hub";
 
 /** [cloud] allow_ips (a string or a list of IPs / CIDRs), normalised to a comma-separated list.
@@ -18,7 +18,7 @@ function allowIps(cfg: Cfg): string | undefined {
 
 export type Finding = { level: "ok" | "warn" | "bad"; area: "Worker" | "本机"; text: string };
 
-export async function securityReport(cfg: Cfg, host: string, primary: boolean): Promise<Finding[]> {
+export async function securityReport(cfg: Cfg, host: string, primary: boolean, getKeyStore: () => KeyStore = keyStore): Promise<Finding[]> {
   const out: Finding[] = [];
   const add = (level: Finding["level"], area: Finding["area"], text: string) => out.push({ level, area, text });
   const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -96,12 +96,16 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
   }
 
   // ---- this machine's Noop setup
-  const ts = tokenState(cfg);
+  let ks: KeyStore | null = null;
+  let ksErr: string | null = null;
+  try { ks = getKeyStore(); } catch (e) { ksErr = (e as Error).message; }
+  const ts = ks ? tokenState(cfg) : (!token ? "none" : token.startsWith("m_") || cfg.server?.jkt ? "unbound" : "root");
   if (ts === "bound") add("ok", "本机", L(`This machine's token is bound to a device key (jkt ${String(cfg.server?.jkt).slice(0, 12)}…)`, `本机令牌已绑定设备密钥（jkt ${String(cfg.server?.jkt).slice(0, 12)}…）`));
   else if (ts === "unbound") add("warn", "本机", L("This machine's token is not bound to a device key (made before DPoP, or the key file is missing): run noop init to log in again", "本机令牌没有绑定设备密钥（DPoP 之前签发的，或密钥文件丢了）：运行 noop init 重新登录"));
   else if (ts === "root") add("bad", "本机", L("A root-style key (HUB_TOKEN) is saved on this machine in plain text and is not bound to a device key: log in with noop init (it removes the saved key), keep the root key only in the Worker secret and your password manager", "本机明文保存着根密钥（HUB_TOKEN），且没有绑定设备密钥：运行 noop init 登录（会删除已保存的密钥），根密钥只放在 Worker secret 和密码管理器里"));
-  const ks = keyStore();
-  if (ks instanceof OsKeyStore) {
+  if (ksErr || !ks) {
+    add("bad", "本机", L(`No OS secret store is available for the device key: ${ksErr ?? "unavailable"}`, `本机没有可用的系统密钥库来保存设备密钥：${ksErr ?? "不可用"}`));
+  } else if (ks instanceof OsKeyStore) {
     if (ks.plainLeft()) add("bad", "本机", L(`A plain-text device key file is still on disk next to noop.toml (it could not be moved into ${ks.describe()}): run noop init, or delete dpop-key.json`, `磁盘上仍有明文设备密钥文件 dpop-key.json（没能迁入 ${ks.describe()}）：运行 noop init，或手动删除该文件`));
     else add("ok", "本机", L(`The device key lives in the ${ks.describe()}; no plain-text copy on disk`, `设备密钥存在 ${ks.describe()} 中，磁盘上没有明文副本`));
   } else {

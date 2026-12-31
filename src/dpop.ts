@@ -149,6 +149,7 @@ export const winDpapi: SecretBackend = {
     throw new Error(`the Windows DPAPI key could not be read (${r.err.slice(0, 160) || `exit ${r.code}`})`);
   },
   set(account, value) {
+    mkdirSync(dirname(psBlob(account)), { recursive: true });
     const r = ps("$v=[Console]::In.ReadToEnd().Trim();$e=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($v),$null,'CurrentUser');try{$s=[IO.File]::Open($f,'CreateNew','Write')}catch [IO.IOException]{exit 45};try{$s.Write($e,0,$e.Length)}finally{$s.Close()}", account, value);
     if (r.code === 0) return true;
     if (r.code === 45) return false;
@@ -224,7 +225,7 @@ export function defaultKeyStore(): KeyStore {
   if (process.platform === "darwin") return new OsKeyStore(macKeychain);
   if (process.platform === "win32") return new OsKeyStore(winDpapi);
   if (process.platform === "linux") {
-    if (!Bun.which("secret-tool")) throw new Error("no secret store on this Linux host: install libsecret's secret-tool and run a Secret Service (gnome-keyring or KWallet); the device key is never kept in a plain file");
+    if (!Bun.which("secret-tool", process.env.PATH !== undefined ? { PATH: process.env.PATH } : undefined)) throw new Error("no secret store on this Linux host: install libsecret's secret-tool and run a Secret Service (gnome-keyring or KWallet); the device key is never kept in a plain file");
     return new OsKeyStore(libsecret);
   }
   throw new Error(`no OS secret store support for ${process.platform}; the device key is never kept in a plain file`);

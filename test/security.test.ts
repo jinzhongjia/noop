@@ -119,3 +119,14 @@ test("shared config.toml: secrets that sync would upload are flagged", () => {
   expect(sharedSecrets({ email: { to: "a@b.c", from: "Noop <hub@x.y>" } })).toEqual([]);
   expect(sharedSecrets({})).toEqual([]);
 });
+
+test("security check reports a bad local finding instead of throwing when no OS secret store exists", async () => {
+  const { securityReport } = await import("../src/security");
+  const out = await securityReport(
+    { server: { token: "m_" + "x".repeat(48), jkt: "abc123def456" } } as any,
+    "linux-host",
+    false,
+    () => { throw new Error("no secret store on this Linux host"); },
+  );
+  expect(out.some((f) => f.level === "bad" && f.area === "本机" && /secret store|系统密钥库/.test(f.text))).toBe(true);
+});
