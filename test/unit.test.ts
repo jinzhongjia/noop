@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { expect, spyOn, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, validEvery, waitProgressIsNew } from "../src/cli";
@@ -1103,13 +1103,13 @@ test("policies keep autonomy.md, the alphabetically first file, when the folder 
   const dir = mkdtempSync(join(tmpdir(), "noop-policies-"));
   try {
     writeFileSync(join(dir, "autonomy.md"), "MUST ASK\n" + "A".repeat(4000));
-    for (const f of ["experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), f + "\n" + "x".repeat(6000));
+    for (const f of ["experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), f + "\n" + "x".repeat(10_000));
     const out = readAll(dir, POLICY_BUDGET, POLICY_KEEP);
     expect(out).toContain("### autonomy.md\nMUST ASK"); // was the file cut away whole at 12000 (T-16282)
-    expect(out).toContain("cut to the last"); // 28k: something else is cut, and named
+    expect(out).toContain("cut to the last"); // 44k: something else is cut, and named
     expect(out).not.toContain("not shown: autonomy.md");
-    // five files of 4.5k, the 22.5k the hub had on 2026-12-28: all of it fits (T-17529)
-    for (const f of ["autonomy.md", "experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), "y".repeat(4500));
+    // five files of 6k, a little over the 27.8k the hub had on 2026-12-31: all of it fits (T-17529, T-18088)
+    for (const f of ["autonomy.md", "experiments.md", "review.md", "verification.md", "writing-code.md"]) writeFileSync(join(dir, f), "y".repeat(6000));
     expect(readAll(dir, POLICY_BUDGET, POLICY_KEEP)).not.toContain("cut to the last");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -1281,7 +1281,36 @@ test("bench lease: noop bench refuses a --max outside 1-120 minutes", async () =
   expect(await benchCmd(["--"])).toBe(2);
 });
 
-test("bench lease: noop bench pauses a registered agent only for the command", async () => {
+// `noop bench --help` used to pause every other agent on the host and then fail to find a program named --help
+test.skipIf(process.platform === "win32")("bench lease: options without a command print the usage and pause nobody", async () => {
+  const { benchCmd, registerAgent, unregisterAgent, LEASE_FILE } = await import("../src/bench");
+  const { statSync } = await import("node:fs");
+  const other = Bun.spawn(["sleep", "30"]);
+  registerAgent("T-9061", other.pid);
+  const runDir = () => statSync(dirname(LEASE_FILE())).mtimeMs; // moves when a lease is created, even one already removed
+  const before = runDir();
+  const kill = spyOn(process, "kill"), out = spyOn(console, "log").mockImplementation(() => {}), err = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    for (const flag of ["--help", "-h"]) {
+      out.mockClear();
+      expect(await benchCmd([flag])).toBe(0);
+      expect(out.mock.calls).toEqual([["usage: noop bench [--max <minutes>] -- <command…>"]]);
+    }
+    expect(err).not.toHaveBeenCalled();
+    expect(await benchCmd(["--max", "5", "true"])).toBe(2); // the `--` was forgotten
+    expect(await benchCmd(["cargo", "bench", "--", "--quick"])).toBe(2); // the `--` belongs to the measured command
+    expect(kill.mock.calls.filter(([, sig]) => sig === "SIGSTOP")).toEqual([]);
+    expect(runDir()).toBe(before);
+    expect(await benchCmd(["true"])).toBe(0); // a plain command, and options before `--`, still measure
+    expect(await benchCmd(["--max", "5", "--", "true"])).toBe(0);
+    expect(kill.mock.calls.filter(([pid, sig]) => pid === other.pid && sig === "SIGSTOP")).toHaveLength(2);
+  } finally {
+    kill.mockRestore(); out.mockRestore(); err.mockRestore();
+    unregisterAgent("T-9061", other.pid); other.kill();
+  }
+});
+
+test.skipIf(process.platform === "win32")("bench lease: noop bench pauses a registered agent only for the command", async () => {
   const { benchCmd, registerAgent, unregisterAgent, LEASE_FILE } = await import("../src/bench");
   const { existsSync } = await import("node:fs");
   const other = Bun.spawn(["sleep", "30"]);

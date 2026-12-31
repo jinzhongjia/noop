@@ -834,7 +834,6 @@ describe("channel", () => {
     expect(app.value("id:task-composer")).toBe("草稿a");
     await app.press("id:doc-attachment");
     await app.waitUntil(() => app.shows("text:Copy works on every page."));
-    await app.type("id:task-composer", "草稿");
     const draft = app.value("id:task-composer");
     await app.drag("text:Copy works on every page.", { x: 40, y: 0 });
     await app.keyboard.press("c");
@@ -863,7 +862,6 @@ describe("channel", () => {
     // the report stays closed until the user opens it
     await app.press("id:doc-attachment");
     await app.waitUntil(() => app.shows("text:All strings are translated."));
-    await app.type("id:composer", "草稿");
     const again = app.value("id:composer");
     await app.drag("text:All strings are translated.", { x: 40, y: 0 });
     await app.keyboard.press("y");

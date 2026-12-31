@@ -420,14 +420,15 @@ export function amendDecision(id: string, text: string, by: string): string | nu
   const { meta: dm, body: db } = readDoc(d);
   const tid = dm.task;
   if (!tid) return null;
-  for (const dir of ["inbox", "active", "blocked", "done"]) {
+  for (const dir of ["inbox", "active", "waiting", "blocked", "done"]) {
     const t = P("tasks", dir, `${tid}.md`);
     if (!existsSync(t)) continue;
     const { meta, body } = readDoc(t);
     const note = `\n\n## Owner correction to ${id} (${by}) — overrides the answer above\n${text}\n${chosenOptions(dm.options, text)}Do not act on the earlier answer where this contradicts it.\n`;
-    if (dir === "active") writeDoc(t, { ...meta, gate_override: undefined }, body + note);
+    // a parent parked on its followups stays there and reads the correction when they are done
+    if (dir === "active" || (dir === "waiting" && meta.children)) writeDoc(t, { ...meta, gate_override: undefined }, body + note);
     else {
-      writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined }, body + note);
+      writeDoc(P("tasks", "inbox", `${tid}.md`), { ...meta, claimed_by: undefined, status: undefined, gate_override: undefined, wake_at: undefined, wait_kind: undefined, wait_ready: undefined }, body + note);
       if (dir !== "inbox") unlinkSync(t);
     }
     const nextMeta: Record<string, string | undefined> = {

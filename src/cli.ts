@@ -8,7 +8,7 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "
 import { parseArgs } from "node:util";
 import {
   type Cfg, type HostBeat, HOME_DIR, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, atFollowupLimit, fileId, guardMemory, heartbeat, hostCaps, hostAllowsCli, hostName, journal,
-  list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, benchSlots, benchTasks, isBench, pull, readDoc, remember, workerDisabled, writeDoc,
+  list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, benchRunning, benchSlots, benchTasks, isBench, pull, readDoc, reconcileMoved, remember, workerDisabled, writeDoc,
 } from "./core";
 import { applyApprovedConfig, expireConfigCards, isConfigCard, proposeModelConfig } from "./model-proposal";
 import { amendDecision, closeDecision, commitWithdrawal, IGNORE, ignoreDecision, openCardIds, openDecision, returnIncomplete, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision, isWithdrawn, judge, tellWithdrawn, withdrawDecision } from "./decisions";
@@ -18,7 +18,7 @@ import { startScopes } from "./scope";
 import { reapTaskTmp, taskTmpEnv } from "./tasktmp";
 import { KILLED, RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, hasResultBlock, isCliFailure, parseResult, quickAsk, runAgent, runLimits } from "./runner";
 import { loadedRules, maybeCompactMemory, writeRules } from "./rules";
-import { answersFollowUp, backoffMinutes, CHECKED_FALLBACK_MIN, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta, waitReason } from "./waits";
+import { answersFollowUp, backoffMinutes, CHECKED_FALLBACK_MIN, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, moveTarget, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta, waitReason } from "./waits";
 import { benchCmd, leaseHeld, recoverLease, resetAgents } from "./bench";
 import { allowedParallel, budget, canRunHeavy, ensureDisk, heldForOwner, openTaskIds, pressureOf, sample, settling } from "./resources";
 import { homedir } from "node:os";
@@ -292,7 +292,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
       return loadedRules(process.env.CLAUDE_CONFIG_DIR);
     };
     if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // the owner cancelled it while its attachments came down
-    out = await runAgent(cli, buildPrompt(promptMeta, `${promptBody}${hopNote}`, cfg, b.note, limits, undefined, rules()), cwd, workCfg, log, !!meta.gate_override,
+    out = await runAgent(cli, buildPrompt({ ...promptMeta, gate_override: meta.gate_override }, `${promptBody}${hopNote}`, cfg, b.note, limits, undefined, rules()), cwd, workCfg, log, !!meta.gate_override,
       { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent }, true, acct);
     if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; } // the owner cancelled it while it ran
     if (out.includes(RUN_LIMIT)) {
@@ -327,11 +327,12 @@ async function processTask(path: string, cfg: Cfg, host: string) {
           checkpointAt: new Date(hardAt).toISOString(),
           hardAt: new Date(hardAt).toISOString(),
         };
-        const checkpointOut = await runAgent(cli, buildPrompt(promptMeta, checkpointBody, checkpointCfg, b.note, checkpointLimits, undefined, rules()),
+        const checkpointOut = await runAgent(cli, buildPrompt({ ...promptMeta, gate_override: meta.gate_override }, checkpointBody, checkpointCfg, b.note, checkpointLimits, undefined, rules()),
           cwd, checkpointCfg, checkpointLog, !!meta.gate_override, { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent }, true, acct);
         if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; }
         const checkpoint = parseResult(checkpointOut);
-        if (checkpoint.status !== "failed" && (checkpoint.status !== "waiting" || checkpoint.wait_check)) {
+        const checkpointMove = !!meta.gate_override && typeof checkpoint.move_to === "string" && checkpoint.move_to.trim().replace(/^host:/, "") !== "";
+        if (checkpoint.status !== "failed" && (checkpoint.status !== "waiting" || checkpoint.wait_check || checkpointMove)) {
           res = checkpoint;
           checkpointed = true;
           break;
@@ -459,17 +460,24 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     return;
   }
 
+  const move = moveTarget(meta, res, host, knownWorkers(), allowedClis(meta, cfg));
   if (delegated && children.length) { // wait for children, then wake up to consolidate
     writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, wait_reason: "task", children: children.join(",") }, body + runNote + added);
     journal(host, `🧩 ${meta.id} delegated to ${children.join(", ")}`);
+  } else if (move && "host" in move) { // the same task goes on elsewhere, so its approval goes with it; a followup would have none
+    writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...done, status: undefined, claimed_by: undefined, gate_override: meta.gate_override, host: move.host, requires: move.requires, moves: String(Number(meta.moves ?? 0) + 1), moved_owner_len: undefined },
+      `${body}${runNote}\nMoved here from ${host} with its approval. Still to do: ${res.waiting_on || "see the run above"}\n`);
+    journal(host, L(`➡️ ${meta.id} moves to ${move.host}: ${res.waiting_on ?? ""}`, `➡️ ${meta.id} 换到 ${move.host} 继续：${res.waiting_on ?? ""}`));
   } else if (res.status === "waiting") { // parked: the slot is free until the wait is over
-    const w = waitMeta(res);
+    // a refused move waits on nothing outside: it wakes on the short timer to try another way, whatever kind it named
+    if (move) res = { ...res, wait_check: undefined };
+    const w = waitMeta(move ? { wait_kind: "ci" } : res);
     const wakes = Number(meta.wakes ?? 0);
     const waitBase = await parkedWaitBase(res.wait_check || undefined, undefined, meta.id);
     // the owner's approval covers the whole task: a wait for CI before the approved merge must not revoke it
     writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, gate_override: meta.gate_override, waiting_since: meta.waiting_since || now(), parked_at: now(), wake_at: w.wake_at, wait_kind: w.kind, wait_reason: waitReason(res), wakes: wakes ? String(wakes) : undefined,
       waiting_on: res.waiting_on ?? "", wait_check: res.wait_check || undefined, wait_check_base: waitBase, wait_note: res.summary?.trim() || meta.wait_note },
-      body + runNote + `\n**Waiting on:** ${res.waiting_on ?? "?"} (${w.kind === "human" ? "wakes on the owner's answer or an event" : `check again ${w.wake_at}`})\n`);
+      body + runNote + `\n**Waiting on:** ${res.waiting_on ?? "?"} (${w.kind === "human" ? "wakes on the owner's answer or an event" : `check again ${w.wake_at}`})\n` + (move && "refused" in move ? `**Not moved:** ${move.refused}\n` : ""));
     // a stage finished before the wait: bring it to the main chat like a result, once per new summary (a recheck with nothing new stays quiet)
     if (waitProgressIsNew(answers ? { ...meta, wait_note: undefined } : meta, res)) {
       const text = `${res.summary!.trim()}\n${L("Waiting on", "等待")}: ${res.waiting_on ?? "?"}`;
@@ -501,7 +509,9 @@ async function processTask(path: string, cfg: Cfg, host: string) {
       void notify(carded(`${meta.title}\n${res.summary}`), cfg, { kind: "system", ref: meta.id, attachments: res.attachments, from: `${agentName(agent)}@${host}`, quiet: true });
     if (res.status !== "done") void track(handleFailure(meta, body, res.summary, out, cfg, host, brief));
   }
-  await _commitPush(`[${host}] ${res.status} ${meta.id}: ${meta.title}`);
+  const sent = await _commitPush(`[${host}] ${res.status} ${meta.id}: ${meta.title}`);
+  if (!sent && move && "host" in move && reconcileMoved(host))
+    await _commitPush(`[${host}] ${meta.id} moved with the owner's change`); // the owner changed the claim meanwhile; fold it in
   });
 }
 

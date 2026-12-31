@@ -25,6 +25,12 @@ export const hasLiquidGlass = isLiquidMac || isLiquidIos;
 const pillGlass = isLiquidMac ? "regular" : "clear";
 export const noBackdropBlur =
   platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31);
+/**
+ * How this system draws the surfaces that float over a conversation: Liquid Glass, a blur, or a plain fill where neither is
+ * drawn. A parameter of theirs, so a headless test, whose system has no version, can check each one.
+ */
+export type FloatingMaterial = "liquid" | "blur" | "opaque";
+const floatingMaterial: FloatingMaterial = hasLiquidGlass ? "liquid" : noBackdropBlur ? "opaque" : "blur";
 
 /**
  * X-style crystal-clear Liquid Glass pill or circular floating button.
@@ -36,30 +42,26 @@ export function clearGlassPill(opts: {
   interactive?: boolean;
   /** Semantic tint: neutral obsidian/white, accent blue (e.g. unread messages), or status color. */
   tone?: "neutral" | "accent" | "danger" | "warn";
-} = {}): ViewStyle {
+} = {}, material = floatingMaterial): ViewStyle {
   const r = opts.radius ?? 999;
   const interactive = opts.interactive ?? true;
   const tone = opts.tone ?? "neutral";
   const dark = isDark();
 
-  if (hasLiquidGlass) {
+  if (material === "liquid") {
     if (tone === "accent" || tone === "danger") {
-      const tint =
-        tone === "accent"
-          ? dark ? "rgba(10, 132, 255, 0.90)" : "rgba(0, 122, 255, 0.92)"
-          : dark ? "rgba(218, 54, 51, 0.90)" : "rgba(207, 34, 46, 0.92)";
-      const wash =
-        tone === "accent"
-          ? dark ? "rgba(10, 132, 255, 0.78)" : "rgba(0, 122, 255, 0.84)"
-          : dark ? "rgba(218, 54, 51, 0.78)" : "rgba(207, 34, 46, 0.84)";
+      // The color is the glass's own tint. A fill of it over the glass reads as a flat, solid button.
       return {
         borderRadius: r,
         borderCurve: "circular",
         borderWidth: 0,
-        backgroundColor: wash,
+        backgroundColor: "transparent",
         boxShadow: "none",
         glassEffect: interactive ? "regular interactive" : "regular",
-        glassTintColor: tint,
+        glassTintColor:
+          tone === "accent"
+            ? dark ? "rgba(10, 132, 255, 0.72)" : "rgba(0, 122, 255, 0.78)"
+            : dark ? "rgba(218, 54, 51, 0.72)" : "rgba(207, 34, 46, 0.78)",
       };
     }
     const glassTintColor =
@@ -77,9 +79,9 @@ export function clearGlassPill(opts: {
     };
   }
 
-  if (noBackdropBlur) {
+  if (material === "opaque") {
     const bg =
-      tone === "accent" ? colors.accentFill
+      tone === "accent" ? (dark ? "#0a84ff" : "#007aff") // its label is white, which the theme's own fill is close to in dark
         : tone === "danger" ? colors.danger
           : colors.popover;
     return {
@@ -97,9 +99,9 @@ export function clearGlassPill(opts: {
   // Earlier macOS/iOS, Web, Android 12+, Windows inline bars: frosted optical fallback with crisp specular rim
   const fallbackBg =
     tone === "accent"
-      ? alpha(colors.accentFill, dark ? 0.86 : 0.90)
+      ? dark ? "rgba(10, 132, 255, 0.72)" : "rgba(0, 122, 255, 0.78)"
       : tone === "danger"
-        ? alpha(colors.danger, dark ? 0.86 : 0.90)
+        ? alpha(colors.danger, dark ? 0.72 : 0.78)
         : dark ? "rgba(14, 17, 23, 0.72)" : "rgba(255, 255, 255, 0.78)";
   const rim = dark
     ? "inset 0 1px 0 rgba(255,255,255,0.22), inset 0 -0.5px 0 rgba(255,255,255,0.10), 0 4px 18px rgba(0,0,0,0.36)"
@@ -115,38 +117,27 @@ export function clearGlassPill(opts: {
 }
 
 /**
- * X-style clear Liquid Glass for the floating message composer.
- * Replaces heavily frosted `"regular"` fog with `"clear"` + calibrated dark/light `glassTintColor` on iOS 26+.
+ * Frosted Liquid Glass for the floating message composer: `"regular"` glass, whose own blur keeps the messages behind from
+ * being read, with a tint that is a little firmer while typing. Nothing is filled over the glass: a fill of the theme's
+ * color hides the material and leaves a flat grey slab (`tests/glass.test.tsx` holds this).
  */
-export function clearComposerGlass(cornerRadius: number, active = false): ViewStyle {
+export function clearComposerGlass(cornerRadius: number, active = false, material = floatingMaterial): ViewStyle {
   const dark = isDark();
-  if (isLiquidIos) {
+  if (material === "liquid") {
     return {
       borderRadius: cornerRadius,
       borderCurve: "circular",
       borderWidth: 0,
       backgroundColor: "transparent",
-      boxShadow: "none",
-      glassEffect: "clear",
-      glassTintColor: dark
-        ? (active ? "rgba(10, 13, 18, 0.52)" : "rgba(8, 10, 14, 0.44)")
-        : (active ? "rgba(255, 255, 255, 0.36)" : "rgba(255, 255, 255, 0.26)"),
+      // A hairline, without which the capsule has no edge on a white page.
+      boxShadow: dark ? "0 0 0 0.5px rgba(255,255,255,0.12)" : "0 0 0 0.5px rgba(15,23,42,0.12), 0 4px 16px rgba(15,23,42,0.08)",
+      glassEffect: "regular",
+      glassTintColor: active
+        ? (dark ? "rgba(14, 18, 24, 0.64)" : "rgba(255, 255, 255, 0.50)")
+        : (dark ? "rgba(14, 18, 24, 0.58)" : "rgba(255, 255, 255, 0.32)"),
     };
   }
-  if (isLiquidMac) {
-    return {
-      borderRadius: cornerRadius,
-      borderCurve: "circular",
-      borderWidth: 0,
-      backgroundColor: "transparent",
-      boxShadow: "none",
-      glassEffect: "clear",
-      glassTintColor: dark
-        ? (active ? "rgba(16, 20, 28, 0.56)" : "rgba(12, 15, 21, 0.48)")
-        : (active ? "rgba(255, 255, 255, 0.42)" : "rgba(255, 255, 255, 0.32)"),
-    };
-  }
-  if (noBackdropBlur) {
+  if (material === "opaque") {
     return {
       borderRadius: cornerRadius,
       borderCurve: "circular",
@@ -161,7 +152,9 @@ export function clearComposerGlass(cornerRadius: number, active = false): ViewSt
     borderCurve: "circular",
     borderWidth: 1,
     borderColor: active ? alpha(colors.accent, 0.45) : alpha(colors.text, dark ? 0.14 : 0.10),
-    backgroundColor: dark ? "rgba(18, 22, 29, 0.76)" : "rgba(255, 255, 255, 0.80)",
+    backgroundColor: active
+      ? (dark ? "rgba(20, 24, 32, 0.68)" : "rgba(255, 255, 255, 0.72)")
+      : (dark ? "rgba(18, 22, 29, 0.52)" : "rgba(255, 255, 255, 0.56)"),
     backdropFilter: "blur(24px) saturate(1.6)",
     boxShadow: dark
       ? "inset 0 1px 0 rgba(255,255,255,0.12), 0 6px 24px rgba(0,0,0,0.30)"
@@ -285,22 +278,22 @@ export function toastGlassSurface(radius = 12): ViewStyle {
   };
 }
 
+/** What a button is for; it decides the color of its glass. */
+type GlassButton = "primary" | "success" | "secondary" | "outline" | "ghost" | "danger" | "tinted";
+
+/** The label of the green button (Merge): the color itself over a light tint of it, not white on a solid block. */
+export const glassSuccessInk = (): string => (isDark() ? "#5fe3a1" : "#0b7a45");
+
 /**
- * Interactive Liquid Glass capsule button for prominent action bars (e.g., PR decision actions).
- * Uses native `glassEffect: "regular interactive"` with semantic `glassTintColor` on macOS/iOS 26+,
- * and a crisp frosted specular capsule on earlier OSes / Windows / Linux / Web.
+ * Interactive glass capsule button: native Liquid Glass on macOS and iOS 26+, a frosted capsule elsewhere. Its color is the
+ * glass's own tint. Only `primary` has a fill as well: its label is the page's color, which a tint alone may not carry.
  */
-export function liquidGlassButton(
-  variant: "primary" | "success" | "secondary" | "outline" | "ghost" | "danger" | "tinted",
-  disabled = false,
-): ViewStyle {
+export function liquidGlassButton(variant: GlassButton, disabled = false, material = floatingMaterial): ViewStyle {
   const dark = isDark();
-  if (hasLiquidGlass) {
-    // NSGlassEffectView's glassTintColor alone stays subtle over opaque panes; colored primary/success pills pair
-    // native interactive glass with a translucent color wash so both the vibrant emerald/ink tint and glass rim read cleanly.
+  if (material === "liquid") {
     const tint =
       variant === "success"
-        ? dark ? "rgba(38, 166, 100, 0.90)" : "rgba(34, 168, 97, 0.92)"
+        ? dark ? "rgba(52, 211, 138, 0.26)" : "rgba(24, 168, 102, 0.20)"
         : variant === "primary"
           ? dark ? "rgba(230, 237, 243, 0.88)" : "rgba(24, 26, 31, 0.88)"
           : variant === "danger"
@@ -308,17 +301,11 @@ export function liquidGlassButton(
             : variant === "tinted"
               ? dark ? "rgba(10, 132, 255, 0.26)" : "rgba(0, 122, 255, 0.16)"
               : dark ? "rgba(255, 255, 255, 0.08)" : "rgba(255, 255, 255, 0.56)";
-    const wash =
-      variant === "success"
-        ? dark ? "rgba(38, 166, 100, 0.78)" : "rgba(34, 168, 97, 0.86)"
-        : variant === "primary"
-          ? dark ? "rgba(230, 237, 243, 0.84)" : "rgba(24, 26, 31, 0.82)"
-          : "transparent";
     return {
       borderRadius: 999,
       borderCurve: "circular",
       borderWidth: 0,
-      backgroundColor: wash,
+      backgroundColor: variant === "primary" ? (dark ? "rgba(230, 237, 243, 0.84)" : "rgba(24, 26, 31, 0.82)") : "transparent",
       boxShadow: "none",
       glassEffect: disabled ? "regular" : "regular interactive",
       glassTintColor: tint,
@@ -326,7 +313,7 @@ export function liquidGlassButton(
   }
   const bg =
     variant === "success"
-      ? colors.prApproved
+      ? dark ? "rgba(52, 211, 138, 0.20)" : "rgba(24, 168, 102, 0.16)"
       : variant === "primary"
         ? colors.accentFill
         : variant === "danger"
@@ -335,7 +322,7 @@ export function liquidGlassButton(
             ? colors.buttonTinted
             : dark ? "rgba(255, 255, 255, 0.09)" : "rgba(255, 255, 255, 0.82)";
   const rim =
-    variant === "success" || variant === "primary"
+    variant === "primary"
       ? (dark
           ? "inset 0 1px 0 rgba(255,255,255,0.22), 0 2px 10px rgba(0,0,0,0.30)"
           : "inset 0 1px 0 rgba(255,255,255,0.28), 0 2px 10px rgba(15,23,42,0.12)")
@@ -347,7 +334,7 @@ export function liquidGlassButton(
     borderCurve: "circular",
     borderWidth: 0,
     backgroundColor: bg,
-    ...(noBackdropBlur ? {} : { backdropFilter: "blur(20px) saturate(1.6)" }),
+    ...(material === "opaque" ? {} : { backdropFilter: "blur(20px) saturate(1.6)" }),
     boxShadow: rim,
   };
 }

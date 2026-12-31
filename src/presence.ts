@@ -28,9 +28,12 @@ export function idleMs(now = Date.now(), read = ioreg): number | null {
   return inputAt == null ? null : now - inputAt;
 }
 
-/** Input within the last ten minutes, on a Mac not marked `[host] unattended = true`. False where it cannot be told. */
-export function ownerActive(cfg: Cfg, platform = process.platform, idle: () => number | null = idleMs): boolean {
-  if (platform !== "darwin" || cfg.host?.unattended === true) return false;
+/** Input within the last ten minutes; false on a Mac marked `[host] unattended = true`. Undefined where it cannot be told
+ *  (Linux, Windows, no answer from ioreg): the governor then holds nothing back, and the heartbeat leaves the field out,
+ *  because a `false` there was read as "the owner is away" from a Linux machine nobody had looked at (T-J1240). */
+export function ownerActive(cfg: Cfg, platform: string = process.platform, idle: () => number | null = idleMs): boolean | undefined {
+  if (platform !== "darwin") return undefined;
+  if (cfg.host?.unattended === true) return false;
   const ms = idle();
-  return ms != null && ms < PRESENT_MS;
+  return ms == null ? undefined : ms < PRESENT_MS;
 }

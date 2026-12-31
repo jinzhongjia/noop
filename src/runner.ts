@@ -3,7 +3,7 @@ import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
 import { prioritized } from "./priority";
 import { scoped } from "./scope";
 import { usesTaskTmp } from "./tasktmp";
-import { stallCheck, suspendedMs } from "./stall";
+import { quietLimitMinutes, stallCheck, suspendedMs } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import type { WaitReason } from "./waits";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -17,7 +17,7 @@ import {
   type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, signature,
   promptStdin,
 } from "./core";
-import { claudeDisallowed, opencodeDenies } from "./gates";
+import { approvalPrompt, claudeDisallowed, opencodeDenies } from "./gates";
 import { devinRunConfig, devinUserConfig, type DevinPolicy } from "./devin-config";
 import { selfCommand } from "./self";
 import { beginRunSnapshot } from "./snapshot";
@@ -39,6 +39,8 @@ export type Result = {
   wait_kind?: "human" | "ci" | "event";
   wait_reason?: WaitReason;
   wait_until?: string;
+  /** An approved task that needs another machine continues there (backend/src/waits.ts `moveTarget`). */
+  move_to?: string;
   summary: string;
   question?: string;
   options?: string[];
@@ -171,6 +173,8 @@ Working directory: ${workspaceNote(meta, ROOT)}   Host capabilities: ${meta.host
 Priority: ${meta.priority}   Source: ${meta.source}
 
 ${body}
+
+${approvalPrompt(meta.gate_override)}
 
 ${RESULT_SPEC()}${atFollowupLimit(meta, cfg) ? FOLLOWUP_LIMIT_NOTE : ""}`;
 }
@@ -535,7 +539,6 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   const acp = cli === "devin" || cli === "agy" ? acpLaunch(cli, cfg, gateOverride) : { args: [] as string[], dir: undefined };
   const cmd = accountArgv(cliCommand(cli, cfg, gateOverride, [...mcp.args, ...acp.args]), extraEnv);
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
-  const stallMs = (cfg.clis?.stall_minutes ?? 20) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
   if (cli === "opencode" && !Array.isArray(cfg.clis?.opencode?.command))
     mcp.env = opencodeEnv(cfg, gateOverride, mcp.env, opencodeAgents(existsSync(dir) ? dir : ROOT, { ...process.env, ...mcp.env, ...extraEnv }));
@@ -568,6 +571,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   const json = cmd.includes("stream-json") || codexJson || opencodeJson || acpJson;
   const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined), plan: undefined as PlanItem[] | undefined };
   const inFlight = new Map<string, string>(); // tool_use id → tool name, until its result comes back
+  let background = 0; // commands and sub-agents Claude left running in the background: each event carries the full list
   let resultText: string | undefined, assistantText = "", turnErrors = "", seenTurnError = "";
   let promptBlocked = false;
   const touch = () => {
@@ -638,6 +642,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
       return line;
     }
     if (e.type === "system" && e.subtype === "init" && e.model) act.model = String(e.model);
+    if (e.type === "system" && e.subtype === "background_tasks_changed" && Array.isArray(e.tasks)) background = e.tasks.length;
     if (e.type === "assistant") {
       if (e.message?.model && !e.parent_tool_use_id) act.model = String(e.message.model);
       if (typeof e.error === "string" && e.error) {
@@ -699,7 +704,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     return all;
   };
 
-  let stalled = false, timedOut = false;
+  let stalled: number | undefined, timedOut = false; // stalled: the quiet minutes it was stopped after (0 is a valid limit)
   // A work deadline is a checkpoint signal, not a quiet-process stall: the caller gets the reserved recovery window.
   // time spent paused by a measurement, or asleep with the host, is not the agent's: the deadline moves out by it
   const startedAt = Date.now();
@@ -728,9 +733,10 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     const lease = leaseHeld();
     if (lease) sleepState.lastActivity = Date.now(); // a measurement holds the host (src/bench.ts): quiet is expected
     if (lease?.paused.includes(proc.pid)) pausedMs += 30_000; // only time this agent was actually stopped moves its deadline
-    const quiet = stallCheck(sleepState, Date.now(), 30_000, stallMs);
+    const limit = quietLimitMinutes(cfg.clis, background);
+    const quiet = stallCheck(sleepState, Date.now(), 30_000, limit * 60_000);
     act.at = sleepState.lastActivity;
-    if (!slow && quiet) { stalled = true; proc.kill(); }
+    if (!slow && quiet) { stalled = limit; proc.kill(); }
   }, 30_000);
   const [raw, err] = await Promise.all([read(proc.stdout, json, true), read(proc.stderr, false)]);
   const code = await proc.exited;
@@ -745,7 +751,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     : response;
   const out = json ? text + turnErrors : raw;
   if (timedOut) return `${out}${RUN_LIMIT} hit the ${Math.round(timeoutMs / 60_000)}-minute work limit${act.step ? `; last step: ${act.step}` : ""}`;
-  if (stalled) return `${out}${STALLED} no output for ${Math.round(stallMs / 60_000)} minutes${act.step ? `; last step: ${act.step}` : ""}`;
+  if (stalled !== undefined) return `${out}${STALLED} no output for ${Math.round(stalled)} minutes${act.step ? `; last step: ${act.step}` : ""}`;
   // A provider occasionally answers with an empty completion (no text, no tool call, exit 0) and Claude Code's own
   // "no visible output" retry gets nothing either. That is a flake of the tool chain, not the task failing: rerun the
   // same prompt once, and never hand the empty run back to the caller as the task's result.

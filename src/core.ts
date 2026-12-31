@@ -111,9 +111,55 @@ export const pull = (opts?: Parameters<typeof sync.pull>[0]) => locked(() => _pu
 export const _pull = async (opts?: Parameters<typeof sync.pull>[0]): Promise<boolean> => {
   collectNotes(); // first: the pull may bring the deletion of that path, and the remote side wins
   const ok = await sync.pull(opts);
+  reconcileMoved(); // local only: a pull may have restored a moved task's active copy, even when the pull failed part-way
   collectNotes(); // and those other machines pushed
   return ok;
 };
+
+/** A move writes the queued copy (with its approval) and removes the active copy; when that push fails, the hub still
+ *  holds the active copy, and a later pull brings it back — as the owner amended it, without the approval they withdrew.
+ *  Fold what the active copy gained into the queued copy (their words, and the approval as it now stands) and drop it,
+ *  before the reaper or a claim on the target can lose the correction or run with the withdrawn approval. A move bumps
+ *  `moves` and keeps `started`; a requeue keeps `moves` unchanged, so a requeued task never matches. */
+export function reconcileMoved(host = hostName(loadConfig())): boolean {
+  let folded = false;
+  for (const p of list(P("tasks", "active"), /^T-.*\.md$/)) {
+    const id = fileId(p), queued = P("tasks", "inbox", `${id}.md`);
+    if (!existsSync(queued)) continue;
+    const active = readDoc(p), inbox = readDoc(queued);
+    if (!active.meta.id || active.meta.id !== inbox.meta.id) continue;
+    // a move bumps `moves` and keeps `started`; a requeue leaves `moves` unchanged. Some sync-restored copies lose
+    // their claim metadata (claimed_by is gone) but still carry the move note; those belong to the move too.
+    const movedAhead = inbox.meta.moves !== undefined && Number(inbox.meta.moves) === Number(active.meta.moves ?? 0) + 1;
+    const restoredBesideMove = !active.meta.claimed_by && inbox.body.includes("\nMoved here from ");
+    if (!movedAhead && !restoredBesideMove) continue;
+    if ((active.meta.started ?? "") !== (inbox.meta.started ?? "")) continue;
+    // the queued copy is the request plus the move note; the owner appends after the request, so split at the divergence
+    let i = 0;
+    const n = Math.min(inbox.body.length, active.body.length);
+    while (i < n && inbox.body.charCodeAt(i) === active.body.charCodeAt(i)) i++;
+    let added = "";
+    if (i < active.body.length) {
+      // both additions open with the same section marker; back up to that shared head so the heading stays whole
+      const SECTION = "\n\n## ";
+      const head = active.body.lastIndexOf(SECTION, i);
+      added = active.body.slice(head >= 0 && i - head <= SECTION.length ? head : i);
+    }
+    // notes already folded are a prefix of the active copy's additions (they only grow); append only what is beyond it,
+    // so a repeated correction keeps its own place and a restored copy of the same active file adds nothing twice
+    const seen = Number(inbox.meta.moved_owner_len ?? 0);
+    const body = added.length > seen ? inbox.body + added.slice(seen) : inbox.body;
+    // an approval withdrawn on the active copy is withdrawn for the move too; never grant one back from the stale copy
+    const gate_override = active.meta.gate_override === undefined ? undefined : inbox.meta.gate_override;
+    writeDoc(queued, { ...inbox.meta, gate_override, moved_owner_len: added.length > seen ? String(added.length) : inbox.meta.moved_owner_len }, body);
+    unlinkSync(p);
+    journal(host, L(`↩️ ${id}: folded the owner's late change into the moved copy (approval ${gate_override ?? "cleared"})`,
+      `↩️ ${id}：把老板后来的修改并入已移动的副本（审批 ${gate_override ?? "已清除"}）`));
+    folded = true;
+  }
+  return folded;
+}
+sync.setAfterPull(() => { reconcileMoved(); });
 
 /** Files among the open tasks that have no `id` are not tasks. An agent adds a note to a task that has just moved to another
  *  folder, and its append creates a new file holding only that note. Requeued like a task, one became
@@ -830,10 +876,12 @@ export const claim = (path: string, host: string) => locked(() => _claim(path, h
 async function _claim(path: string, host: string): Promise<string | null> {
   collectNotes(); // the claim writes active/<id>.md over whatever is there
   if (!existsSync(path)) return null;
+  reconcileMoved(host); // a claim must never overwrite a restored active copy beside this queued one, or take its stale approval
+  if (!existsSync(path)) return null;
   const raw = readFileSync(path);
   const { meta, body } = readDoc(path);
   const dest = P("tasks", "active", `${meta.id}.md`);
-  writeDoc(dest, { ...meta, parked: undefined, parked_noted: undefined, unservable_since: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
+  writeDoc(dest, { ...meta, parked: undefined, parked_noted: undefined, unservable_since: undefined, moved_owner_len: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
   unlinkSync(path);
   if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) {
     // The winner may have claimed the task and already moved it on (waiting, done). The commit then conflicts only on the
@@ -1058,9 +1106,11 @@ export const readMemory = (loaded = "") => readAll(P("memory"), MEMORY_BUDGET, l
 
 /** policies/ for every task and judge prompt. autonomy.md holds the must-ask list and the hard limits, and it sorts first by
  *  name, so once the folder outgrew the old 12000-character window it was the file cut away whole (15.5k on 2026-12-20,
- *  T-16282): keep it, and give the folder room for the rest (22.5k on 2026-12-28, when nsh-docs.md was cut away). */
+ *  T-16282): keep it. Every policy is in force for every task, so the budget only guards against a runaway file: raised
+ *  just past the folder's size it was outgrown again within days (22.5k on 2026-12-28, 27.8k on 2026-12-31), and each time
+ *  whole rules were missing from every prompt. */
 export const POLICY_KEEP = ["autonomy.md"];
-export const POLICY_BUDGET = 26000;
+export const POLICY_BUDGET = 40000;
 export const readPolicies = (loaded = "") => readAll(P("policies"), POLICY_BUDGET, POLICY_KEEP, loaded);
 
 /** Append-only logs (merged by line union across hosts) and archives of superseded entries: never inlined into a prompt
