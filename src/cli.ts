@@ -466,7 +466,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, wait_reason: "task", children: children.join(",") }, body + runNote + added);
     journal(host, `🧩 ${meta.id} delegated to ${children.join(", ")}`);
   } else if (move && "host" in move) { // the same task goes on elsewhere, so its approval goes with it; a followup would have none
-    writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...done, status: undefined, claimed_by: undefined, gate_override: meta.gate_override, host: move.host, requires: move.requires, moves: String(Number(meta.moves ?? 0) + 1) },
+    writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...done, status: undefined, claimed_by: undefined, gate_override: meta.gate_override, host: move.host, requires: move.requires, moves: String(Number(meta.moves ?? 0) + 1), moved_owner_len: undefined },
       `${body}${runNote}\nMoved here from ${host} with its approval. Still to do: ${res.waiting_on || "see the run above"}\n`);
     journal(host, L(`➡️ ${meta.id} moves to ${move.host}: ${res.waiting_on ?? ""}`, `➡️ ${meta.id} 换到 ${move.host} 继续：${res.waiting_on ?? ""}`));
   } else if (res.status === "waiting") { // parked: the slot is free until the wait is over

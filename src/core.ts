@@ -855,7 +855,7 @@ async function _claim(path: string, host: string): Promise<string | null> {
   const raw = readFileSync(path);
   const { meta, body } = readDoc(path);
   const dest = P("tasks", "active", `${meta.id}.md`);
-  writeDoc(dest, { ...meta, parked: undefined, parked_noted: undefined, unservable_since: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
+  writeDoc(dest, { ...meta, parked: undefined, parked_noted: undefined, unservable_since: undefined, moved_owner_len: undefined, claimed_by: host, started: now(), host_caps: hostCaps(loadConfig()).join(",") }, body);
   unlinkSync(path);
   if (await _commitPush(`[${host}] claim ${meta.id}: ${meta.title}`)) {
     // The winner may have claimed the task and already moved it on (waiting, done). The commit then conflicts only on the
