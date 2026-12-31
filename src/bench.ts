@@ -139,12 +139,21 @@ function tryAcquire(lease: Lease): boolean {
   } finally { rmSync(tmp, { force: true }); }
 }
 
+const USAGE = "usage: noop bench [--max <minutes>] -- <command…>";
+
 /** `noop bench [--max <minutes>] -- <cmd…>`: run one measurement with the rest of this host paused. */
 export async function benchCmd(args: string[]): Promise<number> {
   const sep = args.indexOf("--");
   const opts = sep >= 0 ? args.slice(0, sep) : [];
   const cmd = sep >= 0 ? args.slice(sep + 1) : args;
-  if (!cmd.length) { console.error("usage: noop bench [--max <minutes>] -- <command…>"); return 2; }
+  // No program is named `--help`: a leading dash is a request for the usage, or a `--` that is missing or misplaced.
+  // Answer it before the lease, or the whole host is paused just to fail to start it.
+  if (cmd[0]?.startsWith("-")) {
+    if (cmd[0] === "--help" || cmd[0] === "-h") { console.log(USAGE); return 0; }
+    console.error(`noop bench: options go before \`--\` and the command after it\n${USAGE}`);
+    return 2;
+  }
+  if (!cmd.length) { console.error(USAGE); return 2; }
   const mi = opts.indexOf("--max");
   const maxMin = mi >= 0 ? Number(opts[mi + 1]) : 20;
   if (!(maxMin > 0 && maxMin <= MAX_LEASE_MIN)) { console.error(`noop bench: --max takes 1-${MAX_LEASE_MIN} minutes`); return 2; }
