@@ -90,21 +90,32 @@ const cases: Record<string, string> = {
     };
     await run({ status: "waiting", summary: "no login", waiting_on: "cargo publish", move_to: "macbook" });
     assert.equal(readDoc(file("inbox", "T-9709")).meta.gate_override, "D-9709");
+    const base = "Publish foo 1.2.0.\\n";
+    const note = (t) => "\\n\\n## Owner correction to D-9709 (owner) — overrides the answer above\\n" + t + "\\nDo not act on the earlier answer where this contradicts it.\\n";
     // the move's push failed offline; the owner amends the active copy that is still on the hub, taking the approval away
-    writeDoc(file("active", "T-9709"), { ...claimMeta, gate_override: undefined }, "Publish foo 1.2.0.\\n\\n## Owner correction to D-9709 (owner) — overrides the answer above\\ndo not publish\\nDo not act on the earlier answer where this contradicts it.\\n");
+    writeDoc(file("active", "T-9709"), { ...claimMeta, gate_override: undefined }, base + note("do not publish"));
     await core.locked(() => core._pull()); // the pull restores that active copy beside the moved one
-    const { meta, body } = readDoc(file("inbox", "T-9709"));
-    assert.deepEqual([meta.gate_override, meta.host], [undefined, "macbook"]);
-    assert.match(body, /do not publish/);
+    const first = readDoc(file("inbox", "T-9709"));
+    assert.deepEqual([first.meta.gate_override, first.meta.host], [undefined, "macbook"]);
+    assert.match(first.body, /\\n\\n## Owner correction to D-9709/); // the heading stays whole
+    assert.match(first.body, /do not publish/);
     assert.ok(!existsSync(file("active", "T-9709")));
-    // and a stale approved active copy never brings an approval back that the moved copy already lost
-    writeDoc(file("active", "T-9709"), claimMeta, "Publish foo 1.2.0.\\n\\n## Owner correction to D-9709 (owner) — overrides the answer above\\ndo not publish\\nDo not act on the earlier answer where this contradicts it.\\n");
-    const lost = readDoc(file("inbox", "T-9709"));
-    writeDoc(file("inbox", "T-9709"), { ...lost.meta, gate_override: undefined }, lost.body + "\\n\\n## Owner correction to D-9709 (owner) — overrides the answer above\\nstill do not publish\\n");
+    // a stale approved active copy, now carrying repeated corrections (the last repeats an earlier one), arrives again
+    const corrections = ["do not publish", "Use production", "Use sandbox", "Use production"];
+    const latest = base + corrections.map(note).join("");
+    writeDoc(file("active", "T-9709"), claimMeta, latest);
+    await core.locked(() => core._pull());
+    const merged = readDoc(file("inbox", "T-9709"));
+    assert.equal(merged.meta.gate_override, undefined, "a stale approval was revived");
+    assert.equal(merged.body.split("## Owner correction to D-9709").length - 1, 4);
+    assert.ok(merged.body.indexOf("Use sandbox") < merged.body.lastIndexOf("Use production"), "a repeated correction lost its place");
+    // the same active copy restored once more is idempotent
+    writeDoc(file("active", "T-9709"), claimMeta, latest);
+    await core.locked(() => core._pull());
+    const again = readDoc(file("inbox", "T-9709"));
+    assert.equal(again.meta.gate_override, undefined);
+    assert.equal(again.body.split("## Owner correction to D-9709").length - 1, 4, "a restored copy added its notes twice");
     await run({ status: "done", summary: "not run here" });
-    const folded = readDoc(file("inbox", "T-9709"));
-    assert.equal(folded.meta.gate_override, undefined);
-    assert.equal(folded.body.split("## Owner correction to D-9709").length - 1, 2, "a note already folded was appended again");
     assert.equal(prompts.length, 1, "the moved task ran on its origin host");`,
   "a changed answer reaches a parked task and closes its gate": `
     const { amendDecision } = await import("./src/decisions");

@@ -136,17 +136,18 @@ export function reconcileMoved(host = hostName(loadConfig())): boolean {
     while (i < n && inbox.body.charCodeAt(i) === active.body.charCodeAt(i)) i++;
     let added = "";
     if (i < active.body.length) {
-      // both additions open with "\n\n## "; back up to that shared head so the marker stays whole
-      const head = active.body.lastIndexOf("\n\n## ", i);
-      added = active.body.slice(head >= 0 && head + 6 <= i ? head : i);
+      // both additions open with the same section marker; back up to that shared head so the heading stays whole
+      const SECTION = "\n\n## ";
+      const head = active.body.lastIndexOf(SECTION, i);
+      added = active.body.slice(head >= 0 && head + SECTION.length <= i ? head : i);
     }
-    // a failed push can bring the same active copy back with notes already folded: append only the sections it lacks
-    let body = inbox.body;
-    for (const part of added ? added.split(/(?=\n\n## )/).filter(Boolean) : [])
-      if (!body.includes(part.trimEnd())) body += part;
+    // notes already folded are a prefix of the active copy's additions (they only grow); append only what is beyond it,
+    // so a repeated correction keeps its own place and a restored copy of the same active file adds nothing twice
+    const seen = Number(inbox.meta.moved_owner_len ?? 0);
+    const body = added.length > seen ? inbox.body + added.slice(seen) : inbox.body;
     // an approval withdrawn on the active copy is withdrawn for the move too; never grant one back from the stale copy
     const gate_override = active.meta.gate_override === undefined ? undefined : inbox.meta.gate_override;
-    writeDoc(queued, { ...inbox.meta, gate_override }, body);
+    writeDoc(queued, { ...inbox.meta, gate_override, moved_owner_len: added.length > seen ? String(added.length) : inbox.meta.moved_owner_len }, body);
     unlinkSync(p);
     journal(host, L(`↩️ ${id}: folded the owner's late change into the moved copy (approval ${gate_override ?? "cleared"})`,
       `↩️ ${id}：把老板后来的修改并入已移动的副本（审批 ${gate_override ?? "已清除"}）`));
