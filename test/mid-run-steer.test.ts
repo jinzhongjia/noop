@@ -117,9 +117,12 @@ test("a mid-run follow-up steers a resumable CLI and resumes with only the new d
     expect(resumedInput).not.toContain("original request alpha-0123456789");
     expect(resumedInput).not.toContain("# Task ");
 
-    const journal = existsSync(P("journal")) ? readFileSync(join(P("journal"), `${new Date().toLocaleDateString("sv-SE")}.md`), "utf8") : "";
+    const journal = existsSync(P("journal"))
+      ? readFileSync(join(P("journal"), `${new Date().toLocaleDateString("sv-SE")}.md`), "utf8")
+          .split("\n").filter((line) => line.includes(id)).join("\n")
+      : "";
     expect(journal).toMatch(/steered mid-run|运行中收到老板纠偏/);
-    expect(journal).not.toMatch(/stalled|failed before a result/);
+    expect(journal).not.toMatch(/\bstalled\b|failed before a result|没有动静/);
     const stateFile = join(HOME_DIR, "accounts", "state.json");
     if (existsSync(stateFile)) {
       const state = JSON.parse(readFileSync(stateFile, "utf8"));
