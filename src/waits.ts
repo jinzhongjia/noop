@@ -129,7 +129,7 @@ const MAX_MOVES = 3;
 /** Where an approved task that returned "waiting" with `move_to` continues, or why it stays. Undefined: it did not ask, or
  *  holds no approval, and then a followup does the same job. A machine that sleeps between two heartbeats is fine, the task
  *  queues for it; one not seen for a day may be gone for good, and nothing would ever take the task there. */
-export function moveTarget(meta: Record<string, string | undefined>, res: { status: string; move_to?: unknown }, from: string, workers: HostBeat[], now = Date.now()):
+export function moveTarget(meta: Record<string, string | undefined>, res: { status: string; move_to?: unknown }, from: string, workers: HostBeat[], allowedClis: string[], now = Date.now()):
   { host: string; requires: string } | { refused: string } | undefined {
   const to = typeof res.move_to === "string" ? res.move_to.trim().replace(/^host:/, "") : "";
   if (res.status !== "waiting" || !to || !meta.gate_override) return undefined;
@@ -138,7 +138,12 @@ export function moveTarget(meta: Record<string, string | undefined>, res: { stat
   if (!target) return { refused: `no machine named "${to}" runs tasks` };
   if (!(now - Date.parse(target.seen) < 24 * 3600_000)) return { refused: `${to} has not been online for a day` };
   if (Number(meta.moves ?? 0) >= MAX_MOVES) return { refused: `it has moved ${MAX_MOVES} times already` };
-  const requires = reqList(meta.requires).filter((r) => !r.startsWith("host:")).join(","); // the old pin would leave it on no machine
+  // the old pin would leave it on no machine; keep any non-host alternative in the same clause
+  const requires = reqList(meta.requires)
+    .map((r) => r.split("|").map((a) => a.trim()).filter((a) => a && !a.startsWith("host:")).join("|"))
+    .filter(Boolean)
+    .join(",");
   const caps = [...target.caps, ...Object.keys(target.paused ?? {})];
+  if (!allowedClis.some((c) => caps.includes(`cli:${c}`))) return { refused: `${to} has no ${allowedClis.join("/")} CLI` };
   return matches({ ...meta, host: to, requires } as Record<string, string>, caps) ? { host: to, requires } : { refused: `${to} lacks what this task requires` };
 }

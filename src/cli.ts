@@ -331,7 +331,8 @@ async function processTask(path: string, cfg: Cfg, host: string) {
           cwd, checkpointCfg, checkpointLog, !!meta.gate_override, { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent }, true, acct);
         if (cancelled.has(meta.id)) { cancelled.delete(meta.id); return; }
         const checkpoint = parseResult(checkpointOut);
-        if (checkpoint.status !== "failed" && (checkpoint.status !== "waiting" || checkpoint.wait_check || checkpoint.move_to)) {
+        const checkpointMove = !!meta.gate_override && typeof checkpoint.move_to === "string" && checkpoint.move_to.trim().replace(/^host:/, "") !== "";
+        if (checkpoint.status !== "failed" && (checkpoint.status !== "waiting" || checkpoint.wait_check || checkpointMove)) {
           res = checkpoint;
           checkpointed = true;
           break;
@@ -459,7 +460,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
     return;
   }
 
-  const move = moveTarget(meta, res, host, knownWorkers());
+  const move = moveTarget(meta, res, host, knownWorkers(), allowedClis(meta, cfg));
   if (delegated && children.length) { // wait for children, then wake up to consolidate
     writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, wait_reason: "task", children: children.join(",") }, body + runNote + added);
     journal(host, `🧩 ${meta.id} delegated to ${children.join(", ")}`);

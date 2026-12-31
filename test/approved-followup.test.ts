@@ -146,16 +146,25 @@ for (const [name, body] of Object.entries(cases)) test.concurrent(name, async ()
 }, 120_000);
 
 test("only an approved task moves, only to a machine that can run it, and not forever", () => {
-  const workers = [{ host: "mac", caps: ["host:mac", "os:macos"], paused: { ios: "no simulator" }, seen: new Date().toISOString(), busy: 0, version: "1" }];
-  const go = (meta: Record<string, string>, move_to: unknown = "mac", status = "waiting") => moveTarget(meta, { status, move_to }, "linux", workers);
+  const seen = new Date().toISOString();
+  const workers = [
+    { host: "mac", caps: ["host:mac", "os:macos", "cli:claude"], paused: { ios: "no simulator" }, seen, busy: 0, version: "1" },
+    { host: "pc", caps: ["host:pc", "os:macos", "cli:codex"], seen, busy: 0, version: "1" },
+  ];
+  const go = (meta: Record<string, string>, move_to: unknown = "mac", status = "waiting", allowed: string[] = ["claude"]) =>
+    moveTarget(meta, { status, move_to }, "linux", workers, allowed);
   const ok = { gate_override: "D-1" };
   expect(go(ok)).toEqual({ host: "mac", requires: "" });
   expect(go({ ...ok, requires: "host:linux,os:macos,ios" }, "host:mac")).toEqual({ host: "mac", requires: "os:macos,ios" });
+  expect(go({ ...ok, requires: "host:linux|ios" }, "host:mac")).toEqual({ host: "mac", requires: "ios" });
+  expect(go({ ...ok, requires: "host:linux|host:mac" }, "host:mac")).toEqual({ host: "mac", requires: "" });
   expect(go({})).toBeUndefined();
   for (const bad of [null, 3, "", ["mac"]]) expect(go(ok, bad)).toBeUndefined();
   expect(go(ok, "mac", "done")).toBeUndefined();
   expect(go({ ...ok, requires: "os:linux" })).toHaveProperty("refused");
   expect(go(ok, "linux")).toEqual({ refused: "it already runs on linux" });
-  expect(moveTarget(ok, { status: "waiting", move_to: "mac" }, "linux", workers, Date.now() + 25 * 3600_000)).toEqual({ refused: "mac has not been online for a day" });
+  expect(moveTarget(ok, { status: "waiting", move_to: "mac" }, "linux", workers, ["claude"], Date.now() + 25 * 3600_000)).toEqual({ refused: "mac has not been online for a day" });
   expect(go({ ...ok, moves: "3" })).toHaveProperty("refused");
+  expect(go(ok, "pc")).toEqual({ refused: "pc has no claude CLI" });
+  expect(go(ok, "pc", "waiting", ["codex", "claude"])).toEqual({ host: "pc", requires: "" });
 });
