@@ -41,7 +41,7 @@ cd cloud && bunx wrangler dev --port 8799 --var HUB_TOKEN:test
 bun cloud/test/run.ts http://127.0.0.1:8799      # file sync harness (see cloud/test)
 ```
 
-The app is built with NSH v0.10.0 (the version CI's `nsh test` pins): `mise install` installs it, with the rest of the toolchain pinned in `mise.toml` (see [docs/deploy.md](docs/deploy.md)). The client's `nsh.json` is at the repository root, beside `package.json`, and names its entry (`"entry": "app/App.tsx"`; this needs an NSH nightly with `nsh.json` `entry`): run `nsh run` and `nsh test` from the root. Build the web client with `mise run build:web`. `app/dist` is not in git: `wrangler dev` and `wrangler deploy` need that build first.
+The app is built with NSH v0.12.0 (the version CI's `nsh test` pins): `mise install` installs it, with the rest of the toolchain pinned in `mise.toml` (see [docs/deploy.md](docs/deploy.md)). The client's `nsh.json` is at the repository root, beside `package.json`, and names its entry (`"entry": "app/App.tsx"`): run `nsh run` and `nsh test` from the root. Build the web client with `mise run build:web`. `app/dist` is not in git: `wrangler dev` and `wrangler deploy` need that build first.
 
 Daemon binary:
 
@@ -56,6 +56,6 @@ The task builds all five platforms (`dist/daemon/noop-<os>-<arch>`); `NOOP_BINAR
 
 Deploying the standalone Worker (with its web client), installing the daemon binary and building the native clients
 are three independent steps, written out in [docs/deploy.md](docs/deploy.md). There is no installer script. Pushing a `v*` tag
-makes `.github/workflows/release.yml` publish the daemon binaries and the macOS DMG to GitHub Releases. No machine deploys the Worker; update the Worker with `mise run deploy:worker`, and update the daemon by replacing the binary and running `noop restart`.
+makes `.github/workflows/release.yml` publish the daemon binaries and the Linux, Windows and Android clients to GitHub Releases; the macOS DMG is built on a Mac and uploaded with `mise run release:macos <tag>`. No machine deploys the Worker; update the Worker with `mise run deploy:worker`, and update the daemon by replacing the binary (or `brew upgrade noop`) and restarting `noop run` / `brew services restart noop`.
 
 Do not run tests against a production Worker or a live `DATA` directory.

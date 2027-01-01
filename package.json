@@ -7,7 +7,7 @@
     "hub": "src/cli.ts"
   },
   "scripts": {
-    "start": "bun src/cli.ts start --foreground",
+    "start": "bun src/cli.ts run",
     "tick": "bun src/cli.ts tick",
     "status": "bun src/cli.ts status",
     "check": "bunx tsc --noEmit",

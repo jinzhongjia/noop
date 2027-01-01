@@ -1,9 +1,0 @@
-- New Briefing: the conclusions worth reading, gathered in one place.
-- On Mac, the chat floats as a glass pane under a compact title bar.
-- A redrawn app icon.
-- Updates show their release notes before you install them.
-- Switch between recent reports, and zoom a report with Shift+Esc.
-- Sending from history keeps your reading place, and only others' messages count as new.
-- The Memory page folds archived memory and older precedents.
-- iPhone settings are split into pages.
-- Other fixes and improvements.

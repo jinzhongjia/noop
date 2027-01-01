@@ -33,6 +33,13 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: jdx/mise-action@v5
         with: { install_args: bun }
+      - name: Cache Bun install
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ github.job }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-bun-
       - run: mise run install
       - run: mise run check
       - run: mise run test
@@ -52,6 +59,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
         with: { install_args: bun nsh rust }
+      - name: Cache Bun install
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ github.job }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-bun-
+      - name: Cache Cargo and NSH build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/targets
+            ~/.nsh/nshms
+            ~/.nsh/builds
+            ~/.cache/nsh
+            target
+            .nsh/rust/target
+          key: ${{ runner.os }}-${{ github.job }}-cargo-${{ hashFiles('mise.toml', 'nsh.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-cargo-
       - run: mise run install
       - name: GTK 4 and GStreamer for the GTK host, clang for QuickJS
         run: |
@@ -76,6 +105,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
         with: { install_args: bun nsh rust }
+      - name: Cache Bun install
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ github.job }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-bun-
+      - name: Cache Cargo and NSH build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/targets
+            ~/.nsh/nshms
+            ~/.nsh/builds
+            ~/.cache/nsh
+            target
+            .nsh/rust/target
+          key: ${{ runner.os }}-${{ github.job }}-cargo-${{ hashFiles('mise.toml', 'nsh.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-cargo-
       - run: mise run install
       - run: mise run build:windows --version "${VERSION#v}" --build "$GITHUB_RUN_NUMBER"
       - run: mv dist/Noop-windows-x64.zip "dist/noop-desktop-${VERSION}-windows-x64.zip"
@@ -90,6 +141,28 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v5
         with: { install_args: bun nsh rust }
+      - name: Cache Bun install
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ github.job }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-bun-
+      - name: Cache Cargo and NSH build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/targets
+            ~/.nsh/nshms
+            ~/.nsh/builds
+            ~/.cache/nsh
+            target
+            .nsh/rust/target
+          key: ${{ runner.os }}-${{ github.job }}-cargo-${{ hashFiles('mise.toml', 'nsh.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ github.job }}-cargo-
       - run: mise run install
       - run: mise run setup:android
       - name: Android SDK platform and build tools, and the NDK
