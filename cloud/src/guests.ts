@@ -1,6 +1,6 @@
 // Guest workers: low-trust machines (shared / public test devices) that get one task at a time and nothing else.
 // A guest never holds HUB_TOKEN: it joins with a one-time code the owner mints, and gets its own revocable token.
-// Its whole API is /api/guest/{next,result,heartbeat}; every other route is closed to it (index.ts routes guests here
+// Its whole API is /api/guest/{next,result}; every other route is closed to it (index.ts routes guests here
 // before anything else). It never sees files, memory, chat, settings or other guests' tasks, and its results are
 // untrusted: the primary picks them up and reviews them, nothing is applied automatically.
 //
@@ -8,10 +8,11 @@
 // Anyone:         POST /api/guest/join {code} → {id, token}            (the one-time code is the credential)
 // Machine:        POST /api/guests/assign {guest, task: {id, title, body, repo?}} · GET /api/guests/results → {results}
 //                 POST /api/guests/ack {ids}                            (the primary has consumed those results)
-// Guest token:    GET /api/guest/next → {task|null} · POST /api/guest/result {id, ok, text, patch?} · PUT /api/guest/heartbeat
+// Guest token:    GET /api/guest/next → {task|null} · POST /api/guest/result {id, ok, text, patch?}
 
 import type { FilesSql } from "./files";
 import { L } from "./i18n";
+import { hex, sha256 } from "./util";
 type SqlStorage = FilesSql;
 
 export const GUEST_TOKEN = /^g_[0-9a-f]{64}$/;
@@ -20,9 +21,10 @@ export const MAX_RESULT = 256 * 1024; // text + patch; screenshots go through a 
 export const MAX_TASK = 32 * 1024;
 const MAX_QUEUED = 20; // per guest
 const CLAIM_TIMEOUT = 6 * 3600_000; // a claimed task with no result goes back to the queue
+const DONE_KEEP_MS = 7 * 86_400_000;
+const JOINS_PER_HOUR = 20;
+export { sha256 };
 
-const hex = (b: ArrayBuffer | Uint8Array) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
-export const sha256 = async (s: string) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
 const rand = (n: number) => hex(crypto.getRandomValues(new Uint8Array(n)));
 const json = (b: unknown, status = 200) => Response.json(b, { status });
 const clean = (s: unknown, n: number) => String(s ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").slice(0, n);
@@ -33,7 +35,12 @@ export function initGuestSchema(sql: SqlStorage) {
   sql.exec(`CREATE TABLE IF NOT EXISTS guests (id TEXT PRIMARY KEY, label TEXT, token_hash TEXT UNIQUE, created INTEGER, last_seen INTEGER, revoked INTEGER);
     CREATE TABLE IF NOT EXISTS guest_codes (hash TEXT PRIMARY KEY, label TEXT, expires INTEGER);
     CREATE TABLE IF NOT EXISTS guest_tasks (id TEXT PRIMARY KEY, guest TEXT, task TEXT, state TEXT, claimed INTEGER, result TEXT, ts INTEGER);
-    CREATE INDEX IF NOT EXISTS guest_tasks_q ON guest_tasks (guest, state);`);
+    CREATE INDEX IF NOT EXISTS guest_tasks_q ON guest_tasks (guest, state);
+    CREATE INDEX IF NOT EXISTS guest_tasks_done ON guest_tasks (ts) WHERE state = 'done';`);
+}
+
+function pruneDone(sql: SqlStorage, now = Date.now()) {
+  sql.exec("DELETE FROM guest_tasks WHERE state = 'done' AND ts < ?", now - DONE_KEEP_MS);
 }
 
 /** The guest behind a token, or null (unknown or revoked). */
@@ -50,12 +57,16 @@ export async function guestJoin(sql: SqlStorage, req: Request, notice: (t: strin
   const { code } = (await req.json().catch(() => ({}))) as { code?: unknown };
   const c = String(code ?? "").trim().toLowerCase();
   if (!/^[0-9a-f]{32}$/.test(c)) return json({ error: "invalid code" }, 400);
+  const now = Date.now();
+  const joins = Number(sql.exec("SELECT COUNT(*) AS n FROM guests WHERE created > ?", now - 3600_000).toArray()[0]?.n ?? 0);
+  if (joins >= JOINS_PER_HOUR) return json({ error: "too many joins, try again later" }, 429);
   const h = await sha256(c);
   const row = sql.exec("SELECT label, expires FROM guest_codes WHERE hash = ?", h).toArray()[0];
-  sql.exec("DELETE FROM guest_codes WHERE hash = ? OR expires < ?", h, Date.now());
-  if (!row || Number(row.expires) < Date.now()) return json({ error: "invalid code" }, 401);
+  sql.exec("DELETE FROM guest_codes WHERE hash = ? OR expires < ?", h, now);
+  if (!row || Number(row.expires) < now) return json({ error: "invalid code" }, 401);
+  pruneDone(sql, now);
   const id = `G-${rand(4)}`, token = `g_${rand(32)}`;
-  sql.exec("INSERT INTO guests (id, label, token_hash, created, last_seen, revoked) VALUES (?, ?, ?, ?, ?, 0)", id, row.label, await sha256(token), Date.now(), Date.now());
+  sql.exec("INSERT INTO guests (id, label, token_hash, created, last_seen, revoked) VALUES (?, ?, ?, ?, ?, 0)", id, row.label, await sha256(token), now, now);
   notice(L(`Guest machine ${row.label} (${id}) joined. It can only take tasks assigned to it.`, `访客机器 ${row.label}（${id}）已加入，只能领取派给它的任务。`));
   return json({ id, token });
 }
@@ -63,7 +74,6 @@ export async function guestJoin(sql: SqlStorage, req: Request, notice: (t: strin
 /** Everything a guest token may do. */
 export async function guestApi(sql: SqlStorage, req: Request, url: URL, who: GuestWho, onResult: (id: string, guest: string) => void): Promise<Response> {
   const p = url.pathname, m = req.method, g = who.guest;
-  if (p === "/api/guest/heartbeat" && m === "PUT") { sql.exec("UPDATE guests SET last_seen = ? WHERE id = ?", Date.now(), g); return json({ ok: true }); }
   if (p === "/api/guest/next" && m === "GET") {
     sql.exec("UPDATE guest_tasks SET state = 'queued', claimed = NULL WHERE guest = ? AND state = 'claimed' AND claimed < ?", g, Date.now() - CLAIM_TIMEOUT);
     const r = sql.exec("SELECT id, task FROM guest_tasks WHERE guest = ? AND state = 'queued' ORDER BY ts LIMIT 1", g).toArray()[0];
@@ -72,7 +82,7 @@ export async function guestApi(sql: SqlStorage, req: Request, url: URL, who: Gue
     return json({ task: JSON.parse(String(r.task)) });
   }
   if (p === "/api/guest/result" && m === "POST") {
-    const raw = await req.text();
+    const raw = await req.text().catch(() => "");
     if (raw.length > MAX_RESULT) return json({ error: "result too large" }, 413);
     let b: { id?: unknown; ok?: unknown; text?: unknown; patch?: unknown };
     try { b = JSON.parse(raw); } catch { return json({ error: "bad json" }, 400); }
@@ -91,6 +101,7 @@ export async function guestApi(sql: SqlStorage, req: Request, url: URL, who: Gue
 export async function guestsAdmin(sql: SqlStorage, req: Request, url: URL, who: "machine" | "owner"): Promise<Response | null> {
   const p = url.pathname, m = req.method;
   if (!p.startsWith("/api/guests")) return null;
+  pruneDone(sql);
   const machine = who === "machine";
   if (p === "/api/guests" && m === "GET") {
     const guests = sql.exec("SELECT id, label, created, last_seen, revoked FROM guests ORDER BY created").toArray()
@@ -107,15 +118,18 @@ export async function guestsAdmin(sql: SqlStorage, req: Request, url: URL, who: 
   }
   if (p === "/api/guests/revoke" && m === "POST") { // owner or machine (the fleet may pull a misbehaving guest)
     const { id } = (await req.json().catch(() => ({}))) as { id?: unknown };
-    sql.exec("UPDATE guests SET revoked = 1 WHERE id = ?", String(id ?? ""));
-    sql.exec("DELETE FROM guest_tasks WHERE guest = ? AND state != 'done'", String(id ?? ""));
+    const g = String(id ?? "");
+    sql.exec("UPDATE guests SET revoked = 1 WHERE id = ?", g);
+    sql.exec("DELETE FROM guest_tasks WHERE guest = ?", g);
     return json({ ok: true });
   }
   if (!machine) return json({ error: "forbidden" }, 403);
   if (p === "/api/guests/assign" && m === "POST") {
-    const raw = await req.text();
+    const raw = await req.text().catch(() => "");
     if (raw.length > MAX_TASK) return json({ error: "task too large" }, 413);
-    const { guest, task } = (JSON.parse(raw || "{}") ?? {}) as { guest?: unknown; task?: { id?: unknown; title?: unknown; body?: unknown; repo?: unknown } };
+    let body: any;
+    try { body = JSON.parse(raw || "{}"); } catch { return json({ error: "bad json" }, 400); }
+    const { guest, task } = (body ?? {}) as { guest?: unknown; task?: { id?: unknown; title?: unknown; body?: unknown; repo?: unknown } };
     const g = sql.exec("SELECT id FROM guests WHERE id = ? AND revoked = 0", String(guest ?? "")).toArray()[0];
     if (!g) return json({ error: "no such guest" }, 404);
     const id = String(task?.id ?? "");

@@ -1,12 +1,14 @@
 // Hard rule: Noop runs on Cloudflare's free plan (cloud/src/budget.ts, AGENTS.md). One simulated fleet day — three
 // machines ticking every minute, three idle guest workers, each writing a heartbeat and journal lines and working through tasks — must stay
-// under TARGET (a fifth of the free plan) in requests and rows written. Raising a pace or adding a sync round trip
+// under TARGET (a fifth of the free plan) in requests, rows read and rows written. Raising a pace or adding a sync round trip
 // that breaks this needs a design change, not a bigger number here.
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GUEST_IDLE_MS, LAZY_PUSH_MS, PULL_MIN_MS, TARGET } from "../cloud/src/budget";
+import { handleFiles, initFilesSchema } from "../cloud/src/files";
 import * as sync from "../src/sync";
 
 const HOSTS = ["h1", "h2", "h3"], TASKS_PER_HOST = 40, DAY_MIN = 24 * 60;
@@ -15,22 +17,62 @@ const INDEX_FACTOR = 3;
 /** Traffic outside the files API on the same day (src/cloud.ts, app/App.tsx): dashboard pushes on every shape change
  *  plus one every ~15 min, two inbox reads per owner message, owner sends, socket pings at 1/20 of a request, and the
  *  owner app's status fetch on each reconnect. Each costs about two rows written where it writes at all. */
+const FLEET_EVENTS = HOSTS.length * TASKS_PER_HOST * 2 + 96;
+// Machine sockets that reconnect during the day (hibernating inbox/wake sockets) plus one status refresh per owner app.
+const DPOP_WS = HOSTS.length * 2;
 const CHANNEL_REQUESTS = (HOSTS.length * TASKS_PER_HOST * 2 + 1) * 3; // three owner clients, pushed membership changes only
-const OTHER_REQUESTS = CHANNEL_REQUESTS + (HOSTS.length * TASKS_PER_HOST * 2 + 96) + 50 * 3 + Math.ceil(DAY_MIN / 20) + 50;
+const OTHER_REQUESTS = CHANNEL_REQUESTS + FLEET_EVENTS + 50 * 3 + Math.ceil(DAY_MIN / 20) + 50 + DPOP_WS;
 /** Three guest workers running as services all day (src/guest.ts): one request per idle ask, and the Worker rewrites
  *  each guest's last_seen (no index on it) at most once a minute, so at most one row per ask. */
 const GUESTS = 3, GUEST_ASKS = GUESTS * Math.ceil(DAY_MIN * 60_000 / GUEST_IDLE_MS);
 // The receipt index only includes owner sends with client_id; fleet events add no index rows.
 const RECEIPT_ROWS = 50;
-const OTHER_ROWS = RECEIPT_ROWS + (HOSTS.length * TASKS_PER_HOST * 2 + 96) * 2 + 50 * 6 + 2_000; // + events the fleet reports
+const OTHER_ROWS = RECEIPT_ROWS + FLEET_EVENTS * 2 + 50 * 6 + 2_000; // + events the fleet reports
 
-let W = "", t: sync.Transport;
+type Meter = { requests: number; rowsWritten: number; rowsRead: number; mutating: number };
+type MeteredTransport = sync.Transport & { meter: Meter };
+
+/** The same real files module over bun:sqlite as sync.fakeTransport, but also meters rows read and DPoP-eligible
+ *  mutating requests (POST/PUT/DELETE) so budget.test asserts all three Cloudflare limits. */
+function meteredTransport(actor = "budget"): MeteredTransport {
+  const db = new Database(":memory:");
+  const conv = (v: unknown) => (v instanceof ArrayBuffer ? new Uint8Array(v) : v);
+  const meter: Meter = { requests: 0, rowsWritten: 0, rowsRead: 0, mutating: 0 };
+  const sql = {
+    exec(q: string, ...b: any[]) {
+      if (!b.length && q.trim().replace(/;\s*$/, "").includes(";")) { db.exec(q); return { toArray: () => [] }; }
+      const rows = db.query(q).all(...b.map(conv) as any[]) as any[];
+      meter.rowsRead += rows.length;
+      return { toArray: () => rows };
+    },
+  };
+  initFilesSchema(sql);
+  const changes = () => Number((db.query("SELECT total_changes() AS n").get() as { n: number }).n);
+  const t = (async (path: string, init: { method?: string; body?: unknown } = {}) => {
+    const method = init.method ?? "GET";
+    meter.requests++;
+    if (method !== "GET") meter.mutating++;
+    const c0 = changes();
+    const req = new Request(`http://fake${path}`, { method, body: init.body === undefined ? undefined : JSON.stringify(init.body) });
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const r = await handleFiles(sql, req, new URL(req.url), actor);
+      db.exec("COMMIT");
+      meter.rowsWritten += changes() - c0;
+      return r ? { status: r.status, json: await r.json() } : { status: 404, json: {} };
+    } catch (e) { db.exec("ROLLBACK"); throw e; }
+  }) as MeteredTransport;
+  t.meter = meter;
+  return t;
+}
+
+let W = "", t: MeteredTransport;
 const saved = { ...sync.syncTiming };
 beforeAll(async () => {
   W = mkdtempSync(join(tmpdir(), "noop-budget-"));
   // All hosts share this transport in one process; durability is irrelevant to billing.
   // Avoid thousands of disk fsyncs on macOS while exercising the same Worker SQL.
-  t = await sync.fakeTransport(":memory:", "budget");
+  t = meteredTransport("budget");
 });
 afterAll(() => { Object.assign(sync.syncTiming, saved); try { rmSync(W, { recursive: true, force: true }); } catch {} });
 
@@ -67,10 +109,17 @@ test("a fleet day stays under the free-plan target", async () => {
     clock += 60_000;
   }
 
-  const requests = t.meter!.requests + OTHER_REQUESTS + GUEST_ASKS;
-  const rowsWritten = t.meter!.rowsWritten * INDEX_FACTOR + OTHER_ROWS + GUEST_ASKS;
-  console.log(`fleet day: ${requests} requests (target ${TARGET.requests}), ~${rowsWritten} rows written (target ${TARGET.rowsWritten})`);
+  // Persisted DPoP JTIs: every mutating machine request (file commits, fleet events) and every machine WebSocket
+  // upgrade writes one row + its primary-key index row. Read-only GETs use the in-memory cache (zero SQLite writes),
+  // and the dropped dpop_jti_at secondary index no longer doubles this count.
+  const dpopPersisted = t.meter.mutating + FLEET_EVENTS + DPOP_WS;
+  const dpopRows = dpopPersisted * 2;
+  const requests = t.meter.requests + OTHER_REQUESTS + GUEST_ASKS;
+  const rowsRead = t.meter.rowsRead + OTHER_REQUESTS * 2 + GUEST_ASKS;
+  const rowsWritten = t.meter.rowsWritten * INDEX_FACTOR + OTHER_ROWS + GUEST_ASKS + dpopRows;
+  console.log(`fleet day: ${requests} requests (target ${TARGET.requests}), ~${rowsRead} rows read (target ${TARGET.rowsRead}), ~${rowsWritten} rows written (target ${TARGET.rowsWritten}), ${dpopPersisted} persisted DPoP JTIs`);
   expect(requests).toBeLessThanOrEqual(TARGET.requests);
+  expect(rowsRead).toBeLessThanOrEqual(TARGET.rowsRead);
   expect(rowsWritten).toBeLessThanOrEqual(TARGET.rowsWritten);
 }, 1_200_000); // filesystem-bound (a lock + state write per simulated minute): ~2 min on an idle Mac, but 601-651 s
 // measured on this host at load 100-370 with a 99%-full disk and 15-23 GB of swap in use, where the local lock/state

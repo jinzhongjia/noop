@@ -19,7 +19,8 @@
 //   GET|POST /oauth/authorize (email-code sign-in page) · POST /oauth/token (authorization_code, refresh_token)
 // Never exposed: merge, release, settings, machine credentials.
 
-import { L } from "./i18n";
+import { L, htmlLang } from "./i18n";
+import { b64url as encodeB64Url, esc, hex, sha256 } from "./util";
 import { type Ev, type FileRow, type ToolStore, type WriteOp, DECISION_ID, TASK_ID, feedView, getTask, listDecisions, listTasks, runTool, statusView, toolsFor } from "./tools";
 export { parseDoc, listTasks, getTask, listDecisions } from "./tools";
 
@@ -44,7 +45,8 @@ export interface McpHost {
   checkCode(email: string, code: string, totp: string, ctx?: { req: Request; via: string }): Promise<{ email?: string; error?: string }>;
   /** Creates an owner session for this email; returns the raw bearer token. */
   newSession(email: string, ua: string): Promise<string>;
-  dropSession(raw: string): Promise<void>;
+  /** Whether the email is still on the deployment's owner allow-list. */
+  ownerOk?(email: string): boolean;
 }
 
 export const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -59,12 +61,9 @@ export const CORS = {
   "access-control-expose-headers": "mcp-session-id, www-authenticate",
 };
 const json = (d: unknown, status = 200, h: Record<string, string> = {}) => Response.json(d, { status, headers: { ...CORS, ...h } });
-const hex = (b: ArrayBuffer | Uint8Array) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
 const rand = (n = 32) => hex(crypto.getRandomValues(new Uint8Array(n)));
-const sha256 = async (s: string) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
-export const b64url = (b: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-export const pkceChallenge = async (verifier: string) => b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+export const b64url = (b: ArrayBuffer | Uint8Array) => encodeB64Url(b);
+export const pkceChallenge = async (verifier: string) => encodeB64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
 
 export function initMcpSchema(sql: McpSql) {
   sql.exec(`CREATE TABLE IF NOT EXISTS oauth_clients (id TEXT PRIMARY KEY, json TEXT, created INTEGER);
@@ -75,6 +74,8 @@ export function initMcpSchema(sql: McpSql) {
   for (const col of ["version TEXT", "g_seen INTEGER DEFAULT 0"]) { // added after the first deploy
     try { sql.exec(`ALTER TABLE mcp_sessions ADD COLUMN ${col}`); } catch { /* exists */ }
   }
+  sql.exec(`CREATE INDEX IF NOT EXISTS mcp_sessions_g ON mcp_sessions (g_seen) WHERE g_seen > 0;
+    CREATE INDEX IF NOT EXISTS oauth_clients_created ON oauth_clients (created);`);
 }
 
 // ---------------------------------------------------------------- hub data (files table mirrors ~/.agent-hub/data)
@@ -86,33 +87,55 @@ export function readFile(sql: McpSql, path: string): FileRow | null {
 }
 // Listings are kept per directory until a file under it changes: the task history, a task's page and the MCP resource
 // list all list tasks/ and decisions/, a few hundred rows each, while what changed since is a few rows of the files_rev index.
-const listCache = new WeakMap<McpSql, Map<string, { rev: number; rows: FileRow[] }>>();
+// The cache is bounded by total text bytes (LRU eviction) so large directories cannot pin arbitrary memory.
+export const LIST_CACHE_BYTES = 16 * 1024 * 1024;
+type ListEntry = { rev: number; rows: FileRow[]; bytes: number };
+const listCache = new WeakMap<McpSql, { map: Map<string, ListEntry>; bytes: number }>();
+const rowsBytes = (rows: FileRow[]) => rows.reduce((n, r) => n + r.path.length + r.text.length + r.updated.length + 64, 0);
+function evictCache(cache: { map: Map<string, ListEntry>; bytes: number }) {
+  while (cache.bytes > LIST_CACHE_BYTES && cache.map.size) {
+    const first = cache.map.keys().next().value as string;
+    cache.bytes -= cache.map.get(first)!.bytes;
+    cache.map.delete(first);
+  }
+}
 function listDir(sql: McpSql, dir: string): FileRow[] {
   let cache = listCache.get(sql);
-  if (!cache) listCache.set(sql, cache = new Map());
-  const hit = cache.get(dir);
+  if (!cache) listCache.set(sql, cache = { map: new Map(), bytes: 0 });
+  const hit = cache.map.get(dir);
   if (hit) {
     // patch only what changed under dir (a few rows) instead of re-reading the whole listing (up to 2000 rows) on every
     // task update: re-reading tasks/ after each change was most of the Hub's billed rows_read
     const changed = sql.exec("SELECT path, rev FROM files WHERE rev > ? ORDER BY rev", hit.rev).toArray();
     if (changed.length) hit.rev = Number(changed[changed.length - 1].rev);
     const mine = [...new Set(changed.map((r) => String(r.path)).filter((p) => p.startsWith(dir)))];
-    if (!mine.length) return hit.rows;
-    if (mine.length > 200) cache.delete(dir);
-    else {
+    if (!mine.length) {
+      cache.map.delete(dir); cache.map.set(dir, hit); // LRU touch
+      return hit.rows;
+    }
+    cache.map.delete(dir);
+    if (mine.length <= 200) {
       const gone = new Set(mine), fresh: FileRow[] = [];
       for (const p of mine) {
         const r = readFile(sql, p);
         if (r) fresh.push(r);
       }
+      const before = hit.bytes;
       hit.rows = [...hit.rows.filter((r) => !gone.has(r.path)), ...fresh].sort((a, b) => (a.path < b.path ? 1 : a.path > b.path ? -1 : 0)).slice(0, 2000);
+      hit.bytes = rowsBytes(hit.rows);
+      cache.bytes += hit.bytes - before;
+      cache.map.set(dir, hit);
+      evictCache(cache);
       return hit.rows;
     }
+    cache.bytes -= hit.bytes;
   }
   const rev = Number(sql.exec("SELECT MAX(rev) AS n FROM files").toArray()[0]?.n ?? 0);
   const rows = sql.exec("SELECT path, content, updated FROM files WHERE path >= ? AND path < ? AND deleted = 0 ORDER BY path DESC LIMIT 2000",
     dir, dir.slice(0, -1) + "0").toArray().map((r) => ({ path: r.path as string, text: textOf(r.content), updated: r.updated as string }));
-  cache.set(dir, { rev, rows });
+  const entry = { rev, rows, bytes: rowsBytes(rows) };
+  cache.map.set(dir, entry); cache.bytes += entry.bytes;
+  evictCache(cache);
   return rows;
 }
 
@@ -128,6 +151,8 @@ type Who = "machine" | { session: string; scope?: string };
 type Ctx = { signal?: AbortSignal; progress?: (progress: number, total?: number, message?: string) => void };
 
 export const SESSION_IDLE_MS = 24 * 3600_000;
+/** Owner sessions (and their connector refresh tokens) die after 30 days unused, matching cloud/src/index.ts. */
+const REFRESH_IDLE_MS = 30 * 86_400_000;
 const REPLAY_KEEP_MS = 15 * 60_000, REPLAY_MAX = 500, RETRY_MS = 3000;
 const sseMsg = (id: string, m: unknown) => `id: ${id}\nevent: message\ndata: ${JSON.stringify(m)}\n\n`;
 const rpcErr = (status: number, code: number, message: string) => json({ jsonrpc: "2.0", id: null, error: { code, message } }, status);
@@ -141,7 +166,24 @@ export class Mcp {
   keepAliveMs = 15_000;
   progressEveryMs = 5_000;
   private listSig: string | undefined;
+  /** Cached set of sessions with a GET stream (or replay window): skip the broadcast query entirely when empty. */
+  private gSessions = new Set<string>();
+  private gLoaded = false;
+  private csrfTokens = new Map<string, number>();
   constructor(private h: McpHost) { initMcpSchema(h.sql); }
+  private issueCsrf(): string {
+    const now = Date.now();
+    for (const [k, exp] of this.csrfTokens) if (exp < now) this.csrfTokens.delete(k);
+    while (this.csrfTokens.size >= 100) this.csrfTokens.delete(this.csrfTokens.keys().next().value!);
+    const t = rand(16);
+    this.csrfTokens.set(t, now + 10 * 60_000);
+    return t;
+  }
+  private validCsrf(t: string): boolean {
+    const exp = this.csrfTokens.get(t);
+    this.csrfTokens.delete(t);
+    return exp !== undefined && exp >= Date.now();
+  }
 
   // -------- live events
   /** Called by the Hub for every appended event. */
@@ -165,12 +207,20 @@ export class Mcp {
   }
 
   broadcast(log: { level: string; data: unknown } | null, uris: string[], listChanged = false) {
+    if (this.gLoaded && this.gSessions.size === 0) return;
     const now = Date.now();
-    const rows = this.h.sql.exec("SELECT id, level, subs, g_seen FROM mcp_sessions WHERE g_seen > 0").toArray();
+    const rows = this.h.sql.exec("SELECT id, level, subs, g_seen, last FROM mcp_sessions WHERE g_seen > 0").toArray();
+    if (!this.gLoaded) { this.gLoaded = true; this.gSessions = new Set(rows.map((r) => String(r.id))); }
     for (const row of rows) {
       const sid = row.id as string;
-      // Keep writing for a disconnected stream for a while, so a reconnect with Last-Event-ID can replay it.
-      if (!this.conns.has(`${sid} g`) && now - Number(row.g_seen) > REPLAY_KEEP_MS) continue;
+      if (Number(row.last) < now - SESSION_IDLE_MS) { this.endSession(sid); continue; }
+      // Keep writing for a disconnected stream for a while, so a reconnect with Last-Event-ID can replay it; after that
+      // stop considering it an active stream and clear g_seen so the partial index only holds replay candidates.
+      if (!this.conns.has(`${sid} g`) && now - Number(row.g_seen) > REPLAY_KEEP_MS) {
+        this.h.sql.exec("UPDATE mcp_sessions SET g_seen = 0 WHERE id = ?", sid);
+        this.gSessions.delete(sid);
+        continue;
+      }
       const min = LEVELS.indexOf((row.level as string) || "info");
       if (log && LEVELS.indexOf(log.level) >= min) this.send(sid, "g", { jsonrpc: "2.0", method: "notifications/message", params: { level: log.level, logger: "noop", data: log.data } });
       const subs: string[] = JSON.parse(row.subs as string || "[]");
@@ -203,6 +253,11 @@ export class Mcp {
         this.streams.delete(live);
         if (this.conns.get(key) === live) this.conns.delete(key);
         if (stream === "g") this.h.sql.exec("UPDATE mcp_sessions SET g_seen = ? WHERE id = ?", Date.now(), session);
+        else {
+          // short POST streams are only replayable for the normal replay window; drop their rows afterwards
+          const t = setTimeout(() => { try { this.h.sql.exec("DELETE FROM mcp_events WHERE session = ? AND stream = ?", session, stream); } catch {} }, REPLAY_KEEP_MS);
+          (t as unknown as { unref?: () => void })?.unref?.();
+        }
         w.close().catch(() => {});
       },
     };
@@ -227,10 +282,13 @@ export class Mcp {
     if (!sid) return null;
     const r = this.h.sql.exec("SELECT id, version, last FROM mcp_sessions WHERE id = ?", sid).toArray()[0];
     if (!r) return null;
-    if (Number(r.last) < Date.now() - SESSION_IDLE_MS) { this.endSession(sid); return null; }
+    const now = Date.now();
+    if (Number(r.last) < now - SESSION_IDLE_MS) { this.endSession(sid); return null; }
+    if (now - Number(r.last) > 3600_000) this.h.sql.exec("UPDATE mcp_sessions SET last = ? WHERE id = ?", now, sid); // hourly, matching sessions
     return { id: sid, version: (r.version as string) || "2025-03-26" };
   }
   endSession(sid: string) {
+    this.gSessions.delete(sid);
     this.h.sql.exec("DELETE FROM mcp_sessions WHERE id = ?", sid);
     this.h.sql.exec("DELETE FROM mcp_events WHERE session = ?", sid);
     for (const s of [...this.streams]) if (s.session === sid) s.close();
@@ -265,7 +323,6 @@ export class Mcp {
     if (!sidHeader) return rpcErr(400, -32600, "Mcp-Session-Id header required");
     const sess = this.session(sidHeader);
     if (!sess) return rpcErr(404, -32001, "session not found; initialize a new one");
-    this.h.sql.exec("UPDATE mcp_sessions SET last = ? WHERE id = ?", Date.now(), sess.id);
 
     if (req.method === "GET") return this.openStream(req, sess);
     if (req.method === "DELETE") { this.endSession(sess.id); return new Response(null, { status: 204, headers: CORS }); }
@@ -333,12 +390,13 @@ export class Mcp {
       if (!m) return rpcErr(400, -32600, "bad Last-Event-ID");
       const [, stream, seq] = m;
       const { live, res } = this.connect(sess.id, stream, sess.version, req, Number(seq));
-      if (stream === "g") this.h.sql.exec("UPDATE mcp_sessions SET g_seen = ? WHERE id = ?", Date.now(), sess.id);
+      if (stream === "g") { this.h.sql.exec("UPDATE mcp_sessions SET g_seen = ? WHERE id = ?", Date.now(), sess.id); this.gLoaded = true; this.gSessions.add(sess.id); }
       // A finished POST stream: replay, then close (its response was the last message).
       else if (![...this.inflight.values()].some((f) => f.stream === stream)) queueMicrotask(() => live.close());
       return res;
     }
     this.h.sql.exec("UPDATE mcp_sessions SET g_seen = ? WHERE id = ?", Date.now(), sess.id);
+    this.gLoaded = true; this.gSessions.add(sess.id);
     return this.connect(sess.id, "g", sess.version, req).res;
   }
 
@@ -481,6 +539,7 @@ export class Mcp {
     const b = (await req.json().catch(() => null)) as any;
     const uris = Array.isArray(b?.redirect_uris) ? b.redirect_uris.filter((u: unknown) => typeof u === "string" && okRedirect(u)) : [];
     if (!uris.length || uris.length !== b.redirect_uris.length) return json({ error: "invalid_redirect_uri", error_description: "https (or http://localhost) redirect_uris required" }, 400);
+    this.h.sql.exec("DELETE FROM oauth_clients WHERE created < ?", Date.now() - 30 * 86_400_000);
     const n = Number(this.h.sql.exec("SELECT COUNT(*) AS n FROM oauth_clients WHERE created > ?", Date.now() - 3600_000).toArray()[0]?.n ?? 0);
     if (n >= 30) return json({ error: "temporarily_unavailable" }, 429);
     const client = { client_id: `mcp-${rand(12)}`, client_id_issued_at: Math.floor(Date.now() / 1000), redirect_uris: uris,
@@ -493,7 +552,10 @@ export class Mcp {
 
   async authorize(req: Request, url: URL): Promise<Response> {
     const f: Record<string, string> = Object.fromEntries(url.searchParams);
-    if (req.method === "POST") Object.assign(f, Object.fromEntries([...(await req.formData()).entries()].map(([k, v]) => [k, String(v)])));
+    if (req.method === "POST") {
+      const fd = await req.formData().catch(() => null);
+      if (fd) Object.assign(f, Object.fromEntries([...fd.entries()].map(([k, v]) => [k, String(v)])));
+    }
     const client = this.client(f.client_id ?? "");
     if (!client) return page(L("Cannot authorize", "无法授权"), L(`<p>Unknown app (client_id). Add Noop again in the client.</p>`, `<p>未知的应用（client_id）。请在客户端里重新添加 Noop。</p>`), 400);
     if (!client.redirect_uris.includes(f.redirect_uri)) return page(L("Cannot authorize", "无法授权"), L(`<p>The callback address does not match the registered one.</p>`, `<p>回调地址和注册的不一致。</p>`), 400);
@@ -512,10 +574,11 @@ export class Mcp {
     const who = L(`<p><b>${esc(client.client_name)}</b> wants to access your Noop: view tasks, decisions and activity, and message the team and answer decisions on your behalf.</p>
       <p class="muted">You will return to <code>${esc(new URL(f.redirect_uri).host)}</code>. If you did not start this, close this page.</p>`, `<p><b>${esc(client.client_name)}</b> 想访问你的 Noop：查看任务、决策和动态，以你的名义给团队发消息、回答决策。</p>
       <p class="muted">授权后会跳回 <code>${esc(new URL(f.redirect_uri).host)}</code>。不是你本人发起的请直接关闭页面。</p>`);
-    const emailForm = (msg = "") => page(L("Authorize Noop", "授权 Noop"), `${who}${msg}<form method="post">${keep}<input type="hidden" name="step" value="send">
+    const csrf = () => `<input type="hidden" name="csrf" value="${esc(this.issueCsrf())}">`;
+    const emailForm = (msg = "") => page(L("Authorize Noop", "授权 Noop"), `${who}${msg}<form method="post">${keep}${csrf()}<input type="hidden" name="step" value="send">
       <label>${L("Email", "邮箱")}<input name="email" type="email" required autofocus value="${esc(f.email)}"></label>
       <div class="row"><button>${L("Send code", "发送验证码")}</button><button name="step" value="deny" class="ghost" formnovalidate>${L("Deny", "拒绝")}</button></div></form>`);
-    const codeForm = (msg = "") => page(L("Authorize Noop", "授权 Noop"), `${who}${msg}<form method="post">${keep}<input type="hidden" name="step" value="verify">
+    const codeForm = (msg = "") => page(L("Authorize Noop", "授权 Noop"), `${who}${msg}<form method="post">${keep}${csrf()}<input type="hidden" name="step" value="verify">
       <input type="hidden" name="email" value="${esc(f.email)}">
       <label>${L(`Code (sent to ${esc(f.email)}${f.delivery === "cli" ? "; email is not configured, run <code>noop login</code> on your computer to see it" : ""})`, `验证码（已发到 ${esc(f.email)}${f.delivery === "cli" ? "；邮件未配置，请在你的电脑上运行 <code>noop login</code> 查看" : ""}）`)}
       <input name="code" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="12" required autofocus autocomplete="one-time-code" style="text-transform:uppercase;letter-spacing:.15em"></label>
@@ -527,6 +590,13 @@ export class Mcp {
 
     if (req.method !== "POST") return emailForm();
     if (f.step === "send") {
+      const origin = req.headers.get("origin");
+      let sameOrigin = !!origin && origin === url.origin;
+      if (!origin) {
+        try { sameOrigin = !!req.headers.get("referer") && new URL(req.headers.get("referer")!).origin === url.origin; } catch { sameOrigin = false; }
+      }
+      if (!sameOrigin && !this.validCsrf(String(f.csrf ?? "")))
+        return page(L("Cannot authorize", "无法授权"), L("<p>This sign-in form did not come from Noop. Reload the page and try again.</p>", "<p>这个登录表单不是从 Noop 页面提交的，请刷新页面后重试。</p>"), 403);
       const r = await this.h.startCode(String(f.email ?? ""));
       if (r.status !== 200) return emailForm(note(r.body?.message ?? r.body?.error ?? L("Sending failed", "发送失败")));
       f.delivery = r.body?.delivery ?? "";
@@ -548,7 +618,7 @@ export class Mcp {
   async token(req: Request): Promise<Response> {
     const ct = req.headers.get("content-type") ?? "";
     const b: Record<string, string> = ct.includes("json") ? ((await req.json().catch(() => ({}))) as any)
-      : Object.fromEntries([...new URLSearchParams(await req.text())]);
+      : Object.fromEntries([...new URLSearchParams(await req.text().catch(() => ""))]);
     const fail = (error: string, d?: string) => json({ error, ...(d ? { error_description: d } : {}) }, 400, { "cache-control": "no-store" });
     const client = this.client(b.client_id ?? "");
     if (!client) return json({ error: "invalid_client" }, 401);
@@ -565,10 +635,13 @@ export class Mcp {
       const h = await sha256(String(b.refresh_token ?? ""));
       const r = this.h.sql.exec("SELECT * FROM oauth_refresh WHERE hash = ?", h).toArray()[0];
       if (!r || r.client_id !== client.client_id) return fail("invalid_grant");
+      if (Date.now() - Number(r.created) > REFRESH_IDLE_MS) { this.h.sql.exec("DELETE FROM oauth_refresh WHERE hash = ?", h); return fail("invalid_grant"); }
+      email = r.email as string;
+      if (this.h.ownerOk && !this.h.ownerOk(email)) return fail("invalid_grant");
       this.h.sql.exec("DELETE FROM oauth_refresh WHERE hash = ?", h); // rotate
       this.h.sql.exec("DELETE FROM sessions WHERE id = ?", r.session); // the old access token goes with it
-      email = r.email as string;
     } else return fail("unsupported_grant_type");
+    if (this.h.ownerOk && !this.h.ownerOk(email)) return fail("invalid_grant");
     const access = await this.h.newSession(email, `mcp:${client.client_name}`.slice(0, 300));
     const refresh = rand(32);
     this.h.sql.exec("INSERT INTO oauth_refresh (hash, client_id, email, session, created) VALUES (?, ?, ?, ?, ?)",
@@ -592,7 +665,7 @@ export function okRedirect(u: string) {
 }
 
 function page(title: string, body: string, status = 200) {
-  return new Response(`<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  return new Response(`<!doctype html><html lang="${htmlLang()}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)}</title><style>
 :root{color-scheme:light dark;--bg:#fff;--fg:#111;--mut:#666;--line:#e4e4e7;--acc:#111}
 @media (prefers-color-scheme:dark){:root{--bg:#111113;--fg:#ededed;--mut:#9a9a9a;--line:#2a2a2e;--acc:#ededed}}
