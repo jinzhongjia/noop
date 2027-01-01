@@ -8,13 +8,15 @@
 // A phone or browser that is lost or hijacked can therefore not take the keys out, and an MCP connector session
 // (scope "mcp") can do neither. The local server (no Worker) keeps the same shape in a 0600 file outside the data.
 
+import { b64dec, b64enc } from "./util";
+
 export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 export const SECRET_MAX = 8192;
 export type SecretInfo = { name: string; updated: string };
 
 const enc = new TextEncoder();
-const b64 = (u: Uint8Array) => btoa(String.fromCharCode(...u));
-const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const b64 = (u: Uint8Array) => b64enc(u);
+const unb64 = (s: string) => b64dec(s);
 
 /** The keys a value can be sealed with. A bare string is the machine key (HUB_TOKEN) alone, the legacy shape.
  *  With `kek` set (the optional SECRETS_KEK secret) new values go under it, so rotating HUB_TOKEN no longer

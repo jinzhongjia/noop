@@ -3,15 +3,17 @@
 // The Worker reports which clients are in use even when the apps are old (and older apps send nothing themselves).
 // One event a day, counts only: machines online, owner logins active in the last 24 hours by platform (from the
 // login's User-Agent), and MCP connectors. Never an email, address, session, host name, task or message.
-// Off with `[telemetry] enabled = false` (or NOOP_TELEMETRY=0 / DO_NOT_TRACK=1 on the deploying machine), which
-// `noop cloud deploy` turns into HUB_TELEMETRY=off.
+// Off by default in this fork: explicitly opt in with HUB_TELEMETRY=on (or 1 / true).
 //
 // Budget (cloud/src/budget.ts): one outbound fetch a day (a subrequest, not a request to this account), one indexed
 // kv read per object wake, and one kv row written a day (plus the install id, once).
 export const NSMETRY_URL = "https://nsmetry.huacnlee-account.workers.dev/api/events/batch";
 const SITE = "noop";
 
-export const telemetryOn = (v: string | undefined) => !/^(0|false|off|no)$/i.test(v ?? "");
+export const telemetryOn = (v: string | undefined) => {
+  const s = (v ?? "").trim().toLowerCase();
+  return s === "on" || s === "1" || s === "true";
+};
 
 export const PLATFORMS = ["ios", "android", "macos", "windows", "linux", "web", "other"] as const;
 type Platform = (typeof PLATFORMS)[number];

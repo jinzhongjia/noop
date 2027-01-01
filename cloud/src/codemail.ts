@@ -2,10 +2,11 @@
 // how they spot one, so this follows what the mails they do pick up share: the code is in the subject, the preview
 // and the first line of the text next to the words "verification code", once, unsplit; the HTML part shows it large.
 import { L } from "./i18n";
+import { b64enc, esc } from "./util";
 
 export interface Mail { subject: string; text: string; html: string }
 
-const b64 = (s: string) => { let bin = ""; for (const b of new TextEncoder().encode(s)) bin += String.fromCharCode(b); return btoa(bin); };
+const b64 = (s: string) => b64enc(new TextEncoder().encode(s));
 const lines76 = (s: string) => b64(s).replace(/.{1,76}/g, "$&\r\n").trimEnd();
 /** The MIME part of a mail after the address headers: plain text alone, or text and HTML as multipart/alternative. */
 export function mimeBody(text: string, html?: string): string[] {
@@ -15,8 +16,6 @@ export function mimeBody(text: string, html?: string): string[] {
   return ["MIME-Version: 1.0", `Content-Type: multipart/alternative; boundary="${b}"`, "",
     `--${b}`, ...part("text/plain", text), `--${b}`, ...part("text/html", html), `--${b}--`];
 }
-
-const esc = (s: string) => s.replace(/[&<>"]/g, (c) => `&${({ "&": "amp", "<": "lt", ">": "gt", '"': "quot" } as Record<string, string>)[c]};`);
 
 export function loginCodeMail(code: string): Mail {
   const line = L(`Your Noop verification code is ${code}.`, `你的 Noop 验证码是 ${code}。`);

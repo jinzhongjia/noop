@@ -11,6 +11,9 @@
 // the shared keys. The Worker alone holds the refresh token and refreshes before expiry, so machines never race over a
 // rotating refresh token.
 
+import { b64url, esc } from "./util";
+import { htmlLang } from "./i18n";
+
 export type OAuthMeta = { authorization_endpoint: string; token_endpoint: string; registration_endpoint?: string; scopes_supported?: string[] };
 export type OAuthClient = { client_id: string; client_secret?: string };
 export type OAuthTokens = { access_token: string; refresh_token?: string; expires_at?: number; scope?: string };
@@ -24,7 +27,6 @@ export const PENDING_TTL_MS = 10 * 60_000;
 
 export { oauthVar } from "../../app/mcp-servers";
 
-const b64url = (u: Uint8Array) => btoa(String.fromCharCode(...u)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 export const randomToken = (n = 32) => b64url(crypto.getRandomValues(new Uint8Array(n)));
 export async function pkceChallenge(verifier: string) {
   return b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
@@ -32,27 +34,79 @@ export async function pkceChallenge(verifier: string) {
 
 type F = typeof fetch;
 const getJson = async (f: F, url: string): Promise<Record<string, unknown> | null> => {
-  const r = await f(url, { headers: { Accept: "application/json", "MCP-Protocol-Version": "2025-06-18" }, signal: AbortSignal.timeout(10_000) }).catch(() => null);
+  if (!safeHttpsUrl(url)) return null;
+  const r = await f(url, { headers: { Accept: "application/json", "MCP-Protocol-Version": "2025-06-18" }, redirect: "manual", signal: AbortSignal.timeout(10_000) }).catch(() => null);
   return r?.ok ? ((await r.json().catch(() => null)) as Record<string, unknown> | null) : null;
 };
-const httpsOnly = (u: unknown): u is string => typeof u === "string" && /^https:\/\//.test(u);
+const httpsOnly = (u: unknown): u is string => typeof u === "string" && /^https:\/\//i.test(u);
+
+/** Reject loopback / private / link-local destinations and internal hostnames before outbound OAuth fetches. */
+function unsafeV4(h: string): boolean {
+  const p = h.split(".");
+  if (p.some((x) => !/^\d{1,3}$/.test(x) || Number(x) > 255)) return true;
+  const a = Number(p[0]), b = Number(p[1]);
+  return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19))
+    || a >= 224;
+}
+function unsafeV6(h: string): boolean {
+  const s = h.toLowerCase();
+  if (s === "::" || s === "::1" || s === "0:0:0:0:0:0:0:0" || s === "0:0:0:0:0:0:0:1") return true;
+  if (s.startsWith("::ffff:")) {
+    const tail = s.slice(7);
+    if (tail.includes(".")) return unsafeV4(tail);
+    const m = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (m) {
+      const hi = parseInt(m[1], 16), lo = parseInt(m[2], 16);
+      return unsafeV4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    }
+  }
+  const first = parseInt(s.split(":")[0] || "0", 16);
+  if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+  if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((first & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+  if ((first & 0xff00) === 0xff00) return true; // multicast
+  return false;
+}
+function unsafeHost(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!h) return true;
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".home.arpa")) return true;
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(h)) return unsafeV4(h);
+  if (h.includes(":")) return unsafeV6(h);
+  return !h.includes("."); // single-label names are internal
+}
+/** A public HTTPS URL safe for outbound OAuth requests (SSRF guard). */
+export function safeHttpsUrl(u: unknown): u is string {
+  if (!httpsOnly(u)) return false;
+  try {
+    const x = new URL(u);
+    if (x.protocol !== "https:" || x.username || x.password) return false;
+    return !unsafeHost(x.hostname);
+  } catch { return false; }
+}
 
 /** `resource_metadata="…"` of a 401's WWW-Authenticate. */
 export const resourceMetadataUrl = (header: string | null) => header?.match(/resource_metadata="([^"]+)"/)?.[1] ?? null;
 
 /** Find the authorization server of an MCP server and its endpoints. null: it does not do OAuth. */
 export async function discover(f: F, serverUrl: string): Promise<{ meta: OAuthMeta; resource: string } | null> {
+  if (!safeHttpsUrl(serverUrl)) return null;
   const u = new URL(serverUrl);
   // 1. protected-resource metadata: from the 401's header, else the well-known paths (path-aware first)
   let prm: Record<string, unknown> | null = null;
   const probe = await f(serverUrl, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "noop", version: "1" } } }),
-    signal: AbortSignal.timeout(10_000) }).catch(() => null);
-  const hinted = probe?.status === 401 ? resourceMetadataUrl(probe.headers.get("www-authenticate")) : null;
+    redirect: "manual", signal: AbortSignal.timeout(10_000) }).catch(() => null);
+  const rawHint = probe?.status === 401 ? resourceMetadataUrl(probe.headers.get("www-authenticate")) : null;
+  let hinted = rawHint;
+  try { if (hinted) hinted = new URL(hinted, serverUrl).toString(); } catch { hinted = null; }
   for (const m of [hinted, `${u.origin}/.well-known/oauth-protected-resource${u.pathname === "/" ? "" : u.pathname}`, `${u.origin}/.well-known/oauth-protected-resource`]) {
     if (m && (prm = await getJson(f, m))) break;
   }
-  const issuer = Array.isArray(prm?.authorization_servers) && typeof prm.authorization_servers[0] === "string" ? prm.authorization_servers[0] : u.origin;
+  const rawIssuer = Array.isArray(prm?.authorization_servers) && prm.authorization_servers[0] !== undefined ? prm.authorization_servers[0] : u.origin;
+  if (!safeHttpsUrl(rawIssuer)) return null;
+  const issuer = rawIssuer;
   const resource = typeof prm?.resource === "string" ? prm.resource : serverUrl;
   // 2. authorization-server metadata (RFC 8414 path insertion, then OpenID discovery)
   const iu = new URL(issuer);
@@ -61,12 +115,12 @@ export async function discover(f: F, serverUrl: string): Promise<{ meta: OAuthMe
   for (const m of [`${iu.origin}/.well-known/oauth-authorization-server${path}`, `${iu.origin}/.well-known/openid-configuration${path}`, `${iu.origin}${path}/.well-known/openid-configuration`]) {
     if ((as = await getJson(f, m))) break;
   }
-  if (!as || !httpsOnly(as.authorization_endpoint) || !httpsOnly(as.token_endpoint)) return null;
+  if (!as || !safeHttpsUrl(as.authorization_endpoint) || !safeHttpsUrl(as.token_endpoint)) return null;
   return {
     resource,
     meta: {
       authorization_endpoint: as.authorization_endpoint, token_endpoint: as.token_endpoint,
-      ...(httpsOnly(as.registration_endpoint) ? { registration_endpoint: as.registration_endpoint } : {}),
+      ...(safeHttpsUrl(as.registration_endpoint) ? { registration_endpoint: as.registration_endpoint } : {}),
       ...(Array.isArray(as.scopes_supported) ? { scopes_supported: as.scopes_supported.filter((s): s is string => typeof s === "string") } : {}),
     },
   };
@@ -74,11 +128,11 @@ export async function discover(f: F, serverUrl: string): Promise<{ meta: OAuthMe
 
 /** Dynamic client registration. null when the server does not offer it (then a client id must be given). */
 export async function register(f: F, meta: OAuthMeta, redirectUri: string): Promise<OAuthClient | null> {
-  if (!meta.registration_endpoint) return null;
+  if (!meta.registration_endpoint || !safeHttpsUrl(meta.registration_endpoint)) return null;
   const r = await f(meta.registration_endpoint, {
     method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ client_name: "Noop", redirect_uris: [redirectUri], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none" }),
-    signal: AbortSignal.timeout(10_000),
+    redirect: "manual", signal: AbortSignal.timeout(10_000),
   }).catch(() => null);
   const j = r?.ok ? ((await r.json().catch(() => null)) as Record<string, unknown> | null) : null;
   if (!j || typeof j.client_id !== "string") return null;
@@ -100,9 +154,10 @@ export function authorizeUrl(s: OAuthState, redirectUri: string, state: string, 
 
 /** POST to the token endpoint; null on any failure. Keeps the old refresh token when the server does not rotate it. */
 export async function tokenRequest(f: F, s: OAuthState, params: Record<string, string>, now = Date.now()): Promise<OAuthTokens | null> {
+  if (!safeHttpsUrl(s.meta.token_endpoint)) return null;
   const body = new URLSearchParams({ ...params, client_id: s.client.client_id, resource: s.resource });
   if (s.client.client_secret) body.set("client_secret", s.client.client_secret);
-  const r = await f(s.meta.token_endpoint, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }, body, signal: AbortSignal.timeout(15_000) }).catch(() => null);
+  const r = await f(s.meta.token_endpoint, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }, body, redirect: "manual", signal: AbortSignal.timeout(15_000) }).catch(() => null);
   const j = r?.ok ? ((await r.json().catch(() => null)) as Record<string, unknown> | null) : null;
   if (!j || typeof j.access_token !== "string") return null;
   return {
@@ -127,8 +182,7 @@ export async function freshTokens(f: F, s: OAuthState, now = Date.now()): Promis
 
 /** The small page the browser lands on after signing in. */
 export function callbackPage(ok: boolean, title: string, text: string): Response {
-  const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
-  return new Response(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)}</title>
+  return new Response(`<!doctype html><html lang="${htmlLang()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)}</title>
 <style>body{font:15px/1.5 system-ui,sans-serif;display:grid;place-items:center;min-height:90vh;margin:0;color:#222}@media(prefers-color-scheme:dark){body{background:#161616;color:#eee}}main{max-width:360px;padding:24px}h1{font-size:18px;margin:0 0 6px}p{margin:0;opacity:.7}</style>
 <main><h1>${ok ? "✓ " : ""}${esc(title)}</h1><p>${esc(text)}</p></main>`, { status: ok ? 200 : 400, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
 }

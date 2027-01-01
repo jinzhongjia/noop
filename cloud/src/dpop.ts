@@ -8,6 +8,7 @@
 //   jkt = RFC 7638 thumbprint: b64url(sha256('{"crv":"P-256","kty":"EC","x":"…","y":"…"}')).
 
 import { L } from "./i18n";
+import { b64url, unb64url } from "./util";
 
 export type DpopMode = "off" | "warn" | "require";
 export const dpopMode = (v?: string): DpopMode => { const m = (v ?? "").trim().toLowerCase(); return m === "off" || m === "require" ? m : "warn"; };
@@ -24,11 +25,10 @@ export class DpopError extends Error {
 }
 
 const enc = new TextEncoder();
-export const b64u = (b: ArrayBuffer | Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+export const b64u = (b: ArrayBuffer | Uint8Array) => b64url(b);
 export function unb64u(s: string): Uint8Array<ArrayBuffer> {
   if (!/^[A-Za-z0-9_-]*$/.test(s)) throw new Error("bad base64url");
-  const p = s.replace(/-/g, "+").replace(/_/g, "/"), bin = atob(p + "=".repeat((4 - (p.length % 4)) % 4));
-  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return unb64url(s) as Uint8Array<ArrayBuffer>;
 }
 const sha256b64u = async (s: string) => b64u(await crypto.subtle.digest("SHA-256", enc.encode(s)));
 
