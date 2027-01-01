@@ -5,9 +5,10 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { Database, constants as sqlite } from "bun:sqlite";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { type Cfg, P, list, readDoc, HOME_DIR } from "./core";
 import { feed } from "./server";
+import { writeFileAtomic } from "./integrity";
 
 /** Owner's interactions inside noop since `since`: chat instructions + decisions (incl. overrides of the judge). */
 function hubInteractions(since: string): string {
@@ -33,21 +34,9 @@ const OUT = join(HOME_DIR, "learn");
 type Turn = { ts: string; project: string; tool: "claude" | "codex" | "opencode" | "devin" | "agy"; text: string; prev?: string };
 
 // ---------------------------------------------------------------- redaction
-const SECRET = [
-  /\b(sk-(?:ant|proj|live|test)?-?[\w-]{16,})/g, /\b(gh[pousr]_[A-Za-z0-9]{20,})/g, /\b(xox[abpr]-[\w-]{10,})/g,
-  /\b(github_pat_\w{20,})/g, /\b(glpat-[\w-]{15,})/g, /\b(npm_[A-Za-z0-9]{30,})/g, /\b(hf_[A-Za-z0-9]{25,})/g, /\b([rs]k_(?:live|test)_\w{10,})/g,
-  /\b(AIza[\w-]{30,})/g, /\b(AQ\.[\w.-]{20,})/g, /\b(ya29\.[\w.-]{20,})/g, /\b(GOCSPX-[\w-]{15,})/g, // Google: API keys (old and new format), OAuth
-  /\b((?:AKIA|ASIA)[0-9A-Z]{16})\b/g, /\b(eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})/g, /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-  /\bBearer\s+[\w.~+\/-]{16,}=*/g, /\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@]+:[^\s\/@]+@/gi,
-  /((?:password|passwd|secret|token|api[_-]?key|access[_-]?key)["']?\s*[:=：]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\S+)/gi, /\b[0-9a-f]{32,}\b/gi,
-];
-export function redact(s: string): string {
-  let out = s.replace(/[\w.+-]{2000,}/g, "[REDACTED]"); // not prose, and the email and URL patterns go quadratic on it
-  out = out.replace(/(\bhttps?:\/\/(?:[\w.-]+|\[[\da-f:.]+\])(?::\d+)?\/login\?)([^\s"'`<>()[\]#*]+)/gi,
-    (_url, endpoint, query) => endpoint + query.replace(/(^|&)(cli=)[^&]+?(?=&|[.,;:!?]{0,3}$)/gi, "$1$2[REDACTED]"));
-  for (const re of SECRET) out = out.replace(re, (_m, g1) => (typeof g1 === "string" && /[:=：]\s*$/.test(g1) ? `${g1}[REDACTED]` : "[REDACTED]"));
-  return out.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "[email]");
-}
+// Shared with run logs and brain.jsonl (src/redact.ts).
+import { redact } from "./redact";
+export { redact };
 
 // ---------------------------------------------------------------- filters
 const FLEET_PROMPT = /^You are \*\*[^*]+\*\*, a permanent member|You are the owner's JUDGE|^\[SYSTEM NOTIFICATION|^You place tasks for an AI agent fleet|^You are Noop: the front of the owner's AI agent team|^You are the Noop MEDIC|^You are running on a shared test machine as a low-trust guest worker/;
@@ -377,7 +366,7 @@ export function collect(cfg: Cfg, opts: { full?: boolean; maxChars?: number } = 
   const hubSince = opts.full ? "" : (state.__hub_since as unknown as string) ?? "";
   const hub = existsSync(P("decisions")) ? hubInteractions(hubSince) : "";
   (state as any).__hub_since = new Date().toISOString();
-  writeFileSync(STATE, JSON.stringify(state));
+  mkdirSync(dirname(STATE), { recursive: true }); writeFileAtomic(STATE, JSON.stringify(state));
   if (!turns.length && !hub) return { file: null, turns: 0, sessions };
   turns.sort((a, b) => a.ts.localeCompare(b.ts));
   const max = opts.maxChars ?? cfg.learn?.max_digest_chars ?? 400_000;
@@ -394,7 +383,7 @@ export function collect(cfg: Cfg, opts: { full?: boolean; maxChars?: number } = 
   if (body.length > max) body = body.slice(-max); // keep the most recent
   const file = join(OUT, `digest-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`);
   const hubPart = hub ? `\n\n## Noop (decisions & chat — how the owner judges the fleet's questions)\n${hub}\n` : "";
-  writeFileSync(file, `# Owner's own words from ${sessions} sessions (${turns.length} turns, redacted)\n${hubPart}${body}\n`, { mode: 0o600 });
+  mkdirSync(dirname(file), { recursive: true }); writeFileAtomic(file, `# Owner's own words from ${sessions} sessions (${turns.length} turns, redacted)\n${hubPart}${body}\n`, { mode: 0o600 });
   return { file, turns: turns.length, sessions };
 }
 

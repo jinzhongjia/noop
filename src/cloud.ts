@@ -1,10 +1,11 @@
 // Cloud bridge: connects the fleet to the owner's own Cloudflare Worker (cloud/). Outbound HTTPS only.
 //   primary: mirrors every feed event up, pulls the owner's messages/settings down, pushes status + settings snapshots.
 //   workers: forward events/media straight to the Worker (cfg.server.url points there).
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { type Cfg, _commitPush, hostName, loadConfig, locked, HOME_DIR } from "./core";
-import { currentRev } from "./sync";
+import { type Cfg, _commitPush, hostName, loadConfig, locked, HOME_DIR, setOnHeartbeat } from "./core";
+import { addAfterPull, currentRev, onCloudAdopted } from "./sync";
+import { writeFileAtomic } from "./integrity";
 import { dpopRefusal, hubFetch, hubWsHeaders } from "./hub";
 import { updateChannel } from "./channels";
 import { briefFeedback } from "./briefing";
@@ -25,10 +26,19 @@ async function reportRefusal(r: Response) {
   if (why) { lastRefusal = Date.now(); console.error(`cloud bridge: ${why}`); }
 }
 
-async function call(cfg: Cfg, path: string, init: RequestInit = {}, timeoutMs = 15_000) {
+type CallReply = { ok: boolean; status: number; json: any; retryable: boolean };
+/** One Worker call, classifying failures: 4xx other than 408/429 is permanent; network, 5xx, 408 and 429 are retryable. */
+async function callDetailed(cfg: Cfg, path: string, init: RequestInit = {}, timeoutMs = 15_000): Promise<CallReply> {
   const r = await hubFetch(cfg, path, { ...init, headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(timeoutMs) }).catch(() => null);
-  if (!r?.ok) { if (r?.status === 401) void reportRefusal(r); return null; }
-  return r.json() as Promise<any>;
+  if (!r) return { ok: false, status: 0, json: null, retryable: true };
+  if (r.ok) return { ok: true, status: r.status, json: await r.json().catch(() => null), retryable: false };
+  if (r.status === 401) void reportRefusal(r);
+  const retryable = r.status === 408 || r.status === 429 || r.status >= 500;
+  return { ok: false, status: r.status, json: null, retryable };
+}
+async function call(cfg: Cfg, path: string, init: RequestInit = {}, timeoutMs = 15_000) {
+  const r = await callDetailed(cfg, path, init, timeoutMs);
+  return r.ok ? r.json : null;
 }
 
 /** One of the Worker's media files ("/media/<id>": the owner's uploaded images), as bytes. */
@@ -51,30 +61,49 @@ export function startCloudBridge(cfg: Cfg) {
     const r = await hubFetch(cfg, "/api/media", { method: "POST", body: fd, signal: AbortSignal.timeout(60_000) }).catch(() => null);
     return r?.ok ? ((await r.json()) as { url: string }).url : null;
   };
-  // One flush at a time: the mirror hook and the 3s loop both call this, and two overlapping runs post the same
+  // One flush at a time: the mirror hook and the retry timer both call this, and two overlapping runs post the same
   // pending[0] twice (the same message shows up twice in the chat) and shift() past an event that never went up.
-  // The reset hangs off .finally (a microtask), never off the body: an empty queue drains synchronously, so a
-  // try/finally inside would clear the flag before the assignment below stores it and the queue would stall — and an
-  // event appended in that same tick would then wait for the next 3s poll. A failed upload sets `stalled` so the
-  // re-kick below does not spin on a dead Worker; the poll retries it, as before.
-  let flushing: Promise<void> | null = null, stalled = false;
+  // Permanent 4xx responses drop the event (a poison pill must not block the queue); retryable failures back off
+  // exponentially. Uploaded attachment URLs are saved back onto the pending event, so a retry never re-uploads them.
+  let flushing: Promise<void> | null = null, stalled = false, retryAt = 0, retryMs = 1000, retryTimer: ReturnType<typeof setTimeout> | undefined;
   const flush = (): Promise<void> => {
     if (flushing) return flushing;
+    if (!pending.length) return Promise.resolve();
+    if (Date.now() < retryAt) return Promise.resolve();
     return (flushing = (async () => {
       stalled = false;
       while (pending.length) {
-        const e = pending[0];
+        if (Date.now() < retryAt) { stalled = true; break; }
+        let e = pending[0]!;
         if (e.attachments?.length) {
-          const urls = await Promise.all(e.attachments.map(upload));
-          if (urls.some((u) => !u)) { stalled = true; return; } // retry on the next poll
-          pending[0] = { ...e, attachments: urls as string[] };
+          const atts = [...e.attachments];
+          let failedUpload = false;
+          for (let i = 0; i < atts.length; i++) {
+            const a = atts[i]!;
+            if (!a.startsWith("/media/")) continue;
+            const f = join(MEDIA, basename(a));
+            if (!existsSync(f)) { atts[i] = a; continue; }
+            const u = await upload(a);
+            if (!u) { failedUpload = true; break; }
+            atts[i] = u;
+            e = { ...e, attachments: [...atts] };
+            pending[0] = e; // cache the uploaded URL on the pending event immediately
+          }
+          if (failedUpload) { stalled = true; retryAt = Date.now() + retryMs; retryMs = Math.min(retryMs * 2, 60_000); scheduleRetry(); break; }
         }
-        if (!(await call(cfg, "/api/events", { method: "POST", body: JSON.stringify(pending[0]) }))) { stalled = true; return; }
-        pending.shift();
+        const r = await callDetailed(cfg, "/api/events", { method: "POST", body: JSON.stringify(e) });
+        if (r.ok) { pending.shift(); retryAt = 0; retryMs = 1000; continue; }
+        if (!r.retryable) { console.error(`cloud bridge: dropped event rejected with HTTP ${r.status}`); pending.shift(); continue; }
+        stalled = true; retryAt = Date.now() + retryMs; retryMs = Math.min(retryMs * 2, 60_000); scheduleRetry(); break;
       }
-    })().finally(() => { flushing = null; if (!stalled && pending.length) void flush(); }));
+    })().finally(() => { flushing = null; if (!stalled && pending.length && Date.now() >= retryAt) void flush(); }));
   };
-  setMirror((e) => { pending.push(e); void flush(); });
+  const scheduleRetry = () => {
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => { retryTimer = undefined; void flush(); }, Math.max(250, retryAt - Date.now()));
+    retryTimer.unref?.();
+  };
+  setMirror((e) => { pending.push(e); void flush(); scheduleStatus(); });
 
   // the inbox cursor and the ids already handled survive restarts: the Worker only drops a message once a later poll
   // acks it, so a daemon restarting mid-batch got the same owner messages again and made duplicate tasks (T-0641)
@@ -82,7 +111,8 @@ export function startCloudBridge(cfg: Cfg) {
   const saved = (() => { try { return JSON.parse(readFileSync(cursorFile, "utf8")); } catch { return {}; } })();
   const sameHub = saved.url === base(cfg);
   const seen: string[] = Array.isArray(saved.seen) ? saved.seen : [];
-  const saveCursor = () => { try { writeFileSync(cursorFile, JSON.stringify({ url: base(cfg), after, seen: seen.slice(-500) })); } catch {} };
+  const dead: { seq: number; type?: string; error: string; at: string }[] = Array.isArray(saved.dead) ? saved.dead : [];
+  const saveCursor = () => { try { writeFileAtomic(cursorFile, JSON.stringify({ url: base(cfg), after, seen: seen.slice(-500), dead: dead.slice(-50) })); } catch {} };
   let after = sameHub ? Number(saved.after) || 0 : 0, n = 0, busy = false, lastStatus = "", lastShape = "", lastPush = 0, lastSlack = "", lastPrs = "";
   let watchers = 1; // owner clients connected (the Worker reports it); until it says otherwise, assume someone looks
   // One snapshot upload in flight: overlapping PUTs can land out of order and the Worker keeps whichever arrives last.
@@ -94,10 +124,12 @@ export function startCloudBridge(cfg: Cfg) {
     return (prsUploading = (async () => {
       while (prsAgain) {
         const f = prsForce; prsAgain = false; prsForce = false;
-        const raw = JSON.stringify(getPrSnapshot());
-        if (!f && raw === lastPrs) continue;
-        const r = await call(cfg, "/api/host/prs", { method: "PUT", body: raw });
-        if (r) lastPrs = raw;
+        const snap = getPrSnapshot();
+        // dedupe on the snapshot content without updatedAt (a refresh that changed nothing must not upload again)
+        const key = JSON.stringify({ ...snap, updatedAt: "" });
+        if (!f && key === lastPrs) continue;
+        const r = await call(cfg, "/api/host/prs", { method: "PUT", body: JSON.stringify(snap) });
+        if (r) lastPrs = key;
         else break; // Worker unreachable: the next change or refresh retries
       }
     })().finally(() => { prsUploading = null; }));
@@ -106,6 +138,13 @@ export function startCloudBridge(cfg: Cfg) {
   // push the dashboard at once when its shape changes (an answered decision must leave "待你决定" at once); live agent
   // activity alone is pushed at most once a minute and only while an owner client is open; an unchanged dashboard
   // every ~15 min (Cloudflare free plan: cloud/src/budget.ts)
+  let statusTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Coalesced status push after a local mutation/pull/heartbeat instead of polling status() every 3 s. */
+  const scheduleStatus = (delay = 500) => {
+    if (statusTimer) return;
+    statusTimer = setTimeout(() => { statusTimer = undefined; void pushStatus().catch(() => {}); }, delay);
+    statusTimer.unref?.();
+  };
   const pushStatus = async (force = false) => {
     const s = status();
     const st = JSON.stringify(s);
@@ -119,14 +158,17 @@ export function startCloudBridge(cfg: Cfg) {
     const r = await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ status: s, settings: settingsView() }) });
     if (r) { lastStatus = st; lastShape = shape; lastPush = Date.now(); if (typeof r.watchers === "number") watchers = r.watchers; }
   };
-  // housekeeping every few seconds: mirror events up, push the dashboard (both cost nothing when nothing changed)
+  setOnHeartbeat(() => scheduleStatus(1000));
+  addAfterPull(() => scheduleStatus());
+  onCloudAdopted(() => { cfg = { ...loadConfig() }; scheduleStatus(); });
+  // housekeeping fallback (60 s+; local mutations, pulls and heartbeats push status as they happen)
   const loop = async () => {
     if (busy) return; busy = true;
     try {
       await flush();
       // the Slack connection's state is in the settings view: push it when it changes (connect/disconnect, a batch)
       const sk = JSON.stringify([slackStatus(), discordStatus()]);
-      await pushStatus(n++ % 300 === 0 || sk !== lastSlack); // a forced re-push every ~15 min; the Worker skips unchanged writes
+      await pushStatus(n++ % 15 === 0 || sk !== lastSlack); // a forced re-push every ~15 min; the Worker skips unchanged writes
       lastSlack = sk;
       // Keep PR snapshot fresh only while an owner client is watching (0 requests/day when nobody is looking)
       if (watchers > 0 && shouldAutoRefreshPrs()) void refreshPrSnapshot(loadConfig()).then(() => pushPrs()).catch(() => {});
@@ -168,7 +210,7 @@ export function startCloudBridge(cfg: Cfg) {
     } else if (it.type === "slack_check") { // Settings → Slack → Check: the result rides on the Slack status, pushed when it changes
       await checkSlack(loadConfig()).catch((e) => console.error(`slack check: ${e}`));
     } else if (it.type === "terminal" && typeof it.host === "string") { // Settings → Machines → Terminal, 2FA already checked by the Worker
-      await setTerminalHost(it.host, it.enabled === true);
+      await locked(() => setTerminalHost(it.host, it.enabled === true));
       await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: settingsView() }) });
     } else if (it.type === "pr_refresh") {
       await refreshPrSnapshot(loadConfig(), { force: it.force === true }).catch((e) => console.error(`pr refresh: ${e}`));
@@ -190,12 +232,15 @@ export function startCloudBridge(cfg: Cfg) {
       await pushPrs(true);
       await pushStatus(true);
     } else if (it.type === "settings") {
-      await saveSettings(it.patch);
+      await locked(() => saveSettings(it.patch));
       await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: settingsView() }) });
     }
     after = it.seq; saveCursor();
   };
-  /** Fetch and handle inbox items until none are left (each call also acks what came before `after`). */
+  /** Fetch and handle inbox items until none are left (each call also acks what came before `after`). A poison-pill item
+   *  that keeps throwing is dead-lettered after 3 attempts and skipped so the inbox never blocks behind it. */
+  const attempts = new Map<string, number>();
+  const itemKey = (it: any) => `${it.seq}:${it.type ?? ""}:${it.id ?? it.op?.tool ?? it.op?.id ?? ""}`;
   const drain = async () => {
     if (draining) { again = true; return; }
     draining = true; lastDrain = Date.now();
@@ -205,7 +250,24 @@ export function startCloudBridge(cfg: Cfg) {
         for (let page = 0; page < 20; page++) {
           const r = await call(cfg, `/api/host/inbox?after=${after}`);
           const items = r?.items ?? [];
-          for (const it of items) await handle(it);
+          for (const it of items) {
+            try {
+              await handle(it);
+              attempts.delete(itemKey(it));
+            } catch (err) {
+              const k = itemKey(it), n = (attempts.get(k) ?? 0) + 1;
+              attempts.set(k, n);
+              if (n >= 3) {
+                dead.push({ seq: Number(it.seq) || 0, type: it.type, error: String((err as Error)?.message ?? err).slice(0, 200), at: new Date().toISOString() });
+                attempts.delete(k);
+                after = it.seq; saveCursor();
+                console.error(`cloud bridge: dead-lettered inbox item ${it.seq} (${it.type}): ${err}`);
+                continue;
+              }
+              throw err;
+            }
+            scheduleStatus();
+          }
           if (!items.length) break;
           await pushStatus();
         }
@@ -238,7 +300,7 @@ export function startCloudBridge(cfg: Cfg) {
   };
   void loop();
   connect();
-  setInterval(loop, (cfg.cloud?.poll_seconds ?? 3) * 1000);
+  setInterval(loop, Math.max((cfg.cloud?.poll_seconds ?? 3) * 1000, 60_000));
   console.log(`cloud bridge → ${base(cfg)}`);
 }
 
@@ -262,13 +324,15 @@ export function startWorkerBridge(
 ): () => void {
   if (!base(cfg) || !cfg.server?.token) return () => {};
   const host = hostName(cfg);
-  const wsUrl = `${base(cfg).replace(/^http/i, "ws")}/api/host/stream?role=worker&host=${encodeURIComponent(host)}`;
-  const buildHeaders = opts.buildHeaders ?? (() => hubWsHeaders(cfg, wsUrl, { "x-noop-host": host }));
+  const wsUrl = () => `${base(cfg).replace(/^http/i, "ws")}/api/host/stream?role=worker&host=${encodeURIComponent(host)}`;
+  const buildHeaders = opts.buildHeaders ?? (() => hubWsHeaders(cfg, wsUrl(), { "x-noop-host": host }));
   const reconnectInitialMs = opts.reconnectInitialMs ?? 5_000;
   const debounceMs = opts.debounceMs ?? WORKER_WAKE_DEBOUNCE_MS;
   const minIntervalMs = opts.minIntervalMs ?? WORKER_WAKE_MIN_MS;
   const localRev = opts.localRev ?? currentRev;
   const pingMs = opts.pingMs ?? 60_000;
+  // reload URL/token if the hub moved while this worker bridge runs (adoptCloudUrl)
+  onCloudAdopted(() => { try { cfg = { ...loadConfig() }; } catch {} });
   const pongTimeoutMs = opts.pongTimeoutMs ?? 150_000;
   const connect = opts.connectSocket ?? ((url: string, h: Record<string, string>) => new WebSocket(url, { headers: h } as any));
 
@@ -296,7 +360,7 @@ export function startWorkerBridge(
   };
   const open = () => {
     if (stopped) return;
-    const sock = connect(wsUrl, buildHeaders());
+    const sock = connect(wsUrl(), buildHeaders());
     ws = sock;
     pong = Date.now();
     sock.onopen = () => {

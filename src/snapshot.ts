@@ -5,9 +5,10 @@
 // HEAD and stash are never read for writing. Files over 8 MB, trees past 20k files, and ignored paths
 // (.gitignore, .git/info/exclude, node_modules) are left out, and so are left alone by a rollback.
 
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { writeFileAtomic } from "./integrity";
 
 export const MAX_FILE_BYTES = 8 * 1024 * 1024;
 export const MAX_FILES = 20_000;
@@ -94,6 +95,7 @@ async function withIndex<T>(fn: (index: string) => Promise<T>): Promise<T> {
 export async function snapshotTree(id: string, cwd: string): Promise<{ tree: string; skipped: string[]; truncated: boolean } | undefined> {
   if (!(await worktreeRoot(cwd))) return undefined;
   const fast = await cleanHeadTree(cwd);
+  // a clean HEAD tree is already reachable from HEAD, so no shadow repo or pin is needed for it
   if (fast) return { tree: fast, skipped: [], truncated: false };
   const { env } = await shadow(id, cwd);
   return withIndex(async (index) => {
@@ -110,12 +112,31 @@ export async function snapshotTree(id: string, cwd: string): Promise<{ tree: str
     }
     if (keep.length) ok(await git(["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"], e, cwd, keep.join("\0")), "add");
     const tree = ok(await git(["write-tree"], e, cwd), "write-tree");
+    // pin the tree by a local ref in the shadow repo so the source repo's git gc cannot prune it
+    try { await git(["update-ref", `refs/noop-snapshots/${tree}`, tree], env, cwd); } catch {}
     return { tree, skipped: skipped.slice(0, 200), truncated };
   });
 }
 
 const load = (id: string): SnapshotMeta => { try { return JSON.parse(readFileSync(metaFile(id), "utf8")); } catch { return { runs: [] }; } };
-const save = (id: string, m: SnapshotMeta) => { mkdirSync(taskDir(id), { recursive: true }); writeFileSync(metaFile(id), JSON.stringify(m, null, 1)); };
+const save = (id: string, m: SnapshotMeta) => { mkdirSync(taskDir(id), { recursive: true }); writeFileAtomic(metaFile(id), JSON.stringify(m, null, 1)); };
+/** Prune old snapshot task dirs: keep the newest 50 and anything younger than 14 days. */
+export function pruneSnapshots(now = Date.now()): number {
+  const root = snapshotRoot();
+  let names: string[] = [];
+  try { names = readdirSync(root); } catch { return 0; }
+  const rows = names.map((name) => {
+    const p = join(root, name);
+    let m = 0;
+    try { m = statSync(p).mtimeMs; } catch {}
+    return { p, m };
+  }).sort((a, b) => b.m - a.m);
+  let removed = 0;
+  rows.forEach((r, i) => {
+    if (i >= 50 || now - r.m > 14 * 86_400_000) { try { rmSync(r.p, { recursive: true, force: true }); removed++; } catch {} }
+  });
+  return removed;
+}
 export const snapshotRuns = (id: string): SnapshotRun[] => load(id).runs;
 
 /** Snapshot before a run; returns a function that snapshots after it. Never throws: a task must not fail
@@ -127,6 +148,7 @@ export async function beginRunSnapshot(id: string, cwd: string): Promise<() => P
     if (s) {
       run = { at: new Date().toISOString(), cwd, pre: s.tree, skipped: s.skipped.length ? s.skipped : undefined, truncated: s.truncated || undefined };
       const m = load(id); m.runs = [...m.runs, run].slice(-20); save(id, m);
+      try { pruneSnapshots(); } catch {}
     }
   } catch {}
   return async () => {

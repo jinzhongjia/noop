@@ -2,7 +2,9 @@
 // Everything here is deterministic code — agents never decide to delete things on their own.
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { spawnBounded } from "./spawn";
+import { writeFileAtomic } from "./integrity";
 import { $ } from "bun";
 import { type Cfg, L, P, homeDir, journal, reqList, workDirsFor } from "./core";
 import { ownerActive } from "./presence";
@@ -43,8 +45,8 @@ const snapCpu = (): CpuTicks => procStatTicks() ?? cpus().reduce<CpuTicks>((a, c
   a.total += c.times.user + c.times.nice + c.times.sys + c.times.idle + c.times.irq;
   return a;
 }, { idle: 0, total: 0 });
-// Primed at load so the first tick already has a baseline instead of falling back to loadavg.
-let cpuPrev: ({ at: number } & CpuTicks) | null = { at: Date.now(), ...snapCpu() };
+// First sample primes the baseline; nothing runs at import time.
+let cpuPrev: ({ at: number } & CpuTicks) | null = null;
 let cpuBusy: number | null = null;
 
 /** CPU busy share since the previous call, cached for minMs so a burst of samples in one dispatch loop reads one
@@ -52,6 +54,7 @@ let cpuBusy: number | null = null;
  *  Mac with Chrome, WeChat and a chat app open reads 20-35 on 8 cores (2-4x the core count) while two thirds of the
  *  CPU is idle — and the fleet then throttles itself for load it did not create. */
 export function cpuBusyShare(now = Date.now(), minMs = CPU_MIN_MS): number | null {
+  if (!cpuPrev) { cpuPrev = { at: now, ...snapCpu() }; return cpuBusy; }
   const prev = cpuPrev;
   const elapsed = prev ? now - prev.at : Infinity;
   if (prev && elapsed < minMs && cpuBusy != null) return cpuBusy; // still fresh
@@ -66,16 +69,25 @@ export function cpuBusyShare(now = Date.now(), minMs = CPU_MIN_MS): number | nul
 /** The machine's CPU pressure, 0-1: measured utilisation when it is known, else load/cores (Windows, first tick). */
 export const pressureOf = (s: Stats): number => (s.cpuBusyPct == null ? s.loadRatio : s.cpuBusyPct / 100);
 
-/** Available memory. macOS freemem() excludes inactive/purgeable/speculative pages and reads ~2% on a healthy Mac. */
-function availMem(): number {
-  if (process.platform !== "darwin") return freemem();
-  try {
-    const out = Bun.spawnSync(["vm_stat"]).stdout.toString();
+/** Available memory. macOS freemem() excludes inactive/purgeable/speculative pages and reads ~2% on a healthy Mac.
+ *  vm_stat is refreshed asynchronously (bounded, never spawnSync in the tick) and the last value is used meanwhile. */
+let vmStatBytes: number | null = null, vmStatAt = 0, vmStatRefreshing = false;
+function refreshVmStat() {
+  if (vmStatRefreshing) return;
+  vmStatRefreshing = true;
+  void spawnBounded(["vm_stat"], { timeoutMs: 2000 }).then((p) => {
+    if (p.code !== 0 || p.timedOut) return;
+    const out = p.out;
     const page = Number(out.match(/page size of (\d+)/)?.[1] ?? 16384);
     const n = (k: string) => Number(out.match(new RegExp(`Pages ${k}:\\s+(\\d+)`))?.[1] ?? 0);
     const v = (n("free") + n("inactive") + n("speculative") + n("purgeable")) * page;
-    return v > 0 ? v : freemem();
-  } catch { return freemem(); }
+    if (v > 0) { vmStatBytes = v; vmStatAt = Date.now(); }
+  }).catch(() => {}).finally(() => { vmStatRefreshing = false; });
+}
+function availMem(): number {
+  if (process.platform !== "darwin") return freemem();
+  if (Date.now() - vmStatAt > 10_000) refreshVmStat();
+  return vmStatBytes && Date.now() - vmStatAt < 120_000 ? vmStatBytes : freemem();
 }
 
 export function sample(cfg: Cfg): Stats {
@@ -336,7 +348,7 @@ function scratchIdleDays(dir: string): number {
 export type ScratchWork = false | "files" | "commits";
 async function holdsUnpushedWork(dir: string): Promise<ScratchWork> {
   // any checkout inside (a wrapper's repo/, an untracked clone in a checkout) with commits no remote has keeps it all
-  for (const sub of scratchTree(dir).checkouts) if (await gitWork(sub) === "commits") return "commits";
+  for (const sub of (await scratchTree(dir)).checkouts) if (await gitWork(sub) === "commits") return "commits";
   if (!existsSync(join(dir, ".git"))) return "files";
   return gitWork(dir);
 }
@@ -344,24 +356,26 @@ async function holdsUnpushedWork(dir: string): Promise<ScratchWork> {
 const SKIP_TREE = new Set(["node_modules", "target", ".git", "dist", "build"]);
 /** Nested git checkouts and the newest file mtime under a scratch dir (bounded walk; build outputs skipped).
  *  The newest mtime catches edits deep inside a dir whose top level looks idle. */
-export function scratchTree(dir: string, maxDepth = 6, maxEntries = 50_000): { checkouts: string[]; newestMs: number } {
+export async function scratchTree(dir: string, maxDepth = 6, maxEntries = 50_000): Promise<{ checkouts: string[]; newestMs: number }> {
   const out = { checkouts: [] as string[], newestMs: 0 };
   let seen = 0;
-  const walk = (d: string, depth: number) => {
+  const walk = async (d: string, depth: number) => {
     let names: string[] = [];
     try { names = readdirSync(d); } catch { return; }
+    let batch = 0;
     for (const name of names) {
       if (++seen > maxEntries) return;
+      if (++batch % 500 === 0) await Bun.sleep(0); // yield to the event loop between chunks of a huge tree
       const p = join(d, name);
       let st; try { st = lstatSync(p); } catch { continue; }
       if (st.isSymbolicLink() || SKIP_TREE.has(name)) continue; // git's own probes touch .git; build outputs churn
       out.newestMs = Math.max(out.newestMs, st.mtimeMs);
       if (!st.isDirectory()) continue;
       if (existsSync(join(p, ".git"))) out.checkouts.push(p);
-      if (depth < maxDepth) walk(p, depth + 1);
+      if (depth < maxDepth) await walk(p, depth + 1);
     }
   };
-  walk(dir, 1);
+  await walk(dir, 1);
   return out;
 }
 
@@ -387,6 +401,7 @@ const ghPrHeads: PrHeads = async (dir, branch) => {
   const key = `${url}#${branch}`;
   let cache: Record<string, [string, string][]> = {};
   try { cache = JSON.parse(readFileSync(prCachePath(), "utf8")); } catch {}
+  if (cache[key]?.length) return cache[key];
   const prs: { state: string; headRefOid: string }[] = [];
   const num = branch.match(/^pr-?(\d+)$/i)?.[1];
   const q = async (args: string[]) => {
@@ -516,7 +531,7 @@ async function removeScratch(dir: string): Promise<number> {
   const size = await sizeOf(dir);
   // linked worktrees here or nested inside (a wrapper's repo/) are unregistered from their main repo too
   const commons = new Set<string>();
-  for (const d of [dir, ...scratchTree(dir).checkouts]) {
+  for (const d of [dir, ...(await scratchTree(dir)).checkouts]) {
     const gitFile = join(d, ".git");
     if (!existsSync(gitFile) || !lstatSync(gitFile).isFile()) continue;
     const m = readFileSync(gitFile, "utf8").match(/gitdir:\s*(.+)/);
@@ -533,7 +548,7 @@ export type ScratchVerdict = "keep-open-task" | "keep-busy" | "keep-recent" | "k
 /** Decide one scratch dir. Pure over its inputs apart from the git probe, so the rules are testable. */
 export async function judgeScratch(dir: string, o: { open: Set<string>; busy: Set<string>; idleDays: number; minIdleDays: number;
   closedIdleDays: number; staleDays?: number; treeIdleDays?: (d: string) => number; hasWork?: (d: string) => Promise<ScratchWork | boolean> }): Promise<ScratchVerdict> {
-  const name = dir.split("/").pop() ?? "";
+  const name = basename(dir);
   if ([...o.busy].some((b) => b === dir || b.startsWith(dir + "/"))) return "keep-busy";
   const ids = taskIdsInName(name);
   if (ids.some((id) => o.open.has(id))) return "keep-open-task";
@@ -544,7 +559,7 @@ export async function judgeScratch(dir: string, o: { open: Set<string>; busy: Se
   // Loose files and uncommitted edits of a task closed long ago are leftovers (logs, screenshots, throwaway apps,
   // abandoned edits): keeping them forever left 800+ such dirs on one host. Commits no remote has are kept for good.
   if (work === "files" && ids.length && o.idleDays >= (o.staleDays ?? 3)
-    && (o.treeIdleDays ?? ((d: string) => ageDaysMs(scratchTree(d).newestMs)))(dir) >= (o.staleDays ?? 3)) return "remove";
+    && (o.treeIdleDays ? o.treeIdleDays(dir) : ageDaysMs((await scratchTree(dir)).newestMs)) >= (o.staleDays ?? 3)) return "remove";
   return "keep-work";
 }
 
@@ -580,7 +595,7 @@ export async function reapScratch(cfg: Cfg, busyRepos: Set<string>, force = fals
   const start = Date.now();
   for (let n = 0; pass.dirs.length && (force || n === 0 || Date.now() - start < budgetMs); n++) { // at least one per tick
     const dir = pass.dirs.shift()!;
-    const name = dir.split("/").pop() ?? "";
+    const name = basename(dir);
     try {
       // symlinks are left alone
       if (name.startsWith(".") || !existsSync(dir)) continue;

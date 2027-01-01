@@ -199,7 +199,10 @@ export function retireUnrunnableCopy(id: string, missing: (reqs: string[]) => st
 export const judgeMayDecide = (cfg: Cfg, agent?: string) => level(cfg, agent) !== "onboarding";
 
 /** Batch tasks/proposed into one numbered approval message. */
-export async function proposeBatch(cfg: Cfg, host: string) {
+export type ProposalNotify = { text: string; cfg: Cfg; opts: { kind: "proposals"; ref: string; options: string[] } };
+/** Batch tasks/proposed into one numbered approval message. `defer` receives the notification payload instead of
+ *  sending it here, so the daemon can deliver it outside the data lock (tests keep the direct await). */
+export async function proposeBatch(cfg: Cfg, host: string, defer?: (n: ProposalNotify) => void) {
   // only real task files: an agent appending a note to a task's old path leaves a stub without frontmatter,
   // which would show as "undefined（undefined）" and, never matching the batch, rebuild it on every tick
   const all = list(P("tasks", "proposed"), /^T-.*\.md$/).filter((p) => readDoc(p).meta.id === fileId(p));
@@ -275,10 +278,11 @@ export async function proposeBatch(cfg: Cfg, host: string) {
     id, kind: "proposals", created: now(), notified: now(), host, items: itemIds.join(","),
     question: L("Which of these should go ahead?", "要做哪几项？"),
   }, L(`## To confirm\n${lines.join("\n")}\n`, `## 待确认\n${lines.join("\n")}\n`));
-  await notify([L(`*${id}* would like to do the following, please confirm:`, `*${id}* 想做这几件事，请确认：`), ...lines,
+  const payload: ProposalNotify = { text: [L(`*${id}* would like to do the following, please confirm:`, `*${id}* 想做这几件事，请确认：`), ...lines,
     L(`Reply \`${id} 1,3\`, \`${id} all\` (do all) or \`${id} none\` (do none)`, `回复 \`${id} 1,3\`、\`${id} all\`（全做）或 \`${id} none\`（都不做）`)].join("\n"), cfg,
-    { kind: "proposals", ref: id, options: ["all", "none", ...lines.map((_, i) => String(i + 1))] });
+    opts: { kind: "proposals", ref: id, options: ["all", "none", ...lines.map((_, i) => String(i + 1))] } };
   journal(host, `${id} asked owner to approve ${items.length} proposed tasks`);
+  if (defer) defer(payload); else await notify(payload.text, payload.cfg, payload.opts);
 }
 
 /** Close an unanswered proposals batch without touching its tasks (they stay in tasks/proposed). */

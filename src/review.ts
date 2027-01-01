@@ -10,9 +10,9 @@
 // than the form's.
 //
 // `noop pr carry <PR url>...` keeps a ✅ when nothing but the default branch was merged into the pull request since (`[review] carry`).
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { type Cfg, P, ROOT, hostName, now, readDoc, signature } from "./core";
+import { type Cfg, P, ROOT, validOwnerRepo, hostName, now, readDoc, signature } from "./core";
 import { parsePrRef } from "./merge";
 import { type HeadChange, headChange } from "./head-change";
 import { type GhRunner, apiSectionOf, changesNothing, compareCheckout, defaultGh, ledgerPath, parseReviewLedger, runBounded } from "./prs";
@@ -247,8 +247,13 @@ function answeredCard(id: string): Card | null {
 
 function kept(path: string): boolean {
   const full = isAbsolute(path) ? path : P(path);
-  const rel = relative(ROOT, full);
-  try { return !rel.startsWith("..") && !isAbsolute(rel) && statSync(full).isFile() && statSync(full).size > 0; } catch { return false; }
+  try {
+    // realpath containment inside DATA (a symlink pointing out of the hub is not a kept file)
+    let root: string, real: string;
+    try { root = realpathSync(ROOT); real = realpathSync(full); } catch { return false; }
+    const rel = relative(root, real);
+    return !!rel && !rel.startsWith("..") && !isAbsolute(rel) && statSync(real).isFile() && statSync(real).size > 0;
+  } catch { return false; }
 }
 
 const list = (v: unknown): string[] => [v ?? []].flat().map((x) => String(x).trim().toLowerCase()).filter(Boolean);
@@ -261,7 +266,12 @@ const securityOf = (cfg: Cfg, repo: string) => Object.entries(cfg.review?.securi
 /** The tier the repo's tool gives this head; "unknown" when it could not run or looked at another commit. */
 async function toolTier(tool: string, number: number, head: string, run: typeof runBounded): Promise<string> {
   try {
-    const r = await run(["python3", P(tool), String(number), "--json"], 5 * 60_000);
+    // the configured tool script must resolve inside the hub data folder (no ../ or absolute escape)
+    const rootReal = realpathSync(ROOT);
+    const script = resolve(rootReal, tool);
+    const rel = relative(rootReal, script);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return "unknown";
+    const r = await run(["python3", script, String(number), "--json"], 5 * 60_000);
     const got = JSON.parse(r.out) as { tier: string; head: string };
     return got.tier in LEVEL && got.head === head ? got.tier : "unknown";
   } catch { return "unknown"; }

@@ -6,7 +6,7 @@ import { usesTaskTmp } from "./tasktmp";
 import { quietLimitMinutes, stallCheck, suspendedMs } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import type { WaitReason } from "./waits";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
 import { opencodeAgents, opencodeMessage, opencodeMessages, opencodePermissionDoc, opencodeStep, opencodeTurnError } from "./opencode-output";
 import { agyDenies, agyEvent, agyInput, agyMessages, agyModel, agySettings } from "./agy-output";
@@ -14,9 +14,11 @@ import { acpMessages } from "./acp-run";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, configuredWorkDirs, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, taskJournal, signature, which,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, configuredWorkDirs, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, stripHubEnv, unshim, readTail, recentJournal, taskJournal, signature, which,
   promptStdin,
 } from "./core";
+import { spawnBounded } from "./spawn";
+import { redact } from "./redact";
 import { approvalPrompt, claudeDisallowed, opencodeDenies } from "./gates";
 import { devinRunConfig, devinUserConfig, type DevinPolicy } from "./devin-config";
 import { selfCommand } from "./self";
@@ -24,191 +26,19 @@ import { beginRunSnapshot } from "./snapshot";
 import { mergePrompt } from "./merge";
 import { channelPrompt } from "./channels";
 import { acpMcpServers, claudeMcpConfig, codexMcpLaunch, mcpServers, opencodeMcpLaunch, usableMcp, withOAuth } from "../app/mcp-servers";
-import { type Account, accountEnv, accounts, classify, networkBlocked, onAccounts, recordObservedQuota, usable } from "./accounts";
+import { type Account, accountEnv, classify, networkBlocked, recordObservedQuota } from "./accounts";
+import { runFallbackChain } from "./fallback-runner";
 import { parseClaudeRateLimitEvent } from "./quota";
 import { sharedSecrets } from "./secrets";
 import { slackDir } from "./slack";
 import { discordDir } from "./discord";
 import { TASK_BRIEF } from "../app/genui/prompt";
 import type { OpenCodeEndpoint } from "./chat-opencode";
+import { type Result, buildPrompt, codexSkillNames, deadlinePrompt, runLimits, unmentionSkills } from "./prompt";
+import { hasResultBlock, isCliFailure, parseResult } from "./result-parse";
+export * from "./prompt";
+export * from "./result-parse";
 
-export type Result = {
-  status: "done" | "needs_decision" | "failed" | "delegated" | "waiting";
-  wait_minutes?: number;
-  waiting_on?: string;
-  wait_check?: string;
-  wait_kind?: "human" | "ci" | "event";
-  wait_reason?: WaitReason;
-  wait_until?: string;
-  /** An approved task that needs another machine continues there (backend/src/waits.ts `moveTarget`). */
-  move_to?: string;
-  summary: string;
-  question?: string;
-  options?: string[];
-  recommendation?: string;
-  /** What the card asks the owner to accept or to look at; src/decisions.ts `cardLacks` checks the evidence. */
-  about?: string[];
-  lessons?: string[];
-  attachments?: string[];
-  /** Ask for a place in the owner's Briefing (src/briefing.ts); rationed per agent. */
-  attention?: { reason: "risk" | "milestone" | "blocker"; why: string };
-  channels?: unknown[];
-  /** An optional interactive card (OpenUI Lang, docs/genui.md) added to the owner's message; checked before it is. */
-  ui?: string;
-  followups?: { title: string; body?: string; agent?: string; priority?: string; repo?: string; requires?: string; host?: string; channels?: unknown[] }[];
-  /** A zero-LLM direct action on a pure needs_decision card (owner approval executes it without waking an AI run). */
-  action?: { kind: "pr_merge"; repo: string; pr: number; head: string; method?: "squash" | "merge" | "rebase"; option?: string; done_after?: boolean };
-};
-
-export type RunLimits = {
-  totalMinutes: number;
-  workMinutes: number;
-  checkpointMinutes: number;
-  checkpointAt: string;
-  hardAt: string;
-};
-
-export function runLimits(cfg: Cfg, started = Date.now()): RunLimits {
-  const totalMinutes = Math.max(1, Number(cfg.clis?.timeout_minutes) || 60);
-  const configured = Number(cfg.clis?.checkpoint_minutes);
-  const requested = Number.isFinite(configured) ? Math.max(0, configured) : (totalMinutes >= 30 ? 10 : 0);
-  const checkpointMinutes = Math.min(Math.max(0, totalMinutes - 5), requested);
-  const workMinutes = totalMinutes - checkpointMinutes;
-  return {
-    totalMinutes, workMinutes, checkpointMinutes,
-    checkpointAt: new Date(started + workMinutes * 60_000).toISOString(),
-    hardAt: new Date(started + totalMinutes * 60_000).toISOString(),
-  };
-}
-
-export function deadlinePrompt(limits: RunLimits): string {
-  const reserve = limits.checkpointMinutes
-    ? `The final ${limits.checkpointMinutes} minutes are reserved for emergency checkpoint recovery; the process is stopped at ${limits.hardAt}.`
-    : `The process is stopped at ${limits.hardAt}.`;
-  return `The task has a ${limits.totalMinutes}-minute hard limit. Finish normally or return a structured result before ${limits.checkpointAt}.
-If work may outlive that checkpoint deadline, save durable progress first, then return \`waiting\` with a quick read-only \`wait_check\` whose exit code changes when the wait is over. ${reserve}`;
-}
-
-const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACTLY one fenced \`\`\`json block:
-{
-  "status": "done" | "needs_decision" | "failed" | "delegated" | "waiting",   // delegated = split into followups and wake me to consolidate; waiting = see below
-  "waiting_on": "waiting only: what you wait for and how to check it, e.g. CI run https://github.com/o/r/actions/runs/123 (gh run view 123)",
-  "wait_kind": "waiting only: human (waits on a person: owner merging/publishing/answering — wakes only on an event, never a timer); ci (machines: CI/deploys); event (days-long external events like a stable release — wakes when wait_check changes, else once a day or at wait_until)",
-  "wait_reason": "person" | "machine" | "ci" | "task" | "time",   // waiting only, required: what is missing. person = someone must approve/answer/merge/review/release; machine = a host/device/simulator/bench slot is off, locked or busy; ci = CI or deploy; task = another task's result; time = your own time ran out or a set time must pass. Statistics use this; wait_kind still decides when you wake
-  "wait_until": "event only, optional: ISO date expected (e.g. next release day); latest fallback wake-up",
-  "wait_minutes": 15,   // waiting only: latest time to wake you to check again (5-120)
-  "wait_check": "waiting only: quick read-only shell command whose exit code changes when the wait is over, e.g. gh pr checks 123 -R o/r (exits 8 while pending); daemon runs it every few minutes and wakes you as soon as it changes",
-  "summary": "1-3 sentences: what you did/found (links to PRs, commits, files). For needs_decision this is all the owner reads before choosing: say what the PR/change does and what is at stake and the facts they need to choose (not why it needs them, they know)",
-  "question": "needs_decision only: one short sentence (under 30 characters) naming the PR/change and what to decide, e.g. ${L("gpui-fast #97 (faster scrolling): take the new API?", "gpui-fast #97 滚动提速：收新接口吗？")}; several cards appear in a row, so never wording that fits another card with only the number changed; name PRs/issues with their full URL in summary and options",
-  "options": ["A: <recommended> — consequence", "B: ... — consequence"],
-  "recommendation": "A",
-  "about": ["slower", "visible"],   // needs_decision only, omit what does not apply. "slower": asks to accept a case that is slower or uses more memory; summary then gives peak memory and main-against-main variation. "visible": owner would see a change on screen; attach the same scene before and after. A card lacking these comes back once
-  "action": {"kind": "pr_merge", "repo": "owner/repo", "pr": 12, "head": "<40-char head sha>", "method": "squash", "option": "A", "done_after": true},   // optional, only on a pure PR-merge needs_decision card: owner approval merges directly without waking an AI run; done_after false keeps the task queued for post-merge steps
-  "lessons": ["durable lesson for your own memory (optional): only if without it you would likely get it wrong next time, it is needed often, or getting it wrong is costly; omit otherwise"],
-  "attachments": ["/abs/path/screenshot.png", "/abs/path/recording.mp4", "/abs/path/report.md"],   // optional: shown to the owner; long report goes as a .md file, never "see file"
-  "attention": {"reason": "risk" | "milestone" | "blocker", "why": "one sentence"},   // optional, rare: see # Briefing below
-  "channels": ["existing-slug", {"name": "New topic", "goal": "what it is for"}],   // see # Channels; [] when none fits
-  "ui": "optional: an interactive card for the owner (see # Interactive cards)",
-  "followups": [{"title": "...", "body": "...", "agent": "<agent id>", "priority": "normal", "channels": ["the slug(s) of this followup's own topic; set it whenever this task covers several channels, else it inherits all of them"], "difficulty": "hard if it needs deep engineering/design work", "requires": "a capability tag only when it cannot run elsewhere: os:macos (macOS), ios (iOS simulator), android (Android emulator), os:windows|windows-vm (Windows), bench (benchmarks). Use only these words, and one machine must have all of them; a need without a tag (a real phone) goes in the body; omit otherwise"}]
-}
-Write summary, question, options in the owner's language (${L("English", "Simplified Chinese")} unless the owner writes otherwise), plain text, no emoji; keep identifiers, links and code as they are.
-Only use needs_decision after doing all preparation that does not depend on the answer.
-When what you did makes an open card pointless (yours or another agent's: you closed, merged or replaced the PR it asks about), withdraw it so the owner does not answer it for nothing: \`noop withdraw D-0001 "<one-line reason in the owner's language>"\`. It approves nothing and wakes the task that asked.
-A verification gap another machine can close (macOS real window, iOS/Android emulator, Windows): add that check as a followup with its \`requires\` tag and a definition of done, and name the open check in one short clause of the summary.
-If this task is a followup of an open task (source followup:<id>) and a code change is needed, do not open a parallel PR: check gh pr list --author @me for the parent's open PR, push to that branch or report the needed change in your summary; the parent may already be fixing it (T-13646: Noop #567 and #568 were the same commit from parent and followup).
-Never sit idle waiting on something slow (GitHub Actions/CI, a release, a review, a deploy): if the next step needs it, return "waiting" with waiting_on, wait_reason, wait_minutes and wait_check. If the PR's workflow runs are held for "Approve and run" (gh run list shows status waiting / action_required, gh pr checks shows nothing), CI will never start by itself: return wait_kind "human" with wait_reason "person" and say in waiting_on that the owner must approve the run, with the PR link. Once the PR this task exists for is merged, the task is done: never return waiting for extra verification and never add post-merge verification followups (screenshots, device checks, re-measurements of a merged PR); name any unverified part in the summary and return done.
-The run ends as soon as your own turn ends with none of your own background tasks left: a sub-agent's background commands do not keep it alive and are killed then (T-14139 lost a whole review this way). Have sub-agents run builds and tests in the foreground and report only once they have the result, and never end a turn "waiting for" a sub-agent's background command without the json block.
-Before returning "waiting", do every part of the task that does not depend on the condition (other platforms, docs, tests, screenshots, the next PR): implement and let CI verify rather than wait for a host. Waiting on another PR to merge is not a reason to stop: build on its branch or merge it locally, and note the dependency.
-The machine then runs other work and wakes you later with your notes; check the condition first, then continue from where you left off.
-
-# Briefing
-The owner reads a short Briefing of conclusions in order. Tasks the owner started and decision cards enter it automatically; do not set "attention" for them. Set "attention" only when the owner must know this result even though nobody asked: "risk" (something is about to break, be lost or cost money), "milestone" (a goal the owner set is reached) or "blocker" (work is stuck on something only the owner can clear). Each agent gets ${FLAGS_PER_DAY} flags per 24 hours, routine tasks may only flag a blocker, and a flag over the allowance arrives as a normal message. The owner can mark a flag "not important", which takes one flag off your next day: flagging ordinary progress wastes the owner's attention and lowers the owner's trust in every flag you raise.`;
-
-/** `skills`: names Codex would load from a `$name` in this text (see `unmentionSkills`); the task itself keeps its `$`.
- *  `rules`: the rules.md this run loads by itself (loadedRules); what is in it is not repeated here. */
-export function buildPrompt(meta: Record<string, string>, body: string, cfg: Cfg, resourceNote = "", limits = runLimits(cfg),
-  skills = codexSkillNames(meta.workspace || ROOT), rules = ""): string {
-  const agent = meta.agent || "lead";
-  const host = meta.claimed_by || "?";
-  const precedentsSection = agent === "chief-of-staff" || agent === "architect"
-    ? `# Owner decision precedents (follow them; never re-ask a decided question)\n${precedents(25) || "(none yet)"}`
-    : `# Owner decision precedents\nPast owner decisions are in ${P("decisions", "closed")}; read them when a related question comes up.`;
-  const channelsSection = meta.channels
-    ? `# Channels\nAssigned: ${meta.channels}. Keep these unless work belongs elsewhere (full list in ${P("channels")}).`
-    : channelPrompt();
-  // Prompt-cache friendly order: static prefix → semi-static middle → per-run dynamic suffix.
-  const shared = `You are **${agentName(agent)}**, a permanent member of ${cfg.owner?.name ?? "the owner"}'s AI agent fleet, running headless on host \`${host}\`.
-The fleet coordinates through the shared hub folder at ${ROOT} (tasks/, journal/, decisions/, agents/). Read it when you need context; you do not message other agents — you leave traces (commits in project repos, journal lines, follow-up tasks) that they pick up.
-The hub folder is not a git repository: files you write there (reports/, memory) are synced to the cloud by the daemon after your run. Never git add/commit them, and never report a task as failed because the hub has no git metadata.
-
-# Your profile
-${readTail(P("agents", agent, "profile.md"))}
-
-# Fleet-wide policy
-${readPolicies(rules)}
-
-# Output contract
-${RESULT_SPEC()}
-
-${TASK_BRIEF}
-
-# External signature (MANDATORY)
-Anything you post outside the hub — GitHub PR/issue/review comments, PR descriptions, Slack, Discord, email, OKR entries — must end with this exact line, after a blank line:
-${signature(agent, host, cfg)}
-Git commits you create must carry the trailer:  Agent: ${agent}
-Outside the hub you are Noop: never use your agent name (${agentName(agent)}) or any other agent's name in GitHub text, commits or messages.
-${mergePrompt(cfg)}
-# Fleet roster (for follow-up routing)
-${rosterLine()}
-
-# Owner profile & principles
-${readMemory(rules, { forJudge: false })}
-
-# Your memory
-${readTail(P("agents", agent, "memory.md"), 4000) || "(empty)"}
-
-${precedentsSection}
-
-${channelsSection}
-
-# Recent fleet journal
-${taskJournal(meta, 1, 1500) || "(empty)"}
-
-# Resource budget
-${resourceNote}
-
-# Run deadline
-${deadlinePrompt(limits)}
-
-`;
-  return `${unmentionSkills(shared, skills)}# Task ${meta.id}: ${meta.title}
-Working directory: ${workspaceNote(meta, ROOT)}   Host capabilities: ${meta.host_caps ?? ""}
-Priority: ${meta.priority}   Source: ${meta.source}
-
-${body}
-
-${approvalPrompt(meta.gate_override)}
-
-${atFollowupLimit(meta, cfg) ? FOLLOWUP_LIMIT_NOTE : ""}
-End your final reply with the single fenced \`\`\`json result block specified in # Output contract above.`;
-}
-const FOLLOWUP_LIMIT_NOTE = `
-
-# Follow-up limit
-This task is at the fleet's follow-up depth limit: followups you return (verification checks included) are not created, and "delegated" has nothing to wait for. Finish the work in this run. Name anything left that needs its own task in the summary instead of returning it as a followup, and never tell anyone a follow-up task was created.`;
-
-function rosterLine(): string {
-  return readdirSync(P("agents"), { withFileTypes: true }).filter((d) => d.isDirectory())
-    .map((d) => {
-      const prof = readIf(P("agents", d.name, "profile.md"), 100000);
-      const first = prof.split("\n").find((l) => l.startsWith("# ")) ?? d.name;
-      return `- \`${d.name}\` ${agentName(d.name)}: ${first.replace(/^# /, "")}`;
-    }).join("\n");
-}
-
-/** workspace-write only covers the cwd and /tmp; agents also need project checkouts, scratch, the hub, its feed
- *  (where `noop notify` appends) and cargo's caches.
- *  `workDirs` is the owner's `[resources].work_dirs`: wherever they keep their repos, not only the default `~/work`. */
 export function codexWritableDirs(home = homedir(), workDirs: string[] = [], root = ROOT): string[] {
   const configured = workDirs.map((d) => d.replace(/^~/, home));
   // created here: a machine that never listened has neither, and a sandboxed run cannot create them itself
@@ -288,48 +118,10 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
   throw new Error(`unknown cli ${cli}`);
 }
 
-/** Build the argv for a native session resume (Claude, OpenCode or Codex). */
-export function resumeCommand(cli: string, cfg: Cfg, resumeSessionId: string, gateOverride = false, mcpArgs: string[] = [], systemPromptFile?: string): string[] {
-  return cliCommand(cli, cfg, gateOverride, mcpArgs, { resumeSessionId, systemPromptFile });
-}
+
 /** Codex loads every installed skill a `$name` token names, anywhere in its prompt and backticks or not
  *  (codex-rs/skills/src/mentions.rs). Hub text goes into every run, so one note quoting `$some-skill` would load that
  *  skill into every Codex task: drop the `$` before installed skill names there. Other `$` tokens (shell variables) stay. */
-export function unmentionSkills(text: string, skills: Set<string>): string {
-  // again until stable: dropping one `$` can join two tokens into a new name ("$a:$b" → "$a:b")
-  for (let prev = ""; prev !== text;) [prev, text] = [text, text.replace(/\$+([A-Za-z0-9_:-]+)/g, (m, name) => (skills.has(name) ? name : m))];
-  return text;
-}
-
-/** The skill names Codex can load for a run in `cwd`: user, system, admin and repo skills (`.agents/skills` and
- *  `.codex/skills` from the cwd up), and plugin skills, which are named `<plugin>:<skill>`.
- *  shortcut: reads the daemon's CODEX_HOME, not a rotated account's; pass that home here if their skills ever differ. */
-export function codexSkillNames(cwd: string, codexHome = process.env.CODEX_HOME ?? join(homedir(), ".codex"), home = homedir()): Set<string> {
-  const names = new Set<string>();
-  const ls = (dir: string) => { try { return readdirSync(dir, { withFileTypes: true }); } catch { return []; } };
-  const walk = (dir: string, depth: number, prefix = "") => {
-    for (const e of ls(dir)) {
-      const p = join(dir, e.name);
-      if (e.name === "SKILL.md") {
-        let md = ""; try { md = readFileSync(p, "utf8"); } catch {} // one unreadable skill must not stop every prompt
-        const front = md.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? "";
-        names.add(prefix + (front.match(/^name:[ \t]*["']?([A-Za-z0-9_:-]+)["']?[ \t]*$/m)?.[1] ?? basename(dir)));
-      }
-      else if (depth > 0 && (e.isDirectory() || e.isSymbolicLink())) walk(p, depth - 1, prefix);
-    }
-  };
-  const roots = [join(codexHome, "skills"), join(home, ".agents", "skills"), "/etc/codex/skills"];
-  for (let d = resolve(cwd); ; d = dirname(d)) {
-    roots.push(join(d, ".agents", "skills"), join(d, ".codex", "skills"));
-    if (d === dirname(d)) break;
-  }
-  for (const r of roots) walk(r, 3);
-  const cache = join(codexHome, "plugins", "cache"); // <marketplace>/<plugin>/<version>/skills/…/SKILL.md
-  for (const m of ls(cache)) for (const p of ls(join(cache, m.name))) walk(join(cache, m.name, p.name), 5, `${p.name}:`);
-  return names;
-}
-
-/** Drop JSONC comments and trailing commas without touching string contents. */
 function stripJsonc(raw: string): string {
   let out = "";
   for (let i = 0; i < raw.length; i++) {
@@ -455,18 +247,6 @@ export function acpLaunch(cli: string, cfg: Cfg, gateOverride = false, policy?: 
   return { args: [...pre, "--", ...post], dir };
 }
 
-/** Where the task runs and where scratch goes. Every Noop working copy lives under ~/.noop/work so the owner can
- *  delete them all at once; the owner's own checkouts (and the folders around them) are never written to. */
-export function workspaceNote(meta: Record<string, string | undefined>, root = ROOT, platform: string = process.platform): string {
-  const ws = meta.workspace || root;
-  const repoLine = !meta.repo || !meta.workspace ? ws
-    : !statSync(join(ws, ".git"), { throwIfNoEntry: false })?.isFile() // a linked worktree has a .git file, a clone a folder
-    ? `${ws} — a folder for this task; Noop made no git worktree of ${meta.repo} in it. If you need the code and it is not there yet, clone it into this folder.`
-    : `${ws} — your own git worktree of ${meta.repo}, made by Noop for this task (detached at the remote's default branch: fetch and create your branch here). The owner has their own checkout of it: never switch its branch, write files in it, or create worktrees or folders inside it or next to it (no \`../<repo>-x\`).`;
-  return `${repoLine}   Scratch space (more checkouts, worktrees, logs, build targets): ~/.noop/work only — never the owner's source folders, never inside the hub folder ${root}, which syncs to the cloud. Name anything you add there after the task (e.g. ~/.noop/work/<repo>-${meta.id}, ~/.noop/work/${meta.id}-logs); if you need a second worktree, \`git worktree add ~/.noop/work/<repo>-${meta.id}-2\`. Remove extra worktrees (\`git worktree remove\`) once their branch is pushed and you return done; Noop removes the task's own workspace after the task closes.`
-    + (usesTaskTmp(platform) ? ` Temporary files go in $TMPDIR (this task's own folder, removed after the task closes; \`mktemp\` uses it), never in /tmp: it is a small memory disk shared by every agent here, and once it is full their commands lose all output. Tell subagents the same.` : "");
-}
-
 /** Running agent processes by task id (so the owner can cancel one). */
 export const agentProcs = new Map<string, { kill: (sig?: number | NodeJS.Signals) => void }>();
 
@@ -533,13 +313,18 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
   if (cli === "opencode") return opencodeMcpLaunch(list, env);
   const dir = join(HOME_DIR, "run");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // a file left by a daemon that died mid-run: older than any run can last. Only Noop's own temp files are touched
+  // (models.json, agents.json and other live files in run/ stay).
+  for (const f of readdirSync(dir)) try {
+    if (!/^(mcp-|prompt-|devin-|agy-)/.test(f)) continue;
+    const p = join(dir, f);
+    if (Date.now() - statSync(p).mtimeMs > 86_400_000) rmSync(p, { force: true, recursive: true });
+  } catch {}
   if (cli === "devin" || cli === "agy") { // ACP session/new takes them (src/acp-run.ts --mcp)
     const file = join(dir, `mcp-${crypto.randomUUID()}.json`);
     writeFileSync(file, JSON.stringify(acpMcpServers(list, env)), { mode: 0o600 });
     return { args: ["--mcp", file], env: {}, file };
   }
-  // a file left by a daemon that died mid-run: older than any run can last
-  for (const f of readdirSync(dir)) try { const p = join(dir, f); if (Date.now() - statSync(p).mtimeMs > 86_400_000) rmSync(p, { force: true, recursive: true }); } catch {}
   const file = join(dir, `mcp-${crypto.randomUUID()}.json`);
   writeFileSync(file, claudeMcpConfig(list, env), { mode: 0o600 });
   return { args: ["--mcp-config", file], env: {}, file };
@@ -572,7 +357,7 @@ export type RunAgentOpts = {
  *  The empty-completion rerun (`retryEmpty` false) is the same run: no second snapshot. */
 export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
   extraEnv: Record<string, string> = {}, retryEmpty = true, account?: Account, opts?: RunAgentOpts): Promise<string> {
-  const id = retryEmpty ? logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1] : undefined;
+  const id = retryEmpty ? basename(logFile).match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1] : undefined;
   const dir = cwd.replace(/^~/, homedir());
   const after = id && !opts?.skipSnapshot && existsSync(dir) ? await beginRunSnapshot(id, dir) : undefined;
   try { return await runAgentInner(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, retryEmpty, account, opts); }
@@ -590,22 +375,23 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
   if (cli === "opencode" && !Array.isArray(cfg.clis?.opencode?.command))
-    mcp.env = opencodeEnv(cfg, gateOverride, mcp.env, opencodeAgents(existsSync(dir) ? dir : ROOT, { ...process.env, ...mcp.env, ...extraEnv }));
+    mcp.env = opencodeEnv(cfg, gateOverride, mcp.env, await opencodeAgents(existsSync(dir) ? dir : ROOT, { ...process.env, ...mcp.env, ...extraEnv }));
   // before the spawn: a throw after it would leave the agent running with no timeout, stall watch or drained pipes
   mkdirSync(P("logs", "runs"), { recursive: true });
   // a measurement holds this host (src/bench.ts): a new agent would run unpaused through it, so start after it
   while (leaseHeld()) await Bun.sleep(2000);
   const input = promptStdin(cli === "agy" && cmd.includes("--input-format") ? agyInput(prompt) : prompt);
-  const proc = Bun.spawn(scoped(prioritized(unshim(cmd), cfg), `${logFile.split("/").pop()!.replace(/\.log$/, "")}-${Date.now()}`), {
+  const proc = Bun.spawn(scoped(prioritized(unshim(cmd), cfg), `${basename(logFile).replace(/\.log$/, "")}-${Date.now()}`), {
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
     // NOOP_MODEL: the run's model, for signatures the agent's commands add (`noop slack reply`)
-    env: { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "0", NOOP_MODEL: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined) ?? "", ...mcp.env, ...extraEnv, HUB_DATA: ROOT },
+    // strip Noop's own credentials from the agent's environment (NOOP_MODEL and HUB_DATA are added back below)
+    env: { ...stripHubEnv(), CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "0", NOOP_MODEL: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined) ?? "", ...mcp.env, ...extraEnv, HUB_DATA: ROOT },
   });
   input.done();
   if (mcp.file) void proc.exited.finally(() => { try { rmSync(mcp.file!, { force: true }); } catch {} });
   if (acp.dir) void proc.exited.finally(() => { try { rmSync(acp.dir!, { force: true, recursive: true }); } catch {} });
-  const tid = logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1];
+  const tid = basename(logFile).match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1];
   if (tid) { agentProcs.set(tid, proc); try { registerAgent(tid, proc.pid); } catch {} }
   void proc.exited.then(() => {
     if (tid && agentProcs.get(tid) === proc) agentProcs.delete(tid);
@@ -733,34 +519,47 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     }
     return line;
   };
-  // the log exists from the start and grows with stdout, so a long or killed run still leaves its transcript;
-  // a failed write only loses that early copy, the full log is written again at exit
+  // the log exists from the start and grows with stdout, so a long or killed run still leaves its transcript; secrets
+  // are redacted and the file is 0600. stdout streams straight to disk (no in-memory concatenation of the whole run).
+  const header = redact(`$ ${cmd.join(" ")}\n\n`);
   const logPart = (s: string, append = true) => {
-    try { (append ? appendFileSync : writeFileSync)(logFile, s); } catch {}
+    try {
+      const text = redact(s);
+      if (append) appendFileSync(logFile, text);
+      else { writeFileSync(logFile, text, { mode: 0o600 }); try { chmodSync(logFile, 0o600); } catch {} }
+    } catch {}
   };
-  logPart(`$ ${cmd.join(" ")}\n\n`, false);
-  const read = async (stream: ReadableStream<Uint8Array>, lines: boolean, log = false) => {
+  logPart(header, false);
+  const readOut = async (stream: ReadableStream<Uint8Array>): Promise<string> => {
     const dec = new TextDecoder();
     let all = "", buf = "";
     for await (const chunk of stream) {
       const t = dec.decode(chunk, { stream: true });
-      if (lines) {
+      if (json) {
         buf += t;
         const parts = buf.split("\n");
         buf = parts.pop()!;
-        if (parts.length) {
-          const records = parts.map((line) => stripImages(onLine(line))).join("\n") + "\n";
-          all += records;
-          if (log) logPart(records);
-        }
+        if (parts.length) logPart(parts.map((line) => stripImages(onLine(line))).join("\n") + "\n");
       } else {
         all += t;
-        if (log) logPart(t);
+        logPart(t);
       }
       touch();
     }
-    if (lines && buf) all += stripImages(onLine(buf));
+    if (json && buf) { const line = stripImages(onLine(buf)); logPart(line); }
     return all;
+  };
+  // stderr is only needed as a diagnostic tail (and written to the log at exit): keep a bounded tail, not the whole stream
+  const readErr = async (stream: ReadableStream<Uint8Array> | null): Promise<string> => {
+    if (!stream) return "";
+    const dec = new TextDecoder();
+    let tail = "";
+    for await (const chunk of stream) {
+      tail = (tail + dec.decode(chunk, { stream: true })).slice(-64_000);
+      touch();
+    }
+    tail += dec.decode();
+    return tail.slice(-64_000);
   };
 
   let stalled: number | undefined, timedOut = false; // stalled: the quiet minutes it was stopped after (0 is a valid limit)
@@ -797,12 +596,32 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     act.at = sleepState.lastActivity;
     if (!slow && quiet) { stalled = limit; proc.kill(); }
   }, 30_000);
-  const [raw, err] = await Promise.all([read(proc.stdout, json, true), read(proc.stderr, false)]);
+  const [raw, err] = await Promise.all([readOut(proc.stdout), readErr(proc.stderr)]);
   const code = await proc.exited;
   clearTimeout(timer);
   clearInterval(watch);
   if (tid) agentActivity.delete(tid);
-  writeFileSync(logFile, `$ ${cmd.join(" ")}\n(exit ${code})\n\n${raw}\n\n[stderr]\n${err}`);
+  {
+    // final layout: header, exit line, blank line, streamed records, [stderr] tail. Copy the body in chunks (bounded RAM).
+    const tmp = `${logFile}.pre`;
+    try {
+      renameSync(logFile, tmp);
+      const fd = openSync(logFile, "w", 0o600);
+      try {
+        writeSync(fd, header.slice(0, -1) + `(exit ${code})\n`);
+        const inFd = openSync(tmp, "r");
+        try {
+          const buf = Buffer.alloc(64 * 1024);
+          let pos = header.length - 1, n = 0;
+          while ((n = readSync(inFd, buf, 0, buf.length, pos)) > 0) { writeSync(fd, buf, 0, n); pos += n; }
+        } finally { closeSync(inFd); }
+        writeSync(fd, `\n\n[stderr]\n${redact(err)}`);
+      } finally { closeSync(fd); try { chmodSync(logFile, 0o600); } catch {} }
+      rmSync(tmp, { force: true });
+    } catch {
+      try { writeFileSync(logFile, redact(`${header}$(exit ${code})\n\n`), { mode: 0o600 }); } catch {}
+    }
+  }
   const response = resultText ?? assistantText;
   const blockedResult: Result = { status: "failed", summary: CLAUDE_PROMPT_BLOCKED };
   const text = promptBlocked && !response.trim()
@@ -830,7 +649,9 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     const first = readFileSync(logFile, "utf8");
     const again = await runAgentInner(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, false, account, opts);
     const why = transientRoute ? "transient provider routing error" : unreachable ? "an unreachable API" : "an empty response";
-    writeFileSync(logFile, `${first}\n\n[retried after ${why}]\n${readFileSync(logFile, "utf8")}`); // keep both attempts
+    // keep both attempts in the transcript, one rewrite with a redacted copy
+    writeFileSync(logFile, redact(`${first}\n\n[retried after ${why}]\n${readFileSync(logFile, "utf8")}`), { mode: 0o600 });
+    try { chmodSync(logFile, 0o600); } catch {}
     return again;
   }
   try { opts?.onOutcome?.({ steps: act.steps, hadAssistantText: assistantText.trim().length > 0, exitCode: code }); } catch {}
@@ -841,104 +662,6 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
 }
 
 /** True when `out` contains a valid structured task result block (fenced JSON or bare JSON object). */
-export function hasResultBlock(out: string): boolean {
-  const blocks = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].map((m) => m[1]).reverse();
-  for (const b of blocks) {
-    for (const text of [b, repairJson(b)]) if (parsed(text)) return true;
-  }
-  const bare = out.match(/\{[\s\S]*\}/);
-  if (bare && (parsed(bare[0]) ?? parsed(repairJson(bare[0])))) return true;
-  return false;
-}
-
-/** True only when a failed task appears caused by the CLI/API itself, not an agent intentionally reporting `status: "failed"`. */
-export function isCliFailure(out: string, res: Result): boolean {
-  if (res.status !== "failed") return false;
-  if (!hasResultBlock(out)) return true;
-  return /(?:^|\n)(?:ERROR: |\[exit \d+\]|\[stderr\])|\[claude_error=|\[api_error_status=/m.test(out);
-}
-
-export function parseResult(out: string): Result {
-  const blocks = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].map((m) => m[1]).reverse();
-  for (const b of blocks) {
-    for (const text of [b, repairJson(b)]) {
-      const r = parsed(text);
-      if (r) return r;
-    }
-  }
-  // codex (and others) sometimes end the reply with a bare JSON object instead of a fenced block
-  const bare = out.match(/\{[\s\S]*\}/);
-  if (bare) {
-    const r = parsed(bare[0]) ?? parsed(repairJson(bare[0]));
-    if (r) return r;
-  }
-  return { status: "failed", summary: `agent returned no result block. tail: ${out.slice(-300)}` };
-}
-
-const RESULT_STATUSES = new Set<string>(["done", "needs_decision", "failed", "delegated", "waiting"]);
-
-function parsed(text: string): Result | null {
-  try {
-    const r = JSON.parse(text);
-    // Reject non-result JSON payloads (e.g. stderr `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED",...}`) so
-    // callers see status="failed" and run classify() for quota cooldown and account failover.
-    if (typeof r?.status !== "string" || !RESULT_STATUSES.has(r.status)) return null;
-    // a model may omit the summary (e.g. a menu run that only dispatches followups); never show "undefined" to the owner
-    if (typeof r.summary !== "string" || !r.summary.trim()) {
-      const titles = Array.isArray(r.followups) ? r.followups.map((f: { title?: string }) => f?.title).filter(Boolean) : [];
-      r.summary = titles.length ? `Dispatched ${titles.length}: ${titles.join("; ")}` : `(${r.status}, no summary)`;
-    }
-    return r;
-  } catch { return null; }
-}
-
-/** Models occasionally put a literal line break, a bare `"` or a lone backslash inside a JSON string, or a stray word between members. Keep the text, make the block parseable.
- * A `"` inside a string is a stray quote unless the next non-space character can follow a value (`:`, `,`, `}`, `]`, end). */
-function repairJson(json: string): string {
-  let out = "", inString = false, escaped = false;
-  for (let i = 0; i < json.length; i++) {
-    const c = json[i];
-    if (escaped) { out += c; escaped = false; continue; }
-    if (c === "\\") {
-      // a lone backslash, e.g. a Windows path like `D:\`, is not a JSON escape: keep it as a literal backslash
-      if (inString && !/["\\/bfnrtu]/.test(json[i + 1] ?? "")) { out += "\\\\"; continue; }
-      out += c; escaped = true; continue;
-    }
-    if (c === '"') {
-      if (!inString) { inString = true; out += c; continue; }
-      let j = i + 1;
-      while (j < json.length && /\s/.test(json[j])) j++;
-      const next = json[j] ?? "";
-      if (next === "" || next === "," || next === ":" || next === "}" || next === "]") { inString = false; out += c; }
-      else out += '\\"';
-      continue;
-    }
-    if (!inString && /[A-Za-z_]/.test(c)) {
-      // a stray bare word between members (codex wrote `"…",\n tml "channels"` in T-2208) is noise: drop it,
-      // keeping the JSON literals and a number's exponent
-      const word = /^[A-Za-z_]+/.exec(json.slice(i))![0];
-      if (/^(true|false|null)$/.test(word) || /[\d.]$/.test(out)) out += word;
-      i += word.length - 1;
-      continue;
-    }
-    if (inString && c === "\n") out += "\\n";
-    else if (inString && c === "\r") out += "\\r";
-    else if (inString && c === "\t") out += "\\t";
-    else out += c;
-  }
-  return out;
-}
-
-/** The models that route each owner message, fastest first: a choice made within seconds, not a judgement.
- * `[router] cli/model` in config.toml puts one first; the others are fallbacks when its CLI is missing or fails. */
-const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }, { cli: "agy", model: "" }, { cli: "opencode", model: "" }, { cli: "devin", model: "" }];
-
-/** A one-shot answer (router, judge) on Antigravity or Devin, which have no read-only flag: Antigravity headless
- *  without --dangerously-skip-permissions refuses every tool that needs a permission, and Devin runs under a hook
- *  that refuses every tool. Null for the other CLIs. */
-/** The deadline of a one-shot call. SIGTERM first: acp-run then stops its agent CLI, which a SIGKILL to acp-run alone
- *  left running and holding the stderr pipe, so the reads below never ended. SIGKILL 5 s later, and 5 s after that
- *  `gaveUp` resolves, so the caller stops waiting on pipes a stray process still holds and its fallback and cleanup run. */
 export function callDeadline(proc: { kill: (sig?: NodeJS.Signals | number) => void }, ms: number, graceMs = 5000): { gaveUp: Promise<void>; clear: () => void } {
   const timers: ReturnType<typeof setTimeout>[] = [];
   let give!: () => void;
@@ -985,7 +708,7 @@ export async function runOneShot(o: {
   const baseCmd = o.cli === "claude"
     ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : [])]
     : o.cli === "codex"
-      ? ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), ...(o.lowReasoning ? ["-c", 'model_reasoning_effort="low"'] : []), "-"]
+      ? ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), ...(o.lowReasoning ? ["-c", 'model_reasoning_effort="low"'] : []), "-"]
       // no read-only sandbox in OpenCode: the built-in plan agent is read-only
       : null;
   const acp = oneShotAcp(o.cli, o.cfg, model);
@@ -993,24 +716,16 @@ export async function runOneShot(o: {
     const env = server ? { ...accountEnv(o.account), OPENCODE_SERVER_PASSWORD: server.password } : accountEnv(o.account);
     // no read-only sandbox in OpenCode: the built-in plan agent is read-only
     const cmd = baseCmd ?? opencodeOneShotArgs(model, server);
-    const input = promptStdin(acp ? acp.input(o.prompt) : o.prompt);
-    const proc = Bun.spawn(prioritized(unshim(accountArgv(acp?.cmd ?? cmd, env)), o.cfg), {
-      cwd: o.cwd ?? ROOT,
-      stdin: input.stdin,
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env, ...env },
+    const p = await spawnBounded(prioritized(unshim(accountArgv(acp?.cmd ?? cmd, env)), o.cfg), {
+      cwd: o.cwd ?? (existsSync(ROOT) ? ROOT : undefined),
+      stdin: acp ? acp.input(o.prompt) : o.prompt,
+      env: { ...stripHubEnv(), ...env },
+      timeoutMs: o.timeoutMs,
+      graceMs: 5000,
     });
-    input.done();
-    const deadline = callDeadline(proc, o.timeoutMs);
-    let timedOut = false;
-    const timeoutMark = deadline.gaveUp.then(() => { timedOut = true; });
-    const [raw, err] = await readUntil(proc, deadline.gaveUp);
-    await Promise.race([proc.exited, timeoutMark]);
-    deadline.clear();
-    const out = acp ? acp.read(raw) : o.cli === "opencode" ? opencodeMessages(raw) : raw;
-    const exitCode = timedOut ? -1 : (proc.exitCode ?? (typeof proc.exitCode === "number" ? proc.exitCode : 0));
-    return { out, err, exitCode, timedOut };
+    const out = acp ? acp.read(p.out) : o.cli === "opencode" ? opencodeMessages(p.out) : p.out;
+    const exitCode = p.timedOut ? -1 : (p.code ?? 0);
+    return { out, err: p.err, exitCode, timedOut: p.timedOut };
   };
   const initialServer = o.cli === "opencode" ? (o.opencodeServer ?? null) : null;
   try {
@@ -1038,20 +753,14 @@ export async function runOneShot(o: {
  * `onFail` sees each failed attempt's output: the planner runs every tick, often while no task can start, so a network
  *  the model API refuses has to be reported from here too or a whole outage passes without a word. */
 export async function quickAsk(prompt: string, cfg: Cfg, logFile: string, onFail?: (output: string) => void): Promise<any> {
-  const steps = roleChain(cfg, "planner").filter((s) => hostAllowsCli(cfg, s.cli) && which(s.cli));
-  const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
   const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
   let log = "";
-  let result: any = null;
-  for (const step of steps) {
-    result = await onAccounts(cfg, step.cli, async (a) => {
-      const { out, err } = await runOneShot({ cli: step.cli, model: step.model, prompt, cfg, account: a, timeoutMs, lowReasoning: true });
-      log += `${step.cli}/${a.name} ${step.model}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
-      const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
-      try { return { result: JSON.parse(m![1]), output: out }; } catch { onFail?.(`${out}\n${err}`); return { result: null, output: `${out}\n${err}` }; }
-    }, { onlyUsable: anyUsable, model: step.model });
-    if (result) break;
-  }
+  const result = await runFallbackChain(cfg, "planner", async (step, a) => {
+    const { out, err } = await runOneShot({ cli: step.cli, model: step.model, prompt, cfg, account: a, timeoutMs, lowReasoning: true });
+    log += `${step.cli}/${a.name} ${step.model}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
+    const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
+    try { return { result: JSON.parse(m![1]), output: out }; } catch { onFail?.(`${out}\n${err}`); return { result: null, output: `${out}\n${err}` }; }
+  });
   mkdirSync(P("logs", "runs"), { recursive: true });
   writeFileSync(logFile, log);
   return result;
@@ -1059,20 +768,14 @@ export async function quickAsk(prompt: string, cfg: Cfg, logFile: string, onFail
 
 /** One-shot structured call (used by the judge). Walks the judge's configured fallback chain in order. */
 export async function ask(prompt: string, cfg: Cfg, logFile: string): Promise<any> {
-  const steps = roleChain(cfg, "judge").filter((s) => hostAllowsCli(cfg, s.cli) && which(s.cli));
-  const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
   const timeoutMs = (cfg.judge?.timeout_minutes ?? 10) * 60_000;
   let log = "";
-  let result: any = null;
-  for (const step of steps) {
-    result = await onAccounts(cfg, step.cli, async (a) => {
-      const { out, err } = await runOneShot({ cli: step.cli, model: step.model, prompt, cfg, account: a, timeoutMs, lowReasoning: false });
-      log += `${step.cli}/${a.name}${step.model ? ` ${step.model}` : ""}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
-      const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
-      try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
-    }, { onlyUsable: anyUsable, model: step.model });
-    if (result) break;
-  }
+  const result = await runFallbackChain(cfg, "judge", async (step, a) => {
+    const { out, err } = await runOneShot({ cli: step.cli, model: step.model, prompt, cfg, account: a, timeoutMs, lowReasoning: false });
+    log += `${step.cli}/${a.name}${step.model ? ` ${step.model}` : ""}\n${out}${err ? `\n[stderr] ${err.slice(-1000)}` : ""}\n`;
+    const m = [...out.matchAll(/```json\s*(\{[\s\S]*?\})\s*```/g)].pop() ?? out.match(/(\{[\s\S]*\})/);
+    try { return { result: JSON.parse(m![1]), output: out }; } catch { return { result: null, output: `${out}\n${err}` }; }
+  });
   mkdirSync(P("logs", "runs"), { recursive: true });
   writeFileSync(logFile, log);
   return result;
