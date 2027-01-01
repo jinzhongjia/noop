@@ -4,8 +4,6 @@
  * Calibrated for crisp optical refraction (like X's iOS 26 clear Liquid Glass pills and Nex's macOS 26 specular panes):
  * - Floating pills & circular buttons on iOS 26+ / macOS 26+ use `clear interactive` with `backgroundColor: "transparent"`
  *   and a subtle `glassTintColor` (never an opaque wash over `"regular"`, which turns glass into milky grey plastic).
- * - Desktop content panes use directional top/bottom specular edge highlights (`paneGlassEdge`) and a two-line
- *   `sidebarBevel` divider instead of flat grey borders.
  * - Earlier macOS/iOS, Android, Windows 11 Acrylic and Linux degrade cleanly while staying 100% legible.
  */
 import type { ViewStyle } from "nsh";
@@ -160,36 +158,6 @@ export function clearComposerGlass(cornerRadius: number, active = false, materia
       ? "inset 0 1px 0 rgba(255,255,255,0.12), 0 6px 24px rgba(0,0,0,0.30)"
       : "inset 0 1px 0 rgba(255,255,255,0.9), 0 4px 18px rgba(0,0,0,0.07)",
   };
-}
-
-/**
- * Nex-style specular edge for a floating desktop pane: brighter top/bottom specular light catch,
- * subtle side rim, and crisp dark outer hairline instead of a muddy flat border.
- */
-export function paneGlassEdge(): string {
-  return isDark()
-    ? [
-        "inset 0 1px 0 rgba(255,255,255,0.10)",
-        "inset 0 -1px 0 rgba(255,255,255,0.12)",
-        "inset 0 0 0 1px rgba(255,255,255,0.04)",
-        "0 0 0 1px rgba(0,0,0,0.45)",
-      ].join(", ")
-    : [
-        "inset 0 1px 0 rgba(255,255,255,0.70)",
-        "inset 0 -1px 0 rgba(255,255,255,0.50)",
-        "0 0 0 0.5px rgba(0,0,0,0.10)",
-        "0 1px 3px rgba(0,0,0,0.04)",
-      ].join(", ");
-}
-
-/**
- * Nex's two-line bevel between adjacent chrome columns (sidebar | list | detail):
- * one faint specular catch-light paired with one crisp dark hairline.
- */
-export function sidebarBevel(): { inner: string; outer: string } {
-  return isDark()
-    ? { inner: "rgba(255,255,255,0.08)", outer: "rgba(0,0,0,0.50)" }
-    : { inner: "rgba(0,0,0,0.08)", outer: "rgba(255,255,255,0.88)" };
 }
 
 /**

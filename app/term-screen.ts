@@ -67,6 +67,14 @@ export class TermScreen {
   private saved: Saved | null = null; // ESC 7 / CSI s
   private altSaved: Saved | null = null; // ?1049 keeps its own slot so apps can't clobber each other
   private decoder = new TextDecoder("utf-8");
+  // Per-row Run[] cache: a row is rebuilt only after a mutation invalidates its dirty entry.
+  private rowCache = new WeakMap<Line, Run[]>();
+  private invalidateRow(l: Line) { this.rowCache.delete(l); }
+  private runsOf(l: Line): Run[] {
+    let r = this.rowCache.get(l);
+    if (!r) { r = toRuns(l); this.rowCache.set(l, r); }
+    return r;
+  }
   // parser state lives on the instance so sequences can be split across write() calls
   private ps: PState = "ground";
   private buf = "";
@@ -82,6 +90,7 @@ export class TermScreen {
 
   reset(): void {
     this.pen = {}; // before the grid: blank cells take the pen's background
+    this.rowCache = new WeakMap();
     this.grid = Array.from({ length: this.nrows }, () => this.blankLine());
     this.sb = [];
     this.mainGrid = null;
@@ -103,10 +112,10 @@ export class TermScreen {
   // ---- public read API ----------------------------------------------------------------------
 
   visible(): Run[][] {
-    return this.grid.map(toRuns);
+    return this.grid.map((l) => this.runsOf(l));
   }
   scrollback(): Run[][] {
-    return this.sb.map(toRuns);
+    return this.sb.map((l) => this.runsOf(l));
   }
   /** Scrollback + visible screen. The alt screen has no scrollback, so only the screen is returned there. */
   rows(): Run[][] {
@@ -118,12 +127,14 @@ export class TermScreen {
     rows = clamp(rows | 0, 1, 1000);
     // Fix every stored line to the new width (also the stashed main screen while in alt).
     const fit = (l: Line) => {
+      const before = l.length;
       if (l.length > cols) {
         const orphaned = l[cols]!.ch === ""; // the cut falls between a wide char and its second half
         l.length = cols;
         if (orphaned) l[cols - 1] = this.blank(); // the first half must not stay without the second
       }
       while (l.length < cols) l.push(this.blank());
+      if (l.length !== before) this.invalidateRow(l);
     };
     this.cols = cols;
     for (const l of this.grid) fit(l);
@@ -317,9 +328,10 @@ export class TermScreen {
     if (l[x0]!.ch === "" && x0 > 0) l[x0 - 1] = this.blank();
     if (x1 + 1 < this.cols && l[x1 + 1]!.ch === "") l[x1 + 1] = this.blank();
     for (let x = x0; x <= x1; x++) l[x] = this.blank();
+    this.invalidateRow(l);
   }
   private cutAt(l: Line, x: number) {
-    if (x > 0 && x < l.length && l[x]!.ch === "") l[x - 1] = this.blank();
+    if (x > 0 && x < l.length && l[x]!.ch === "") { l[x - 1] = this.blank(); this.invalidateRow(l); }
   }
 
   private print(ch: string, cp: number) {
@@ -330,7 +342,7 @@ export class TermScreen {
       let x = this.wrap ? cur.x : cur.x - 1;
       const l = this.grid[cur.y]!;
       if (x > 0 && l[x]!.ch === "") x--;
-      if (x >= 0 && l[x]!.ch.length < MAX_CELL_TEXT) l[x]!.ch += ch; // endless marks on one cell must not grow without bound
+      if (x >= 0 && l[x]!.ch.length < MAX_CELL_TEXT) { l[x]!.ch += ch; this.invalidateRow(l); } // endless marks on one cell must not grow without bound
       return;
     }
     if (w > this.cols) return; // 2-wide char in a 1-col terminal can never fit
@@ -417,6 +429,7 @@ export class TermScreen {
         l.splice(cur.x, k);
         while (l.length < cols) l.push(this.blank());
         if (cur.x < l.length && l[cur.x]!.ch === "") l[cur.x] = this.blank(); // the second half of a deleted wide char
+        this.invalidateRow(l);
         break;
       }
       case "@": {
@@ -424,6 +437,7 @@ export class TermScreen {
         this.cutAt(l, cur.x);
         l.splice(cur.x, 0, ...Array.from({ length: k }, () => this.blank()));
         l.length = cols;
+        this.invalidateRow(l);
         break;
       }
       case "X": this.erase(cur.y, cur.x, cur.x + n(0) - 1); break;

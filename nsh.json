@@ -70,35 +70,31 @@
   },
   "store": {
     "ios": {
-      "appId": "6835723652",
       "usesNonExemptEncryption": false,
       "release": "auto"
     },
     "macos": {
-      "appId": "6835723652",
       "usesNonExemptEncryption": false,
       "release": "auto"
     },
     "linux": {
       "license": "MIT",
-      "developer": "Jason Lee",
-      "homepage": "https://huacnlee.github.io/noop/",
+      "developer": "jinzhongjia",
+      "homepage": "https://github.com/jinzhongjia/noop",
       "categories": [
         "Development"
       ],
       "screenshots": [
-        "https://raw.githubusercontent.com/huacnlee/noop/main/website/public/screenshot.png"
+        "https://raw.githubusercontent.com/jinzhongjia/noop/main/docs/screenshot.png"
       ],
-      "archiveUrl": "https://github.com/huacnlee/noop/releases/download/v{version}/noop-{version}-linux-x86_64.tar.gz"
+      "archiveUrl": "https://github.com/jinzhongjia/noop/releases/download/v{version}/noop-{version}-linux-x86_64.tar.gz"
     },
-    "windows": {
-      "productId": "9P8G3V5WV3T9"
-    }
+    "windows": {}
   },
   "windows": {
-    "identityName": "huacnlee.NoopAgent",
-    "publisher": "CN=43482E1E-9E96-4A95-82A1-D43F087CD981",
-    "publisherDisplayName": "huacnlee"
+    "identityName": "jinzhongjia.noop",
+    "publisher": "CN=jinzhongjia",
+    "publisherDisplayName": "jinzhongjia"
   },
   "macos": {
     "infoPlist": {

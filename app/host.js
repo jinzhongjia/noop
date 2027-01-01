@@ -8,22 +8,42 @@
 const DB = "noop";
 const STORE = "kv";
 
+let dbPromise = null;
 function db() {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     const r = indexedDB.open(DB, 1);
     r.onupgradeneeded = () => r.result.createObjectStore(STORE);
-    r.onsuccess = () => resolve(r.result);
+    r.onsuccess = () => {
+      const d = r.result;
+      d.onversionchange = () => { try { d.close(); } catch {} dbPromise = null; };
+      resolve(d);
+    };
     r.onerror = () => reject(r.error);
-  });
+    r.onblocked = () => reject(new Error("blocked"));
+  }).catch((e) => { dbPromise = null; throw e; });
+  return dbPromise;
 }
 async function put(key, value) {
-  const d = await db();
-  return new Promise((resolve) => {
-    const t = d.transaction(STORE, "readwrite");
-    value == null ? t.objectStore(STORE).delete(key) : t.objectStore(STORE).put(value, key);
-    t.oncomplete = () => resolve(true);
-    t.onerror = () => resolve(false);
-  });
+  try {
+    const d = await db();
+    return await new Promise((resolve) => {
+      try {
+        const t = d.transaction(STORE, "readwrite");
+        value == null ? t.objectStore(STORE).delete(key) : t.objectStore(STORE).put(value, key);
+        t.oncomplete = () => resolve(true);
+        t.onerror = () => { try { d.close(); } catch {} dbPromise = null; resolve(false); };
+        t.onabort = () => resolve(false);
+      } catch {
+        try { d.close(); } catch {}
+        dbPromise = null;
+        resolve(false);
+      }
+    });
+  } catch {
+    dbPromise = null;
+    return false;
+  }
 }
 
 const ua = () => (typeof navigator === "undefined" ? "" : navigator.userAgent);
@@ -33,9 +53,18 @@ const standalone = () =>
 const supported = () =>
   typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 
+let sessionLang = null;
+const savedLang = () => {
+  try { return localStorage.getItem("hub.lang"); } catch { return null; }
+};
+const isZh = () => {
+  const picked = sessionLang || savedLang();
+  return picked ? picked === "zh" : /^zh/i.test(navigator.language ?? "");
+};
+
 function deviceLabel() {
   const u = ua();
-  const ZH = /^zh/i.test(navigator.language ?? "");
+  const ZH = isZh();
   const device = /iPhone/.test(u) ? "iPhone" : /iPad/.test(u) || (isIos() && /Macintosh/.test(u)) ? "iPad" : /Android/.test(u) ? "Android" : /Mac OS X/.test(u) ? "Mac" : /Windows/.test(u) ? "Windows" : /Linux/.test(u) ? "Linux" : ZH ? "设备" : "Device";
   const browser = /Edg\//.test(u) ? "Edge" : /Firefox\//.test(u) ? "Firefox" : /Chrome\//.test(u) ? "Chrome" : /Safari\//.test(u) ? "Safari" : ZH ? "浏览器" : "Browser";
   return `${device} · ${standalone() ? (ZH ? "主屏幕应用" : "Home screen app") : browser}`;
@@ -77,6 +106,7 @@ async function pushState() {
 
 export function createHost(player) {
   const title = typeof document === "undefined" ? "" : document.title || "noop";
+  if (typeof navigator !== "undefined") void put("lang", savedLang() ?? navigator.language ?? "");
   if (supported()) {
     navigator.serviceWorker.addEventListener("message", (e) => {
       if (e.data && e.data.type === "open") player.hostEvent("open", { ref: e.data.ref ?? null });
@@ -91,7 +121,11 @@ export function createHost(player) {
         case "page": {
           const q = new URLSearchParams(location.search);
           const ref = q.get("ref");
-          if (ref) history.replaceState(null, "", location.pathname); // opened from a notification: once
+          if (ref) {
+            const u = new URL(location.href || `${location.origin}${location.pathname}${location.search || ""}`);
+            u.searchParams.delete("ref");
+            history.replaceState(null, "", `${u.pathname}${u.search}${u.hash}`); // opened from a notification: once
+          }
           return { origin: location.origin, theme: q.get("theme"), ref };
         }
         case "pushState":
@@ -115,8 +149,10 @@ export function createHost(player) {
         }
         case "setSession":
           // The worker answers decisions from a notification with it.
+          sessionLang = args.lang ?? savedLang() ?? sessionLang;
           await put("session", args.session ?? null);
           await put("origin", args.origin ?? null);
+          await put("lang", args.lang ?? savedLang() ?? (typeof navigator === "undefined" ? "" : navigator.language) ?? "");
           return {};
         case "setBadge": {
           const n = Number(args.count) || 0;

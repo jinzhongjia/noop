@@ -1,17 +1,12 @@
 import type { JSX, ViewStyle } from "nsh";
-import { effect, Text, token, View } from "nsh";
-import { reduceMotion } from "nsh";
-import { type AnimatedValue, createAnimatedValue } from "nsh";
-import { platform } from "nsh";
-import { keymap } from "nsh";
-import { Button as BaseButton, Sheet as BaseSheet, Switch } from "nsh/base";
-import { safeArea } from "nsh";
+import { createAnimatedValue, keymap, platform, safeArea, Text, View } from "nsh";
+import { Sheet as BaseSheet } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import { createPresence, type PopupSide } from "./popup";
-import { alpha, colors, finish, focusRing, hovered, isDark, mono, motion, radius, tints, toneColor, toneTint, type Tone } from "./theme";
+import { colors, finish, motion, toneColor, type Tone } from "./theme";
 
 export * from "./theme";
 export { Segmented } from "./segmented";
+export { follow, Spinner } from "./feedback";
 export * from "./popup";
 export * from "./data-table";
 export * from "./slider";
@@ -112,27 +107,6 @@ export function Appear(props: { index?: number; flex?: boolean; children: JSX.El
       {props.children}
     </View>
   );
-}
-
-/**
- * An animated value that springs to `target` each time it changes (a
- * control's state: 1 while on, 0 while off), natively: JS only starts each
- * spring. A change mid-way turns it from where it is, with its velocity;
- * with reduced motion it lands at once. For discrete changes only: what
- * the pointer drives (a dragged thumb, a hover's place) is set in the same
- * frame, never sprung toward the pointer.
- */
-export function follow(target: () => number, spring: { stiffness: number; damping: number } = motion.control): AnimatedValue {
-  const v = createAnimatedValue(target());
-  let shown = target();
-  effect(() => {
-    const next = target();
-    if (next === shown) return;
-    shown = next;
-    if (reduceMotion()) v.set(next);
-    else v.spring(next, spring);
-  });
-  return v;
 }
 
 /** A rounded icon tile. */
@@ -320,26 +294,6 @@ export function Row(props: { first?: boolean; onPress?: () => void; children: JS
   );
 }
 
-
-/** A ring turning with its top arc in `tint`: work going on. */
-export function Spinner(props: { size: number; tint: string }) {
-  return (
-    <View
-      style={{
-        width: props.size,
-        height: props.size,
-        borderRadius: props.size / 2,
-        borderWidth: Math.max(1.5, props.size / 8),
-        borderColor: alpha(props.tint, 0.25),
-        borderTopColor: props.tint,
-        animationName: "spin",
-        animationDuration: 800,
-        animationTimingFunction: "linear",
-        animationIterationCount: "infinite",
-      }}
-    />
-  );
-}
 
 /** A titled section of controls (the demos' sections): `Card`'s look, `note` at its trailing edge. */
 export function Section(props: { title: string; note?: string; style?: ViewStyle; children: JSX.Element }) {

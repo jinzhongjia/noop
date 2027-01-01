@@ -9,11 +9,37 @@ interface Batch {
   events: Array<Record<string, unknown>>;
 }
 
-test("screens are batched until the app goes to the background, with no hub data", async () => {
+test("analytics is off by default: nothing is stored or sent", async () => {
+  const bodies: Batch[] = [];
+  const app = await open("./App.tsx", {
+    storage: { "hub.url": URL, "hub.token": "tok" },
+    width: 1200, height: 800, platform: "macos",
+    network: {
+      [`GET ${URL}/api/feed`]: { body: { events: [] } },
+      [`GET ${URL}/api/feed?*`]: { body: { events: [] } },
+      [`GET ${URL}/api/status`]: { body: { tasks: {}, active: [], decisions: [], recent: [], hosts: [] } },
+      [`GET ${URL}/api/settings`]: { status: 500 },
+      [BATCH]: (r: { body?: string | null }) => {
+        bodies.push(JSON.parse(r.body ?? "{}") as Batch);
+        return { status: 204 };
+      },
+    },
+  });
+  await app.press("id:user-menu");
+  await app.press("id:settings");
+  await app.waitFor("id:settings-tab-account");
+  await app.setLifecycle("background");
+  await new Promise((r) => setTimeout(r, 50));
+  expect(bodies).toHaveLength(0);
+  expect(app.storage()["nsmetry.uid"]).toBeUndefined();
+  app.dispose();
+});
+
+test("explicitly opted in: screens are batched until the app goes to the background, with no hub data", async () => {
   const bodies: Batch[] = [];
   const raw: string[] = [];
   const app = await open("./App.tsx", {
-    storage: { "hub.url": URL, "hub.token": "tok" },
+    storage: { "hub.url": URL, "hub.token": "tok", "nsmetry.enabled": "1" },
     width: 1200, height: 800, platform: "macos",
     network: {
       [`GET ${URL}/api/feed`]: { body: { events: [] } },

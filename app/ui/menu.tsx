@@ -8,7 +8,7 @@ import { MenuItem, MenuSeparator } from "nsh/base";
 import { isLiquidMac, noBackdropBlur } from "./glass";
 import { Icon, type IconName } from "./icons";
 import type { PopupSide } from "./popup";
-import { alpha, colors, isDark } from "./theme";
+import { alpha, colors, focusRing, isDark } from "./theme";
 import { corner, duration, fill, font, leading, menuGlass, space, touch } from "./tokens";
 
 /** iOS menus float as Liquid Glass with the system's rounder corners; macOS uses frosted Liquid Glass. */
@@ -131,6 +131,7 @@ export function MenuRow(props: {
       onSelect={props.onSelect}
       hoverStyle={menuRowHover()}
       activeStyle={menuRowPress()}
+      focusVisibleStyle={focusRing()}
       disabledStyle={{ opacity: 0.45 }}
       style={{
         minHeight: menuRow.height,
