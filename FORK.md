@@ -6,7 +6,8 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 ## How it is maintained
 
 - **`main` is the release channel.** Run `mise run check`, `mise run test` and `mise run test:e2e` before every push.
-  Machines do not self-update: update one by replacing its binary and running `noop restart`.
+  Machines do not self-update: update one by replacing its binary (or `brew upgrade noop`) and restarting it (`noop run`,
+  or `brew services restart noop` when installed through Homebrew).
 - **Deploying** is three independent parts, written out in [docs/deploy.md](docs/deploy.md): the standalone Worker
   with its web client (`mise run deploy:worker`, secrets with
   `wrangler secret put`), the daemon (a single binary built with `mise run build:daemon`), and the native clients
@@ -114,9 +115,12 @@ Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/c
 
 ## Still tied to upstream
 
-- **Usage statistics** go to upstream's NsMetry (`src/telemetry.ts`, `cloud/src/telemetry.ts`, `app/analytics.ts`);
-  README "Usage statistics" lists the switches that turn them off.
-- **Links and marks**: `app/app-menu.ts` homepage and issues, the Slack and Discord marks, the `src/core.ts`
-  signature, `nsh.json` store and Linux metadata.
-- **Store identities**: App Store, Mac App Store and Microsoft Store (`dev.huacnlee.noop`, team `6K2XXVCSDD`,
-  `nsh.json` `store` / `windows`) are upstream's accounts. Their release scripts were removed from this fork.
+- **Usage statistics** are off by default and opt-in only: when explicitly enabled in the daemon, Worker or an app,
+  they go to upstream's NsMetry (`src/telemetry.ts`, `cloud/src/telemetry.ts`, `app/analytics.ts`). README
+  "Usage statistics" lists the opt-in switches.
+- **Links and marks**: the app menu's homepage and issues links point to `jinzhongjia/noop`; the signature, default
+  Discord keywords and user-agent name no longer advertise upstream. Slack and Discord marks are the services' own
+  icons.
+- **Store identities**: upstream's App Store, Mac App Store and Microsoft Store IDs, publisher/developer fields and
+  store listing files were removed from this fork and its `nsh.json`; the fork's release scripts no longer publish to
+  those stores. The bundle ID `dev.noop.app` and existing `~/.noop` data paths remain for compatibility.

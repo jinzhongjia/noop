@@ -1,1 +1,0 @@
-Your own AI team, on your own machines. Give it a goal in one sentence and answer its decisions in one tap.

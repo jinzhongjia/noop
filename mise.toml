@@ -17,8 +17,8 @@ description = "Install the JavaScript dependencies from the lockfile"
 run = "bun install --frozen-lockfile"
 
 [tasks.check]
-description = "Typecheck"
-run = "bunx tsc --noEmit"
+description = "Typecheck (daemon, app and Worker)"
+run = "bunx tsc --noEmit && bunx tsc -p cloud/tsconfig.json --noEmit"
 
 [tasks.test]
 description = "Unit and integration tests"

@@ -6,9 +6,12 @@ Your own AI team, so your day can be a no-op.
 > **This is a fork.** `jinzhongjia/noop` is a fork of [huacnlee/noop](https://github.com/huacnlee/noop), developed
 > on its own. It adds OpenCode v2, Devin CLI and Antigravity CLI (`agy`) as agent CLIs next to Claude Code and Codex:
 > tasks, MCP servers, guests, routing and review, `noop learn`, in-app sign-in for each machine's own CLI logins
-> (including gateways), and a per-machine CLI switch. It has no installer scripts and no prebuilt releases: the Worker, the daemon binary and the native
-> clients are each deployed from source, step by step, as [docs/deploy.md](docs/deploy.md) describes. Issues and pull
-> requests go to [jinzhongjia/noop](https://github.com/jinzhongjia/noop/issues).
+> (including gateways), and a per-machine CLI switch. Prebuilt daemon binaries and native clients are published on
+> [GitHub Releases](https://github.com/jinzhongjia/noop/releases) and installable with Homebrew
+> (`brew install jinzhongjia/tap/noop`, `brew install --cask jinzhongjia/tap/noop-app`). There are no installer scripts:
+> the Worker, the daemon binary and the native clients are each deployed from source, step by step, as
+> [docs/deploy.md](docs/deploy.md) describes. Issues and pull requests go to
+> [jinzhongjia/noop](https://github.com/jinzhongjia/noop/issues).
 
 <img width="2000" height="1390" alt="The Noop app: the team channel with agent updates, beside lists of tasks" src="docs/screenshot.png" />
 
@@ -17,7 +20,7 @@ Noop runs a small team of Claude Code, Codex, OpenCode, Devin and Antigravity ag
 - **Works for you, not with you** — give it a goal in one sentence; it breaks the work down, runs it in parallel and comes back with results.
 - **Learns how you decide** — starts cautious, asks more early on, and takes over more as it proves it decides like you.
 - **Quiet** — no noise, no raw errors. You hear about results and decisions, nothing else.
-- **Yours** — runs on your machines and your own free Cloudflare account. No shared service, no one else's server; the only outside calls are anonymous usage statistics ([details](#usage-statistics)).
+- **Yours** — runs on your machines and your own free Cloudflare account. No shared service, no one else's server; the only outside calls are optional, off-by-default anonymous usage statistics ([details](#usage-statistics)).
 
 Noop was created by huacnlee: [sponsor the original author](https://github.com/sponsors/huacnlee).
 
@@ -40,39 +43,31 @@ Then just talk to it. When it needs you, you'll get a notification with the choi
 
 ## Usage statistics
 
-Noop counts usage with the author's own [NsMetry](https://github.com/huacnlee/nsmetry) instance on Cloudflare (no cookies, no fingerprinting, no IP address kept):
+Usage statistics are **off by default**; nothing is sent unless you explicitly opt in. If enabled, Noop uses the original author's [NsMetry](https://github.com/huacnlee/nsmetry) instance on Cloudflare (no cookies, no fingerprinting, no IP address kept):
 
-- The apps send the name of each screen opened (`/chat`, `/task`, `/settings`, ...), the app version, the OS and a random install ID, in batches. No email, Noop URL, task, channel, message or file name.
-- The primary machine sends one heartbeat a day with the Noop build date, the OS family and a random install ID.
-- Your Noop Worker sends one report a day with the Noop build date, a random install ID and counts only: machines online, devices signed in during the last day per platform (iOS, Android, macOS, Windows, Linux, web) and MCP connectors. It is sent by the deployed Worker with every redeploy, so it also covers apps that are not updated.
+- When enabled in an app, the apps send the name of each screen opened (`/chat`, `/task`, `/settings`, ...), the app version, the OS and a random install ID, in batches. No email, Noop URL, task, channel, message or file name.
+- When enabled on the daemon, the primary machine sends one heartbeat a day with the Noop build date, the OS family and a random install ID.
+- When enabled on the Worker, it sends one report a day with the Noop build date, a random install ID and counts only: machines online, devices signed in during the last day per platform (iOS, Android, macOS, Windows, Linux, web) and MCP connectors. It is sent by the deployed Worker with every redeploy, so it also covers apps that are not updated.
 
-The daemon heartbeat can be turned off with either of these:
+Opt in explicitly:
 
 ```toml
-# config.toml
+# config.toml (daemon)
 [telemetry]
-enabled = false
+enabled = true
 ```
 
 ```sh
-export NOOP_TELEMETRY=0   # or DO_NOT_TRACK=1
+export NOOP_TELEMETRY=1   # DO_NOT_TRACK=1 forces it off
 ```
-
-The Worker report is turned off on the Worker itself, from `cloud/`:
 
 ```sh
-bunx wrangler secret put HUB_TELEMETRY   # enter: off
+# Worker, from cloud/
+bunx wrangler secret put HUB_TELEMETRY   # enter: on
 ```
+
+Leave these unset (or set them to `0` / `off`) to keep everything off. App analytics stay off unless explicitly enabled on that device.
 
 ## License
 
 MIT
-
-## More projects
-
-- [Disktree](https://huacnlee.github.io/disktree/) — A native disk-space explorer for macOS and Linux. See what fills your disk as a nested treemap, and review every path before removing anything.
-- [Omasend](https://huacnlee.github.io/omasend/) — A native LocalSend client. Share files, folders, screenshots, and text over your local network, with no account or cloud upload.
-- [Omamail](https://huacnlee.github.io/omamail/) — A native email and calendar app with multiple accounts and keyboard navigation. Runs as an Omarchy plugin or a standalone desktop app.
-- [huacnlee/cargo](https://huacnlee.github.io/cargo/) — A drop-in Cargo fork: every git worktree of a project shares one build directory, which stays under a size limit on its own.
-- [omarchy-mihoro](https://github.com/huacnlee/omarchy-mihoro) — An Omarchy bar panel for Mihoro. Monitor your proxy, switch between Rule, Global, and Direct modes, and manage subscriptions.
-- [omarchy-which-key](https://github.com/huacnlee/omarchy-which-key) — Which Key for the desktop. Hold Super to see a shortcut guide drawn from your active Omarchy and Hyprland keybindings.

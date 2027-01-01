@@ -1,4 +1,4 @@
-# Shared fleet config (committed). Per-machine overrides & secrets → config.local.toml (gitignored).
+# Shared fleet config (synced to every machine by the Worker). Per-machine overrides & secrets → config.local.toml (local only, never synced).
 
 [owner]
 name = "Your Name"
@@ -111,11 +111,6 @@ model = "claude-opus-5-5"
 # execution_light = [{ cli = "claude", model = "claude-haiku-5-5" }, { cli = "codex", model = "gpt-6-luna" }]
 #   # fast model chain for light tasks; defaults to each execution CLI's planner/fast model
 
-[tunnel]                              # Cloudflare Tunnel → public HTTPS for the client, no LAN/VPN needed
-mode = "quick"                        # quick (no account, URL changes on restart) | named (stable: `cloudflared tunnel login` once) | off
-# name = "agent-hub"
-# hostname = "hub.example.com"
-
 [server]                              # runs on the primary: the chat API only (the web client is the Worker's)
 enabled = true
 port = 8787
@@ -130,7 +125,7 @@ host = "127.0.0.1"                    # this machine only; "0.0.0.0" opens it to
 
 [notify]
 on_failure = true
-# ntfy_url = "http://<primary>:2586/agent-hub"   # optional phone push (self-hosted ntfy or ntfy.sh topic)
+# ntfy_url = "http://<primary>:2586/noop"   # optional phone push (self-hosted ntfy or ntfy.sh topic)
 # Put tokens in config.local.toml or env (HUB_SLACK_BOT_TOKEN / HUB_DISCORD_BOT_TOKEN ...)
 # slack_channel = "C0123456"
 # discord_channel = "123456789012345678"
@@ -153,7 +148,7 @@ extra = []                            # more Claude Code tool patterns to hard-b
 # every: "15m" | "hourly" | "daily HH:MM" | "weekdays HH:MM" | "weekly MON HH:MM"
 # skip_while_decision_open = true: while a previous copy of this routine waits on an unanswered decision, do not start
 # new copies (each would only repeat the same report); the parked copy resumes when the owner answers.
-# More examples (PR review, CI, uptime, nightly builds): presets/routines.toml in the Noop code.
+# More examples (PR review, CI, uptime, nightly builds): presets/routines.toml in the Noop repository.
 # requires = hard capability (task waits for such a host) ; prefer = soft (falls back to anyone)
 # auto_approve = true                 # skip onboarding approval batching for this routine (same as auto_routines)
 
@@ -167,8 +162,9 @@ build, step by step, the routines and members that fit THEIR role (any job, not 
    If memory/owner.md still has blanks (role, what a normal week looks like, recurring chores, tools they use), ask about the
    most important missing one or two first, as numbered options plus "other: tell me".
 2. Otherwise suggest ONE next step that would save the owner real time, based on what they actually asked for recently:
-   a recurring task to add (what, how often, what they get), a member to add (pick from the presets/agents/ library of the
-   Noop code or write a new profile), or an existing default to change or turn off. Use needs_decision with 2-3 options,
+   a recurring task to add (what, how often, what they get), a member to add (write a new agents/<id>/profile.md, or copy
+   one from presets/agents/ in the Noop repository — a single-binary daemon has no presets/ on disk), or an existing
+   default to change or turn off. Use needs_decision with 2-3 options,
    recommendation first, and "not now".
 3. When the owner agrees, make the change yourself (config.toml [[routine]], agents/<id>/profile.md, memory/owner.md) and
    say in one line what was added. Never repeat a suggestion the owner declined.

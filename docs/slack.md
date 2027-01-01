@@ -23,7 +23,7 @@ The two tokens are stored as the team's sealed shared keys (`SLACK_APP_TOKEN`, `
 
 1. The primary machine holds one [Socket Mode](https://api.slack.com/apis/socket-mode) websocket to Slack. No public URL is needed.
 2. Messages that concern you (DMs, @mentions, new messages in threads you or Noop spoke in) are written to `~/.noop/slack/spool.jsonl` on that machine first, then acknowledged to Slack. Your own and Noop's messages are dropped. This file is never synced.
-3. Once a minute, if messages are waiting and the previous batch's task is closed, Noop starts one `lead` task for all of them. No messages, no task, no tokens spent.
+3. Within 3 seconds of a message (a short debounce groups a burst), if messages are waiting and the previous batch's task is closed, Noop starts one `lead` task for all of them; while that task runs, a local file check every 5 seconds hands the next batch over as soon as it closes. No messages, no task, no tokens spent.
 4. The agent reads threads with `noop slack thread` and never posts to Slack itself. Every reply goes through `noop slack reply`, which checks it in code and posts with your user token — never through the Slack connector (MCP) of Claude or Codex, which appends its own footer to each message.
 
 **Agent priority** at the top of Settings → Slack picks the AI for these tasks: Claude or Codex only, or one first and the other when the first is out of quota. By default they follow the `lead`'s own order in Members. Settings → Discord has the same setting for its answers and daily digest.
