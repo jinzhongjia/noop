@@ -14,7 +14,7 @@ import { Icon, type IconName } from "./icons";
 import { glassSuccessInk, hasLiquidGlass, liquidGlassButton } from "./glass";
 import { alpha, colors, fieldFocus, focusRing, isDark, motion, tints } from "./theme";
 import { controlFont, controlMetrics, corner, duration, edge, fill, font, leading, press as give, size, space, touch } from "./tokens";
-import { follow, Spinner } from "./index";
+import { follow, Spinner } from "./feedback";
 import { Tooltip } from "./tooltip";
 
 export type ButtonVariant = "primary" | "secondary" | "outline" | "ghost" | "danger" | "tinted" | "success";
