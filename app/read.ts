@@ -38,7 +38,7 @@ export function unreadEvents<T extends ReadEvent>(events: T[], state: MessageRea
 
 /**
  * Mark `events` read. `universe` is every event on the device when available: `through` advances across the
- * contiguous read prefix and the per-event ids are compacted away, keeping explicit unread marks blocking.
+ * contiguous read prefix, keeping explicit unread marks blocking.
  */
 export function markRead(state: MessageReadState, events: ReadEvent[], universe: ReadEvent[] = events): MessageReadState {
   const old = setsOf(state);
@@ -48,8 +48,6 @@ export function markRead(state: MessageReadState, events: ReadEvent[], universe:
   for (const e of add) ids.add(e.id);
   const marked = new Set(old.marked);
   const all = [...universe, ...add].sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
-  const tsById = new Map<string, string>();
-  for (const e of all) if (!tsById.has(e.id)) tsById.set(e.id, e.ts);
   let through = state.through;
   for (const e of all) {
     if (e.ts <= through) continue;
@@ -57,10 +55,6 @@ export function markRead(state: MessageReadState, events: ReadEvent[], universe:
     if (marked.has(e.id)) break;
     if (ids.has(e.id)) { through = e.ts; continue; }
     break;
-  }
-  for (const id of [...ids]) {
-    const ts = tsById.get(id);
-    if (ts !== undefined && ts <= through) ids.delete(id);
   }
   const next: MessageReadState = { ...state, through, ids: [...ids] };
   return withSets(next, { ids, marked });

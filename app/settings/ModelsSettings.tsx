@@ -1,4 +1,5 @@
 import { Text, View } from "nsh";
+import type { JSX } from "nsh";
 import { alpha, Badge, Button, fill, colors, IconButton, SettingsItem } from "../ui";
 import { L } from "../i18n";
 import { ALL_CLIS, FALLBACK_ROLES, MODEL_PRESETS, fallbacksOf, isFallbackCustom, modelOptionsFor, patches, timeOf, type FallbackRole, type FallbackStep } from "../hub";

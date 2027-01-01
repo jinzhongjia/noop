@@ -176,7 +176,7 @@ export function TerminalPage(props: { hub: Hub; host: string; task?: string; rep
                 {(row) => (
                   <Text style={{ fontFamily: family(), fontSize: fontSize(), lineHeight: cell().h, color: TERM_FG, numberOfLines: 1 }}>
                     {row().length ? row().map((r, ri) => (
-                      <Text key={ri} style={{ color: termColor(r.inverse ? (r.bg ?? 0) : r.fg) ?? (r.inverse ? TERM_BG : TERM_FG), backgroundColor: termColor(r.inverse ? (r.fg ?? 7) : r.bg) ?? (r.inverse ? TERM_FG : undefined), fontWeight: r.bold ? "700" : "400", fontStyle: r.italic ? "italic" : "normal", opacity: r.dim ? 0.6 : 1, textDecorationLine: r.underline ? "underline" : "none" }}>{r.text}</Text>
+                      <Text style={{ color: termColor(r.inverse ? (r.bg ?? 0) : r.fg) ?? (r.inverse ? TERM_BG : TERM_FG), backgroundColor: termColor(r.inverse ? (r.fg ?? 7) : r.bg) ?? (r.inverse ? TERM_FG : undefined), fontWeight: r.bold ? "700" : "400", fontStyle: r.italic ? "italic" : "normal", opacity: r.dim ? 0.6 : 1, textDecorationLine: r.underline ? "underline" : "none" }}>{r.text}</Text>
                     )) : " "}
                   </Text>
                 )}
@@ -189,7 +189,7 @@ export function TerminalPage(props: { hub: Hub; host: string; task?: string; rep
               <View style={{ position: "relative", flexDirection: "row" }}>
                 <Text style={{ fontFamily: family(), fontSize: fontSize(), lineHeight: cell().h, color: TERM_FG, numberOfLines: 1 }}>
                   {row().length ? row().map((r, ri) => (
-                    <Text key={ri} style={{ color: termColor(r.inverse ? (r.bg ?? 0) : r.fg) ?? (r.inverse ? TERM_BG : TERM_FG), backgroundColor: termColor(r.inverse ? (r.fg ?? 7) : r.bg) ?? (r.inverse ? TERM_FG : undefined), fontWeight: r.bold ? "700" : "400", fontStyle: r.italic ? "italic" : "normal", opacity: r.dim ? 0.6 : 1, textDecorationLine: r.underline ? "underline" : "none" }}>{r.text}</Text>
+                    <Text style={{ color: termColor(r.inverse ? (r.bg ?? 0) : r.fg) ?? (r.inverse ? TERM_BG : TERM_FG), backgroundColor: termColor(r.inverse ? (r.fg ?? 7) : r.bg) ?? (r.inverse ? TERM_FG : undefined), fontWeight: r.bold ? "700" : "400", fontStyle: r.italic ? "italic" : "normal", opacity: r.dim ? 0.6 : 1, textDecorationLine: r.underline ? "underline" : "none" }}>{r.text}</Text>
                   )) : " "}
                 </Text>
                 <If when={st() === "live" && session.screen.cursor.visible && session.screen.cursor.y === i()}>

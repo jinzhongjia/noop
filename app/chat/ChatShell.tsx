@@ -1,7 +1,7 @@
 import { cleanup, computed, createAnimatedValue, createMotion, effect, host, keyboardFrame, keymap, Keyboard, LayoutAnimation, lifecycle, List, Notifications, Overlay, platform, reduceMotion, safeArea, signal, Text, untracked, View, windowSize } from "nsh";
 import type { ListRef, Signal, ViewStyle } from "nsh";
-import { BaseButton, Dialog, NavPage, NavStack, Sheet, Toast, ToastStack, createNavStack } from "nsh/base";
-import { currentWindow, hasWindow, titleBar } from "nsh/desktop";
+import { Button as BaseButton, Dialog, NavPage, NavStack, Sheet, Toast, ToastStack, createNavStack } from "nsh/base";
+import { currentWindow, isAvailable as hasWindow, titleBar } from "nsh/desktop";
 import { L, lang } from "../i18n";
 import { alpha, Button, colors, corner, glass, hovered, Icon, IconButton, Indicator, iosGlass, isDark, Kbd, menuGlass, radius, size, Spinner, tints, touch } from "../ui";
 import { Mark } from "../ui/brand";

@@ -4,7 +4,7 @@
 // sidebar + toolbar layout; sized up for reading a chat all day (16 pt text, 40 pt controls).
 import { cleanup, effect, mount, openUrl, platform, safeArea, signal, Storage, untracked, View } from "nsh";
 import { Scrollbar } from "nsh/base";
-import { currentWindow, hasWindow } from "nsh/desktop";
+import { currentWindow, isAvailable as hasWindow } from "nsh/desktop";
 import { useNsMetry, useScreenTracking } from "nsmetry";
 import { chatScreen, nsmetry } from "./analytics";
 import { followLang } from "./interface-locale";

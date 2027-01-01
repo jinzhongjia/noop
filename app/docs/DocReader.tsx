@@ -1,6 +1,6 @@
 import { cleanup, computed, effect, Keyboard, openUrl, platform, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
 import { Menu } from "nsh/base";
-import { hasWindow, titleBar } from "nsh/desktop";
+import { isAvailable as hasWindow, titleBar } from "nsh/desktop";
 import { L } from "../i18n";
 import { alpha, Button, colors, Icon, IconButton, type IconName, menuBox, menuEnter, MenuPanel, menuPopup, MenuRow, radius, size, Spinner, touch } from "../ui";
 import { surfaceEdge } from "../ui/chrome";

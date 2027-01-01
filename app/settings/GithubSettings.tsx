@@ -1,4 +1,5 @@
 import { Text, View, untracked } from "nsh";
+import type { JSX } from "nsh";
 import { Badge, Button, colors, IconButton, Input as TextField, Segmented, SettingsItem } from "../ui";
 import { L } from "../i18n";
 import type { Hub } from "../net/hub-client";

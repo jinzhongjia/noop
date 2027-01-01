@@ -1,4 +1,5 @@
 import { cleanup, openUrl, Scroll, signal, Text, untracked, View } from "nsh";
+import type { JSX } from "nsh";
 import { Input } from "nsh/base";
 import { Badge, Button, colors, hovered, Indicator, radius, size, Switch, TaskMark } from "../ui";
 import { linkColor } from "../ui/chrome";

@@ -1,4 +1,4 @@
-import { cleanup, Clipboard, createAnimatedValue, effect, platform, reduceMotion, signal, Text, token, untracked, View, windowSize } from "nsh";
+import { cleanup, Clipboard, createAnimatedValue, effect, Image, platform, reduceMotion, signal, Text, token, untracked, View, windowSize } from "nsh";
 import type { Signal, ViewStyle } from "nsh";
 import { alpha, Badge, Button, cardFill, colors, font, glass, Icon, IconButton, leading, radius, size, touch } from "../ui";
 import { windowMaterial } from "../ui/chrome";

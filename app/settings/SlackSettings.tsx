@@ -1,4 +1,5 @@
 import { cleanup, openUrl, signal, Text, View } from "nsh";
+import type { JSX } from "nsh";
 import { Button, colors, Icon, IconButton, Indicator, type IndicatorStatus, SettingsItem, Switch } from "../ui";
 import { L } from "../i18n";
 import { patches, slackChannels, slackCreateUrl, slackSignature, type SlackCheck, type SlackCheckItem, type SlackView } from "../hub";

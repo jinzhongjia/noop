@@ -1,4 +1,5 @@
 import { openUrl, Text, View } from "nsh";
+import type { JSX } from "nsh";
 import { Button, colors, Icon, IconButton, Indicator, type IndicatorStatus, SettingsItem, Switch } from "../ui";
 import { L } from "../i18n";
 import { patches, discordInviteUrl, discordSignature, toggleDiscordChannel, type DiscordView } from "../hub";

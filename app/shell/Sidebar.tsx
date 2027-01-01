@@ -1,6 +1,6 @@
 import { safeArea, Scroll, signal, Storage, Text, untracked, View, computed, effect, Image } from "nsh";
 import type { Signal } from "nsh";
-import { hasWindow, titleBar } from "nsh/desktop";
+import { isAvailable as hasWindow, titleBar } from "nsh/desktop";
 import { L } from "../i18n";
 import { alpha, Badge, Button, colors, Count, Icon, IconButton, Indicator, Input as TextField, isDark, MenuRow, radius, SidebarRow, size, TaskMark, touch } from "../ui";
 import { desktopChrome, EDGE_FADE, fadeBottom, fadeTop, sidebarInset } from "../ui/chrome";
