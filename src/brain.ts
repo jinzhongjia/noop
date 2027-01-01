@@ -12,6 +12,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdir
 import { writeFileAtomic } from "./integrity";
 import { redact } from "./redact";
 import { spawnBounded } from "./spawn";
+import { candidateAccounts, hasUsableAccount, resolveFallbackSteps } from "./fallback-runner";
 import { type Account, accountEnv, accounts, classify, classifyFor, recordObservedQuota, reportFailure, resolvedModel, usable } from "./accounts";
 import { parseClaudeRateLimitEvent } from "./quota";
 import { channelPrompt } from "./channels";
@@ -424,7 +425,7 @@ export class ChatBrainModel implements Model {
   }
   warm(system: string) {
     const cfg = this.load();
-    const steps = roleChain(cfg, "chat").filter((s) => hostAllowsCli(cfg, s.cli) && this.which(s.cli));
+    const steps = resolveFallbackSteps(cfg, "chat", { which: this.which });
     const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
     const keepClaude = new Set<string>(), keepDevin = new Set<string>();
     let chosen: (() => void) | null = null;
@@ -450,7 +451,7 @@ export class ChatBrainModel implements Model {
   async open(system: string) {
     const cfg = this.load();
     const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
-    const steps = roleChain(cfg, "chat").filter((s) => hostAllowsCli(cfg, s.cli) && this.which(s.cli));
+    const steps = resolveFallbackSteps(cfg, "chat", { which: this.which });
     // warm spares from an earlier settings value are shut down now (live conversations own their own processes)
     const keepClaude = new Set<string>(), keepDevin = new Set<string>();
     for (const s of steps) for (const a of accounts(cfg, s.cli)) {
@@ -459,13 +460,12 @@ export class ChatBrainModel implements Model {
       else if (s.cli === "devin") keepDevin.add(k);
     }
     this.pruneWarm(keepClaude, keepDevin);
-    const anyUsable = steps.some((s) => { const m = resolvedModel(cfg, s.cli, s.model); return accounts(cfg, s.cli).some((a) => usable(a, m)); });
+    const anyUsable = hasUsableAccount(cfg, steps);
     const candidates: Model[] = [];
     const labels: string[] = [];
     for (const step of steps) {
-      const list = accounts(cfg, step.cli);
       const modelFor = resolvedModel(cfg, step.cli, step.model);
-      const tries = anyUsable ? list.filter((a) => usable(a, modelFor)) : list.slice(0, 1);
+      const tries = candidateAccounts(cfg, step, anyUsable);
       for (const a of tries) {
         labels.push(`${step.cli}/${step.model || modelFor || "default"} (${a.name})`);
         if (step.cli === "claude" || (step.cli === "devin" && this.useDevinProcess())) {

@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { killTree } from "./spawn";
+import { acpInitialize, acpNewSession, createJsonRpcChannel } from "./acp-client";
 
 export type ModelOption = { id: string; name?: string };
 export type ModelCatalogEntry = { models: ModelOption[]; at: string; fp: string; error?: string };
@@ -84,6 +85,7 @@ type SpawnIo = {
   proc: ReturnType<typeof Bun.spawn>;
   dir: string;
   send: (v: unknown) => void;
+  writeRaw: (s: string) => void;
   closeStdin: () => void;
   nextLine: () => Promise<string | null>;
   stderr: () => Promise<string>;
@@ -129,12 +131,10 @@ async function spawnInTemp<T>(argv: string[], timeoutMs: number, drive: (io: Spa
     }
   };
   const stdin = proc.stdin as { write?: (s: string) => unknown; flush?: () => void; end?: () => void } | undefined;
-  const send = (v: unknown) => {
-    try {
-      stdin?.write?.((typeof v === "string" ? v : JSON.stringify(v)) + "\n");
-      stdin?.flush?.();
-    } catch {}
+  const writeRaw = (s: string) => {
+    try { stdin?.write?.(s); stdin?.flush?.(); } catch {}
   };
+  const send = (v: unknown) => writeRaw((typeof v === "string" ? v : JSON.stringify(v)) + "\n");
   const closeStdin = () => { try { stdin?.end?.(); } catch {} };
   const kill = (sig: NodeJS.Signals) => { try { killTree(proc, sig); } catch {} };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -142,7 +142,7 @@ async function spawnInTemp<T>(argv: string[], timeoutMs: number, drive: (io: Spa
     timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs / 1000}s`)), timeoutMs);
   });
   try {
-    return await Promise.race([drive({ proc, dir, send, closeStdin, nextLine, stderr: () => stderr }), timeout]);
+    return await Promise.race([drive({ proc, dir, send, writeRaw, closeStdin, nextLine, stderr: () => stderr }), timeout]);
   } finally {
     if (timer) clearTimeout(timer);
     closeStdin();
@@ -179,35 +179,13 @@ export async function discoverOpencode(): Promise<ModelOption[]> {
 }
 
 function rpcClient(io: SpawnIo, version?: string) {
-  let nextId = 0;
-  const waiting = new Map<number, { ok: (v: any) => void; fail: (e: Error) => void }>();
-  const send = (method: string, params: unknown, id?: number) => {
-    io.send({ ...(version ? { jsonrpc: version } : {}), ...(id === undefined ? {} : { id }), method, ...(params === undefined ? {} : { params }) });
-  };
-  const call = (method: string, params?: unknown) => new Promise<any>((ok, fail) => {
-    const id = ++nextId;
-    waiting.set(id, { ok, fail });
-    send(method, params, id);
+  const channel = createJsonRpcChannel({
+    ...(version ? { jsonrpc: version } : {}),
+    writeRaw: io.writeRaw,
+    read: io.nextLine,
+    endError: "the CLI exited before answering",
   });
-  const notify = (method: string, params?: unknown) => send(method, params);
-  const pump = (async () => {
-    for (;;) {
-      const line = await io.nextLine();
-      if (line === null) break;
-      if (!line.trim()) continue;
-      let m: any;
-      try { m = JSON.parse(line); } catch { continue; }
-      if (!m || m.id === undefined || m.method !== undefined) continue;
-      const w = waiting.get(m.id);
-      if (!w) continue;
-      waiting.delete(m.id);
-      if (m.error) w.fail(new Error(String(m.error?.message ?? JSON.stringify(m.error))));
-      else w.ok(m.result);
-    }
-    for (const w of waiting.values()) w.fail(new Error("the CLI exited before answering"));
-    waiting.clear();
-  })();
-  return { call, notify, pump };
+  return { call: channel.call, notify: channel.notify, pump: channel.pump, channel };
 }
 
 export async function discoverCodex(): Promise<ModelOption[]> {
@@ -235,13 +213,10 @@ export async function discoverCodex(): Promise<ModelOption[]> {
 export async function discoverAcp(argv: string[]): Promise<ModelOption[]> {
   return spawnInTemp(argv, 30_000, async (io) => {
     const rpc = rpcClient(io, "2.0");
-    await rpc.call("initialize", {
-      protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-    });
-    const session = await rpc.call("session/new", { cwd: io.dir, mcpServers: [] });
+    await acpInitialize(rpc.channel);
+    const session = await acpNewSession(rpc.channel, io.dir, []);
     void rpc.pump.catch(() => {});
-    return parseAcpSessionModels(session);
+    return parseAcpSessionModels(session.raw);
   });
 }
 

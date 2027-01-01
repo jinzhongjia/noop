@@ -15,6 +15,7 @@
 // {type:"session",sessionId} {type:"result",stopReason} {type:"error",message}. No hub imports.
 import { mkdirSync, readFileSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { blockedBy } from "./gate-match";
+import { acpInitialize, acpNewSession, acpSetMode, createJsonRpcChannel, lineReader } from "./acp-client";
 
 export type AcpEvent =
   | { type: "text"; text: string } | { type: "tool"; name: string; input?: unknown } | { type: "plan"; entries: unknown[] }
@@ -226,66 +227,47 @@ export async function acpRun(argv: string[]) {
   const stop = () => { void shutdown(3000).then(() => process.exit(143)); };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
-  let id = 0;
-  const waiting = new Map<number, { ok: (r: any) => void; fail: (e: Error) => void }>();
-  const send = (o: unknown) => { child.stdin.write(JSON.stringify(o) + "\n"); child.stdin.flush(); };
-  const call = (method: string, params: unknown) => new Promise<any>((ok, no) => {
-    const i = ++id; waiting.set(i, { ok, fail: no }); send({ jsonrpc: "2.0", id: i, method, params });
-  });
-  // Antigravity ends its turn when a permission is refused; the refusals of a turn go back as the next prompt
   const refused: string[] = [];
   let turnText = "";
-  const answer = (m: any) => {
-    const options: any[] = m.params?.options ?? [];
-    const blocked = opts.denyAll ? "(no tools in this run)" : rules ? permissionBlocked(m.params?.toolCall, rules) : null;
-    const opt = blocked
-      ? options.find((o) => o.kind === "reject_once") ?? options.find((o) => o.kind === "reject_always")
-      : options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind === "allow_always");
-    if (blocked) {
-      const subject = permissionSubject(m.params?.toolCall);
-      emit({ type: "tool", name: `blocked by Noop gate ${blocked}`, input: subject });
-      refused.push(`- ${subject.command ?? subject.mcp ?? "a tool call"} (gate ${blocked})`);
-    }
-    send({ jsonrpc: "2.0", id: m.id, result: { outcome: opt ? { outcome: "selected", optionId: opt.optionId } : { outcome: "cancelled" } } });
-  };
-  const pump = (async () => {
-    const dec = new TextDecoder();
-    let buf = "";
-    for await (const chunk of child.stdout) {
-      buf += dec.decode(chunk, { stream: true });
-      const lines = buf.split("\n");
-      buf = lines.pop()!;
-      for (const line of lines) {
-        let m: any;
-        try { m = JSON.parse(line); } catch { continue; }
-        if (m.id !== undefined && !m.method) {
-          const w = waiting.get(m.id); waiting.delete(m.id);
-          if (m.error) w?.fail(new Error(String(m.error.message ?? JSON.stringify(m.error)))); else w?.ok(m.result);
-        } else if (m.method === "session/request_permission") answer(m);
-        else if (m.method === "session/update") {
-          const e = acpUpdate(m.params?.update);
-          if (e) {
-            if (e.type === "text") turnText += e.text;
-            emit(e);
-          }
-        } else if (m.id !== undefined) {
-          // a client method this adapter does not offer (it declares no fs or terminal capability)
-          send({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: `method not found: ${m.method}` } });
-        }
+  const channel = createJsonRpcChannel({
+    jsonrpc: "2.0",
+    writeRaw: (line) => { child.stdin.write(line); child.stdin.flush(); },
+    read: lineReader(child.stdout as ReadableStream<Uint8Array>),
+    endError: "the agent's ACP server exited",
+    onNotification: (method, params) => {
+      if (method !== "session/update") return;
+      const e = acpUpdate(params?.update);
+      if (e) {
+        if (e.type === "text") turnText += e.text;
+        emit(e);
       }
-    }
-    for (const w of waiting.values()) w.fail(new Error("the agent's ACP server exited"));
-    waiting.clear();
-  })();
+    },
+    onRequest: (method, params) => {
+      if (method !== "session/request_permission") return undefined; // channel answers -32601
+      const options: any[] = params?.options ?? [];
+      const blocked = opts.denyAll ? "(no tools in this run)" : rules ? permissionBlocked(params?.toolCall, rules) : null;
+      const opt = blocked
+        ? options.find((o) => o.kind === "reject_once") ?? options.find((o) => o.kind === "reject_always")
+        : options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind === "allow_always");
+      if (blocked) {
+        const subject = permissionSubject(params?.toolCall);
+        emit({ type: "tool", name: `blocked by Noop gate ${blocked}`, input: subject });
+        refused.push(`- ${subject.command ?? subject.mcp ?? "a tool call"} (gate ${blocked})`);
+      }
+      return { result: { outcome: opt ? { outcome: "selected", optionId: opt.optionId } : { outcome: "cancelled" } } };
+    },
+  });
+  const pump = channel.pump;
+  const call = (method: string, params: unknown) => channel.call(method, params);
   try {
-    const init = await call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
+    const init = await acpInitialize(channel);
     if (opts.auth) {
       if (!(init?.authMethods ?? []).some((m: any) => m?.id === opts.auth)) throw new Error(`the agent offers no ${opts.auth} sign-in`);
       await call("authenticate", { methodId: opts.auth });
     }
-    const s = await call("session/new", { cwd: process.cwd(), mcpServers });
-    if (typeof s?.sessionId === "string" && s.sessionId) emit({ type: "session", sessionId: s.sessionId });
-    if (opts.mode) await call("session/set_mode", { sessionId: s.sessionId, modeId: opts.mode });
+    const s = await acpNewSession(channel, process.cwd(), mcpServers);
+    emit({ type: "session", sessionId: s.sessionId });
+    if (opts.mode) await acpSetMode(channel, s.sessionId, opts.mode);
     turnText = "";
     let r = await call("session/prompt", { sessionId: s.sessionId, prompt: [{ type: "text", text: prompt }] });
     for (let n = 0; refused.length && n < 10 && r?.stopReason === "end_turn"; n++) {
