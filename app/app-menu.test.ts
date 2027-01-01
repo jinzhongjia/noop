@@ -15,7 +15,6 @@ function app(calls: string[], over: Partial<MenuApp> = {}): MenuApp {
     toggleAppearance: () => calls.push("toggle"),
     lang: "en",
     setLang: (id) => calls.push(`lang:${id}`),
-    checkForUpdates: () => calls.push("updates"),
     open: (url) => calls.push(`open:${url}`),
     ...over,
   };
@@ -37,7 +36,7 @@ describe("application menu", () => {
     const m = appMenu(chat([]), app([]));
     expect(titles(m)).toEqual(["Noop", "Edit", "View", "Go", "Window", "Help"]);
     const roles = (label: string) => sub(m, label).map((i) => (i as Item).role ?? ("type" in i ? "---" : (i as Item).label));
-    expect(roles("Noop")).toEqual(["about", "---", "Settings…", "Check for Updates…", "---", "hide", "hideOthers", "showAll", "---", "quit"]);
+    expect(roles("Noop")).toEqual(["about", "---", "Settings…", "---", "hide", "hideOthers", "showAll", "---", "quit"]);
     expect(roles("Edit")).toEqual(["undo", "redo", "---", "cut", "copy", "paste", "selectAll"]);
     expect(roles("Window")).toEqual(["minimize", "zoom", "---", "close"]);
     expect(sub(m, "View").some((i) => (i as Item).role === "toggleFullScreen")).toBe(true);
@@ -49,9 +48,8 @@ describe("application menu", () => {
     const m = appMenu(null, app(calls));
     expect(item(sub(m, "Noop"), "Settings…").disabled).toBe(true);
     expect(sub(m, "Go").filter((i) => !("type" in i)).every((i) => (i as Item).disabled)).toBe(true);
-    item(sub(m, "Noop"), "Check for Updates…").onSelect!();
     item(sub(m, "Help"), "Noop Website").onSelect!();
-    expect(calls).toEqual(["updates", `open:${HOMEPAGE}`]);
+    expect(calls).toEqual([`open:${HOMEPAGE}`]);
   });
 
   test("signed in: items run the chat's commands with its keystrokes", () => {
@@ -82,7 +80,7 @@ describe("application menu", () => {
     const m = appMenu(null, app(calls, { appearance: "dark", lang: "zh" }));
     expect(titles(m)).toEqual(["Noop", "编辑", "显示", "前往", "窗口", "帮助"]);
     // the system's items speak the app's language too, not NSH's default English
-    expect(sub(m, "Noop").map((i) => (i as Item).label).filter(Boolean)).toEqual(["关于 Noop", "设置…", "检查更新…", "隐藏 Noop", "隐藏其他", "全部显示", "退出 Noop"]);
+    expect(sub(m, "Noop").map((i) => (i as Item).label).filter(Boolean)).toEqual(["关于 Noop", "设置…", "隐藏 Noop", "隐藏其他", "全部显示", "退出 Noop"]);
     expect(sub(m, "编辑").every((i) => "type" in i || !!(i as Item).label)).toBe(true);
     const look = sub(sub(m, "显示"), "外观");
     expect(look.filter((i) => (i as Item).checked).map((i) => (i as Item).label)).toEqual(["深色"]);

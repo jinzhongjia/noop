@@ -1,7 +1,7 @@
 import { platform, Text } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { selectedGlass } from "./glass";
-import { alpha, colors, isDark } from "./theme";
+import { alpha, colors, focusRing, isDark } from "./theme";
 import { duration, fill } from "./tokens";
 
 /**
@@ -78,6 +78,7 @@ export function Segmented<T extends string>(props: {
                 if (option().value !== props.value) props.onChange(option().value);
               }}
               hoverStyle={active() ? undefined : { backgroundColor: colors.glassHover }}
+              focusVisibleStyle={focusRing()}
               style={{
                 ...(spread ? { flex: 1, paddingHorizontal: 8 } : { paddingHorizontal: 11 }),
                 height: itemHeight,

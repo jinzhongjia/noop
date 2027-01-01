@@ -8,7 +8,7 @@
  * disabled half strength with no hover or press.
  */
 import type { InputRef, JSX, ViewStyle } from "nsh";
-import { signal, Text, View } from "nsh";
+import { cleanup, signal, Text, View } from "nsh";
 import { Input as BaseInput, NumberInput as BaseNumberInput, OtpInput, type OtpInputRef, Switch as BaseSwitch } from "nsh/base";
 import { Icon, type IconName } from "./icons";
 import { glassSuccessInk, hasLiquidGlass, liquidGlassButton } from "./glass";
@@ -159,7 +159,7 @@ export function Button(props: {
       hoverStyle={hover()}
       activeStyle={idle() || props.checked ? undefined : { ...press(), transform: [{ scale: give.control }] }}
       // borderless buttons (and a primary one, whose fill is the ring's own tone) have no edge to recolor: the halo takes the ring color
-      focusStyle={focusRing(0, !hasBorder())}
+      focusVisibleStyle={focusRing(0, !hasBorder())}
       style={{
         minHeight: m().height,
         maxWidth: "100%",
@@ -251,7 +251,7 @@ export function IconButton(props: {
       tooltip={showTip() ? <Tooltip label={props.label} shortcut={props.shortcut} /> : undefined}
       hoverStyle={props.disabled ? undefined : primary() ? { opacity: 0.88 } : wash(fill.ghostHover)}
       activeStyle={props.disabled ? undefined : { ...(primary() ? { opacity: 0.78 } : wash(fill.ghostPress)), transform: [{ scale: give.control }] }}
-      focusStyle={focusRing()}
+      focusVisibleStyle={focusRing()}
       style={{
         width: box(),
         height: box(),
@@ -287,6 +287,7 @@ function Glyph(props: { name: IconName; size: number; tint: string; pop: boolean
   const pop = signal(false);
   let last = props.name;
   let t: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(t));
   const name = () => {
     const n = props.name;
     if (n !== last) {
@@ -468,7 +469,7 @@ export function Switch(props: { checked: boolean; onChange: (checked: boolean) =
       activeStyle={{ opacity: 0.80 }}
       disabledStyle={{ opacity: DISABLED }}
       // The ring lies around the track, inside the room to press; a switch has no edge to tint, so the halo is the ring.
-      focusStyle={focusRing(-SWITCH_SLOP, true)}
+      focusVisibleStyle={focusRing(-SWITCH_SLOP, true)}
       style={{ margin: -SWITCH_SLOP, padding: SWITCH_SLOP, borderRadius: height / 2 + SWITCH_SLOP, cursor: "default" }}
       trackStyle={{
         width,
@@ -755,7 +756,9 @@ export function CodeField(props: {
   testID?: string;
 }) {
   let input: OtpInputRef | undefined;
-  if (props.autoFocus) setTimeout(() => input?.focus(), 0); // after mount, as `Input`'s autoFocus
+  let focusTimer: ReturnType<typeof setTimeout> | undefined;
+  if (props.autoFocus) focusTimer = setTimeout(() => input?.focus(), 0); // after mount, as `Input`'s autoFocus
+  cleanup(() => clearTimeout(focusTimer));
   return (
     <OtpInput
       ref={(r) => (input = r)}

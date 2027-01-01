@@ -45,21 +45,10 @@ import fs from "fs/promises";
 import type { InputRef, InputStyle, JSX, ViewRef, ViewStyle } from "nsh";
 import type { SpeechSession } from "nsh-extra";
 import { Popover, Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, Toast, ToastStack, Button as BaseButton, ContextMenu, Dialog, Menu, MenuItem, Submenu, Input, NavPage, NavStack, NumberInput, Radio, RadioGroup, Scrollbar, Sheet, TextView, createNavStack, type MarkdownExtension, type TextViewBlock, type TextViewClasses, type TextViewCustomNode, type TextViewInline } from "nsh/base";
-// MenuButton through the namespace: runtimes before NSH's native iOS controls (longbridge/nsh#1736) lack the export, and
-// a missing named import would fail to link. Without it iOS keeps the drawn menu.
-import * as nshBase from "nsh/base";
 import { isAvailable as hasWindow, titleBar, currentWindow } from "nsh/desktop";
-import { checkForPackage, checkForUpdate, downloadPackage, downloadUpdate, installAndRestart, restartToPackage, runningPackage } from "nsh/updater";
-// shellInfo through the namespace: runtimes older than it lack the export, and a missing named import would fail to link
-import * as nshUpdater from "nsh/updater";
 import { CLIENT_VERSION } from "./version";
 import { chatScreen, nsmetry } from "./analytics";
 import { useNsMetry, useScreenTracking } from "nsmetry";
-
-/** One row of the system menu `MenuButton` shows: an action, a submenu (`items`) or an inline group (`inline`). */
-type MenuButtonItem = { id: string; label: string; icon?: string; disabled?: boolean; checked?: boolean; inline?: boolean; items?: MenuButtonItem[] };
-type MenuButtonProps = { testID?: string; accessibilityLabel?: string; title?: string; items: MenuButtonItem[]; onSelect: (event: { id: string }) => void; style?: ViewStyle; children?: JSX.Element };
-const MenuButton = (nshBase as { MenuButton?: (props: MenuButtonProps) => JSX.Element }).MenuButton;
 import { createSettingsToast, SettingsToast } from "./settings-toast";
 import { agentDisplayName, avatarOf } from "./avatars";
 import { badgeCount } from "./badge";
@@ -72,15 +61,13 @@ import { VIDEO } from "./markdown-media";
 import { MarkdownImage, MarkdownVideo } from "./ui/markdown-media";
 import { MediaMenu, MediaViewer, openMedia } from "./ui/media-viewer";
 import { messageTags, taskTagId } from "./message-tags";
-import { cardId, cardReplies, hasUi, segments, stripMark, isCardReply } from "./genui";
+import { cardId, cardReplies, hasUi, programMarkdown, segments, stripMark, isCardReply } from "./genui";
 import { GenUi } from "./genui/view";
 import { type Channel, channelDigest, sortChannels } from "./channels";
-import { isRead, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./read";
+import { isRead, isSettingsUpdate, markRead, unreadEvents, toggleMessageRead, type MessageReadState as ReadState } from "./read";
 import { keepMainWindow, setupTray, type TrayChat } from "./tray";
 import { setupAppMenu, type MenuChat } from "./app-menu";
 import { createTimelineWindow } from "./timeline";
-import { ShellUpdate } from "./shell-update";
-import { CHECK_EVERY_MS, createUpdates, shellLine, type ShellInfo, type ShellUpdateState, type UpdateState } from "./update";
 import { PrsPage } from "./prs/PrsPage";
 import { prCounts, type PrSnapshot } from "./prs";
 import {
@@ -92,7 +79,6 @@ import {
   Icon,
   type IconName,
   isDark,
-  paneGlassEdge,
   radius,
   scrollbarTheme,
   selectedGlass,
@@ -140,11 +126,8 @@ import {
   SettingsGroup,
   cardEdge,
   SettingsItem,
-  SettingsRow,
-  SettingsNavPill,
   SettingsChoices,
   SettingsTile,
-  sidebarBevel,
   type TileColor,
   NumberField,
   CodeField,
@@ -153,7 +136,6 @@ import {
   font,
   leading,
   Segmented,
-  tileColors,
 } from "./ui";
 import {
   answeredIds,
@@ -236,8 +218,6 @@ import {
   savedCommands,
   slashQuery,
   needsLabel,
-  updateLine,
-  type UpdateLine,
   isQueued,
   taskConversation,
   sentAt,
@@ -352,6 +332,13 @@ const OFFLINE_AFTER = 5;
 const PING_EVERY = 25_000;
 const STALE_AFTER = 60_000;
 
+const RETRY_STEPS_MS = [3000, 6000, 12000, 30000, 60000, 120000];
+/** Exponential backoff with full jitter, reset on every successful socket open. */
+function reconnectDelay(failures: number): number {
+  const base = RETRY_STEPS_MS[Math.min(Math.max(0, failures - 1), RETRY_STEPS_MS.length - 1)]!;
+  return Math.floor(Math.random() * base);
+}
+
 function createHub(cfg: Config) {
   const events = signal<HubEvent[]>([]);
   const status = signal<Status | null>(null);
@@ -363,8 +350,11 @@ function createHub(cfg: Config) {
   let disposed = false;
   let socket: Socket | null = null;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let foregroundTimer: ReturnType<typeof setTimeout> | undefined;
   let failures = 0;
   let lastFrame = 0;
+  let statusFetchedAt = 0, prsFetchedAt = 0;
+  let statusLoading = false, prsLoading = false;
 
   const last = () => {
     const evs = untracked(events);
@@ -389,20 +379,33 @@ function createHub(cfg: Config) {
   }
 
   async function loadStatus() {
+    const now = Date.now();
+    if (statusLoading || now - statusFetchedAt < 5000) return;
+    statusLoading = true;
+    statusFetchedAt = now;
     try {
       const r = await hubFetch(`${cfg.url}/api/status`, { headers });
+      if (r.status === 401) { conn.set("unauthorized"); return; }
       if (r.ok) status.set((await r.json()) as Status);
     } catch {
+      statusFetchedAt = 0;
       /* the feed reports the connection */
+    } finally {
+      statusLoading = false;
     }
   }
 
   // Every write to `prs` (pushed frame, refresh reply, newer GET) bumps this; a GET that finished after a later write is stale.
   let prsEpoch = 0;
   async function loadPrs() {
+    const now = Date.now();
+    if (prsLoading || now - prsFetchedAt < 5000) return;
+    prsLoading = true;
+    prsFetchedAt = now;
     const mine = ++prsEpoch;
     try {
       const r = await hubFetch(`${cfg.url}/api/prs`, { headers });
+      if (r.status === 401) { conn.set("unauthorized"); return; }
       if (r.ok) {
         const snap = (await r.json()) as PrSnapshot;
         if (mine === prsEpoch) prs.set(snap);
@@ -417,7 +420,10 @@ function createHub(cfg: Config) {
         }));
       }
     } catch {
+      prsFetchedAt = 0;
       /* network retry handles offline */
+    } finally {
+      prsLoading = false;
     }
   }
 
@@ -447,8 +453,26 @@ function createHub(cfg: Config) {
     }
   }
 
+  const canReconnect = () => {
+    const c = untracked(conn);
+    return !disposed && c !== "unauthorized" && c !== "blocked" && untracked(lifecycle) === "active";
+  };
+
+  function scheduleReconnect() {
+    clearTimeout(retry);
+    if (!canReconnect()) return;
+    const delay = reconnectDelay(failures || 1);
+    retry = setTimeout(async () => {
+      retry = undefined;
+      if (!canReconnect()) return;
+      await loadFeed();
+      if (!canReconnect()) return;
+      stream();
+    }, delay);
+  }
+
   function stream() {
-    if (disposed || untracked(conn) === "unauthorized") return;
+    if (disposed || !canReconnect()) return;
     const ws = openSocket(wsUrl(cfg.url, cfg.token));
     socket = ws;
     ws.onopen = () => {
@@ -473,12 +497,11 @@ function createHub(cfg: Config) {
     ws.onclose = () => {
       if (disposed || ws !== socket) return; // a socket replaced by `revive` already reconnected
       socket = null;
-      if (++failures >= OFFLINE_AFTER && untracked(conn) !== "unauthorized" && untracked(conn) !== "blocked") conn.set("offline");
-      clearTimeout(retry);
-      retry = setTimeout(async () => {
-        await loadFeed();
-        stream();
-      }, 3000);
+      const c = untracked(conn);
+      if (c === "unauthorized" || c === "blocked") return;
+      failures++;
+      if (failures >= OFFLINE_AFTER) conn.set("offline");
+      scheduleReconnect();
     };
   }
 
@@ -541,21 +564,29 @@ function createHub(cfg: Config) {
 
   /** Drops a silently dead socket and reconnects at once, catching up on what was missed. */
   function revive() {
+    if (disposed) return;
+    const c = untracked(conn);
+    if (c === "unauthorized" || c === "blocked" || untracked(lifecycle) !== "active") return;
     const dead = socket;
     socket = null;
     try { dead?.close(); } catch { /* already gone */ }
     clearTimeout(retry);
-    void loadFeed().then(stream);
+    void loadFeed().then(() => { if (canReconnect()) stream(); });
   }
 
   /** The socket's health: ping it, and replace it when nothing (pong or event) came back in time. */
   function heartbeat() {
     if (disposed || !socket || socket.readyState !== 1) return;
+    if (untracked(lifecycle) !== "active") return;
     if (Date.now() - lastFrame > STALE_AFTER) return revive();
     try { socket.send("ping"); } catch { revive(); }
   }
 
-  loadFeed().then(stream);
+  let startupDone = false;
+  void loadFeed().then(() => {
+    startupDone = true;
+    if (canReconnect()) stream();
+  });
   loadStatus();
   loadPrs();
   const pinger = setInterval(heartbeat, PING_EVERY);
@@ -564,20 +595,29 @@ function createHub(cfg: Config) {
     if (lifecycle() !== "active") return;
     untracked(() => {
       if (disposed) return;
+      const c = untracked(conn);
+      if (c === "unauthorized" || c === "blocked") return;
+      if (!startupDone) return; // the startup load/connect handles this first run
       void loadFeed();
-      if (socket?.readyState !== 1 || Date.now() - lastFrame < PING_EVERY) return;
+      if (!socket) { if (!retry) scheduleReconnect(); return; }
+      if (socket.readyState !== 1 || Date.now() - lastFrame < PING_EVERY) return;
       const sent = Date.now();
       try { socket.send("ping"); } catch { return revive(); }
-      setTimeout(() => !disposed && lastFrame < sent && revive(), 10_000); // a live socket answers well within this
+      clearTimeout(foregroundTimer);
+      foregroundTimer = setTimeout(() => { if (!disposed && lastFrame < sent) revive(); }, 10_000); // a live socket answers well within this
     });
   });
   // the socket pushes the dashboard; only without it does the app poll, and slowly (Cloudflare free plan)
-  const timer = setInterval(() => untracked(conn) !== "live" && loadStatus(), 120_000);
+  const timer = setInterval(() => {
+    const c = untracked(conn);
+    if (c === "offline" || c === "connecting") loadStatus();
+  }, 120_000);
   const dispose = () => {
     disposed = true;
     clearInterval(timer);
     clearInterval(pinger);
     clearTimeout(retry);
+    clearTimeout(foregroundTimer);
     socket?.close();
   };
   return { events, status, prs, loadPrs, refreshPrs, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
@@ -777,8 +817,12 @@ function ghBlocks(blocks: TextViewBlock[]): TextViewBlock[] {
   });
 }
 
-/** Repositories the channel has linked so far, by name ("nsh" → "longbridge/nsh"; set by the channel). */
-let knownRepos: () => Map<string, string> = () => new Map();
+/** Repositories the channel has linked so far, by name ("nsh" → "longbridge/nsh") and by flat name (O(1) lookup); set by the channel. */
+type RepoIndex = { byName: Map<string, string>; byFlat: Map<string, string>; version: number };
+const EMPTY_REPOS: RepoIndex = { byName: new Map(), byFlat: new Map(), version: 0 };
+let repoEpoch = 0;
+const flatRepoName = (name: string) => name.toLowerCase().replace(/[-_ ]/g, "");
+let knownRepos: () => RepoIndex = () => EMPTY_REPOS;
 
 /** Every repository a GitHub link in `text` names, by lower-cased name. */
 function reposIn(text: string, into = new Map<string, string>()): Map<string, string> {
@@ -798,10 +842,15 @@ const LABEL = /(?:^|[\n。；;，,])[\s*+\-\d.)]*([A-Za-z][\w.-]*)\**\s*[:：](?
  * thread it belongs to), names. Fenced code blocks, code spans and existing Markdown links are left alone.
  */
 function linkRepoRefs(text: string, context = ""): string {
-  const known = reposIn(`${text}\n${context}`, new Map(knownRepos()));
+  const base = knownRepos();
+  const local = reposIn(`${text}\n${context}`, new Map());
+  const localFlat = new Map<string, string>();
+  for (const [k, v] of local) localFlat.set(flatRepoName(k), v);
+  const known = new Map(base.byName);
+  for (const [k, v] of local) known.set(k, v);
   if (!known.size) return text;
   // the repositories in play: linked ones, and "name#N" naming a known one
-  const named = new Set<string>([...reposIn(`${text}\n${context}`).values()]);
+  const named = new Set<string>(reposIn(`${text}\n${context}`).values());
   for (const m of `${text}\n${context}`.matchAll(REF)) {
     const slug = m[2] && known.get(m[2].toLowerCase());
     if (slug) named.add(slug);
@@ -812,8 +861,7 @@ function linkRepoRefs(text: string, context = ""): string {
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const names = [...known.keys()].sort((a, b) => b.length - a.length);
   const mention = new RegExp(`(?<![\\w-])(${names.map((k) => esc(k).replace(/[-_]/g, "[-_ ]?")).join("|")})(?![\\w-])`, "gi");
-  const flat = (k: string) => k.toLowerCase().replace(/[-_ ]/g, "");
-  const slugOf = (name: string) => [...known].find(([k]) => flat(k) === flat(name))?.[1];
+  const slugOf = (name: string) => base.byFlat.get(flatRepoName(name)) ?? localFlat.get(flatRepoName(name));
   const marks: [number, string][] = [];
   for (const m of text.matchAll(mention)) {
     const slug = slugOf(m[1]);
@@ -922,6 +970,7 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
         {(seg) => {
           const s = seg();
           if (s.kind === "md") return <RichText {...props} text={s.text.trim()} />;
+          if (!s.drawn) return <RichText {...props} text={programMarkdown(s.program)} />;
           const id = props.ui ? (s.index ? `${props.ui.id}-${s.index}` : props.ui.id) : `preview-${s.index}`;
           return (
             <GenUi
@@ -938,17 +987,34 @@ function Rich(props: { text: string; muted?: boolean; quiet?: boolean; context?:
   );
 }
 
+const RICH_DOC_CACHE_MAX = 128;
+const richDocCache = new Map<string, ReturnType<typeof parseHubMarkdown>>();
+function cachedRichDoc(text: string, context: string | undefined, report: boolean, repoVersion: number) {
+  const key = `${repoVersion}\0${platform.os}\0${report ? 1 : 0}\0${context ?? ""}\0${text}`;
+  const hit = richDocCache.get(key);
+  if (hit) {
+    richDocCache.delete(key);
+    richDocCache.set(key, hit);
+    return hit;
+  }
+  // Reports preserve identifiers as text; chat-only chips can replace a heading prefix with an invisible attachment.
+  const d = parseHubMarkdown(linkRepoRefs(text, context), report, report ? [] : EXTENSIONS);
+  const out = messageTags({ ...d, blocks: ghBlocks(d.blocks) }, platform.os);
+  richDocCache.set(key, out);
+  while (richDocCache.size > RICH_DOC_CACHE_MAX) richDocCache.delete(richDocCache.keys().next().value!);
+  return out;
+}
+
 /** Selectable message Markdown. `classes`: of its parts (`wideTables`). */
 function RichText(props: { text: string; muted?: boolean; quiet?: boolean; context?: string; scale?: number; report?: boolean; classes?: TextViewClasses }) {
   const small = !!(props.muted || props.quiet);
   const k = () => props.scale ?? 1;
   const fontSize = () => (props.quiet ? 13 : props.muted ? size.small : size.text) * k();
   const lineHeight = () => (props.quiet ? 19 : small ? 21 : size.line) * k();
-  const doc = () => {
-    // Reports preserve identifiers as text; chat-only chips can replace a heading prefix with an invisible attachment.
-    const d = parseHubMarkdown(linkRepoRefs(props.text, props.context), props.report, props.report ? [] : EXTENSIONS);
-    return messageTags({ ...d, blocks: ghBlocks(d.blocks) }, platform.os);
-  };
+  const doc = computed(() => {
+    const repos = knownRepos();
+    return cachedRichDoc(props.text, props.context, !!props.report, repos.version);
+  });
   return (
     <View style={{ gap: 6 }}>
       <TextView
@@ -1071,25 +1137,26 @@ const playTime = (s: number) => Number.isFinite(s) && s >= 0 ? `${Math.floor(s /
  */
 function AudioAttachment(props: { src: string; name: string }) {
   let player: AudioPlayer | null = null;
+  let alive = true;
   const state = signal<"idle" | "loading" | "playing" | "paused" | "ended" | "error">("idle");
   const time = signal(0);
   const length = signal(NaN);
-  cleanup(() => player?.pause());
+  cleanup(() => { alive = false; player?.pause(); });
   const toggle = () => {
     try {
       if (!player) {
         player = new AudioPlayer(props.src);
-        player.on("load", ({ duration }) => length.set(duration));
-        player.on("progress", ({ currentTime, duration }) => { time.set(currentTime); length.set(duration); });
-        player.on("end", () => { state.set("ended"); time.set(0); });
-        player.on("error", () => state.set("error"));
+        player.on("load", ({ duration }) => { if (alive) length.set(duration); });
+        player.on("progress", ({ currentTime, duration }) => { if (alive) { time.set(currentTime); length.set(duration); } });
+        player.on("end", () => { if (alive) { state.set("ended"); time.set(0); } });
+        player.on("error", () => { if (alive) state.set("error"); });
       }
       if (state() === "playing") { player.pause(); state.set("paused"); return; }
       if (state() === "ended") player.seek(0);
       state.set("loading");
-      player.play().then(() => state.set("playing"), () => state.set("error"));
+      player.play().then(() => { if (alive) state.set("playing"); }, () => { if (alive) state.set("error"); });
     } catch {
-      state.set("error");
+      if (alive) state.set("error");
     }
   };
   const playing = () => state() === "playing" || state() === "loading";
@@ -1192,6 +1259,11 @@ const docCache = new Map<string, Signal<DocBody>>();
 function clearDocCache() {
   docCache.clear();
   docTitles.clear();
+  titleTried.clear();
+  titleGen++;
+  titlePrefetchCount = 0;
+  titleQueue.length = 0;
+  titleQueued.clear();
   reading.set(null);
 }
 function loadDoc(src: string, body: Signal<DocBody>) {
@@ -1207,24 +1279,65 @@ function loadDoc(src: string, body: Signal<DocBody>) {
       body.set({ text: null, error: L("Can’t reach the server", "连不上服务器") });
     });
 }
-/** Report titles (first `# ` heading) for the reader's list, kept for the session: a string each, so never evicted. */
+/** Report titles (first `# ` heading) for the reader's list, bounded LRU; at most a few titles load at once. */
+const DOC_TITLES_MAX = 128;
+const TITLE_FETCH_MAX = 4;
+const TITLE_PREFETCH_MAX = 24;
 const docTitles = new Map<string, Signal<string | null>>();
+const titleTried = new Set<string>();
+const titleQueue: string[] = [];
+const titleQueued = new Set<string>();
+let titleFetches = 0;
+let titlePrefetchCount = 0;
+let titleGen = 0;
+function touchDocTitle(src: string, sig: Signal<string | null>) {
+  docTitles.delete(src);
+  docTitles.set(src, sig);
+  while (docTitles.size > DOC_TITLES_MAX) {
+    const oldest = docTitles.keys().next().value!;
+    docTitles.delete(oldest);
+    titleTried.delete(oldest);
+  }
+}
 function noteTitle(src: string, text: string) {
   const t = docTitle(text);
   const hit = docTitles.get(src);
-  if (hit) hit.set(t);
-  else docTitles.set(src, signal(t));
+  if (hit) { hit.set(t); touchDocTitle(src, hit); }
+  else touchDocTitle(src, signal(t));
 }
-/** A report's title, fetched once when it is first listed; null until known or when it has no heading. */
+function pumpTitles() {
+  while (titleFetches < TITLE_FETCH_MAX && titleQueue.length) {
+    const src = titleQueue.shift()!;
+    const gen = titleGen;
+    titleQueued.delete(src);
+    titleFetches++;
+    void hubFetch(src)
+      .then(async (r) => { if (r.ok && gen === titleGen) noteTitle(src, stripFrontMatter(await r.text())); })
+      .catch(() => {})
+      .finally(() => { titleFetches--; if (titleQueue.length) setTimeout(pumpTitles, 0); });
+  }
+}
+function requestTitle(src: string) {
+  if (titleQueued.has(src) || titleTried.has(src)) return;
+  if (titlePrefetchCount >= TITLE_PREFETCH_MAX) return; // a huge report list does not fan out requests; opening a report loads its title
+  titleTried.add(src);
+  titlePrefetchCount++;
+  titleQueued.add(src);
+  titleQueue.push(src);
+  setTimeout(pumpTitles, 0); // lazy: let the list paint before fetching headings
+}
+/** A report's title, fetched at most once when it is first listed; null until known or when it has no heading. */
 function titleOf(src: string): string | null {
   let hit = docTitles.get(src);
   if (!hit) {
     hit = signal<string | null>(null);
-    docTitles.set(src, hit);
+    touchDocTitle(src, hit);
     const cached = docCache.get(src);
     const text = cached && untracked(cached).text;
     if (text != null) hit.set(docTitle(text));
-    else void hubFetch(src).then(async (r) => { if (r.ok) noteTitle(src, stripFrontMatter(await r.text())); }).catch(() => {});
+    else requestTitle(src);
+  } else {
+    touchDocTitle(src, hit);
   }
   return hit();
 }
@@ -1784,21 +1897,44 @@ function MsgActions(props: { text: string; show: () => boolean; onReply?: () => 
   );
 }
 
-function OwnerBubble(props: { hub: Hub; event: HubEvent; out?: Outgoing; onRetry?: () => void; onRecall?: () => void; onRef?: (ref: string) => void }) {
+type RefEntry = { events: HubEvent[]; ask?: HubEvent };
+/** Events grouped by their ref once per feed change: OwnerBubble and message context read this instead of scanning all events. */
+function indexRefs(events: HubEvent[]): Map<string, RefEntry> {
+  const out = new Map<string, RefEntry>();
+  for (const e of events) {
+    if (!e.ref) continue;
+    let entry = out.get(e.ref);
+    if (!entry) { entry = { events: [] }; out.set(e.ref, entry); }
+    entry.events.push(e);
+    if (!entry.ask && isAsk(e)) entry.ask = e;
+  }
+  return out;
+}
+
+function OwnerBubble(props: { hub: Hub; event: HubEvent; refs?: () => Map<string, RefEntry>; out?: Outgoing; onRetry?: () => void; onRecall?: () => void; onRef?: (ref: string) => void }) {
   const e = props.event;
   // an answer sent from the sidebar or a card ("D-0015 忽略") names its card in the text, not in `ref`
   const ref = e.ref ?? e.text.match(/^([DLP]-[A-Z]?\d{4}) \S/)?.[1];
   const over = signal(false);
+  const refEvents = () => (ref ? props.refs?.().get(ref)?.events ?? props.hub.events().filter((x) => x.ref === ref) : []);
+  const askEvent = () => (ref ? props.refs?.().get(ref)?.ask ?? refEvents().find((x) => isAsk(x)) : undefined);
   // a reply to an agent's message about a task quotes that message (the last one about it before this)
-  const said = () => [...props.hub.events()].reverse().find((x) => x.ref === ref && x.ts <= e.ts && x.kind !== "owner" && !isHub(x.from));
+  const said = () => {
+    const list = refEvents();
+    for (let i = list.length - 1; i >= 0; i--) {
+      const x = list[i];
+      if (x.ref === ref && x.ts <= e.ts && x.kind !== "owner" && !isHub(x.from)) return x;
+    }
+    return undefined;
+  };
   // the message the preview shows: the card it answers, else the agent's message about the task
-  const original = () => (ref ? props.hub.events().find((x) => x.ref === ref && isAsk(x)) ?? said() : undefined);
+  const original = () => (ref ? askEvent() ?? said() : undefined);
   const peek = signal(false);
-  const asked = () => (ref ? askLine(props.hub.events().find((x) => x.ref === ref && isAsk(x))?.text ?? "") || (props.hub.status()?.decisions.find((d) => d.id === ref)?.question ?? "")
+  const asked = () => (ref ? askLine(askEvent()?.text ?? "") || (props.hub.status()?.decisions.find((d) => d.id === ref)?.question ?? "")
     || (/^T-/.test(ref) && said() ? `${displayName(said()!.from)}${L(": ", "：")}${firstLine(said()!.text)}` : "") : "");
   // "选 A" alone says little: the option's own words go under it, without the "A:" it already shows
   const chosen = () => {
-    const card = ref && props.hub.events().find((x) => x.ref === ref && isAsk(x));
+    const card = askEvent();
     const a = e.text.match(/^[DLP]-[A-Z]?\d{4} (\S+)$/)?.[1];
     if (!card || !a || !(card.options ?? []).length) return "";
     const t = optionText(card, a);
@@ -1943,6 +2079,9 @@ function Message(props: {
   taskRef?: boolean;
   /** Sends the owner's reply from one of the message's cards (docs/genui.md); without it its cards send nothing. */
   onCardReply?: (text: string, event: HubEvent) => Promise<unknown> | unknown;
+  /** Memoized per-ref context and task lookup computed once by the chat view. */
+  aboutContexts?: () => Map<string, string>;
+  tasksById?: () => Map<string, TaskInfo>;
 }) {
   const e = props.event;
   const ask = isAsk(e);
@@ -1957,13 +2096,12 @@ function Message(props: {
   // an agent's message about a task can be replied to: the reply goes to that task
   const replyable = !ask && !isHub(e.from) && !!e.ref && /^T-\d{4,}$/.test(e.ref);
   const over = signal(false);
-  const tag = TAGS()[e.kind];
+  const tag = () => TAGS()[e.kind];
   // what the message is about, for its bare "#746": the card's options, the task's title, the thread it belongs to
   const about = () => {
     if (!e.ref) return (e.options ?? []).join("\n");
-    const s = props.hub.status();
-    const task = [...(s?.active ?? []), ...(s?.recent ?? [])].find((t) => t.id === e.ref);
-    return [...(e.options ?? []), task?.title ?? "", ...props.hub.events().filter((x) => x.ref === e.ref && x.id !== e.id).map((x) => x.text)].join("\n");
+    const shared = props.aboutContexts?.().get(e.ref) ?? props.hub.events().filter((x) => x.ref === e.ref && x.id !== e.id).map((x) => x.text).join("\n");
+    return [...(e.options ?? []), shared].filter(Boolean).join("\n");
   };
   const body = (
     <View selectable style={{ gap: 10 }}>
@@ -1976,7 +2114,6 @@ function Message(props: {
   const done = () => !!e.ref && props.answered().has(e.ref);
   const picked = () => (e.ref && done() ? answerOf(props.events?.() ?? props.hub.events(), e.ref) : null);
   const withdrawn = () => (ask && done() ? withdrawalOf(props.events?.() ?? props.hub.events(), e.ref!) : undefined);
-  const targeted = () => ask && !done() && props.target() === e.ref;
   const rec = recommended(e);
   // a phone has no width to spare: the avatar sits in the name's row, and the message takes the whole column
   const wide = isWide;
@@ -1999,7 +2136,7 @@ function Message(props: {
           <If when={props.unread?.()}>
             <View testID={`unread-dot-${e.id}`} accessibilityLabel={L("Unread", "未读")} style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: colors.info }} />
           </If>
-          {tag && !ask ? <Badge label={tag} /> : null}
+          {tag() && !ask ? <Badge label={tag()!} /> : null}
           <View style={{ flex: 1 }} />
           {/* with a pointer the actions sit in the header and show on hover; a phone keeps them under the message */}
           <If when={!touch && e.text.trim()}>
@@ -2021,7 +2158,7 @@ function Message(props: {
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 16, paddingTop: 12 }}>
-              <Badge label={tag ?? L("Needs you", "需要你")} variant={done() ? "neutral" : "warn"} />
+              <Badge label={tag() ?? L("Needs you", "需要你")} variant={done() ? "neutral" : "warn"} />
               <Text style={{ fontFamily: MONO, fontSize: 13, color: colors.muted }}>{e.ref}</Text>
               <View style={{ flex: 1 }} />
               <If when={withdrawn()}>
@@ -2076,7 +2213,7 @@ function Message(props: {
         ) : (
           body
         )}
-        <If when={props.taskRef && replyable ? taskOf(props.hub, e.ref!) : null}>
+        <If when={props.taskRef && replyable ? (props.tasksById?.().get(e.ref!) ?? taskOf(props.hub, e.ref!)) : null}>
           {(t) => <TaskRefLine id={e.ref!} title={t().title} state={t().state} />}
         </If>
         <If when={touch && e.text.trim()}>
@@ -2315,7 +2452,7 @@ function createMessageReads(hub: Hub) {
     const old = untracked(state);
     const marks = explicit ? (old.marked ?? []).filter((id) => !events.some((e) => e.id === id)) : old.marked;
     const base = marks?.length !== old.marked?.length ? { ...old, marked: marks } : old;
-    const next = markRead(base, events);
+    const next = markRead(base, events, untracked(hub.events));
     if (next !== old) persist(next);
   };
   const unread = computed(() => loaded() ? unreadEvents(hub.events(), state()) : []);
@@ -2345,7 +2482,10 @@ function createChannels(hub: Hub, reads: MessageReads) {
   let revision = "";
   effect(() => {
     const st = hub.status();
-    const next = JSON.stringify([st?.channels_revision, st?.tasks, st?.decisions, st?.recent?.map((t) => [t.id, t.updated])]);
+    // A revision covers channel metadata and membership; older primaries send none, so fall back to task/decision diffs.
+    const next = st?.channels_revision !== undefined
+      ? `rev:${st.channels_revision}`
+      : JSON.stringify(["legacy", st?.tasks, st?.decisions, st?.recent?.map((t) => [t.id, t.updated])]);
     if (next === revision) return;
     revision = next;
     clearTimeout(timer); timer = setTimeout(() => void load(), 150);
@@ -2477,6 +2617,7 @@ function StatusFilter(props: { value: string; onPick: (id: string) => void; sort
           testID="task-filter"
           accessibilityLabel={on() ? L(`Filter: ${historyFilterLabel(props.value)}`, `筛选：${historyFilterLabel(props.value)}`) : L("Filter by status", "按状态筛选")}
           hoverStyle={hovered()}
+          focusVisibleStyle={focusRing()}
           style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, height: size.control, minWidth: size.control, paddingHorizontal: on() ? 10 : 0, borderRadius: radius.control, borderCurve: "continuous", borderWidth: 0.5,
             borderColor: on() ? alpha(colors.accent, 0.4) : alpha(colors.text, 0.14), backgroundColor: on() ? alpha(colors.accent, 0.1) : "transparent" }}
         >
@@ -2520,28 +2661,60 @@ function TaskHistory(props: { hub: Hub; wide: boolean; onTask: (id: string) => v
   const state = signal(""); // the status filter: "" for every task, else a HISTORY_FILTER id
   const sort = signal(""); // the order: "" newest change first, "created" newest task first
   let asked = 0; // the newest request; an older answer that lands late is dropped
+  let cursorPage = true; // the server supports `before`; older Workers ignore it and are detected below
   async function load(reset: boolean) {
     const mine = ++asked;
     loading.set(true);
     const offset = reset ? 0 : untracked(tasks).length;
     const q = reset ? untracked(query).trim() : untracked(searched);
     if (reset) { searched.set(q); searching.set(true); }
-    const r = await props.hub.api("GET", `/api/tasks?limit=${HISTORY_PAGE}&offset=${offset}&q=${encodeURIComponent(q)}&state=${untracked(state)}&sort=${untracked(sort)}`);
-    if (mine !== asked) return;
-    loading.set(false);
-    searching.set(false);
-    if (!r.ok) { error.set(r.status ? L(`Couldn’t load (${r.status})`, `读取失败（${r.status}）`) : L("Can’t reach the server", "连不上服务器")); return; }
-    error.set("");
-    const page = (r.data.tasks as TaskInfo[] | undefined) ?? [];
-    tasks.set(reset ? page : [...untracked(tasks), ...page]);
-    total.set(Number(r.data.total ?? 0));
+    const last = untracked(tasks).at(-1);
+    const before = last ? (untracked(sort) === "created" ? last.created ?? last.updated : last.updated ?? last.created) : "";
+    const existing = new Set(untracked(tasks).map((t) => t.id));
+    for (;;) {
+      const params = new URLSearchParams({ limit: String(HISTORY_PAGE), q, state: untracked(state), sort: untracked(sort) });
+      if (!reset && cursorPage && before) params.set("before", before);
+      else params.set("offset", String(offset));
+      const r = await props.hub.api("GET", `/api/tasks?${params.toString()}`);
+      if (mine !== asked) return;
+      if (!r.ok) {
+        loading.set(false);
+        searching.set(false);
+        error.set(r.status ? L(`Couldn’t load (${r.status})`, `读取失败（${r.status}）`) : L("Can’t reach the server", "连不上服务器"));
+        return;
+      }
+      const page = (r.data.tasks as TaskInfo[] | undefined) ?? [];
+      // An older Worker ignores `before` and repeats the first page: fall back to offset paging once.
+      if (!reset && cursorPage && before && page.some((t) => existing.has(t.id))) {
+        cursorPage = false;
+        continue;
+      }
+      loading.set(false);
+      searching.set(false);
+      error.set("");
+      tasks.set(reset ? page : [...untracked(tasks), ...page]);
+      total.set(Number(r.data.total ?? 0));
+      return;
+    }
   }
   void load(true);
-  return (
-    <Scroll testID="task-history" style={{ flex: 1 }}>
-      <View style={{ width: "100%", maxWidth: size.column, alignSelf: "center", gap: 12, paddingHorizontal: props.wide ? 32 : 16, paddingVertical: 20 }}>
-        {/* searched on Return, not on every keystroke: each search reads every task on the server */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+  const grouped = computed(() => groupByDay(tasks(), (t) => t.updated ?? ""));
+  type HistoryRow =
+    | { key: "header"; kind: "header" }
+    | { key: string; kind: "day"; newest: string; oldest: string }
+    | { key: string; kind: "task"; task: TaskInfo };
+  const rowsList = computed((): HistoryRow[] => {
+    const out: HistoryRow[] = [{ key: "header", kind: "header" }];
+    for (const g of grouped()) {
+      out.push({ key: `day:${g.key}`, kind: "day", newest: g.newest, oldest: g.oldest });
+      for (const t of g.items) out.push({ key: `task:${t.id}`, kind: "task", task: t });
+    }
+    return out;
+  });
+  const header = () => (
+    <View style={{ gap: 12 }}>
+      {/* searched on Return, not on every keystroke: each search reads every task on the server */}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <SearchField
           style={{ flex: 1 }}
           testID="task-search"
@@ -2554,65 +2727,84 @@ function TaskHistory(props: { hub: Hub; wide: boolean; onTask: (id: string) => v
           loading={searching()}
           hint={query().trim() !== searched()}
         />
-          <StatusFilter value={state()} onPick={(v) => { state.set(v); void load(true); }} sort={sort()} onSort={(v) => { sort.set(v); void load(true); }} />
-        </View>
-        <If when={error()}><Text style={{ fontSize: 14, color: colors.danger }}>{error()}</Text></If>
-        <If when={state() && !searched() && total() !== null && !error()}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Text testID="task-filter-count" style={{ fontSize: 13, color: colors.faint }}>
-              {total() === 0 ? L(`No ${historyFilterLabel(state()).toLowerCase()} tasks`, `没有${historyFilterLabel(state())}的任务`) : L(`${total()} ${historyFilterLabel(state()).toLowerCase()}`, `${total()} 个${historyFilterLabel(state())}`)}
-            </Text>
-            <Text role="button" testID="task-filter-clear" onPress={() => { state.set(""); void load(true); }} hoverStyle={{ color: colors.text }} style={{ fontSize: 13, color: colors.muted, cursor: "pointer" }}>{L("Show all", "显示全部")}</Text>
-          </View>
-        </If>
-        <If when={searched() && total() !== null && !error()}>
-          <Text style={{ fontSize: 13, color: colors.faint }}>
-            {total() === 0
-              ? L(`No tasks match “${searched()}”`, `没有与“${searched()}”匹配的任务`)
-              : L(`${total()} ${total() === 1 ? "task matches" : "tasks match"} “${searched()}”`, `${total()} 个任务与“${searched()}”匹配`)}
-          </Text>
-        </If>
-        <If when={!searched() && total() === 0 && !loading()}><Text style={{ fontSize: 14, color: colors.faint }}>{L("No tasks yet", "还没有任务")}</Text></If>
-        <Each of={groupByDay(tasks(), (t) => t.updated ?? "")} key={(g) => g.key}>
-          {(g) => (
-        <View>
-          <Text style={{ fontSize: 13, fontWeight: "500", color: colors.faint, marginTop: 8, marginBottom: 4 }}>{dayRangeLabel(g().newest, g().oldest)}</Text>
-          <Each of={g().items} key={(t) => t.id}>
-            {(t) => (
-              <View
-                role="button"
-                testID="task-row"
-                accessibilityLabel={`${t().id} ${t().title}`}
-                onPress={() => props.onTask(t().id)}
-                hoverStyle={hovered()}
-                style={{ flexDirection: "row", alignItems: "flex-start", gap: 12, paddingHorizontal: 10, paddingVertical: 10, marginHorizontal: -10, borderRadius: 10 }}
-              >
-                {/* the dot sits on the title's line, the way a list marker does */}
-                <View style={{ height: 21, justifyContent: "center" }}><TaskMark state={t().state} /></View>
-                <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                  <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
-                    <Text style={{ flex: 1, minWidth: 0, fontSize: 15, lineHeight: 21, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>{t().title}</Text>
-                    <Text style={{ flexShrink: 0, fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>{clock(t().updated ?? "")}</Text>
-                  </View>
-                  <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
-                    <Text style={{ flexShrink: 0, fontSize: 13, lineHeight: 18, color: STATE_OF()[t().state ?? ""]?.[1] ?? colors.muted }}>{STATE_OF()[t().state ?? ""]?.[0] ?? ""}</Text>
-                    <Text style={{ flexShrink: 0, fontFamily: MONO, fontSize: 12, color: colors.faint }}>{t().id}</Text>
-                    <If when={t().summary}><Text style={{ flex: 1, minWidth: 0, fontSize: 13, lineHeight: 18, color: colors.muted, numberOfLines: 1 }}>{t().summary}</Text></If>
-                  </View>
-                </View>
-              </View>
-            )}
-          </Each>
-        </View>
-          )}
-        </Each>
-        <If when={total() !== null && tasks().length < total()!}>
-          <View style={{ alignSelf: "flex-start" }}>
-            <Button testID="task-more" label={loading() ? L("Loading…", "读取中…") : L(`Load more (${total()! - tasks().length} left)`, `加载更多（还有 ${total()! - tasks().length} 个）`)} variant="secondary" disabled={loading()} onPress={() => void load(false)} />
-          </View>
-        </If>
+        <StatusFilter value={state()} onPick={(v) => { state.set(v); void load(true); }} sort={sort()} onSort={(v) => { sort.set(v); void load(true); }} />
       </View>
-    </Scroll>
+      <If when={error()}><Text style={{ fontSize: 14, color: colors.danger }}>{error()}</Text></If>
+      <If when={state() && !searched() && total() !== null && !error()}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Text testID="task-filter-count" style={{ fontSize: 13, color: colors.faint }}>
+            {total() === 0 ? L(`No ${historyFilterLabel(state()).toLowerCase()} tasks`, `没有${historyFilterLabel(state())}的任务`) : L(`${total()} ${historyFilterLabel(state()).toLowerCase()}`, `${total()} 个${historyFilterLabel(state())}`)}
+          </Text>
+          <View role="button" testID="task-filter-clear" onPress={() => { state.set(""); void load(true); }} hoverStyle={hovered()} focusVisibleStyle={focusRing()} style={{ paddingHorizontal: 4, paddingVertical: 2, borderRadius: 4 }}>
+            <Text style={{ fontSize: 13, color: colors.muted, cursor: "pointer" }}>{L("Show all", "显示全部")}</Text>
+          </View>
+        </View>
+      </If>
+      <If when={searched() && total() !== null && !error()}>
+        <Text style={{ fontSize: 13, color: colors.faint }}>
+          {total() === 0
+            ? L(`No tasks match “${searched()}”`, `没有与“${searched()}”匹配的任务`)
+            : L(`${total()} ${total() === 1 ? "task matches" : "tasks match"} “${searched()}”`, `${total()} 个任务与“${searched()}”匹配`)}
+        </Text>
+      </If>
+      <If when={!searched() && total() === 0 && !loading()}><Text style={{ fontSize: 14, color: colors.faint }}>{L("No tasks yet", "还没有任务")}</Text></If>
+    </View>
+  );
+  const rowView = (row: HistoryRow) => {
+    if (row.kind === "header") return header();
+    if (row.kind === "day") {
+      return <Text style={{ fontSize: 13, fontWeight: "500", color: colors.faint, marginTop: 8, marginBottom: 4 }}>{dayRangeLabel(row.newest, row.oldest)}</Text>;
+    }
+    const t = row.task;
+    return (
+      <View
+        role="button"
+        testID="task-row"
+        accessibilityLabel={`${t.id} ${t.title}`}
+        onPress={() => props.onTask(t.id)}
+        hoverStyle={hovered()}
+        focusVisibleStyle={focusRing()}
+        style={{ flexDirection: "row", alignItems: "flex-start", gap: 12, paddingHorizontal: 10, paddingVertical: 10, marginHorizontal: -10, borderRadius: 10 }}
+      >
+        {/* the dot sits on the title's line, the way a list marker does */}
+        <View style={{ height: 21, justifyContent: "center" }}><TaskMark state={t.state} /></View>
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
+            <Text style={{ flex: 1, minWidth: 0, fontSize: 15, lineHeight: 21, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>{t.title}</Text>
+            <Text style={{ flexShrink: 0, fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>{clock(t.updated ?? "")}</Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
+            <Text style={{ flexShrink: 0, fontSize: 13, lineHeight: 18, color: STATE_OF()[t.state ?? ""]?.[1] ?? colors.muted }}>{STATE_OF()[t.state ?? ""]?.[0] ?? ""}</Text>
+            <Text style={{ flexShrink: 0, fontFamily: MONO, fontSize: 12, color: colors.faint }}>{t.id}</Text>
+            <If when={t.summary}><Text style={{ flex: 1, minWidth: 0, fontSize: 13, lineHeight: 18, color: colors.muted, numberOfLines: 1 }}>{t.summary}</Text></If>
+          </View>
+        </View>
+      </View>
+    );
+  };
+  return (
+    <View style={{ flex: 1 }}>
+      <List
+        testID="task-history"
+        each={rowsList()}
+        keyExtractor={(row) => row.key}
+        estimatedItemSize={72}
+        fadingEdgeLength={16}
+        style={{ flex: 1 }}
+        contentStyle={{ paddingHorizontal: props.wide ? 32 : 16, paddingVertical: 20 }}
+      >
+        {(item) => (
+          <View style={{ width: "100%", maxWidth: size.column, alignSelf: "center", paddingBottom: item().kind === "header" ? 12 : 0 }}>
+            {rowView(item())}
+          </View>
+        )}
+      </List>
+      <If when={total() !== null && tasks().length < total()!}>
+        <View style={{ width: "100%", maxWidth: size.column, alignSelf: "center", paddingHorizontal: props.wide ? 32 : 16, paddingVertical: 12 }}>
+          <Button testID="task-more" label={loading() ? L("Loading…", "读取中…") : L(`Load more (${total()! - tasks().length} left)`, `加载更多（还有 ${total()! - tasks().length} 个）`)} variant="secondary" disabled={loading()} onPress={() => void load(false)} />
+        </View>
+      </If>
+    </View>
   );
 }
 
@@ -2621,6 +2813,12 @@ function createAttachments() {
   const list = signal<Attachment[]>([]);
   const note = signal<string | null>(null);
   let seq = 0;
+  const revoke = (a: Attachment) => { try { URL.revokeObjectURL(a.preview.replace(/#.*$/, "")); } catch {} };
+  function clear() {
+    for (const a of list()) revoke(a);
+    list.set([]);
+  }
+  cleanup(clear);
   function attach(file: Blob, name: string, fromPicker = false) {
     // a Markdown or text file goes with the message as a document, like a long paste
     const doc = fromPicker ? null : textDocName(file.type, name);
@@ -2636,7 +2834,7 @@ function createAttachments() {
   }
   function unattach(id: string) {
     const a = list().find((x) => x.id === id);
-    if (a) URL.revokeObjectURL(a.preview.replace(/#.*$/, ""));
+    if (a) revoke(a);
     list.update((l) => l.filter((x) => x.id !== id));
     note.set(null);
   }
@@ -2677,7 +2875,7 @@ function createAttachments() {
     const r = insertText(value, e.text, sel);
     put(r.value, r.at);
   }
-  return { list, note, attach, unattach, attachUris, attachText, paste };
+  return { list, note, attach, unattach, attachUris, attachText, paste, clear };
 }
 
 function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (folded: Folded | null) => void; onActions?: (acts: TaskActs | null) => void; onTerminal?: (host: string, task: string) => void }) {
@@ -2766,10 +2964,10 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
       text.set("");
       note.set("");
       files.note.set(null);
-      files.list.set([]);
+      files.clear();
     }
     // what the owner just said is at the end of the page: go there, as the main chat does
-    setTimeout(() => page?.scrollToEnd({ animated: !reduceMotion() }), 40);
+    scrollPage(!reduceMotion());
     try {
       await props.hub.send(v, props.id, sent, true);
     } catch (e) {
@@ -2786,6 +2984,12 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   const stateLabel = () => (t()!.state === "nohost" ? L(`Waiting for ${needsLabel(t()!.needs)}`, `等 ${needsLabel(t()!.needs)}`) : STATE_OF()[t()!.state ?? ""]?.[0] ?? t()!.state ?? "");
   // Once the title has scrolled under the page's bar, the bar carries it; back at the top, the head shows it again.
   let page: ListRef | undefined;
+  let scrollTimer: ReturnType<typeof setTimeout> | undefined;
+  const scrollPage = (animated = false) => {
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => page?.scrollToEnd({ animated }), 40);
+  };
+  cleanup(() => clearTimeout(scrollTimer));
   const headPassed = signal(false);
   // Following the end, as the main chat does: the whole conversation arrives after the page opens.
   const atEnd = signal(true);
@@ -2808,7 +3012,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
   // opens on the latest message; the head and the activity log are its first and last rows.
   const list = computed((): TaskRow[] => (t() ? [{ key: "head", head: true }, ...(timeline().length ? [{ key: "talk", section: true as const }] : []), ...timeline(), ...(t()!.steps?.length ? [{ key: "activity", activity: true as const }] : [])] : []));
   const rowCount = computed(() => list().length);
-  effect(() => { rowCount(); if (untracked(atEnd)) setTimeout(() => page?.scrollToEnd({ animated: false }), 40); });
+  effect(() => { rowCount(); if (untracked(atEnd)) scrollPage(false); });
   const taskRow = (row: TaskRow): JSX.Element => {
     if ("head" in row) return (
       <View style={{ paddingBottom: 10 }}>
@@ -2854,7 +3058,7 @@ function TaskDetail(props: { hub: Hub; id: string; wide: boolean; onFold?: (fold
     );
     if ("activity" in row) return (
       <View style={{ marginTop: 28, gap: 8 }}>
-        <SectionHead testID="task-activity-toggle" label={L("Activity", "运行记录")} count={t()!.steps?.length ?? 0} open={showActivity()} onPress={() => { const open = !showActivity(); showActivity.set(open); if (open) setTimeout(() => page?.scrollToEnd({ animated: !reduceMotion() }), 40); }} />
+        <SectionHead testID="task-activity-toggle" label={L("Activity", "运行记录")} count={t()!.steps?.length ?? 0} open={showActivity()} onPress={() => { const open = !showActivity(); showActivity.set(open); if (open) scrollPage(!reduceMotion()); }} />
         <If when={showActivity()}>
           <View style={{ gap: 2, paddingLeft: 2 }}>
             <Each of={t()!.steps ?? []}>{(st) => (
@@ -3244,13 +3448,28 @@ function Sidebar(props: {
   /** Unread messages in the channel on this device, and reading them all. */
   unread: () => number;
   onReadAll: () => void;
-  onRestart: () => void;
 }) {
   /** Archived channels stay folded under one row; the open one stays in place so the selection doesn't vanish. */
   const showArchived = signal(false);
   const archivedChannels = () => props.channels.list().filter((c) => c.status === "archived" && c.slug !== props.channel());
   const s = () => props.hub.status();
   const prStats = computed(() => prCounts(props.hub.prs().items));
+  const activeList = computed(() => s()?.active ?? []);
+  const recentList = computed(() => s()?.recent ?? []);
+  const activeIds = computed(() => new Set(activeList().map((a) => a.id)));
+  const queued = computed(() => recentList().filter((t) => !activeIds().has(t.id) && isQueued(t.state)));
+  const recent = computed(() => recentList().filter((t) => !activeIds().has(t.id) && !isQueued(t.state)).slice(0, 6));
+  const channelUnread = computed(() => {
+    const m = new Map<string, number>();
+    for (const c of props.channels.list()) m.set(c.slug, props.channels.unread(c));
+    return m;
+  });
+  const unreadOf = (slug: string) => channelUnread().get(slug) ?? 0;
+  const channelUnreadTotal = computed(() => {
+    let n = 0;
+    for (const v of channelUnread().values()) n += v;
+    return n;
+  });
   // the hub closes a decision on its next tick: one the channel already shows answered leaves the list now
   // 排队 starts open and 最近 collapsed; the heading toggles each (owner, T-0987; 排队 open by default, T-1097).
   const queuedOpen = signal(true);
@@ -3259,15 +3478,24 @@ function Sidebar(props: {
   // Folded by default; opened, the most recently active few show and the quiet rest sit under "More" (owner, T-10851).
   // the fold is remembered: once opened (or folded again) it stays that way across launches
   const channelsOpen = signal(false);
-  void Storage.getItem(KEYS.channelsOpen).then((v) => { if (v === "1") channelsOpen.set(true); });
-  effect(() => { const open = channelsOpen(); if (open) Storage.setItem(KEYS.channelsOpen, "1"); else Storage.removeItem(KEYS.channelsOpen); });
+  const channelsPrefReady = signal(false);
+  void Storage.getItem(KEYS.channelsOpen).then((v) => {
+    if (v === "1") channelsOpen.set(true);
+    channelsPrefReady.set(true);
+  }).catch(() => channelsPrefReady.set(true));
+  effect(() => {
+    const open = channelsOpen();
+    if (!channelsPrefReady()) return;
+    if (open) Storage.setItem(KEYS.channelsOpen, "1");
+    else Storage.removeItem(KEYS.channelsOpen);
+  });
   const showMoreChannels = signal(false);
   const activeChannels = () => props.channels.list().filter((c) => c.status !== "archived" || c.slug === props.channel());
   const visibleChannels = () => {
     const all = activeChannels();
-    if (!channelsOpen()) return all.filter((c) => c.slug === props.channel() || props.channels.unread(c) > 0);
+    if (!channelsOpen()) return all.filter((c) => c.slug === props.channel() || unreadOf(c.slug) > 0);
     if (showMoreChannels() || all.length <= CHANNELS_SHOWN + 1) return all;
-    return all.filter((c, i) => i < CHANNELS_SHOWN || c.slug === props.channel() || props.channels.unread(c) > 0);
+    return all.filter((c, i) => i < CHANNELS_SHOWN || c.slug === props.channel() || unreadOf(c.slug) > 0);
   };
   const hiddenChannels = () => (channelsOpen() ? activeChannels().length - visibleChannels().length : 0);
   const waits = computed(() => { const done = props.answered?.() ?? answeredIds(props.hub.events()); return waiting(s()).filter((d) => !done.has(d.id)); });
@@ -3283,12 +3511,12 @@ function Sidebar(props: {
   const queue = () => {
     const q = s()?.tasks;
     return [
-      [L("To approve", "待批准"), q?.proposed],
-      [L("Queued", "排队"), q?.inbox],
-      [L("Blocked", "阻塞"), q?.blocked],
-      [L("Failed", "失败"), q?.failed],
-      [L("Done", "完成"), q?.done],
-    ] as const;
+      { key: "proposed", label: L("To approve", "待批准"), n: q?.proposed },
+      { key: "inbox", label: L("Queued", "排队"), n: q?.inbox },
+      { key: "blocked", label: L("Blocked", "阻塞"), n: q?.blocked },
+      { key: "failed", label: L("Failed", "失败"), n: q?.failed },
+      { key: "done", label: L("Done", "完成"), n: q?.done },
+    ];
   };
   const rowText = () => ({ flex: 1, minWidth: 0, fontSize: 14.5, color: colors.text, numberOfLines: 1 }) as const;
   return (
@@ -3329,9 +3557,9 @@ function Sidebar(props: {
                 <Count testID="channel-unread" accessibilityLabel={L(`${props.unread()} unread`, `${props.unread()} 条未读`)} value={props.unread()} />
               </If>
             </SidebarRow>
-            <SidebarRow onPress={props.onPrs} selected={props.prs()} title="Pull Requests">
+            <SidebarRow onPress={props.onPrs} selected={props.prs()} title={L("Pull Requests", "合并请求")}>
               <Icon name="git-pr" size={17} tint={props.prs() ? colors.text : prStats().ready ? colors.up : colors.muted} />
-              <Text testID="sidebar-prs" style={{ ...rowText(), color: props.prs() ? colors.text : colors.muted }}>Pull Requests</Text>
+              <Text testID="sidebar-prs" style={{ ...rowText(), color: props.prs() ? colors.text : colors.muted }}>{L("Pull Requests", "合并请求")}</Text>
               <If when={prStats().ready > 0} else={
                 <If when={prStats().conflicts > 0}>
                   <Badge label={String(prStats().conflicts)} variant="warn" size="sm" pill />
@@ -3366,8 +3594,8 @@ function Sidebar(props: {
             <SideEmpty text={L("Nothing to do. The team is on it.", "没有待办，团队在自己推进")} />
           </If>
 
-          <SideHeading title={L("In progress", "进行中")} count={s()?.active.length || undefined} />
-          <Each of={s()?.active ?? []} key={(a) => a.id}>
+          <SideHeading title={L("In progress", "进行中")} count={activeList().length || undefined} />
+          <Each of={activeList()} key={(a) => a.id}>
             {(a) => (
                               <SidebarRow onPress={() => props.onTask(a().id)} selected={props.task() === a().id} title={`${a().id} · ${a().agent}${a().host ? ` @ ${a().host}` : ""}`} menu={taskItems(a().id)}>
                   <Indicator status="running" />
@@ -3376,13 +3604,13 @@ function Sidebar(props: {
                 </SidebarRow>
             )}
           </Each>
-          <If when={!s()?.active.length}>
+          <If when={!activeList().length}>
             <SideEmpty text={L("Idle", "空闲")} />
           </If>
 
-          <If when={(s()?.recent ?? []).filter((t) => !(s()?.active ?? []).some((a) => a.id === t.id) && isQueued(t.state)).length}>
-            <SideHeading testID="side-queued" open={queuedOpen} title={L("Queued", "排队")} count={(s()?.recent ?? []).filter((t) => !(s()?.active ?? []).some((a) => a.id === t.id) && isQueued(t.state)).length} />
-            <Each of={queuedOpen() ? (s()?.recent ?? []).filter((t) => !(s()?.active ?? []).some((a) => a.id === t.id) && isQueued(t.state)) : []} key={(a) => a.id}>
+          <If when={queued().length}>
+            <SideHeading testID="side-queued" open={queuedOpen} title={L("Queued", "排队")} count={queued().length} />
+            <Each of={queuedOpen() ? queued() : []} key={(a) => a.id}>
               {(a) => (
                                 <SidebarRow onPress={() => props.onTask(a().id)} selected={props.task() === a().id} title={`${a().id} · ${STATE_OF()[a().state ?? ""]?.[0] ?? ""}`} menu={taskItems(a().id)}>
                   <TaskMark state={a().state} />
@@ -3392,9 +3620,9 @@ function Sidebar(props: {
               )}
             </Each>
           </If>
-          <If when={(s()?.recent ?? []).filter((t) => !(s()?.active ?? []).some((a) => a.id === t.id) && !isQueued(t.state)).slice(0, 6).length}>
+          <If when={recent().length}>
             <SideHeading testID="side-recent" open={recentOpen} title={L("Recent", "最近")} />
-            <Each of={!recentOpen() ? [] : (s()?.recent ?? []).filter((t) => !(s()?.active ?? []).some((a) => a.id === t.id) && !isQueued(t.state)).slice(0, 6)} key={(a) => a.id}>
+            <Each of={!recentOpen() ? [] : recent()} key={(a) => a.id}>
               {(a) => (
                 <SidebarRow onPress={() => props.onTask(a().id)} selected={props.task() === a().id} title={`${a().id} · ${STATE_OF()[a().state ?? ""]?.[0] ?? ""}`}>
                   <TaskMark state={a().state} />
@@ -3406,18 +3634,18 @@ function Sidebar(props: {
           </If>
 
           <If when={props.channels.list().length}>
-            <SideHeading testID="side-channels" open={channelsOpen} title={L("Channels", "Channels")} count={props.channels.list().reduce((n, c) => n + props.channels.unread(c), 0) || undefined} accent />
+            <SideHeading testID="side-channels" open={channelsOpen} title={L("Channels", "Channels")} count={channelUnreadTotal() || undefined} accent />
             <Each of={visibleChannels()} key={(c) => c.slug}>
               {(c) => (
                 <SidebarRow onPress={() => props.onChannel(c().slug)} selected={props.channel() === c().slug} title={c().goal || c().name}>
                   <Text style={{ width: 17, textAlign: "right", fontSize: 15, color: colors.faint }}>#</Text>
-                  <Text testID={`side-channel-${c().slug}`} style={{ ...rowText(), color: c().status === "archived" || c().stale ? colors.faint : props.channels.unread(c()) ? colors.text : colors.muted, fontWeight: props.channels.unread(c()) ? "600" : "400" }}>{c().name}</Text>
-                  <If when={props.channels.unread(c())} else={
+                  <Text testID={`side-channel-${c().slug}`} style={{ ...rowText(), color: c().status === "archived" || c().stale ? colors.faint : unreadOf(c().slug) ? colors.text : colors.muted, fontWeight: unreadOf(c().slug) ? "600" : "400" }}>{c().name}</Text>
+                  <If when={unreadOf(c().slug)} else={
                     <If when={c().status !== "archived" && c().stale}>
                       <Text style={{ fontSize: 12.5, color: colors.faint }}>{L("Quiet 7d", "7 天无动静")}</Text>
                     </If>
                   }>
-                    <Text testID={`side-channel-unread-${c().slug}`} style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent, fontVariant: ["tabular-nums"] }}>{String(props.channels.unread(c()))}</Text>
+                    <Text testID={`side-channel-unread-${c().slug}`} style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent, fontVariant: ["tabular-nums"] }}>{String(unreadOf(c().slug))}</Text>
                   </If>
                 </SidebarRow>
               )}
@@ -3442,13 +3670,13 @@ function Sidebar(props: {
               {(c) => (
                 <SidebarRow onPress={() => props.onChannel(c().slug)} selected={props.channel() === c().slug} title={c().goal || c().name}>
                   <Text style={{ width: 17, textAlign: "right", fontSize: 15, color: colors.faint }}>#</Text>
-                  <Text testID={`side-channel-${c().slug}`} style={{ ...rowText(), color: c().status === "archived" || c().stale ? colors.faint : props.channels.unread(c()) ? colors.text : colors.muted, fontWeight: props.channels.unread(c()) ? "600" : "400" }}>{c().name}</Text>
-                  <If when={props.channels.unread(c())} else={
+                  <Text testID={`side-channel-${c().slug}`} style={{ ...rowText(), color: c().status === "archived" || c().stale ? colors.faint : unreadOf(c().slug) ? colors.text : colors.muted, fontWeight: unreadOf(c().slug) ? "600" : "400" }}>{c().name}</Text>
+                  <If when={unreadOf(c().slug)} else={
                     <If when={c().status !== "archived" && c().stale}>
                       <Text style={{ fontSize: 12.5, color: colors.faint }}>{L("Quiet 7d", "7 天无动静")}</Text>
                     </If>
                   }>
-                    <Text testID={`side-channel-unread-${c().slug}`} style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent, fontVariant: ["tabular-nums"] }}>{String(props.channels.unread(c()))}</Text>
+                    <Text testID={`side-channel-unread-${c().slug}`} style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent, fontVariant: ["tabular-nums"] }}>{String(unreadOf(c().slug))}</Text>
                   </If>
                 </SidebarRow>
               )}
@@ -3473,15 +3701,14 @@ function Sidebar(props: {
             <SideEmpty text={L("No machines online", "没有在线机器")} />
           </If>
 
-          <If when={queue().some((q) => q[1] && q[0] !== L("Done", "完成") && q[0] !== L("To approve", "待批准"))}>
+          <If when={queue().some((q) => q.n && q.key !== "done" && q.key !== "proposed")}>
             <Text style={{ fontSize: 13, color: colors.faint, paddingHorizontal: 20, paddingTop: 18, fontVariant: ["tabular-nums"] }}>
-              {queue().filter((q) => q[1] && q[0] !== L("Done", "完成") && q[0] !== L("To approve", "待批准")).map((q) => `${q[0]} ${q[1]}`).join(" · ")}
+              {queue().filter((q) => q.n && q.key !== "done" && q.key !== "proposed").map((q) => `${q.label} ${q.n}`).join(" · ")}
             </Text>
           </If>
         </View>
       </Scroll>
       </View>
-      <UpdateRow onRestart={props.onRestart} />
       {/* The account row follows the list's fade with no gap above it: the list fades straight into it. */}
       <View
         style={{
@@ -3510,7 +3737,7 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
   // A pointer gets a compact popup at the trigger; a finger gets the sheet at the bottom with rows it can hit. A phone's
   // browser counts too; a tablet's keeps the popup, as `Menu` makes no sheet of a window that wide.
   const touch = platform.os === "ios" || platform.os === "android" || platform.idiom === "phone";
-  /** iOS shows the system's own pull-down menu (`MenuButton`'s UIMenu) instead of the drawn one below. */
+  /** iOS shows the system's own pull-down menu instead of the drawn one below. */
   const ios = platform.os === "ios";
   const m = touch
     ? { row: 52, padX: 16, gap: 12, icon: 20, label: 16, value: 14, avatar: 44, name: 20, mail: 14, seg: 44, segH: 44, sepX: 12 }
@@ -3702,85 +3929,6 @@ function UserMenu(props: { hub: Hub; onSettings: () => void; onRules: () => void
   );
 }
 
-// ---------------------------------------------------------------- app updates
-
-const appUpdate = signal<UpdateState>({ kind: "none" });
-const shellUpdate = signal<ShellUpdateState | null>(null);
-const updates = createUpdates(
-  {
-    check: checkForUpdate,
-    download: (progress) => downloadUpdate((p) => progress?.(p.total && p.total > 0 ? Math.min(100, p.received / p.total * 100) : null)),
-    install: installAndRestart, open: async (url) => { if (!(await openUrl(url)).opened) throw new Error(L("Could not open the update link", "无法打开更新链接")); },
-    // OTA: a signed package of the app's code. Phones cannot restart an app, so there it runs from the next launch.
-    packages: { check: checkForPackage, download: () => downloadPackage(), restart: platform.os === "ios" || platform.os === "android" ? null : restartToPackage },
-  },
-  (state) => appUpdate.set(state),
-  // iOS takes code by OTA only: its App Store build may still be in review when a release ships, so no shell offer.
-  { onShell: (state) => shellUpdate.set(state), offerShell: platform.os !== "ios" },
-);
-/**
- * NSH's built-in update window (Sparkle-style): the new app version, its release notes, Skip This Version, Remind Me
- * Later and Install Update, then the download and Install and Relaunch. It keeps the owner's skip and "install
- * automatically" choices itself. Desktop only: phones get new code by OTA and never a store prompt. Shells built before
- * NSH had it still run this code (OTA), so it is looked up rather than imported, and they keep the Settings button.
- */
-const promptForUpdate = platform.os === "macos" || platform.os === "windows" || platform.os === "linux"
-  ? (nshUpdater as { promptForUpdate?: (options?: { quiet?: boolean; locale?: string }) => Promise<void> }).promptForUpdate
-  : undefined;
-/** Remind Me Later waits a day, as Sparkle's default schedule does; the hourly OTA check stays silent. */
-const PROMPT_EVERY_MS = 24 * 60 * 60 * 1000;
-const askForUpdate = (quiet: boolean) => Promise.resolve(promptForUpdate?.({ quiet, locale: lang() === "zh" ? "zh-CN" : "en" })).catch(() => {});
-
-/** The first check waits for the app to settle; nsh/updater answers null where apps do not update (the web, a dev run). */
-function watchUpdates() {
-  const first = setTimeout(() => void updates.check(), 5000);
-  const timer = setInterval(() => void updates.check(), CHECK_EVERY_MS);
-  // The window asks after the OTA check, so a release it covers is already downloaded behind it.
-  const prompt = promptForUpdate ? setTimeout(() => void askForUpdate(true), 15000) : undefined;
-  const daily = promptForUpdate ? setInterval(() => void askForUpdate(true), PROMPT_EVERY_MS) : undefined;
-  cleanup(() => { clearTimeout(first); clearInterval(timer); clearTimeout(prompt); clearInterval(daily); });
-}
-
-/** Above the sidebar's footer, only when there is something to press. */
-function UpdateRow(props: { onRestart: () => void }) {
-  const state = () => appUpdate();
-  const version = () => { const u = state(); return u.kind === "none" ? "" : u.version; };
-  const label = () => {
-    const u = state();
-    if (u.kind === "link") return L(`Download ${u.version}`, `下载新版本 ${u.version}`);
-    if (u.kind === "installing") return L("Updating…", "正在更新…");
-    if (u.kind === "failed") return L("Update failed. Click to retry.", "更新失败，点此重试");
-    return L(`Restart to update to ${version()}`, `重启以更新到 ${version()}`);
-  };
-  const press = () => {
-    const u = state();
-    if (u.kind === "link") void openUrl(u.url).catch(() => {});
-    else if (u.kind !== "installing") props.onRestart();
-  };
-  return (
-    <If when={state().kind !== "none" && state().kind !== "staged"}>
-      <View
-        role="button"
-        testID="app-update"
-        accessibilityLabel={label()}
-        onPress={press}
-        class="active:bg-raised"
-        style={{ minHeight: touch ? 44 : 36, justifyContent: "center", gap: 2, paddingHorizontal: 18, paddingVertical: 6, borderTopWidth: 1, borderTopColor: alpha(colors.text, 0.08) }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <If when={state().kind === "installing"}>
-            <Spinner size={12} tint={colors.muted} />
-          </If>
-          <Text style={{ flexShrink: 1, fontSize: 13.5, color: state().kind === "installing" ? colors.muted : colors.info, numberOfLines: 1 }}>{label()}</Text>
-        </View>
-        <If when={state().kind === "failed"}>
-          <Text style={{ fontSize: 12, lineHeight: 16, color: colors.muted, numberOfLines: 2 }}>{(state() as { message?: string }).message}</Text>
-        </If>
-      </View>
-    </If>
-  );
-}
-
 // ---------------------------------------------------------------- team settings
 
 function Chip(props: { label: string; on: boolean; onPress: () => void; testID?: string; accessibilityLabel?: string }) {
@@ -3792,7 +3940,7 @@ function Chip(props: { label: string; on: boolean; onPress: () => void; testID?:
       accessibilityState={{ selected: props.on }}
       onPress={props.onPress}
       hoverStyle={props.on ? undefined : hovered()}
-      focusStyle={focusRing()}
+      focusVisibleStyle={focusRing()}
       style={{
         minHeight: touch ? 40 : 34,
         minWidth: 34,
@@ -3836,8 +3984,8 @@ function PrimaryBadge(props: { host: string }) {
   );
 }
 
-function HostPriorityRows(props: { hosts: { host: string; priority: number; primary?: boolean }[]; save: (patch: Record<string, unknown>) => Promise<void>; row: (host: string, index: number, input: JSX.Element, primary: boolean) => JSX.Element }) {
-  const draft = signal<Record<string, number>>({});
+function HostPriorityRows(props: { hosts: { host: string; priority: number; primary?: boolean }[]; save: (patch: Record<string, unknown>) => Promise<void>; row: (host: string, index: number, input: JSX.Element, primary: boolean) => JSX.Element; draft: Signal<Record<string, number>> }) {
+  const draft = props.draft;
   const busy = signal(false);
   const value = (h: { host: string; priority: number }) => draft()[h.host] ?? h.priority;
   const changed = () => Object.entries(draft()).filter(([host, v]) => props.hosts.find((h) => h.host === host)?.priority !== v);
@@ -3870,8 +4018,8 @@ const tagsText = (tags: string[] | undefined) => (tags ?? []).join(", ");
 const tagsList = (text: string) => [...new Set(text.split(/[\s,]+/).map((t) => t.trim().toLowerCase()).filter(Boolean))];
 /** Machine tags: what each machine can do (Android emulator, iOS simulator, Windows guest, benchmarks…). Tasks name a tag in
  *  `requires`, so the scheduler only sends Android work to a machine tagged android. Edits stay a draft until Save. */
-function HostTagRows(props: { hosts: HostRow[]; save: (patch: Record<string, unknown>) => Promise<void> }) {
-  const draft = signal<Record<string, string>>({});
+function HostTagRows(props: { hosts: HostRow[]; save: (patch: Record<string, unknown>) => Promise<void>; draft: Signal<Record<string, string>> }) {
+  const draft = props.draft;
   const busy = signal(false);
   const changed = () => Object.entries(draft()).filter(([host, v]) => tagsText(tagsList(v)) !== tagsText(props.hosts.find((h) => h.host === host)?.tags));
   const commit = async () => {
@@ -4191,6 +4339,9 @@ function createSettings(hub: Hub) {
   const error = signal("");
   const toast = createSettingsToast();
   const saving = signal(0);
+  let alive = true;
+  let signInSeq = 0;
+  cleanup(() => { alive = false; signInSeq++; });
   let writes = Promise.resolve();
   let revision = 0;
   let confirmed: SettingsView | null = null;
@@ -4295,16 +4446,24 @@ function createSettings(hub: Hub) {
     if (r.ok && Array.isArray(r.data.servers)) oauth.set(r.data.servers as never);
   };
   const signIn = async (name: string) => {
+    const mine = ++signInSeq;
     oauthBusy.set(name);
     const r = await hub.api("POST", "/api/mcp-oauth/start", { name });
+    if (!alive || mine !== signInSeq) return;
     oauthBusy.set("");
     if (!r.ok || typeof r.data.url !== "string") return error.set(String(r.data.error ?? L(`Couldn’t start signing in (${r.status})`, `无法开始登录（${r.status}）`)));
-    if (!(await openUrl(r.data.url).catch(() => ({ opened: false }))).opened) return error.set(L("Could not open the sign-in page", "无法打开登录页面"));
+    if (!(await openUrl(r.data.url).catch(() => ({ opened: false }))).opened) {
+      if (!alive || mine !== signInSeq) return;
+      return error.set(L("Could not open the sign-in page", "无法打开登录页面"));
+    }
+    if (!alive || mine !== signInSeq) return;
     toast.show(L("Finish signing in in the browser, then come back", "在浏览器里完成登录后回到这里"));
     // the browser finishes it with the Worker: look until it shows up (up to the sign-in link's 10 minutes)
     for (let i = 0; i < 200; i++) {
       await new Promise((ok) => setTimeout(ok, 3000));
+      if (!alive || mine !== signInSeq) return;
       await loadOAuth();
+      if (!alive || mine !== signInSeq) return;
       if ((oauth() ?? []).some((o) => o.name === name && o.signed_in)) return;
     }
   };
@@ -4331,7 +4490,17 @@ function createSettings(hub: Hub) {
     toast.show(L("Refreshing remaining quota…", "正在刷新剩余额度…"));
     setTimeout(() => quotaBusy.set(false), 3000);
   };
-  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, hosts, hostAccounts, hostHasCli, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut, quotaBusy, refreshQuota };
+  /** Unsaved edits kept across settings tab switches. */
+  const drafts = {
+    hostPriority: signal<Record<string, number>>({}),
+    hostTags: signal<Record<string, string>>({}),
+    discordSignature: signal<string | undefined>(undefined),
+    discordKeywords: signal<string | undefined>(undefined),
+    slackSignature: signal<string | undefined>(undefined),
+    githubRepo: signal(""),
+    fallback: { editor: signal<{ role: FallbackRole; index: number } | null>(null), cli: signal<string>("claude"), model: signal(""), note: signal("") },
+  };
+  return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, hosts, hostAccounts, hostHasCli, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut, quotaBusy, refreshQuota, drafts };
 }
 type Settings = ReturnType<typeof createSettings>;
 
@@ -4451,6 +4620,7 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
                 accessibilityState={{ selected: on("account") }}
                 onPress={() => tab.set("account")}
                 hoverStyle={on("account") ? undefined : hovered()}
+                focusVisibleStyle={focusRing()}
                 style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 8, paddingVertical: 8, borderRadius: corner.item + 2, borderCurve: "continuous", backgroundColor: on("account") ? alpha(colors.text, fill.selected) : undefined }}
               >
                 <Mark size={34} />
@@ -4475,6 +4645,7 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
                         accessibilityState={{ selected: on(k()) }}
                         onPress={() => tab.set(k())}
                         hoverStyle={on(k()) ? undefined : hovered()}
+                        focusVisibleStyle={focusRing()}
                         style={{ flexDirection: "row", alignItems: "center", gap: 10, height: 34, paddingHorizontal: 8, borderRadius: corner.item + 2, borderCurve: "continuous", backgroundColor: on(k()) ? alpha(colors.text, fill.selected) : undefined }}
                       >
                         <SettingsTile icon={SETTINGS_TABS().find((t) => t[0] === k())![2]} color={TAB_TILE[k()]} />
@@ -4591,10 +4762,10 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
               </Group>
               <If when={(e().hosts ?? []).length > 0}>
               <Group title={L("Machine tags", "机器标签")} hint={TAGS_HINT()}>
-                <HostTagRows hosts={e().hosts ?? []} save={save} />
+                <HostTagRows hosts={e().hosts ?? []} save={save} draft={props.settings.drafts.hostTags} />
               </Group>
               <Group title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
-                <HostPriorityRows hosts={e().hosts ?? []} save={save} row={(host, _i, input, primary) => (
+                <HostPriorityRows hosts={e().hosts ?? []} save={save} draft={props.settings.drafts.hostPriority} row={(host, _i, input, primary) => (
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 11 }}>
                     <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
                       <Text style={{ flexShrink: 1, fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{host}</Text>
@@ -4702,7 +4873,7 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
 
 /** What the notification settings show and change, for both layouts. */
 function notifyModel(push: Push, view: () => SettingsView | null, save: (patch: Record<string, unknown>) => void) {
-  const tz = "Asia/Singapore";
+  const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; } })();
   const prefs = () => notifyPrefsOf(view(), tz);
   const setPrefs = (change: Partial<NotifyPrefs>) => save(notifyPatch({ ...prefs(), ...change }));
   const state = () => {
@@ -5112,10 +5283,7 @@ function FallbackSettings(props: { settings: Settings; Wrap: (p: { title: string
   const W = props.Wrap;
   const meta = ROLE_META;
 
-  const editor = signal<{ role: FallbackRole; index: number } | null>(null);
-  const draftCli = signal<string>("claude");
-  const draftModel = signal("");
-  const draftNote = signal("");
+  const { editor, cli: draftCli, model: draftModel, note: draftNote } = st.drafts.fallback;
 
   const installedSet = (): Set<string> | null => {
     const reported = view()?.effective.installed_clis;
@@ -5285,7 +5453,7 @@ function FallbackSettings(props: { settings: Settings; Wrap: (p: { title: string
         }
       >
         <View style={{ gap: 8 }}>
-          <FieldLabel label="CLI" />
+          <FieldLabel label={L("CLI", "CLI 工具")} />
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             <Each of={[...ALL_CLIS]}>
               {(c) => {
@@ -5655,80 +5823,26 @@ function SecretEditor(props: { settings: Settings }) {
 
 function VersionRows(props: { hub: Hub; onMachine?: (host: string) => void }) {
   const hosts = () => props.hub.status()?.hosts ?? [];
-  // the lines age (waiting → not responding, finished → hidden): re-read the clock every few seconds
-  const clock = signal(Date.now());
-  const timer = setInterval(() => clock.set(Date.now()), 5000);
-  cleanup(() => clearInterval(timer));
-  const request = () => props.hub.status()?.update?.at;
   // the Worker's release and commit as "v1.4.6 · abc1234"; either alone when only one was injected at deploy
   const workerLine = () => {
     const w = props.hub.status()?.worker;
     return [w?.version, w?.rev?.slice(0, 7)].filter(Boolean).join(" · ") || undefined;
   };
-  const toneColor = (t: UpdateLine["tone"]) => (t === "ok" ? colors.up : t === "bad" ? colors.danger : colors.muted);
-  // This app's own code: the release it was built for, or the OTA package it runs (nsh/updater).
-  const ota = runningPackage();
-  const client = ota ? L(`${ota.version} · OTA build ${ota.build}`, `${ota.version} · OTA 构建 ${ota.build}`) : CLIENT_VERSION;
-  // The installed app around that code (on iOS its CFBundleShortVersionString / CFBundleVersion) and its NSH runtime.
-  const info = (nshUpdater as { shellInfo?: () => ShellInfo }).shellInfo?.();
-  const shell = shellLine(info, platform.os);
-  // Settings' manual check: the same OTA flow as the hourly one, with an answer either way.
-  const checking = signal(false);
-  const checked = signal<"" | "ready" | "shell" | "latest" | "failed">("");
-  const checkNow = async () => {
-    if (checking()) return;
-    checking.set(true);
-    checked.set("");
-    checked.set(await updates.checkNow());
-    checking.set(false);
-  };
-  const phone = platform.os === "ios" || platform.os === "android";
-  const checkedText = () => {
-    const u = appUpdate();
-    const v = checked() === "shell" ? (u.kind === "link" ? u.version : shellUpdate()?.version ?? "") : u.kind === "none" ? "" : u.version;
-    switch (checked()) {
-      case "ready": return phone ? L(`${v} is downloaded. Reopen Noop to use it.`, `${v} 已下载，重新打开 Noop 即可使用。`) : L(`${v} is downloaded. Restart from the sidebar to use it.`, `${v} 已下载，在侧边栏点重启即可更新。`);
-      case "shell": return L(`The code is up to date. A new app shell ${v} is available below.`, `代码已是最新；有新外壳 ${v}，可在下方更新。`);
-      case "latest": return L("You’re up to date.", "已是最新版本。");
-      case "failed": return L("Couldn’t check for updates. Check your network and try again.", "检查更新失败，请检查网络后重试。");
-      default: return "";
-    }
-  };
-  const shellText = shell?.text === "no-packages" ? L(`${info!.version ?? "?"} (${info!.build ?? "?"}) takes no over-the-air updates: install the app again`, `${info!.version ?? "?"}（${info!.build ?? "?"}）收不到自动更新：请重新安装 App`)
-    : shell?.text;
   return (
     <>
-      <SetRow first label={L("This app", "本机客户端")} value={client} testID="version-client"
-        trailing={<Button label={checking() ? L("Checking…", "检查中…") : L("Check for updates", "检查更新")} size="sm" variant="secondary" loading={checking()} disabled={checking()} onPress={() => void checkNow()} testID="check-update" />}
-        below={<If when={checked()}><Text testID="check-update-result" style={{ fontSize: 13, lineHeight: 18, color: checked() === "failed" ? colors.danger : colors.muted }}>{checkedText()}</Text></If>} />
-      <If when={shell}>
-        <SetRow label={L("App shell", "外壳")} value={shell?.tone === "ok" ? shellText : undefined} detail={shell?.tone === "bad" ? shellText : undefined} tone={shell?.tone === "bad" ? "danger" : undefined} testID="version-shell" below={<ShellUpdate state={shellUpdate()} onUpdate={() => void (promptForUpdate ? askForUpdate(false) : updates.installShell())} />} />
-      </If>
+      <SetRow first label={L("This app", "本机客户端")} value={CLIENT_VERSION} testID="version-client" />
       <SetRow label={L("Cloud Worker", "云端 Worker")} value={workerLine() ?? L("Unknown", "未知")} testID="version-worker" />
       <Each of={hosts()} key={(h) => h.host}>
-        {(h) => {
-          const line = () => updateLine(h(), request(), clock());
-          return (
-            <SetRow
-              label={h().host}
-              badge={h().primary ? <PrimaryBadge host={h().host} /> : undefined}
-              value={h().release ?? h().rev?.slice(0, 7) ?? L("Unknown", "未知")}
-              chevron={!!props.onMachine}
-              onPress={props.onMachine ? () => props.onMachine!(h().host) : undefined}
-              testID={`version-${h().host}`}
-              below={
-                <If when={line()}>
-                  <View testID={`update-${h().host}`} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <If when={line()!.busy}>
-                      <Spinner size={12} tint={colors.muted} />
-                    </If>
-                    <Text style={{ flexShrink: 1, fontSize: 13, lineHeight: 18, color: toneColor(line()!.tone) }}>{line()!.text}</Text>
-                  </View>
-                </If>
-              }
-            />
-          );
-        }}
+        {(h) => (
+          <SetRow
+            label={h().host}
+            badge={h().primary ? <PrimaryBadge host={h().host} /> : undefined}
+            value={h().release ?? h().rev?.slice(0, 7) ?? L("Unknown", "未知")}
+            chevron={!!props.onMachine}
+            onPress={props.onMachine ? () => props.onMachine!(h().host) : undefined}
+            testID={`version-${h().host}`}
+          />
+        )}
       </Each>
     </>
   );
@@ -5763,6 +5877,7 @@ function SetRow(props: {
       accessibilityState={props.onPress ? { disabled: !!props.disabled } : undefined}
       onPress={press()}
       activeStyle={props.onPress && !props.disabled ? hovered() : undefined}
+      focusVisibleStyle={props.onPress && !props.disabled ? focusRing() : undefined}
       style={{ minHeight: 46, flexDirection: "row", alignItems: "center", gap: 12, paddingLeft: 16, paddingRight: 14, paddingVertical: 9 }}
     >
       <If when={!props.first}>
@@ -5947,13 +6062,17 @@ function slackCheckLine(it: SlackCheckItem, names?: Record<string, string>): { t
 function SlackCheckRows(props: { hub: Hub; view: () => SlackView; reload: () => void }) {
   const checking = signal(false), note = signal(""), local = signal<SlackCheck | undefined>(undefined);
   const open = signal<boolean | undefined>(undefined);
+  let alive = true, runSeq = 0;
+  cleanup(() => { alive = false; runSeq++; });
   const result = () => { const a = local(), b = props.view().check; return a && (!b || a.at >= b.at) ? a : b; };
   const bad = () => (result()?.items ?? []).filter((i) => i.status !== "ok");
   const expanded = () => open() ?? bad().length > 0;
   const run = async () => {
+    const mine = ++runSeq;
     checking.set(true); note.set(""); open.set(undefined);
     const before = props.view().check?.at ?? "";
     const r = await props.hub.api("POST", "/api/slack/check");
+    if (!alive || mine !== runSeq) return;
     if (!r.ok) {
       checking.set(false);
       note.set(r.status === 404 ? L("The server runs an older Noop: redeploy the Worker to check", "服务端的 Noop 版本较旧：重新部署 Worker 后才能检查")
@@ -5962,7 +6081,12 @@ function SlackCheckRows(props: { hub: Hub; view: () => SlackView; reload: () => 
     }
     if (r.data.check) { local.set(r.data.check as SlackCheck); checking.set(false); return; }
     // through the cloud: the primary checks and pushes the result with the settings; read them again until it is there
-    for (let i = 0; i < 20 && (props.view().check?.at ?? "") <= before; i++) { await new Promise((ok) => setTimeout(ok, 1500)); props.reload(); }
+    for (let i = 0; i < 20 && (props.view().check?.at ?? "") <= before; i++) {
+      await new Promise((ok) => setTimeout(ok, 1500));
+      if (!alive || mine !== runSeq) return;
+      props.reload();
+    }
+    if (!alive || mine !== runSeq) return;
     checking.set(false);
     if ((props.view().check?.at ?? "") <= before) note.set(L("The primary machine did not answer. Is it online?", "主控机没有回应，它在线吗？"));
   };
@@ -6033,7 +6157,7 @@ const discordError = (code?: string) =>
 const DISCORD_LIMITS = [0, 10, 20, 50];
 function GithubSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title: string; hint?: string; children: JSX.Element }) => JSX.Element }) {
   const { view, save } = props.settings;
-  const draft = signal("");
+  const draft = props.settings.drafts.githubRepo;
   const currentRepos = () => {
     const cur = (view()?.current as Record<string, unknown> | undefined)?.github as { repos?: string[] } | undefined;
     const eff = view()?.effective?.github;
@@ -6134,9 +6258,9 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
   const saved = () => !!has("DISCORD_BOT_TOKEN");
   const d = st.secretDraft;
   const openKey = (name: string) => { d.name.set(name); d.value.set(""); d.note.set(""); d.editing.set(name); };
-  const signature = signal<string | undefined>(undefined);
+  const signature = st.drafts.discordSignature;
   const saveSignature = () => { if (signature() === undefined) return; void save(patches.discord({ signature: signature()! })); signature.set(undefined); };
-  const keywords = signal<string | undefined>(undefined);
+  const keywords = st.drafts.discordKeywords;
   const saveKeywords = () => { if (keywords() === undefined) return; void save(patches.discord({ keywords: keywords()!.split(/[,，\n]/).map((k) => k.trim()).filter(Boolean) })); keywords.set(undefined); };
   const open = (url: string) => void openUrl(url).catch(() => st.error.set(L("Could not open the browser", "无法打开浏览器")));
   const invite = () => { const v = dv(); if (v?.app) open(discordInviteUrl(v.app, v.permissions)); };
@@ -6286,7 +6410,7 @@ function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: string;
             <View style={{ gap: 12, paddingHorizontal: 14, paddingVertical: 12 }}>
               <Field
                 label={L("Follow only messages containing", "只跟进包含这些关键词的消息")}
-                value={keywords() ?? (v().rules.keywords ?? ["@NSH", "@huacnlee"]).join(", ")}
+                value={keywords() ?? (v().rules.keywords ?? []).join(", ")}
                 onChange={keywords.set}
                 onSubmit={saveKeywords}
                 placeholder={L("Empty: every message", "留空：所有消息")}
@@ -6319,7 +6443,7 @@ function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title:
   const saved = () => SLACK_KEYS.every((k) => has(k.name));
   const d = st.secretDraft;
   const openKey = (name: string) => { d.name.set(name); d.value.set(""); d.note.set(""); d.editing.set(name); };
-  const signature = signal<string | undefined>(undefined);
+  const signature = st.drafts.slackSignature;
   const saveSignature = () => { if (signature() === undefined) return; void save(patches.slack({ signature: signature()! })); signature.set(undefined); };
   const create = () => { const m = sv()?.manifest; if (m) void openUrl(slackCreateUrl(m)).catch(() => st.error.set(L("Could not open the browser", "无法打开浏览器"))); };
   return (
@@ -6639,10 +6763,10 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
                 </Section>
                 <If when={(e().hosts ?? []).length > 0}>
                   <Section title={L("Machine tags", "机器标签")} hint={TAGS_HINT()}>
-                    <HostTagRows hosts={e().hosts ?? []} save={save} />
+                    <HostTagRows hosts={e().hosts ?? []} save={save} draft={props.settings.drafts.hostTags} />
                   </Section>
                   <Section title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
-                    <HostPriorityRows hosts={e().hosts ?? []} save={save} row={(host, i, input, primary) => <SetRow first={i === 0} label={host} badge={primary ? <PrimaryBadge host={host} /> : undefined} trailing={input} />} />
+                    <HostPriorityRows hosts={e().hosts ?? []} save={save} draft={props.settings.drafts.hostPriority} row={(host, i, input, primary) => <SetRow first={i === 0} label={host} badge={primary ? <PrimaryBadge host={host} /> : undefined} trailing={input} />} />
                   </Section>
                 </If>
               </If>
@@ -7006,7 +7130,7 @@ const SHORTCUTS = (): [string, string][] => [
   ["Esc", L("Cancel reply / leave the message box / close", "取消回复 / 离开输入框 / 关闭")],
   [keymap.label("shift+escape"), L("Maximize / restore report reader", "放大 / 还原阅读栏")],
   [keymap.label("mod+,"), L("Team settings", "团队设置")],
-  [keymap.label("mod+shift+p"), "Pull Requests"],
+  [keymap.label("mod+shift+p"), L("Pull Requests", "合并请求")],
   [keymap.label("mod+b"), L("Show / hide sidebar", "显示 / 隐藏侧栏")],
   [keymap.label("mod+shift+l"), L("Toggle light / dark", "切换浅色 / 深色")],
   ["?", L("All keyboard shortcuts", "快捷键一览")],
@@ -7162,6 +7286,7 @@ function TerminalPage(props: { hub: Hub; host: string; task?: string; repo?: str
   cleanup(() => session.close()); // leaving the page only detaches: the shell keeps running on the machine
   const totp = signal("");
   const line = signal("");
+  const history = signal(false);
   // font: Settings → Terminal, kept on this device
   loadTermPrefs();
   const fontSize = termFontSize, fontFamily = termFontFamily;
@@ -7205,6 +7330,7 @@ function TerminalPage(props: { hub: Hub; host: string; task?: string; repo?: str
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
           <Indicator status="online" />
           <Text style={{ flex: 1, fontSize: 13, color: colors.muted, numberOfLines: 1 }}>{props.host}</Text>
+          <Button testID="term-history" label={history() ? L("Screen", "屏幕") : L("History", "历史")} variant="ghost" size="sm" onPress={() => history.set(!history())} />
           <Button testID="term-kill" label={L("End shell", "结束 shell")} variant="ghost" size="sm" onPress={() => session.kill()} />
         </View>
       </If>
@@ -7214,19 +7340,41 @@ function TerminalPage(props: { hub: Hub; host: string; task?: string; repo?: str
         onLayout={({ bounds: b }) => { bounds = { width: b.size.width, height: b.size.height }; fit(); }}
         style={{ flex: 1, backgroundColor: TERM_BG, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 8, overflow: "hidden" }}
       >
-        <Each of={(tick(), session.screen.visible())}>
-          {(row) => (
-            <Text style={{ fontFamily: family(), fontSize: fontSize(), lineHeight: cell().h, color: TERM_FG, numberOfLines: 1 }}>
-              {row().length ? row().map((r) => (
-                <Text style={{ color: termColor(r.inverse ? (r.bg ?? 0) : r.fg) ?? (r.inverse ? TERM_BG : TERM_FG), backgroundColor: termColor(r.inverse ? (r.fg ?? 7) : r.bg) ?? (r.inverse ? TERM_FG : undefined), fontWeight: r.bold ? "700" : "400", opacity: r.dim ? 0.6 : 1, textDecorationLine: r.underline ? "underline" : "none" }}>{r.text}</Text>
-              )) : " "}
-            </Text>
-          )}
-        </Each>
+        <If
+          when={!history()}
+          else={
+            <Scroll testID="term-history-view" style={{ flex: 1 }} contentStyle={{ paddingBottom: 8 }}>
+              <Each of={(tick(), session.screen.rows())} key="index">
+                {(row) => (
+                  <Text style={{ fontFamily: family(), fontSize: fontSize(), lineHeight: cell().h, color: TERM_FG, numberOfLines: 1 }}>
+                    {row().length ? row().map((r, ri) => (
+                      <Text key={ri} style={{ color: termColor(r.inverse ? (r.bg ?? 0) : r.fg) ?? (r.inverse ? TERM_BG : TERM_FG), backgroundColor: termColor(r.inverse ? (r.fg ?? 7) : r.bg) ?? (r.inverse ? TERM_FG : undefined), fontWeight: r.bold ? "700" : "400", fontStyle: r.italic ? "italic" : "normal", opacity: r.dim ? 0.6 : 1, textDecorationLine: r.underline ? "underline" : "none" }}>{r.text}</Text>
+                    )) : " "}
+                  </Text>
+                )}
+              </Each>
+            </Scroll>
+          }
+        >
+          <Each of={(tick(), session.screen.visible())} key="index">
+            {(row, i) => (
+              <View style={{ position: "relative", flexDirection: "row" }}>
+                <Text style={{ fontFamily: family(), fontSize: fontSize(), lineHeight: cell().h, color: TERM_FG, numberOfLines: 1 }}>
+                  {row().length ? row().map((r, ri) => (
+                    <Text key={ri} style={{ color: termColor(r.inverse ? (r.bg ?? 0) : r.fg) ?? (r.inverse ? TERM_BG : TERM_FG), backgroundColor: termColor(r.inverse ? (r.fg ?? 7) : r.bg) ?? (r.inverse ? TERM_FG : undefined), fontWeight: r.bold ? "700" : "400", fontStyle: r.italic ? "italic" : "normal", opacity: r.dim ? 0.6 : 1, textDecorationLine: r.underline ? "underline" : "none" }}>{r.text}</Text>
+                  )) : " "}
+                </Text>
+                <If when={st() === "live" && session.screen.cursor.visible && session.screen.cursor.y === i()}>
+                  <View testID="term-cursor" style={{ position: "absolute", left: session.screen.cursor.x * cell().w, top: 0, width: cell().w, height: cell().h, backgroundColor: TERM_FG, opacity: 0.55, pointerEvents: "none" }} />
+                </If>
+              </View>
+            )}
+          </Each>
+        </If>
       </View>
       <If when={st() === "live" && helper()}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <Each of={quick}>{(q) => <Button label={q()[0]} variant="secondary" size="sm" onPress={() => session.input(session.screen.appCursor && /^\x1b\[[A-D]$/.test(q()[1]) ? q()[1].replace("[", "O") : q()[1])} />}</Each>
+          <Each of={quick} key="index">{(q) => <Button label={q()[0]} variant="secondary" size="sm" onPress={() => session.input(session.screen.appCursor && /^\x1b\[[A-D]$/.test(q()[1]) ? q()[1].replace("[", "O") : q()[1])} />}</Each>
           <Input
             autoComplete="off" autoCorrect={false} autoCapitalize="none" testID="term-line"
             accessibilityLabel={L("Type here and press Return", "在此输入，回车发送")} placeholder={L("Type here, Return sends", "在此输入，回车发送")}
@@ -7355,9 +7503,38 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     else show({ name: "task", id });
   };
   taskLink = openTask;
-  const repos = computed(() => { const m = new Map<string, string>(); for (const e of props.hub.events()) reposIn(`${e.text}\n${(e.options ?? []).join("\n")}`, m); return m; });
+  let repoKey = "";
+  let repoIndex: RepoIndex = EMPTY_REPOS;
+  const repos = computed(() => {
+    const m = new Map<string, string>();
+    for (const e of props.hub.events()) reposIn(`${e.text}\n${(e.options ?? []).join("\n")}`, m);
+    const key = [...m.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => `${k}\0${v}`).join("\n");
+    if (key === repoKey) return repoIndex;
+    repoKey = key;
+    const byFlat = new Map<string, string>();
+    for (const [k, v] of m) byFlat.set(flatRepoName(k), v);
+    repoIndex = { byName: m, byFlat, version: ++repoEpoch };
+    return repoIndex;
+  });
   knownRepos = repos;
-  taskState = (id) => { const s = props.hub.status(); return [...(s?.active ?? []), ...(s?.recent ?? [])].find((t) => t.id === id)?.state ?? (s?.active?.some((t) => t.id === id) ? "active" : undefined); };
+  const tasksById = computed(() => {
+    const s = props.hub.status();
+    const m = new Map<string, TaskInfo>();
+    for (const t of s?.recent ?? []) m.set(t.id, t);
+    for (const t of s?.active ?? []) m.set(t.id, t);
+    return m;
+  });
+  const refIndex = computed(() => indexRefs(props.hub.events()));
+  const aboutContexts = computed(() => {
+    const tasks = tasksById(), refs = refIndex();
+    const m = new Map<string, string>();
+    for (const [ref, entry] of refs) {
+      const title = tasks.get(ref)?.title ?? "";
+      m.set(ref, [title, ...entry.events.map((e) => e.text)].filter(Boolean).join("\n"));
+    }
+    return m;
+  });
+  taskState = (id) => tasksById().get(id)?.state;
   /** A card being scrolled to (picked from the sidebar, a notification): entering the channel leaves the scroll to it. */
   let jumping: string | null = null;
   // Entering the channel (first load, back from a task or settings) shows the latest messages.
@@ -7397,7 +7574,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       const refs = scoped()?.refs ?? ch?.items.filter((i) => i.kind !== "report").map((i) => i.id) ?? [];
       return merge(channelDigest(merge(channelFeed(), hub.events()), refs, slug, Infinity), outgoing);
     }
-    return merge(hub.events().filter((e) => !e.thread && !e.channel && !(e.kind === "system" && e.text.startsWith("⚙️ 设置已更新"))), outgoing);
+    return merge(hub.events().filter((e) => !e.thread && !e.channel && !isSettingsUpdate(e)), outgoing);
   });
   // one answer state for every view: the owner may answer a card in the main chat that a channel also shows
   const answered = computed(() => answeredIds(merge(hub.events(), shown())));
@@ -7541,7 +7718,12 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   let composer: InputRef | undefined;
 
   let count = 0;
-  const toEnd = (animated = false) => setTimeout(() => scroller?.scrollToEnd({ animated }), 40);
+  let toEndTimer: ReturnType<typeof setTimeout> | undefined;
+  const toEnd = (animated = false) => {
+    clearTimeout(toEndTimer);
+    toEndTimer = setTimeout(() => scroller?.scrollToEnd({ animated }), 40);
+  };
+  cleanup(() => clearTimeout(toEndTimer));
   // Switching between the main chat and a channel (or channel to channel) is entering too: start at the latest message.
   effect(() => { scope(); if (untracked(onChannel) && !jumping) { atEnd.set(true); unseen.set(0); toEnd(); } });
   // A channel's history arrives after the switch; land on its end unless the reader has scrolled up meanwhile.
@@ -7658,6 +7840,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   // A message reads as sent at once but leaves a few seconds later, so 撤回 (or Mod+Z) can still take it back.
   const UNDO_MS = 5000;
   const holds = new Map<string, ReturnType<typeof setTimeout>>();
+  cleanup(() => { for (const hold of holds.values()) clearTimeout(hold); holds.clear(); });
   /** The message the floating send status is about, sent while the reader was up in the history. Like its bubble, it reads
    *  as sent at once: the hold before delivery is ours (it keeps Undo open), so waiting for the hub would look like lag. */
   const statusId = signal<string | null>(null);
@@ -7701,18 +7884,12 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   effect(() => {
     if (lifecycle() !== "active") deliverHeld();
   });
-  // An update restarts the app: what looks sent leaves first, and what is being typed comes back.
-  async function restartToUpdate() {
-    await Promise.allSettled(deliverHeld());
-    if (draft()) await Storage.setItem(KEYS.draft, draft());
-    await updates.install();
-    await Storage.removeItem(KEYS.draft); // the install failed: this run still holds the draft
-  }
   Storage.getItem(KEYS.draft).then((v) => {
     if (!v) return;
     if (!untracked(draft)) draft.set(v);
     void Storage.removeItem(KEYS.draft);
   });
+  cleanup(() => { const v = untracked(draft); if (v) void Storage.setItem(KEYS.draft, v); });
   function undo(id?: string) {
     const o = id ? outbox().find((x) => x.id === id) : [...outbox()].reverse().find((x) => x.state === "held");
     if (!o || !holds.has(o.id)) return false;
@@ -7769,7 +7946,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     const r = replyTo() ?? (!files.length && /^([1-9](\s*[,，]\s*[1-9])*|[A-Za-z]|全部|都不要)$/.test(v) ? target() : null);
     draft.set("");
     replyTo.set(null);
-    attachments.set([]);
+    clearAttachments();
     attachNote.set(null);
     inputHeight.set(28);
     const id = `local:${crypto.randomUUID()}`;
@@ -7778,7 +7955,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   }
 
   // Images the owner attaches: pasted, dropped on the window, or picked.
-  const { list: attachments, note: attachNote, attach, unattach, attachUris, paste } = createAttachments();
+  const { list: attachments, note: attachNote, attach, unattach, attachUris, paste, clear: clearAttachments } = createAttachments();
   /** The attached images (pasted text files are not paged through as images). */
   const imageAttachments = () => attachments().filter((a) => a.type !== "text/markdown");
   const viewAttachment = (id: string) => {
@@ -7949,16 +8126,22 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
     setTimeout(() => pick(ref), 300);
   });
   if (host.available()) {
-    host.on("open", (p) => {
+    const offOpen = host.on("open", (p) => {
       const ref = (p as { ref?: string | null } | null)?.ref;
       if (ref) setTimeout(() => pick(ref), 50);
-    });
+    }) as unknown;
+    if (typeof offOpen === "function") cleanup(offOpen as () => void);
   }
   // The app's badge and the page's title count the decisions waiting. iOS needs the permission, so it follows that too.
   effect(() => {
     const n = waitingCount();
     push.info();
     if (hub.loaded()) setBadge(n);
+  });
+  // Keep the web worker's notification language in step with the app's picked language.
+  effect(() => {
+    const l = lang();
+    if (host.available() && untracked(hub.loaded)) void hostCall("setSession", { session: hub.cfg.token, origin: hub.cfg.url, lang: l });
   });
   if (systemNotifications()) {
     // A press can start the app; before the timeline loads the effect above opens it.
@@ -7986,17 +8169,15 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       if (!fresh.length) return;
       latest = last;
       if (untracked(lifecycle) === "active" || !untracked(push.info)?.subscribed) return;
-      void hub.api("GET", "/api/settings").then((r) => {
-        const prefs = (r.data.current as { notify_prefs?: NotifyRules } | undefined)?.notify_prefs ?? {};
-        // Waking from sleep can bring many: the latest few say enough, the badge counts the rest.
-        for (const e of fresh.slice(-5)) {
-          const note = notificationFor(e, { ...prefs, lang: lang() });
-          if (!note) continue;
-          const id = e.ref ?? `noop:${e.kind}`;
-          showing.add(id);
-          void Notifications.show({ id, ...note, silent: true }); // Noop is quiet: the notification alone, no sound
-        }
-      });
+      const prefs = (settings.view()?.current?.notify_prefs ?? {}) as NotifyRules;
+      // Waking from sleep can bring many: the latest few say enough, the badge counts the rest.
+      for (const e of fresh.slice(-5)) {
+        const note = notificationFor(e, { ...prefs, lang: lang() });
+        if (!note) continue;
+        const id = e.ref ?? `noop:${e.kind}`;
+        showing.add(id);
+        void Notifications.show({ id, ...note, silent: true }); // Noop is quiet: the notification alone, no sound
+      }
     });
     // Answered, here or on another device: the notification has done its job.
     effect(() => {
@@ -8137,7 +8318,6 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   const sidebar = (inDrawer: boolean) => (
     <Sidebar
       answered={answeredAll}
-      onRestart={() => void restartToUpdate()}
       hub={hub}
       target={target}
       onPick={pick}
@@ -8291,7 +8471,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                           ? { keyframes: { translateY: [10, 0], scale: [0.97, 1] }, duration: 160, easing: "easeOut" }
                           : { keyframes: { opacity: [0, 1], translateY: [8, 0] }, duration: 180, easing: "easeOut" },
                       }) : undefined;
-                      return <View testID={sent ? "sent-entrance" : undefined} style={[entrance?.style ?? null, { transformOrigin: "right bottom" }]}><OwnerBubble hub={hub} event={row.event} out={out()} onRetry={() => void deliver(row.event.id)} onRecall={() => undo(row.event.id)} onRef={pick} /></View>;
+                      return <View testID={sent ? "sent-entrance" : undefined} style={[entrance?.style ?? null, { transformOrigin: "right bottom" }]}><OwnerBubble hub={hub} event={row.event} refs={refIndex} out={out()} onRetry={() => void deliver(row.event.id)} onRecall={() => undo(row.event.id)} onRef={pick} /></View>;
                     }
                     const entrance = arriving ? createMotion({
                       enter: { keyframes: { opacity: [0, 1], translateY: [8, 0] }, duration: 180, easing: "easeOut" },
@@ -8303,6 +8483,8 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
                           event={row.event}
                           answered={answered}
                           target={target}
+                          aboutContexts={aboutContexts}
+                          tasksById={tasksById}
                           onAnswer={answer}
                           onReply={reply}
                           onCardReply={(t, ev) => send(t, ev.ref && /^T-\d{4,}$/.test(ev.ref) ? ev.ref : null)}
@@ -8610,7 +8792,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
       case "team": return wide() ? L("Team settings", "团队设置") : L("Settings", "设置");
       case "task": return L(`Task ${r.id}`, `任务 ${r.id}`);
       case "tasks": return L("All tasks", "全部任务");
-      case "prs": return "Pull Requests";
+      case "prs": return L("Pull Requests", "合并请求");
       case "reports": return L("Reports", "报告");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
       case "terminal": return r.task ? L(`Terminal ${r.host} · ${r.task}`, `终端 ${r.host} · ${r.task}`) : L(`Terminal ${r.host}`, `终端 ${r.host}`);
@@ -8921,14 +9103,19 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
 function DropTarget(props: { files: string[] }) {
   const names = () => props.files.map((u) => { const n = u.split(/[\\/]/).pop() ?? ""; try { return decodeURIComponent(n); } catch { return n; } });
   const images = () => names().filter((n) => imageType(undefined, n)).length;
+  const docs = () => names().filter((n) => !imageType(undefined, n) && !!textDocName(undefined, n)).length;
+  const attachable = () => images() + docs();
   const detail = () => {
     const n = names().length;
-    if (n === 0) return L("Images are added to the message", "图片会添加到消息中");
-    if (images() === 0) return L("Only images can be sent", "只能发送图片");
-    if (images() < n) return L(`${images()} of ${n} files are images`, `${n} 个文件中有 ${images()} 张图片`);
-    return n === 1 ? names()[0] : L(`${n} images`, `${n} 张图片`);
+    if (n === 0) return L("Images and Markdown/text files are added to the message", "图片和 Markdown/文本文件会添加到消息中");
+    if (attachable() === 0) return L("Only images and Markdown/text files can be sent", "只能发送图片和 Markdown/文本文件");
+    if (attachable() < n) return L(`${attachable()} of ${n} files can be attached`, `${n} 个文件中有 ${attachable()} 个可以添加`);
+    if (n === 1) return names()[0];
+    if (docs() === 0) return L(`${n} images`, `${n} 张图片`);
+    if (images() === 0) return L(`${n} text files`, `${n} 个文本文件`);
+    return L(`${images()} images and ${docs()} text files`, `${images()} 张图片和 ${docs()} 个文本文件`);
   };
-  const ok = () => names().length === 0 || images() > 0;
+  const ok = () => names().length === 0 || attachable() > 0;
   return (
     <View testID="drop-target" style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, padding: 12, pointerEvents: "none" }}>
       <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 12, borderRadius: 20, borderCurve: "continuous", borderWidth: 2, borderStyle: "dashed", borderColor: ok() ? colors.accent : colors.faint, backgroundColor: alpha(colors.background, 0.88) }}>
@@ -9316,7 +9503,7 @@ function Connected(props: { config: Config; openRef: string | null; onExpired: (
   const hub = createHub(props.config);
   cleanup(hub.dispose);
   // The service worker answers decisions from notifications with the session.
-  hostCall("setSession", { session: props.config.token, origin: props.config.url });
+  hostCall("setSession", { session: props.config.token, origin: props.config.url, lang: lang() });
   // A 401 on any call: the session is gone, back to the login.
   effect(() => {
     if (hub.conn() === "unauthorized") props.onExpired();
@@ -9356,7 +9543,6 @@ function App() {
   }
   Scrollbar.setTheme(scrollbarTheme);
   followLang();
-  watchUpdates();
   const trayChat = signal<TrayChat | null>(null);
   setupTray(trayChat);
   const menuChat = signal<MenuChat | null>(null);
@@ -9366,7 +9552,6 @@ function App() {
     toggleAppearance: toggleTheme,
     lang: lang(),
     setLang: pickLang,
-    checkForUpdates: () => void (promptForUpdate ? askForUpdate(false) : updates.check()),
     open: (url) => void openUrl(url).catch(() => {}),
   }));
   const ready = signal(false);

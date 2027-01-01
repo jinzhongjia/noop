@@ -4,7 +4,7 @@
  * pull request or a report.
  */
 import type { JSX, ScrollRef, VideoRef, ViewRef, ViewStyle } from "nsh";
-import { Clipboard, createAnimatedValue, effect, Image, keymap, openUrl, platform, reduceMotion, safeArea, Scroll, signal, Text, untracked, Video, View, windowSize } from "nsh";
+import { cleanup, Clipboard, createAnimatedValue, effect, Image, keymap, openUrl, platform, reduceMotion, safeArea, Scroll, signal, Text, untracked, Video, View, windowSize } from "nsh";
 import { Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious, ContextMenu, Dialog } from "nsh/base";
 import { FileDialog, isAvailable as hasWindow } from "nsh/desktop";
 import fs from "fs/promises";
@@ -40,7 +40,9 @@ export async function openMedia(items: MediaItem[], start = 0, from?: ViewRef) {
   let box: Box | undefined;
   if (from && !reduceMotion()) {
     // the opening waits for no answer: a thumbnail that is gone meanwhile just fades in
-    const m = await Promise.race([from.measure().catch(() => null), new Promise<null>((done) => setTimeout(() => done(null), 100))]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const m = await Promise.race([from.measure().catch(() => null), new Promise<null>((done) => { timer = setTimeout(() => done(null), 100); })]);
+    clearTimeout(timer);
     if (m && m.bounds.size.width > 0 && m.bounds.size.height > 0) box = { x: m.pagePosition.x, y: m.pagePosition.y, width: m.bounds.size.width, height: m.bounds.size.height };
   }
   viewing.set({ items, start: Math.min(Math.max(0, start), items.length - 1), from: box });
@@ -241,10 +243,13 @@ function Pager(props: { items: MediaItem[]; start: number; from?: Box }) {
 
   const broken = signal<Set<string>>(new Set());
   const copied = signal(false);
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(copyTimer));
   const copy = async () => {
     if (!copies || item().video || !(await copyImage(item().src))) return;
     copied.set(true);
-    setTimeout(() => copied.set(false), 1500);
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => copied.set(false), 1500);
   };
   const save = () => { if (saves) void saveMedia(item()); };
   // the Carousel's own arrow keys stop once a press on a button takes the focus from it

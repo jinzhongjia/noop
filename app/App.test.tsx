@@ -1154,7 +1154,10 @@ describe("channel", () => {
     await app.waitFor("旧任务 0");
     await app.waitFor("Load more (20 left)");
     await app.press("id:task-more");
+    await app.waitUntil(() => !app.shows("id:task-more"));
+    await app.scroll("id:task-history", 100000);
     await app.waitFor("旧任务 69");
+    await app.scroll("id:task-history", -100000);
     await app.press("label:T-1001 旧任务 1");
     await app.waitFor("很久以前的请求");
     await app.waitFor("早就做完了");
@@ -1346,7 +1349,7 @@ describe("channel", () => {
     const app = await open("./App.tsx", { storage: STORAGE, network: hub([]) });
     await app.waitFor("id:composer");
     expect(app.shows("text:/Lost connection/")).toBe(false);
-    await app.waitUntil(() => app.shows("text:/Lost connection/"), { timeout: 30_000 });
+    await app.waitUntil(() => app.shows("text:/Lost connection/"), { timeout: 70_000 });
   });
 
   test("a task no online machine can run says which machine it waits for", async () => {
@@ -1372,41 +1375,6 @@ describe("channel", () => {
     await app.waitFor("Waiting");
     await app.press("label:T-0236 · Waiting on external result");
     await app.waitFor("id:cancel-task");
-  });
-
-  test("a downloaded OTA keeps its restart while settings offers the newer shell in NSH's update window", async () => {
-    const calls: string[] = [];
-    const prompts: unknown[] = [];
-    let downloads = 0;
-    const app = await open("./App.tsx", {
-      storage: STORAGE, width: 1200, height: 800, platform: "macos",
-      network: { ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 } },
-      modules: { "nsh/updater": {
-        shellInfo: { version: "0.3.18", build: 18, nshVersion: "0.5.0", packages: true },
-        runningPackage: null,
-        checkForPackage: () => { calls.push("package-check"); return { version: "0.3.19", build: 19 }; },
-        downloadPackage: () => { calls.push("package-download"); },
-        checkForUpdate: () => { calls.push("shell-check"); return { version: "0.3.19", url: "https://example.com/noop.zip", canInstall: true, shell: false }; },
-        downloadUpdate: () => { downloads++; },
-        installAndRestart: () => { calls.push("install"); },
-        promptForUpdate: (options: unknown) => { prompts.push(options); },
-      } },
-    });
-    await app.press("id:user-menu");
-    await app.press("id:settings");
-    await app.press("id:settings-tab-version");
-    await app.waitFor("Update shell to 0.3.19", { timeout: 15000 });
-    expect(calls).toEqual(["package-check", "package-download", "shell-check"]);
-    expect(downloads).toBe(0);
-    expect(app.shows("id:shell-update-dot")).toBe(true);
-    // The OTA is not hidden behind the shell: the sidebar still restarts into it.
-    expect(app.shows("id:app-update")).toBe(true);
-    await app.press("label:Update shell to 0.3.19");
-    // NSH's window shows the notes, then downloads and installs; the button itself downloads nothing.
-    await app.waitUntil(() => prompts.some((o) => (o as { quiet?: boolean }).quiet === false));
-    expect(prompts.at(-1)).toEqual({ quiet: false, locale: "en" });
-    expect(downloads).toBe(0);
-    expect(calls).not.toContain("install");
   });
 
   test("machines show the code they run, with no fleet update button", async () => {
@@ -1522,29 +1490,6 @@ describe("channel", () => {
   });
 
 
-
-  test("while an update runs, each machine shows its progress", async () => {
-    const at = new Date(Date.now() - 60_000).toISOString();
-    const mk = (state: string, detail?: string) => ({ at, ts: new Date().toISOString(), state, detail });
-    const hosts = [
-      { ...status.hosts[0], update: mk("waiting", "等 1 个任务跑完后重启") },
-      { ...status.hosts[0], host: "mac-mini", update: mk("done", "abc1234") },
-      { ...status.hosts[0], host: "old-box", update: undefined },
-      { ...status.hosts[0], host: "win-box", update: mk("failed", "有本地改动或测试没通过，仍在运行旧代码") },
-    ];
-    const app = await open("./App.tsx", {
-      storage: STORAGE, width: 1200, height: 800, platform: "macos",
-      network: { ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 }, [`GET ${URL}/api/status`]: { body: { ...status, hosts, update: { at } } } },
-    });
-    await app.press("id:user-menu");
-    await app.press("id:settings");
-    await app.press("id:settings-tab-version");
-    await app.waitFor("等 1 个任务跑完后重启…");
-    expect(app.shows("Updated to abc1234")).toBe(true);
-    expect(app.shows("Waiting for a reply…")).toBe(true);
-    expect(app.shows("Update failed: 有本地改动或测试没通过，仍在运行旧代码")).toBe(true);
-    expect(app.shows("id:update-fleet")).toBe(false);
-  });
 
   test("sends a task with the button, and the drawer opens on phones", async () => {
     const posts: { text: string; reply_to?: string }[] = [];

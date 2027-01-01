@@ -11,7 +11,7 @@ import { platform, Text, View } from "nsh";
 import { Button as BaseButton, Radio, RadioGroup } from "nsh/base";
 import { isLiquidMac } from "./glass";
 import { Icon, type IconName } from "./icons";
-import { alpha, colors, isDark } from "./theme";
+import { alpha, colors, focusRing, isDark } from "./theme";
 import { corner, duration, touch } from "./tokens";
 
 /** Subtle inset hairline between rows inside a settings card. */
@@ -83,6 +83,7 @@ export function SettingsRow(props: {
       onPress={props.disabled ? undefined : props.onPress}
       hoverStyle={props.onPress && !props.disabled ? { backgroundColor: colors.glassHover } : undefined}
       activeStyle={props.onPress && !props.disabled ? { backgroundColor: colors.glassPressed } : undefined}
+      focusVisibleStyle={props.onPress && !props.disabled ? focusRing() : undefined}
       style={{
         minHeight: touch ? (props.description ? 54 : 46) : props.description ? 46 : 39,
         flexDirection: "row",
@@ -133,6 +134,7 @@ export function SettingsNavPill(props: {
       onPress={onPress}
       hoverStyle={disabled ? undefined : { backgroundColor: colors.glassHover }}
       activeStyle={disabled ? undefined : { backgroundColor: colors.glassPressed }}
+      focusVisibleStyle={disabled ? undefined : focusRing()}
       style={{
         width: 28,
         height: 28,
@@ -245,6 +247,7 @@ export function SettingsItem(props: { first?: boolean; testID?: string; style?: 
       role={props.onPress ? "button" : undefined}
       hoverStyle={props.onPress ? { backgroundColor: colors.glassHover } : undefined}
       activeStyle={props.onPress ? { backgroundColor: colors.glassPressed } : undefined}
+      focusVisibleStyle={props.onPress ? focusRing() : undefined}
       style={{
         minHeight: touch ? 46 : 39,
         gap: 10,
@@ -282,6 +285,7 @@ export function SettingsChoices(props: { label: string; choices: SettingsChoice[
             accessibilityLabel={c().label}
             hoverStyle={{ backgroundColor: colors.glassHover }}
             activeStyle={{ backgroundColor: colors.glassPressed }}
+            focusVisibleStyle={focusRing()}
             style={{
               minHeight: touch ? 44 : 38,
               flexDirection: "row",

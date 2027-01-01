@@ -120,8 +120,8 @@ function PrVerdictPill(props: { pr: PrItem }) {
   };
   const rcLabel = () =>
     isStaleRc(props.pr)
-      ? L(`Request Changes · ${props.pr.staleRcDays}d`, `Request Changes · ${props.pr.staleRcDays}天`)
-      : "Request Changes";
+      ? L(`Request Changes · ${props.pr.staleRcDays}d`, `需要修改 · ${props.pr.staleRcDays} 天`)
+      : L("Request Changes", "需要修改");
   const pill = (bg: string, fg: string, icon: Parameters<typeof Icon>[0]["name"] | null, label: string) => (
     <View
       style={{
@@ -143,8 +143,8 @@ function PrVerdictPill(props: { pr: PrItem }) {
   );
   return (
     <>
-      <If when={kind() === "draft"}>{pill(alpha(colors.text, 0.06), colors.muted, null, "Draft")}</If>
-      <If when={kind() === "approved"}>{pill(tints.up, colors.up, "check-circle", "Approved")}</If>
+      <If when={kind() === "draft"}>{pill(alpha(colors.text, 0.06), colors.muted, null, L("Draft", "草稿"))}</If>
+      <If when={kind() === "approved"}>{pill(tints.up, colors.up, "check-circle", L("Approved", "已通过"))}</If>
       <If when={kind() === "rc"}>{pill(tints.danger, colors.danger, "x-circle", rcLabel())}</If>
       <If when={kind() === "decision"}>{pill(tints.warn, colors.warn, "clock", L("Needs call", "待拍板"))}</If>
     </>
@@ -159,7 +159,7 @@ function RepoLink(props: { label: string; active: boolean; onPress: () => void }
       accessibilityState={{ selected: props.active }}
       onPress={props.onPress}
       hoverStyle={{ opacity: 0.85 }}
-      focusStyle={focusRing()}
+      focusVisibleStyle={focusRing()}
       style={{ paddingVertical: 2, paddingHorizontal: 6, borderRadius: 5, backgroundColor: props.active ? alpha(colors.text, 0.07) : "transparent", cursor: "default" }}
     >
       <Text style={{ fontSize: 12, fontWeight: props.active ? "600" : "400", color: props.active ? colors.text : colors.faint }}>
@@ -188,7 +188,7 @@ function EvidenceRow(props: {
       onPress={props.onPress}
       hoverStyle={props.onPress ? { backgroundColor: colors.glassHover } : undefined}
       activeStyle={props.onPress ? { backgroundColor: colors.glassPressed } : undefined}
-      focusStyle={props.onPress ? focusRing() : undefined}
+      focusVisibleStyle={props.onPress ? focusRing() : undefined}
       style={{
         minHeight: touch ? 52 : 48,
         paddingHorizontal: 16,
@@ -541,7 +541,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
         onPress={() => pickPr(pr().id)}
         hoverStyle={isSel() ? undefined : { backgroundColor: alpha(colors.text, isDark() ? 0.045 : 0.03) }}
         activeStyle={{ backgroundColor: alpha(colors.text, isDark() ? 0.12 : 0.085) }}
-        focusStyle={focusRing()}
+        focusVisibleStyle={focusRing()}
         style={{
           flexDirection: "row",
           alignItems: "flex-start",
@@ -921,7 +921,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
               role="button"
               onPress={() => b.onOpenTask(pr().activeTask!.id)}
               hoverStyle={{ opacity: 0.92 }}
-              focusStyle={focusRing()}
+              focusVisibleStyle={focusRing()}
               style={{
                 flexDirection: "row",
                 alignItems: "center",
@@ -995,7 +995,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                     <View
                       role="button"
                       onPress={() => descExpanded.set(!descExpanded())}
-                      focusStyle={focusRing()}
+                      focusVisibleStyle={focusRing()}
                       style={{ cursor: "default" }}
                     >
                       <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.accent }}>
@@ -1011,7 +1011,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
               <View
                 role="button"
                 onPress={() => roundsExpanded.set(!roundsExpanded())}
-                focusStyle={focusRing()}
+                focusVisibleStyle={focusRing()}
                 style={{ cursor: "default" }}
               >
                 <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.muted }}>
@@ -1028,7 +1028,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                   {(r) => (
                     <View style={{ paddingLeft: 12, borderLeftWidth: 2, borderLeftColor: colors.line, gap: 2 }}>
                       <Text style={{ fontSize: 12, color: colors.faint }}>
-                        {`${r().date}${r().round ? ` · Round ${r().round}` : ""}`}
+                        {`${r().date}${r().round ? ` · ${L(`Round ${r().round}`, `第 ${r().round} 轮`)}` : ""}`}
                       </Text>
                       <Text style={{ fontSize: 13, lineHeight: 19, color: colors.muted }}>{cleanProse(r().summary)}</Text>
                     </View>
@@ -1107,7 +1107,9 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                           tint={c().status === "passed" ? colors.up : c().status === "failed" ? colors.danger : colors.pending}
                         />
                         <Text style={{ flex: 1, fontSize: 12.5, color: c().status === "failed" ? colors.text : colors.muted, numberOfLines: 1 }}>{c().name}</Text>
-                        <Text style={{ fontSize: 11.5, color: colors.faint }}>{c().status}</Text>
+                        <Text style={{ fontSize: 11.5, color: colors.faint }}>
+                          {c().status === "passed" ? L("passed", "通过") : c().status === "failed" ? L("failed", "失败") : c().status === "pending" ? L("pending", "进行中") : c().status}
+                        </Text>
                       </View>
                     )}
                   </Each>
@@ -1199,7 +1201,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                   accessibilityLabel={L("Merge pull request", "合并 PR")}
                   onPress={() => !(pr().isDraft || !!busyOp()) && openMergeConfirm(pr())}
                   activeStyle={{ transform: [{ scale: 0.98 }], opacity: 0.88 }}
-                  focusStyle={focusRing()}
+                  focusVisibleStyle={focusRing()}
                   style={{
                     minWidth: 112,
                     height: touch ? 38 : 34,
@@ -1255,7 +1257,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                   onMouseLeave={() => splitHover.set(null)}
                   hoverStyle={{ backgroundColor: isDark() ? "rgba(0,0,0,0.10)" : "rgba(255,255,255,0.14)" }}
                   activeStyle={{ opacity: 0.82 }}
-                  focusStyle={focusRing()}
+                  focusVisibleStyle={focusRing()}
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
@@ -1303,7 +1305,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                       onMouseLeave={() => splitHover.set(null)}
                       hoverStyle={{ backgroundColor: isDark() ? "rgba(0,0,0,0.10)" : "rgba(255,255,255,0.14)" }}
                       activeStyle={{ opacity: 0.78 }}
-                      focusStyle={focusRing()}
+                      focusVisibleStyle={focusRing()}
                       style={{
                         height: "100%",
                         paddingLeft: 8,
@@ -1347,7 +1349,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                   testID="pr-more-btn"
                   accessibilityLabel={L("More actions", "更多操作")}
                   activeStyle={{ transform: [{ scale: 0.96 }] }}
-                  focusStyle={focusRing()}
+                  focusVisibleStyle={focusRing()}
                   style={{
                     width: touch ? 38 : 34,
                     height: touch ? 38 : 34,
@@ -1674,14 +1676,14 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                   grow
                   pill
                   variant={overrideTarget() === "changes_requested" ? "danger" : "secondary"}
-                  label="Request Changes"
+                  label={L("Request Changes", "需要修改")}
                   onPress={() => overrideTarget.set("changes_requested")}
                 />
                 <Button
                   grow
                   pill
                   variant={overrideTarget() === "approved" ? "success" : "secondary"}
-                  label="Approved"
+                  label={L("Approved", "已通过")}
                   onPress={() => overrideTarget.set("approved")}
                 />
               </View>

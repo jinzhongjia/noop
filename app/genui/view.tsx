@@ -10,7 +10,7 @@ import { Area, Bar, Grid, Line, Pie, Plot, PlotAxis } from "nsh/base/plot";
 import { isElementNode, resolveStateField, type ActionEvent, type ElementNode } from "@openuidev/lang-core";
 import { createRendererRuntime } from "@openuidev/lang-core/runtime";
 import { L } from "../i18n";
-import { alpha, Badge, Button, chart, colors, corner, Icon, Input as TextField, radius, seeThrough, size, sliderFill, sliderLook, sliderValueClass, sliderValueStyle, space, tints, touch, type BadgeVariant, type ButtonVariant } from "../ui";
+import { alpha, Badge, Button, chart, colors, corner, focusRing, Icon, Input as TextField, radius, seeThrough, size, sliderFill, sliderLook, sliderValueClass, sliderValueStyle, space, tints, touch, type BadgeVariant, type ButtonVariant } from "../ui";
 import { cardTitle } from "./blocks";
 import { normalize } from "./check";
 import { programMarkdown } from "./fallback";
@@ -33,6 +33,8 @@ type Ctx = {
   /** Answered: the card is a record of the reply, its fields read-only until the owner changes the answer. */
   frozen: () => boolean;
   fields: Map<string, FieldEntry>;
+  /** Per-tree counter for positional keys of unnamed input fields. */
+  seq?: number;
   send: (message: string, scope?: { form?: string; notes?: string[]; fields?: boolean }) => void;
   markdown: (text: string) => JSX.Element;
 };
@@ -74,6 +76,51 @@ export function GenUi(props: GenUiProps) {
 }
 
 const STATE_KEY = (id: string) => `genui:${id}`;
+const DRAFTS_KEY = "genui.__drafts";
+const DRAFT_MAX = 50;
+const DRAFT_TTL_MS = 30 * 86_400_000;
+type DraftMeta = { id: string; at: number };
+let draftMeta: DraftMeta[] | null = null;
+let draftMetaLoading: Promise<void> | null = null;
+async function loadDraftMeta(): Promise<DraftMeta[]> {
+  if (draftMeta) return draftMeta;
+  if (!draftMetaLoading) {
+    draftMetaLoading = Promise.resolve().then(async () => {
+      try {
+        const raw = await Storage.getItem(DRAFTS_KEY);
+        const parsed = JSON.parse(raw ?? "[]");
+        draftMeta = Array.isArray(parsed) ? parsed.filter((x: unknown): x is DraftMeta => !!x && typeof (x as DraftMeta).id === "string" && typeof (x as DraftMeta).at === "number") : [];
+      } catch {
+        draftMeta = [];
+      }
+    });
+  }
+  await draftMetaLoading;
+  return draftMeta ?? [];
+}
+/** Remember a live draft and prune old or excess `genui:*` keys (bounded LRU/TTL). */
+async function rememberDraft(id: string) {
+  try {
+    const prev = await loadDraftMeta();
+    const now = Date.now();
+    const next = [{ id, at: now }, ...prev.filter((x) => x.id !== id)];
+    const expired = next.filter((x) => now - x.at > DRAFT_TTL_MS);
+    const live = next.filter((x) => now - x.at <= DRAFT_TTL_MS);
+    const keep = live.slice(0, DRAFT_MAX);
+    for (const x of [...expired, ...live.slice(DRAFT_MAX)]) void Storage.removeItem(STATE_KEY(x.id)).catch(() => {});
+    draftMeta = keep;
+    await Storage.setItem(DRAFTS_KEY, JSON.stringify(keep)).catch(() => {});
+  } catch {}
+}
+async function forgetDraft(id: string) {
+  try {
+    const prev = await loadDraftMeta();
+    const next = prev.filter((x) => x.id !== id);
+    if (next.length === prev.length) return;
+    draftMeta = next;
+    await Storage.setItem(DRAFTS_KEY, JSON.stringify(next)).catch(() => {});
+  } catch {}
+}
 
 function CardRuntime(props: GenUiProps) {
   const program = normalize(props.program);
@@ -92,7 +139,10 @@ function CardRuntime(props: GenUiProps) {
       onStateUpdate: (state) => {
         // what the owner set but has not sent yet survives a restart (this device only)
         clearTimeout(saveTimer);
-        saveTimer = setTimeout(() => void Storage.setItem(STATE_KEY(props.id), JSON.stringify(state)).catch(() => {}), 400);
+        saveTimer = setTimeout(() => {
+          void Storage.setItem(STATE_KEY(props.id), JSON.stringify(state)).catch(() => {});
+          void rememberDraft(props.id);
+        }, 400);
       },
       onError: () => {},
     }),
@@ -144,7 +194,10 @@ function CardRuntime(props: GenUiProps) {
       await props.onSend!(r.text);
       sent.set(stripMark(r.text));
       reopened.set(false);
+      clearTimeout(saveTimer);
+      saveTimer = undefined;
       void Storage.removeItem(STATE_KEY(props.id)).catch(() => {});
+      void forgetDraft(props.id);
     } catch (err) {
       problem.set(String((err as Error)?.message ?? err));
     } finally {
@@ -184,7 +237,7 @@ function Fallback(props: { program: string; markdown: (t: string) => JSX.Element
   return (
     <View testID="genui-fallback" style={{ gap: 8, padding: 14, borderRadius: radius.card, borderWidth: 1, borderColor: alpha(colors.text, 0.08) }}>
       <If when={md}>{props.markdown(md)}</If>
-      <View role="button" onPress={() => open.update((o) => !o)} style={{ flexDirection: "row", alignItems: "center", gap: 6, cursor: "pointer" }}>
+      <View role="button" onPress={() => open.update((o) => !o)} focusVisibleStyle={focusRing()} style={{ flexDirection: "row", alignItems: "center", gap: 6, cursor: "pointer" }}>
         <Icon name={open() ? "chevron-up" : "chevron-down"} size={13} tint={colors.faint} />
         <Text style={{ fontSize: 12, color: colors.faint }}>{L("This card couldn’t be drawn: show its source", "这张卡片无法绘制：查看源码")}</Text>
       </View>
@@ -275,8 +328,8 @@ function draw(kind: string, node: Get, ctx: Ctx): JSX.Element {
 function StackView(props: { node: Get; ctx: Ctx }) {
   const p = () => propsOf(props.node);
   const gap = () => ({ s: 6, m: 12, l: 20 } as Record<string, number>)[p().gap ?? "m"] ?? 12;
-  const row = p().direction === "row";
-  return row
+  const row = () => p().direction === "row";
+  return row()
     ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: gap(), alignItems: "stretch" }}>
         <Each of={(Array.isArray(p().children) ? p().children : []) as unknown[]} key="index">
           {(item) => <View style={{ flexGrow: 1, flexBasis: touch ? 140 : 160, minWidth: 0 }}><NodeView node={item} ctx={props.ctx} /></View>}
@@ -290,7 +343,7 @@ function SectionView(props: { node: Get; ctx: Ctx }) {
   const open = signal(!untracked(p).collapsed);
   return (
     <View style={{ gap: 10 }}>
-      <View role="button" accessibilityLabel={str(p().title)} onPress={() => open.update((o) => !o)} style={{ flexDirection: "row", alignItems: "center", gap: 6, cursor: "pointer" }}>
+      <View role="button" accessibilityLabel={str(p().title)} onPress={() => open.update((o) => !o)} focusVisibleStyle={focusRing()} style={{ flexDirection: "row", alignItems: "center", gap: 6, cursor: "pointer" }}>
         <Icon name={open() ? "chevron-down" : "chevron"} size={14} tint={colors.muted} />
         <Text style={{ fontSize: 14, fontWeight: "600", color: colors.text }}>{str(p().title)}</Text>
       </View>
@@ -308,7 +361,7 @@ function TabsView(props: { node: Get; ctx: Ctx }) {
       <View role="tablist" style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, borderBottomWidth: 0.5, borderBottomColor: alpha(colors.text, 0.12) }}>
         <Each of={tabs()} key="index">
           {(t, i) => (
-            <View role="tab" testID={`genui-tab-${i()}`} accessibilityLabel={str(t().label)} onPress={() => at.set(i())}
+            <View role="tab" testID={`genui-tab-${i()}`} accessibilityLabel={str(t().label)} onPress={() => at.set(i())} focusVisibleStyle={focusRing()}
               style={{ cursor: "pointer", paddingHorizontal: 10, paddingVertical: 7, marginBottom: -0.5, borderBottomWidth: 2, borderBottomColor: at() === i() ? colors.accent : "transparent" }}>
               <Text style={{ fontSize: 13.5, fontWeight: at() === i() ? "600" : "400", color: at() === i() ? colors.text : colors.muted }}>{str(t().label)}</Text>
             </View>
@@ -377,7 +430,7 @@ function LinkView(props: { node: Get }) {
   const p = () => propsOf(props.node);
   const ok = () => /^https:\/\//i.test(str(p().url));
   return (
-    <View role="link" accessibilityLabel={str(p().label)} onPress={() => ok() && void openUrl(str(p().url)).catch(() => {})} style={{ alignSelf: "flex-start", cursor: ok() ? "pointer" : "default" }}>
+    <View role="link" accessibilityLabel={str(p().label)} onPress={() => ok() && void openUrl(str(p().url)).catch(() => {})} focusVisibleStyle={ok() ? focusRing() : undefined} style={{ alignSelf: "flex-start", cursor: ok() ? "pointer" : "default" }}>
       <Text style={{ fontSize: 14, color: ok() ? token("link") : colors.muted, textDecorationLine: "underline", textDecorationColor: token("link-underline") }}>{`${str(p().label)}${hostOf(str(p().url)) ? ` (${hostOf(str(p().url))})` : ""}`}</Text>
     </View>
   );
@@ -402,7 +455,11 @@ function TableView(props: { node: Get }) {
   const cols = () => (Array.isArray(p().columns) ? p().columns : []) as unknown[];
   const rows = () => (Array.isArray(p().rows) ? p().rows : []) as unknown[][];
   const minW = () => Math.max(1, cols().length) * (touch ? 96 : 110);
-  const numeric = (i: number) => rows().length > 0 && rows().every((r) => r?.[i] == null || r[i] === "" || typeof r[i] === "number" || /^[-+]?[\d,.]+\s*%?$/.test(str(r[i])));
+  const numericCols = computed(() => {
+    const rs = rows();
+    return cols().map((_, i) => rs.length > 0 && rs.every((r) => r?.[i] == null || r[i] === "" || typeof r[i] === "number" || /^[-+]?[\d,.]+\s*%?$/.test(str(r[i]))));
+  });
+  const numeric = (i: number) => numericCols()[i] ?? false;
   const cell = (v: unknown, i: number, head = false): JSX.Element => (
     <Text style={{ flex: 1, minWidth: 0, fontSize: head ? 12 : 13.5, lineHeight: 19, fontWeight: head ? "600" : "400", color: head ? colors.muted : colors.text, textAlign: numeric(i) ? "right" : "left", fontVariant: ["tabular-nums"] }}>{str(v)}</Text>
   );
@@ -473,7 +530,7 @@ function ChartView(props: { node: Get }) {
   return (
     <View style={{ gap: 8 }} accessibilityLabel={str(p().title)}>
       <If when={p().title}><Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.text }}>{`${str(p().title)}${p().unit ? ` (${str(p().unit)})` : ""}`}</Text></If>
-      {((t) => untracked(plot))(type() + labels().length + series().length)}
+      {plot()}
       <If when={legend().length}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
           <Each of={legend()} key="index">
@@ -728,7 +785,7 @@ function problemOf(label: string, value: unknown, rules: Props | undefined): str
   if (typeof rules.maxLength === "number" && s.length > rules.maxLength) return L(`${label} takes at most ${rules.maxLength} characters.`, `「${label}」最多 ${rules.maxLength} 个字。`);
   if (typeof rules.min === "number" && parseFloat(s) < rules.min) return L(`${label} must be at least ${rules.min}.`, `「${label}」不能小于 ${rules.min}。`);
   if (typeof rules.max === "number" && parseFloat(s) > rules.max) return L(`${label} must be at most ${rules.max}.`, `「${label}」不能大于 ${rules.max}。`);
-  if (typeof rules.pattern === "string") { try { if (!new RegExp(rules.pattern).test(s)) return L(`${label} is not in the expected form.`, `「${label}」格式不对。`); } catch {} }
+  if (typeof rules.pattern === "string" && rules.pattern.length <= 200) { try { if (!new RegExp(rules.pattern).test(s)) return L(`${label} is not in the expected form.`, `「${label}」格式不对。`); } catch {} }
   return null;
 }
 
@@ -738,13 +795,15 @@ function problemOf(label: string, value: unknown, rules: Props | undefined): str
  */
 function useField(node: Get, ctx: Ctx, type: string) {
   const p = () => propsOf(node);
-  const name = str(untracked(p).name) || type.toLowerCase();
+  const rawName = str(untracked(p).name);
+  const name = rawName || type.toLowerCase();
   const field = () => {
     const v = ctx.view();
     return resolveStateField<unknown>(name, p().value, v.store, v.evaluationContext, (n) => v.getFieldValue(ctx.form, n), (n, val) => v.setFieldValue(ctx.form, type, n, val));
   };
   const shown = signal(false);
-  const key = `${ctx.form ?? ""}/${name}`;
+  const seq = rawName ? 0 : (ctx.seq = (ctx.seq ?? 0) + 1);
+  const key = `${ctx.form ?? ""}/${rawName ? name : `${name}@${seq}`}`;
   ctx.fields.set(key, {
     get label() { return str(untracked(p).label) || name; },
     form: ctx.form,
@@ -814,7 +873,7 @@ function Chips(props: { options: unknown[]; value: () => unknown; onPick: (v: un
           const on = () => chosen(v());
           return (
             <View role={props.multi ? "checkbox" : "radio"} testID={`genui-opt-${props.name}-${v()}`} accessibilityLabel={optLabel(o())} accessibilityState={{ checked: on(), disabled: props.locked() }}
-              onPress={() => pick(v())} hoverStyle={{ borderColor: alpha(colors.text, 0.3) }}
+              onPress={() => pick(v())} hoverStyle={{ borderColor: alpha(colors.text, 0.3) }} focusVisibleStyle={props.locked() ? undefined : focusRing()}
               style={{ cursor: props.locked() ? "default" : "pointer", flexDirection: "row", alignItems: "center", gap: 8, minHeight: detailed() ? 44 : size.controlSm + 4, paddingHorizontal: 12, paddingVertical: detailed() ? 10 : 4,
                 borderRadius: detailed() ? radius.inset : corner.field, borderWidth: 1, borderColor: on() ? alpha(colors.info, 0.55) : alpha(colors.text, 0.14), backgroundColor: on() ? alpha(colors.info, 0.08) : "transparent" }}>
               <If when={props.multi || detailed()}>
@@ -849,6 +908,7 @@ function CheckboxView(props: { node: Get; ctx: Ctx }) {
   return (
     <FieldFrame error={f.error()}>
       <View role="checkbox" testID={`genui-field-${f.name}`} accessibilityLabel={str(f.p().label)} accessibilityState={{ checked: on() }} onPress={() => !props.ctx.frozen() && f.field().setValue(!on())}
+        focusVisibleStyle={props.ctx.frozen() ? undefined : focusRing()}
         style={{ cursor: "pointer", flexDirection: "row", alignItems: "center", gap: 8, alignSelf: "flex-start", minHeight: touch ? 36 : 24 }}>
         <View style={{ width: 18, height: 18, borderRadius: 5, borderWidth: 1.5, borderColor: on() ? colors.info : alpha(colors.text, 0.3), backgroundColor: on() ? colors.info : "transparent", alignItems: "center", justifyContent: "center" }}>
           <If when={on()}><Icon name="check" size={12} tint={colors.onAccent} weight={3} /></If>
@@ -905,6 +965,7 @@ function FollowUpsView(props: { node: Get; ctx: Ctx }) {
         {(t) => (
           <View role="button" testID={`genui-followup-${t()}`} accessibilityLabel={t()} accessibilityState={{ disabled: props.ctx.locked() }} onPress={() => !props.ctx.locked() && props.ctx.send(t(), { fields: false })}
             hoverStyle={{ backgroundColor: alpha(colors.text, 0.08) }}
+            focusVisibleStyle={props.ctx.locked() ? undefined : focusRing()}
             style={{ cursor: props.ctx.locked() ? "default" : "pointer", opacity: props.ctx.locked() ? 0.5 : 1, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 14, backgroundColor: alpha(colors.text, 0.05) }}>
             <Icon name="reply" size={12} tint={colors.muted} />
             <Text style={{ fontSize: 13, color: colors.text }}>{t()}</Text>
