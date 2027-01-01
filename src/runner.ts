@@ -6,7 +6,7 @@ import { usesTaskTmp } from "./tasktmp";
 import { quietLimitMinutes, stallCheck, suspendedMs } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import type { WaitReason } from "./waits";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { codexMessage, codexTurnError } from "./codex-output";
 import { opencodeAgents, opencodeMessage, opencodeMessages, opencodePermissionDoc, opencodeStep, opencodeTurnError } from "./opencode-output";
 import { agyDenies, agyEvent, agyInput, agyMessages, agyModel, agySettings } from "./agy-output";
@@ -14,9 +14,11 @@ import { acpMessages } from "./acp-run";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, configuredWorkDirs, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, unshim, readTail, recentJournal, taskJournal, signature, which,
+  type Cfg, type PlanItem, AGENT_CLIS, HOME_DIR, L, P, ROOT, agentActivity, agentName, atFollowupLimit, configuredWorkDirs, executionModel, hostAllowsCli, precedents, readPolicies, readMemory, readIf, roleChain, stripHubEnv, unshim, readTail, recentJournal, taskJournal, signature, which,
   promptStdin,
 } from "./core";
+import { spawnBounded } from "./spawn";
+import { redact } from "./redact";
 import { approvalPrompt, claudeDisallowed, opencodeDenies } from "./gates";
 import { devinRunConfig, devinUserConfig, type DevinPolicy } from "./devin-config";
 import { selfCommand } from "./self";
@@ -127,7 +129,7 @@ The owner reads a short Briefing of conclusions in order. Tasks the owner starte
 /** `skills`: names Codex would load from a `$name` in this text (see `unmentionSkills`); the task itself keeps its `$`.
  *  `rules`: the rules.md this run loads by itself (loadedRules); what is in it is not repeated here. */
 export function buildPrompt(meta: Record<string, string>, body: string, cfg: Cfg, resourceNote = "", limits = runLimits(cfg),
-  skills = codexSkillNames(meta.workspace || ROOT), rules = ""): string {
+  skills: Set<string> = new Set(), rules = ""): string {
   const agent = meta.agent || "lead";
   const host = meta.claimed_by || "?";
   const precedentsSection = agent === "chief-of-staff" || agent === "architect"
@@ -288,10 +290,7 @@ export function cliCommand(cli: string, cfg: Cfg, gateOverride = false, mcpArgs:
   throw new Error(`unknown cli ${cli}`);
 }
 
-/** Build the argv for a native session resume (Claude, OpenCode or Codex). */
-export function resumeCommand(cli: string, cfg: Cfg, resumeSessionId: string, gateOverride = false, mcpArgs: string[] = [], systemPromptFile?: string): string[] {
-  return cliCommand(cli, cfg, gateOverride, mcpArgs, { resumeSessionId, systemPromptFile });
-}
+
 /** Codex loads every installed skill a `$name` token names, anywhere in its prompt and backticks or not
  *  (codex-rs/skills/src/mentions.rs). Hub text goes into every run, so one note quoting `$some-skill` would load that
  *  skill into every Codex task: drop the `$` before installed skill names there. Other `$` tokens (shell variables) stay. */
@@ -304,7 +303,18 @@ export function unmentionSkills(text: string, skills: Set<string>): string {
 /** The skill names Codex can load for a run in `cwd`: user, system, admin and repo skills (`.agents/skills` and
  *  `.codex/skills` from the cwd up), and plugin skills, which are named `<plugin>:<skill>`.
  *  shortcut: reads the daemon's CODEX_HOME, not a rotated account's; pass that home here if their skills ever differ. */
+const skillCache = new Map<string, { key: string; names: Set<string> }>();
 export function codexSkillNames(cwd: string, codexHome = process.env.CODEX_HOME ?? join(homedir(), ".codex"), home = homedir()): Set<string> {
+  const roots = [join(codexHome, "skills"), join(home, ".agents", "skills"), "/etc/codex/skills"];
+  for (let d = resolve(cwd); ; d = dirname(d)) {
+    roots.push(join(d, ".agents", "skills"), join(d, ".codex", "skills"));
+    if (d === dirname(d)) break;
+  }
+  const cache = join(codexHome, "plugins", "cache"); // <marketplace>/<plugin>/<version>/skills/…/SKILL.md
+  const ck = `${cwd}|${codexHome}|${home}`;
+  const stamp = [...roots, cache].map((p) => { try { const st = statSync(p); return `${p}:${st.mtimeMs}:${st.size}`; } catch { return `${p}:-`; } }).join("|");
+  const hit = skillCache.get(ck);
+  if (hit?.key === stamp) return hit.names;
   const names = new Set<string>();
   const ls = (dir: string) => { try { return readdirSync(dir, { withFileTypes: true }); } catch { return []; } };
   const walk = (dir: string, depth: number, prefix = "") => {
@@ -318,14 +328,9 @@ export function codexSkillNames(cwd: string, codexHome = process.env.CODEX_HOME 
       else if (depth > 0 && (e.isDirectory() || e.isSymbolicLink())) walk(p, depth - 1, prefix);
     }
   };
-  const roots = [join(codexHome, "skills"), join(home, ".agents", "skills"), "/etc/codex/skills"];
-  for (let d = resolve(cwd); ; d = dirname(d)) {
-    roots.push(join(d, ".agents", "skills"), join(d, ".codex", "skills"));
-    if (d === dirname(d)) break;
-  }
   for (const r of roots) walk(r, 3);
-  const cache = join(codexHome, "plugins", "cache"); // <marketplace>/<plugin>/<version>/skills/…/SKILL.md
   for (const m of ls(cache)) for (const p of ls(join(cache, m.name))) walk(join(cache, m.name, p.name), 5, `${p.name}:`);
+  skillCache.set(ck, { key: stamp, names });
   return names;
 }
 
@@ -533,13 +538,18 @@ export async function mcpLaunch(cli: string, cfg: Cfg, secrets?: Record<string, 
   if (cli === "opencode") return opencodeMcpLaunch(list, env);
   const dir = join(HOME_DIR, "run");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // a file left by a daemon that died mid-run: older than any run can last. Only Noop's own temp files are touched
+  // (models.json, agents.json and other live files in run/ stay).
+  for (const f of readdirSync(dir)) try {
+    if (!/^(mcp-|prompt-|devin-|agy-)/.test(f)) continue;
+    const p = join(dir, f);
+    if (Date.now() - statSync(p).mtimeMs > 86_400_000) rmSync(p, { force: true, recursive: true });
+  } catch {}
   if (cli === "devin" || cli === "agy") { // ACP session/new takes them (src/acp-run.ts --mcp)
     const file = join(dir, `mcp-${crypto.randomUUID()}.json`);
     writeFileSync(file, JSON.stringify(acpMcpServers(list, env)), { mode: 0o600 });
     return { args: ["--mcp", file], env: {}, file };
   }
-  // a file left by a daemon that died mid-run: older than any run can last
-  for (const f of readdirSync(dir)) try { const p = join(dir, f); if (Date.now() - statSync(p).mtimeMs > 86_400_000) rmSync(p, { force: true, recursive: true }); } catch {}
   const file = join(dir, `mcp-${crypto.randomUUID()}.json`);
   writeFileSync(file, claudeMcpConfig(list, env), { mode: 0o600 });
   return { args: ["--mcp-config", file], env: {}, file };
@@ -572,7 +582,7 @@ export type RunAgentOpts = {
  *  The empty-completion rerun (`retryEmpty` false) is the same run: no second snapshot. */
 export async function runAgent(cli: string, prompt: string, cwd: string, cfg: Cfg, logFile: string, gateOverride = false,
   extraEnv: Record<string, string> = {}, retryEmpty = true, account?: Account, opts?: RunAgentOpts): Promise<string> {
-  const id = retryEmpty ? logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1] : undefined;
+  const id = retryEmpty ? basename(logFile).match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1] : undefined;
   const dir = cwd.replace(/^~/, homedir());
   const after = id && !opts?.skipSnapshot && existsSync(dir) ? await beginRunSnapshot(id, dir) : undefined;
   try { return await runAgentInner(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, retryEmpty, account, opts); }
@@ -590,22 +600,23 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   const timeoutMs = (cfg.clis?.timeout_minutes ?? 60) * 60_000;
   const dir = cwd.replace(/^~/, homedir());
   if (cli === "opencode" && !Array.isArray(cfg.clis?.opencode?.command))
-    mcp.env = opencodeEnv(cfg, gateOverride, mcp.env, opencodeAgents(existsSync(dir) ? dir : ROOT, { ...process.env, ...mcp.env, ...extraEnv }));
+    mcp.env = opencodeEnv(cfg, gateOverride, mcp.env, await opencodeAgents(existsSync(dir) ? dir : ROOT, { ...process.env, ...mcp.env, ...extraEnv }));
   // before the spawn: a throw after it would leave the agent running with no timeout, stall watch or drained pipes
   mkdirSync(P("logs", "runs"), { recursive: true });
   // a measurement holds this host (src/bench.ts): a new agent would run unpaused through it, so start after it
   while (leaseHeld()) await Bun.sleep(2000);
   const input = promptStdin(cli === "agy" && cmd.includes("--input-format") ? agyInput(prompt) : prompt);
-  const proc = Bun.spawn(scoped(prioritized(unshim(cmd), cfg), `${logFile.split("/").pop()!.replace(/\.log$/, "")}-${Date.now()}`), {
+  const proc = Bun.spawn(scoped(prioritized(unshim(cmd), cfg), `${basename(logFile).replace(/\.log$/, "")}-${Date.now()}`), {
     cwd: existsSync(dir) ? dir : ROOT, stdin: input.stdin, stdout: "pipe", stderr: "pipe",
     // Claude -p stops background subagents 10 min after the last turn; our own run limit bounds the run instead
     // NOOP_MODEL: the run's model, for signatures the agent's commands add (`noop slack reply`)
-    env: { ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "0", NOOP_MODEL: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined) ?? "", ...mcp.env, ...extraEnv, HUB_DATA: ROOT },
+    // strip Noop's own credentials from the agent's environment (NOOP_MODEL and HUB_DATA are added back below)
+    env: { ...stripHubEnv(), CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: "0", NOOP_MODEL: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined) ?? "", ...mcp.env, ...extraEnv, HUB_DATA: ROOT },
   });
   input.done();
   if (mcp.file) void proc.exited.finally(() => { try { rmSync(mcp.file!, { force: true }); } catch {} });
   if (acp.dir) void proc.exited.finally(() => { try { rmSync(acp.dir!, { force: true, recursive: true }); } catch {} });
-  const tid = logFile.split("/").pop()!.match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1];
+  const tid = basename(logFile).match(/^([A-Z]-[\w]*?\d{4})-\d{10,}/)?.[1];
   if (tid) { agentProcs.set(tid, proc); try { registerAgent(tid, proc.pid); } catch {} }
   void proc.exited.then(() => {
     if (tid && agentProcs.get(tid) === proc) agentProcs.delete(tid);
@@ -733,34 +744,47 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     }
     return line;
   };
-  // the log exists from the start and grows with stdout, so a long or killed run still leaves its transcript;
-  // a failed write only loses that early copy, the full log is written again at exit
+  // the log exists from the start and grows with stdout, so a long or killed run still leaves its transcript; secrets
+  // are redacted and the file is 0600. stdout streams straight to disk (no in-memory concatenation of the whole run).
+  const header = redact(`$ ${cmd.join(" ")}\n\n`);
   const logPart = (s: string, append = true) => {
-    try { (append ? appendFileSync : writeFileSync)(logFile, s); } catch {}
+    try {
+      const text = redact(s);
+      if (append) appendFileSync(logFile, text);
+      else { writeFileSync(logFile, text, { mode: 0o600 }); try { chmodSync(logFile, 0o600); } catch {} }
+    } catch {}
   };
-  logPart(`$ ${cmd.join(" ")}\n\n`, false);
-  const read = async (stream: ReadableStream<Uint8Array>, lines: boolean, log = false) => {
+  logPart(header, false);
+  const readOut = async (stream: ReadableStream<Uint8Array>): Promise<string> => {
     const dec = new TextDecoder();
     let all = "", buf = "";
     for await (const chunk of stream) {
       const t = dec.decode(chunk, { stream: true });
-      if (lines) {
+      if (json) {
         buf += t;
         const parts = buf.split("\n");
         buf = parts.pop()!;
-        if (parts.length) {
-          const records = parts.map((line) => stripImages(onLine(line))).join("\n") + "\n";
-          all += records;
-          if (log) logPart(records);
-        }
+        if (parts.length) logPart(parts.map((line) => stripImages(onLine(line))).join("\n") + "\n");
       } else {
         all += t;
-        if (log) logPart(t);
+        logPart(t);
       }
       touch();
     }
-    if (lines && buf) all += stripImages(onLine(buf));
+    if (json && buf) { const line = stripImages(onLine(buf)); logPart(line); }
     return all;
+  };
+  // stderr is only needed as a diagnostic tail (and written to the log at exit): keep a bounded tail, not the whole stream
+  const readErr = async (stream: ReadableStream<Uint8Array> | null): Promise<string> => {
+    if (!stream) return "";
+    const dec = new TextDecoder();
+    let tail = "";
+    for await (const chunk of stream) {
+      tail = (tail + dec.decode(chunk, { stream: true })).slice(-64_000);
+      touch();
+    }
+    tail += dec.decode();
+    return tail.slice(-64_000);
   };
 
   let stalled: number | undefined, timedOut = false; // stalled: the quiet minutes it was stopped after (0 is a valid limit)
@@ -797,12 +821,32 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     act.at = sleepState.lastActivity;
     if (!slow && quiet) { stalled = limit; proc.kill(); }
   }, 30_000);
-  const [raw, err] = await Promise.all([read(proc.stdout, json, true), read(proc.stderr, false)]);
+  const [raw, err] = await Promise.all([readOut(proc.stdout), readErr(proc.stderr)]);
   const code = await proc.exited;
   clearTimeout(timer);
   clearInterval(watch);
   if (tid) agentActivity.delete(tid);
-  writeFileSync(logFile, `$ ${cmd.join(" ")}\n(exit ${code})\n\n${raw}\n\n[stderr]\n${err}`);
+  {
+    // final layout: header, exit line, blank line, streamed records, [stderr] tail. Copy the body in chunks (bounded RAM).
+    const tmp = `${logFile}.pre`;
+    try {
+      renameSync(logFile, tmp);
+      const fd = openSync(logFile, "w", 0o600);
+      try {
+        writeSync(fd, header.slice(0, -1) + `(exit ${code})\n`);
+        const inFd = openSync(tmp, "r");
+        try {
+          const buf = Buffer.alloc(64 * 1024);
+          let pos = header.length - 1, n = 0;
+          while ((n = readSync(inFd, buf, 0, buf.length, pos)) > 0) { writeSync(fd, buf, 0, n); pos += n; }
+        } finally { closeSync(inFd); }
+        writeSync(fd, `\n\n[stderr]\n${redact(err)}`);
+      } finally { closeSync(fd); try { chmodSync(logFile, 0o600); } catch {} }
+      rmSync(tmp, { force: true });
+    } catch {
+      try { writeFileSync(logFile, redact(`${header}$(exit ${code})\n\n`), { mode: 0o600 }); } catch {}
+    }
+  }
   const response = resultText ?? assistantText;
   const blockedResult: Result = { status: "failed", summary: CLAUDE_PROMPT_BLOCKED };
   const text = promptBlocked && !response.trim()
@@ -830,7 +874,9 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     const first = readFileSync(logFile, "utf8");
     const again = await runAgentInner(cli, prompt, cwd, cfg, logFile, gateOverride, extraEnv, false, account, opts);
     const why = transientRoute ? "transient provider routing error" : unreachable ? "an unreachable API" : "an empty response";
-    writeFileSync(logFile, `${first}\n\n[retried after ${why}]\n${readFileSync(logFile, "utf8")}`); // keep both attempts
+    // keep both attempts in the transcript, one rewrite with a redacted copy
+    writeFileSync(logFile, redact(`${first}\n\n[retried after ${why}]\n${readFileSync(logFile, "utf8")}`), { mode: 0o600 });
+    try { chmodSync(logFile, 0o600); } catch {}
     return again;
   }
   try { opts?.onOutcome?.({ steps: act.steps, hadAssistantText: assistantText.trim().length > 0, exitCode: code }); } catch {}
@@ -929,10 +975,6 @@ function repairJson(json: string): string {
   return out;
 }
 
-/** The models that route each owner message, fastest first: a choice made within seconds, not a judgement.
- * `[router] cli/model` in config.toml puts one first; the others are fallbacks when its CLI is missing or fails. */
-const ROUTERS = [{ cli: "claude", model: "claude-haiku-5-5" }, { cli: "codex", model: "gpt-6-luna" }, { cli: "agy", model: "" }, { cli: "opencode", model: "" }, { cli: "devin", model: "" }];
-
 /** A one-shot answer (router, judge) on Antigravity or Devin, which have no read-only flag: Antigravity headless
  *  without --dangerously-skip-permissions refuses every tool that needs a permission, and Devin runs under a hook
  *  that refuses every tool. Null for the other CLIs. */
@@ -985,7 +1027,7 @@ export async function runOneShot(o: {
   const baseCmd = o.cli === "claude"
     ? ["claude", "-p", "--output-format", "text", "--tools", "", "--strict-mcp-config", ...(model ? ["--model", model] : [])]
     : o.cli === "codex"
-      ? ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), ...(o.lowReasoning ? ["-c", 'model_reasoning_effort="low"'] : []), "-"]
+      ? ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", ...(model ? ["-m", model] : []), ...(o.lowReasoning ? ["-c", 'model_reasoning_effort="low"'] : []), "-"]
       // no read-only sandbox in OpenCode: the built-in plan agent is read-only
       : null;
   const acp = oneShotAcp(o.cli, o.cfg, model);
@@ -993,24 +1035,16 @@ export async function runOneShot(o: {
     const env = server ? { ...accountEnv(o.account), OPENCODE_SERVER_PASSWORD: server.password } : accountEnv(o.account);
     // no read-only sandbox in OpenCode: the built-in plan agent is read-only
     const cmd = baseCmd ?? opencodeOneShotArgs(model, server);
-    const input = promptStdin(acp ? acp.input(o.prompt) : o.prompt);
-    const proc = Bun.spawn(prioritized(unshim(accountArgv(acp?.cmd ?? cmd, env)), o.cfg), {
-      cwd: o.cwd ?? ROOT,
-      stdin: input.stdin,
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env, ...env },
+    const p = await spawnBounded(prioritized(unshim(accountArgv(acp?.cmd ?? cmd, env)), o.cfg), {
+      cwd: o.cwd ?? (existsSync(ROOT) ? ROOT : undefined),
+      stdin: acp ? acp.input(o.prompt) : o.prompt,
+      env: { ...stripHubEnv(), ...env },
+      timeoutMs: o.timeoutMs,
+      graceMs: 5000,
     });
-    input.done();
-    const deadline = callDeadline(proc, o.timeoutMs);
-    let timedOut = false;
-    const timeoutMark = deadline.gaveUp.then(() => { timedOut = true; });
-    const [raw, err] = await readUntil(proc, deadline.gaveUp);
-    await Promise.race([proc.exited, timeoutMark]);
-    deadline.clear();
-    const out = acp ? acp.read(raw) : o.cli === "opencode" ? opencodeMessages(raw) : raw;
-    const exitCode = timedOut ? -1 : (proc.exitCode ?? (typeof proc.exitCode === "number" ? proc.exitCode : 0));
-    return { out, err, exitCode, timedOut };
+    const out = acp ? acp.read(p.out) : o.cli === "opencode" ? opencodeMessages(p.out) : p.out;
+    const exitCode = p.timedOut ? -1 : (p.code ?? 0);
+    return { out, err: p.err, exitCode, timedOut: p.timedOut };
   };
   const initialServer = o.cli === "opencode" ? (o.opencodeServer ?? null) : null;
   try {

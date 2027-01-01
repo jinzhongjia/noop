@@ -7,7 +7,7 @@
 // - Token-saving agent dispatch for conflicts (zero-token git merge-tree preflight + T-16383 hold-until-merged),
 //   stale Request Changes (>7d follow-up / close evaluation), review, and CI fixes.
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type {
   PrActionKind,
@@ -27,13 +27,15 @@ import type {
 } from "../app/prs";
 import { prExcerpt, sortPrs, STALE_RC_DAYS } from "../app/prs";
 import { parseTaskBody } from "../cloud/src/tools";
-import { type Cfg, L, P, _commitPush, hostName, journal, list, loadConfig, locked, newTask, now, readDoc, which, writeDoc } from "./core";
+import { type Cfg, L, P, _commitPush, validOwnerRepo, hostName, journal, list, loadConfig, locked, newTask, now, readDoc, which, writeDoc } from "./core";
 import { githubStarved } from "./github";
 import { agentMergeRepos } from "./merge";
 import { mergeCardPrs } from "./waits";
 import { localCheckout, workspaceRoot } from "./workspaces";
+import { spawnBounded } from "./spawn";
 
-const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
+const repoOk = (r: string): boolean => validOwnerRepo(r);
 const MERGE_METHODS = new Set<PrMergeMethod>(["squash", "merge", "rebase"]);
 const REFRESH_COOLDOWN_MS = 15_000;
 const AUTO_REFRESH_MS = 10 * 60_000;
@@ -44,16 +46,9 @@ export type GitRunner = (cwd: string, args: string[]) => Promise<{ code: number;
 
 /** Runs a command that may talk to the network. It always answers: one stalled connection must not stop what waits behind it. */
 export async function runBounded(cmd: string[], ms: number, cwd?: string): Promise<{ code: number; out: string; err: string }> {
-  const p = Bun.spawn(cmd, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<{ code: number; out: string; err: string }>((done) => {
-    timer = setTimeout(() => {
-      p.kill(); // a helper it started may hold the pipes open, so their end is not waited for
-      done({ code: 124, out: "", err: `${cmd.slice(0, 3).join(" ")} timed out after ${ms / 1000} s` });
-    }, ms);
-  });
-  const ended = Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]).then(([out, err, code]) => ({ code, out, err }));
-  try { return await Promise.race([ended, late]); } finally { clearTimeout(timer); }
+  const p = await spawnBounded(cmd, { cwd, timeoutMs: ms, graceMs: 5000 });
+  if (p.timedOut) return { code: 124, out: p.out || "", err: p.err || `${cmd.slice(0, 3).join(" ")} timed out after ${ms / 1000} s` };
+  return { code: p.code ?? 0, out: p.out, err: p.err };
 }
 
 export async function defaultGh(args: string[]): Promise<{ code: number; out: string; err: string }> {
@@ -62,9 +57,8 @@ export async function defaultGh(args: string[]): Promise<{ code: number; out: st
 }
 
 async function defaultGit(cwd: string, args: string[]): Promise<{ code: number; out: string; err: string }> {
-  const p = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
-  const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-  return { code: await p.exited, out, err };
+  const p = await spawnBounded(["git", ...args], { cwd, timeoutMs: 5 * 60_000 });
+  return { code: p.code ?? 0, out: p.out, err: p.err };
 }
 
 let ghExec: GhRunner = defaultGh;
@@ -80,12 +74,12 @@ export function setPrRunners(r: { gh?: GhRunner; git?: GitRunner }) {
 export function parseProjectRepos(md: string): string[] {
   const out = new Set<string>();
   for (const line of md.split("\n")) {
-    // Table rows like: | longbridge/nsh | ~/work/nsh | ... |
+    // Table rows like: | owner/repo | ~/work/repo | ... |
     const tableCell = line.match(/^\|\s*([\w.-]+\/[\w.-]+)\s*\|/);
-    if (tableCell && REPO_RE.test(tableCell[1]) && !tableCell[1].startsWith("~/")) out.add(tableCell[1].toLowerCase());
+    if (tableCell && repoOk(tableCell[1]) && !tableCell[1].startsWith("~/")) out.add(tableCell[1].toLowerCase());
     for (const m of line.matchAll(/github\.com\/([\w.-]+\/[\w.-]+?)(?:[/?#)\s]|$)/gi)) {
       const repo = m[1].replace(/\.git$/i, "").toLowerCase();
-      if (REPO_RE.test(repo)) out.add(repo);
+      if (repoOk(repo)) out.add(repo);
     }
   }
   return [...out];
@@ -94,7 +88,7 @@ export function parseProjectRepos(md: string): string[] {
 /** Configured repositories to monitor for open PRs:
  *  settings/config `[github].repos` + `memory/projects.md` Core repos + `[gates].agent_merge`. */
 export function configuredPrRepos(cfg: Cfg): string[] {
-  const fromCfg = [cfg.github?.repos ?? []].flat().map((r) => String(r).trim().toLowerCase()).filter((r) => REPO_RE.test(r));
+  const fromCfg = [cfg.github?.repos ?? []].flat().map((r) => String(r).trim().toLowerCase()).filter((r) => repoOk(r));
   const projectsFile = P("memory", "projects.md");
   const fromProjects = existsSync(projectsFile) ? parseProjectRepos(readFileSync(projectsFile, "utf8")) : [];
   const fromGates = agentMergeRepos(cfg);
@@ -255,7 +249,7 @@ export function apiSectionOf(body: string): string {
 const saysSomething = (text: string) => /[\p{L}\p{N}]/u.test(text);
 /**
  * What a section says: the text before its first subheading, or without one the text under each ("### Rust", "### TSX").
- * A subheading with nothing under it counts when it is itself a name: "### `Tree::on_press`", not "### `gpui-base`".
+ * A subheading with nothing under it counts when it is itself a name: "### `Tree::on_press`", not "### `workspace-lib`".
  */
 function statementsOf(section: string): string[] {
   const [intro, ...groups] = section.split(/^(?=#{2,6}\s)/m);
@@ -327,7 +321,7 @@ const PR_NODE_FIELDS = `
 
 export function buildPrGraphqlQueries(repos: string[], includePersonal = true): string[] {
   const queries: string[] = [];
-  const valid = repos.filter((r) => REPO_RE.test(r));
+  const valid = repos.filter((r) => repoOk(r));
   // Batch up to 8 repos per GraphQL request to stay well under GitHub's node/timeout ceiling.
   const CHUNK_SIZE = 8;
   const chunks: string[][] = [];
@@ -511,7 +505,11 @@ function scanLocalPrLinks(): LocalPrLinks {
   // Open tasks: scan all; done/failed: scan the 120 newest files to stay fast and cheap.
   const scanFolder = (state: string, limit?: number) => {
     let paths = list(P("tasks", state), /^T-.*\.md$/);
-    if (limit && paths.length > limit) paths = paths.slice(-limit);
+    if (limit && paths.length > limit) {
+      // newest by mtime, not the last names alphabetically (T-10000 sorts before T-9999)
+      paths = paths.map((p) => { let m = 0; try { m = statSync(p).mtimeMs; } catch {} return { p, m }; })
+        .sort((a, b) => b.m - a.m).slice(0, limit).map((x) => x.p);
+    }
     for (const p of paths) {
       const { meta, body } = readDoc(p);
       const explicitPr = meta.pr ? String(meta.pr).toLowerCase() : "";
@@ -781,8 +779,8 @@ export async function refreshPrSnapshot(cfg = loadConfig(), opts: { force?: bool
       return snapshot;
     }
 
+    // refreshing: true stays local: pushing it to the cloud caused a double PUT (then the final snapshot again)
     snapshot = { ...snapshot, repos, defaultMergeMethod, refreshing: true, error: undefined };
-    notifyPrListeners();
 
     const queries = buildPrGraphqlQueries(repos, true);
     const links = scanLocalPrLinks();
@@ -862,6 +860,14 @@ export function withdrawMergeCardsForPr(repo: string, number: number): string[] 
       );
       unlinkSync(p);
       closed.push(meta.id);
+      // tasks blocked on this card were waiting for the merge: wake them so they can continue/see it merged
+      for (const tp of list(P("tasks", "blocked"), /^T-.*\.md$/)) {
+        const tdoc = readDoc(tp);
+        if (tdoc.meta.decision !== meta.id) continue;
+        writeDoc(P("tasks", "inbox", `${tdoc.meta.id}.md`), { ...tdoc.meta, claimed_by: undefined, status: undefined, finished: undefined, decision: undefined, wake_at: undefined, wait_kind: undefined, resumed: "yes" },
+          `${tdoc.body}\n\n## Merge card withdrawn (${meta.id})\nThe PR was merged directly by the owner; check the remaining acceptance criteria and continue if anything is left.\n`);
+        unlinkSync(tp);
+      }
     }
   }
   return closed;
@@ -876,7 +882,7 @@ export async function ownerMergePr(
   const number = Number(input.number);
   const headSha = String(input.headSha ?? "").trim();
   const method: PrMergeMethod = MERGE_METHODS.has(input.method as PrMergeMethod) ? (input.method as PrMergeMethod) : defaultMergeMethodOf(cfg);
-  if (!REPO_RE.test(repo) || !Number.isInteger(number) || number <= 0 || !/^[0-9a-f]{7,40}$/i.test(headSha)) {
+  if (!repoOk(repo) || !Number.isInteger(number) || number <= 0 || !/^[0-9a-f]{7,40}$/i.test(headSha)) {
     return { ok: false, error: L("Invalid PR reference or head commit SHA.", "无效的 PR 信息或提交 SHA。") };
   }
   const prId = `${repo}#${number}`;
@@ -981,7 +987,7 @@ export async function ownerOverridePr(
   const number = Number(input.number);
   const targetStatus = input.status;
   const reason = String(input.reason ?? "").trim().slice(0, 800);
-  if (!REPO_RE.test(repo) || !Number.isInteger(number) || number <= 0 || (targetStatus !== "approved" && targetStatus !== "changes_requested")) {
+  if (!repoOk(repo) || !Number.isInteger(number) || number <= 0 || (targetStatus !== "approved" && targetStatus !== "changes_requested")) {
     return { ok: false, error: L("Invalid override request.", "无效的状态改判参数。") };
   }
   const prId = `${repo}#${number}`;
@@ -994,7 +1000,12 @@ export async function ownerOverridePr(
     recordOp({ id: opId, prId, kind: "override", state: "error", message: error });
     return { ok: false, error };
   }
-  const live = JSON.parse(view.out) as { headRefOid: string; author?: { login?: string }; title?: string; url?: string; baseRefName?: string; headRefName?: string };
+  let live: { headRefOid: string; author?: { login?: string }; title?: string; url?: string; baseRefName?: string; headRefName?: string };
+  try { live = JSON.parse(view.out); } catch {
+    const error = L("Could not parse PR state from GitHub.", "无法解析 GitHub 返回的 PR 状态。");
+    recordOp({ id: opId, prId, kind: "override", state: "error", message: error });
+    return { ok: false, error };
+  }
   const ownerGh = String(cfg.owner?.github ?? "").trim().toLowerCase();
   const isOwnPr = !!ownerGh && String(live.author?.login ?? "").toLowerCase() === ownerGh;
 
@@ -1048,7 +1059,7 @@ export async function ownerOverridePr(
         reviewStale: false,
         labelUnverified: false,
         reviewedAt: day,
-        staleRcDays: targetStatus === "changes_requested" ? 0 : 0,
+        staleRcDays: 0,
         ledger: {
           date: day,
           headSha: shortSha,
@@ -1095,7 +1106,7 @@ export async function ownerEditPrTitle(
   const repo = String(input.repo ?? "").trim().toLowerCase();
   const number = Number(input.number);
   const title = String(input.title ?? "").trim().slice(0, 256);
-  if (!REPO_RE.test(repo) || !Number.isInteger(number) || number <= 0 || !title) {
+  if (!repoOk(repo) || !Number.isInteger(number) || number <= 0 || !title) {
     return { ok: false, error: L("PR reference and non-empty title required.", "请填写有效的 PR 标题。") };
   }
   const prId = `${repo}#${number}`;
@@ -1128,10 +1139,13 @@ export type ConflictPreflight = {
 
 /** Zero-token git merge-tree preflight on the local checkout (touches no working tree, costs 0 LLM tokens). */
 export async function preflightConflicts(cfg: Cfg, repo: string, number: number, baseRef: string, headSha: string): Promise<ConflictPreflight> {
+  if (!repoOk(repo) || !Number.isInteger(number) || number <= 0 || !/^[A-Za-z0-9._\/-]{1,200}$/.test(baseRef) || baseRef.startsWith("-") || baseRef.includes("..") || (headSha && !/^[0-9a-f]{7,40}$/i.test(headSha))) {
+    return { checked: false, clean: false, conflictFiles: [], commitSummary: "" };
+  }
   const checkout = localCheckout(repo, cfg);
   if (!existsSync(join(checkout, ".git"))) return { checked: false, clean: false, conflictFiles: [], commitSummary: "" };
 
-  await gitExec(checkout, ["fetch", "--quiet", "origin", baseRef, `pull/${number}/head`]);
+  await gitExec(checkout, ["fetch", "--quiet", "--", "origin", baseRef, `pull/${number}/head`]);
   const head = headSha || (await gitExec(checkout, ["rev-parse", "FETCH_HEAD"])).out.trim();
   const base = `origin/${baseRef}`;
 
@@ -1167,25 +1181,25 @@ export function findExistingPrTask(prId: string, action: PrActionKind): string |
   return null;
 }
 
+/** Bounded cache of pr_op → task id (rebuilt lazily by scanning when a command id is new). */
+const opTaskCache = new Map<string, string>();
+const rememberOpTask = (opId: string, taskId: string) => {
+  if (opTaskCache.size >= 500) { const first = opTaskCache.keys().next().value; if (first !== undefined) opTaskCache.delete(first); }
+  opTaskCache.set(opId, taskId);
+};
 /** A task already created for this command id (any state), so a redelivered command returns the same task. */
 function findTaskByOp(opId: string): string | null {
+  const hit = opTaskCache.get(opId);
+  if (hit) return hit;
   const root = P("tasks");
   if (!existsSync(root)) return null;
   for (const state of readdirSync(root)) {
     for (const p of list(P("tasks", state), /^T-.*\.md$/)) {
       const { meta } = readDoc(p);
-      if (meta.pr_op === opId) return meta.id;
+      if (meta.pr_op === opId) { rememberOpTask(opId, meta.id); return meta.id; }
     }
   }
   return null;
-}
-
-function pickAgentForAction(action: PrActionKind, repo: string): string {
-  const has = (name: string) => existsSync(P("agents", name));
-  if (action === "review" && has("reviewer")) return "reviewer";
-  if ((action === "resolve_conflict" || action === "resolve_conflict_and_merge" || action === "fix_ci" || action === "followup_stale") &&
-    /nsh|gpui|nex|omamail|cargo|quickjs/i.test(repo) && has("rust-maintainer")) return "rust-maintainer";
-  return has("lead") ? "lead" : "lead";
 }
 
 export type DispatchPrActionInput = {
@@ -1204,7 +1218,7 @@ export async function dispatchPrAction(
   const number = Number(input.number);
   const action = input.action;
   const note = String(input.note ?? "").trim().slice(0, 1200);
-  if (!REPO_RE.test(repo) || !Number.isInteger(number) || number <= 0) {
+  if (!repoOk(repo) || !Number.isInteger(number) || number <= 0) {
     return { ok: false, error: L("Invalid PR reference.", "无效的 PR 信息。") };
   }
   const prId = `${repo}#${number}`;
@@ -1229,7 +1243,7 @@ export async function dispatchPrAction(
   const headSha = cached?.headSha ?? "";
   const headRepo = cached?.headRepo ?? repo;
   const titleSuffix = cached?.title ? ` (${cached.title.slice(0, 60)})` : "";
-  const agent = pickAgentForAction(action, repo);
+  const agent = "lead";
 
   let title = "";
   let body = "";
@@ -1293,9 +1307,10 @@ ${failedChecks ? `## Failing checks\n${failedChecks}\n` : ""}
 
   const { taskId, reused } = await locked(async () => {
     // the duplicate check must be atomic with creation: two concurrent identical requests reach this point together
-    const dup = (input.opId ? findTaskByOp(opId) : null) ?? (action !== "custom" ? findExistingPrTask(prId, action) : null);
+    const dup = (input.opId ? opTaskCache.get(input.opId) ?? null : null) ?? (action !== "custom" ? findExistingPrTask(prId, action) : null);
     if (dup) return { taskId: dup, reused: true };
     const id = newTask(title, body, { agent, repo, priority: "high", source: "owner", extra });
+    if (input.opId) rememberOpTask(input.opId, id);
     journal(hostName(cfg), `🤖 PR action ${action} on ${prId} → ${id}`);
     await _commitPush(`pr action ${action} ${prId} ${id}`).catch(() => {});
     return { taskId: id, reused: false };
@@ -1324,7 +1339,7 @@ export function githubSettingsPatch(v: unknown): Record<string, unknown> {
   const o = (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   if (Array.isArray(o.repos)) {
-    out.repos = [...new Set(o.repos.map((r) => String(r).trim().toLowerCase()).filter((r) => REPO_RE.test(r)))].slice(0, 40);
+    out.repos = [...new Set(o.repos.map((r) => String(r).trim().toLowerCase()).filter((r) => repoOk(r)))].slice(0, 40);
   }
   if (typeof o.default_merge_method === "string" && MERGE_METHODS.has(o.default_merge_method.toLowerCase() as PrMergeMethod)) {
     out.default_merge_method = o.default_merge_method.toLowerCase();

@@ -8,13 +8,16 @@
 // owner messages reach this daemon over the existing owner→fleet inbox (long-polled, so within milliseconds), and the
 // reply goes back as a normal feed event.
 import { BRAIN_BRIEF, hasUi, markdownFallback } from "../app/genui";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { type Account, accountEnv, accounts, classify, recordObservedQuota, reportFailure, usable } from "./accounts";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { writeFileAtomic } from "./integrity";
+import { redact } from "./redact";
+import { spawnBounded } from "./spawn";
+import { type Account, accountEnv, accounts, classify, classifyFor, recordObservedQuota, reportFailure, resolvedModel, usable } from "./accounts";
 import { parseClaudeRateLimitEvent } from "./quota";
 import { channelPrompt } from "./channels";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, configuredWorkDirs, hostAllowsCli, hostName, knownWorkers, matches, normalizeWorkDirList, unshim, which, workDirsFor, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
+import { type Cfg, DATA, HOME_DIR, L, P, loadConfig, roleChain, effectiveFallbacks, AGENT_CLIS, configuredWorkDirs, hostAllowsCli, hostName, knownWorkers, matches, normalizeWorkDirList, stripHubEnv, unshim, which, workDirsFor, _commitPush, _pull, journal, localTimeZone, locked, now, readDoc, today, writeDoc } from "./core";
 import { prioritized } from "./priority";
 import { runOneShot } from "./runner";
 import { DevinProcessModel } from "./chat-devin";
@@ -36,7 +39,7 @@ export function localStore(o: { acts: Acts; status: () => any; feed: () => { ts:
   const safe = (p: string) => !p.includes("..") && !p.startsWith("/");
   return {
     read: (p) => (safe(p) && existsSync(join(root, p)) && statSync(join(root, p)).isFile() ? row(join(root, p)) : null),
-    list: (d) => (safe(d) ? walk(join(root, d)).sort().reverse().slice(0, 2000).map(row) : []),
+    list: (d, limit = 2000) => (safe(d) ? walk(join(root, d)).sort().reverse().slice(0, Math.max(0, limit)).map(row) : []),
     status: o.status,
     events: (after, limit) => o.feed().map((ev, i) => ({ seq: i + 1, ev: ev as Ev })).filter((r) => r.seq > after).slice(0, limit),
     lastSeq: () => o.feed().length,
@@ -78,11 +81,8 @@ export async function githubItem(repo: string, number: number, run = ghJson): Pr
 
 async function ghJson(args: string[]): Promise<any | null> {
   try {
-    const p = Bun.spawn(["gh", ...args], { stdout: "pipe", stderr: "pipe" });
-    const timer = setTimeout(() => p.kill(), 20_000);
-    const out = await new Response(p.stdout).text();
-    clearTimeout(timer);
-    return (await p.exited) === 0 ? JSON.parse(out) : null;
+    const p = await spawnBounded(["gh", ...args], { timeoutMs: 20_000 });
+    return p.code === 0 && !p.timedOut ? JSON.parse(p.out) : null;
   } catch { return null; }
 }
 
@@ -163,7 +163,7 @@ export function dataActs(host: string, io = { pull: _pull, push: _commitPush }):
       const line = memoryLine(op.text, today());
       const prev = existsSync(f) ? readFileSync(f, "utf8") : "";
       if (prev.includes(op.text.trim())) return { ok: true, file: op.file, note: "already there" };
-      writeFileSync(f, prev && !prev.endsWith("\n") ? `${prev}\n${line}` : prev + line);
+      writeFileAtomic(f, prev && !prev.endsWith("\n") ? `${prev}\n${line}` : prev + line);
       journal(host, `🧠 remembered in ${op.file}: ${op.text.slice(0, 80)}`);
       await push(`[${host}] memory ${op.file}`);
       return { ok: true, file: op.file };
@@ -174,7 +174,7 @@ export function dataActs(host: string, io = { pull: _pull, push: _commitPush }):
       if (!existsSync(f)) return { ok: false, error: `${op.file} not found` };
       const edit = editMemoryEntry(readFileSync(f, "utf8"), op.match, op.text);
       if (typeof edit === "string") return { ok: false, error: edit };
-      writeFileSync(f, edit.text);
+      writeFileAtomic(f, edit.text);
       journal(host, `🧠 ${op.text ? "edited" : "deleted"} in ${op.file}: ${edit.entry.replace(/\s*\n\s*/g, " ").slice(0, 300)}`);
       await push(`[${host}] memory ${op.file}`);
       return { ok: true, file: op.file, [op.text ? "replaced" : "deleted"]: edit.entry };
@@ -206,11 +206,17 @@ export class ClaudeProcessModel implements Model {
   constructor(private model = "claude-haiku-5-5", private cli = "claude", private timeoutMs = 45_000, private account?: Account) {}
   private spawn(system: string) {
     mkdirSync(BRAIN_DIR, { recursive: true });
+    const runDir = join(HOME_DIR, "run");
+    mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    // a private file instead of --system-prompt argv: large prompts exceed Windows' ARG_MAX
+    const sysFile = join(runDir, `prompt-sys-${crypto.randomUUID()}.txt`);
+    writeFileSync(sysFile, system, { mode: 0o600 });
     const authEnv = this.account ? accountEnv(this.account) : {};
     const cmd = prioritized(unshim([this.cli, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
       ...(this.model ? ["--model", this.model] : []), "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
-      "--no-session-persistence", "--system-prompt", system]), loadConfig());
-    const proc = Bun.spawn(cmd, { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...userSettingsEnv(), ...authEnv } });
+      "--no-session-persistence", "--append-system-prompt-file", sysFile]), loadConfig());
+    const proc = Bun.spawn(cmd, { cwd: BRAIN_DIR, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...stripHubEnv(), ...userSettingsEnv(), ...authEnv } as Record<string, string> });
+    void Promise.resolve(proc.exited).then(() => { try { unlinkSync(sysFile); } catch {} });
     return { proc, system };
   }
   /** Spawn the next process now (the daemon calls this at start), so the first message is fast too. */
@@ -299,46 +305,6 @@ export class ClaudeProcessModel implements Model {
 }
 
 /** Chat shares the task runner's account priority, cooldowns, and assisted login. */
-export class ClaudeModel implements Model {
-  private processes = new Map<string, ClaudeProcessModel>();
-  constructor(private model = "claude-haiku-5-5", private cli = "claude", private timeoutMs = 45_000) {}
-  private candidates() {
-    return accounts(loadConfig(), "claude").filter((a) => usable(a, this.model));
-  }
-  private process(a: Account) {
-    const key = `${a.name}:${a.auth ?? "default"}`;
-    let model = this.processes.get(key);
-    if (!model) {
-      model = new ClaudeProcessModel(this.model, this.cli, this.timeoutMs, a);
-      this.processes.set(key, model);
-    }
-    return model;
-  }
-  warm(system: string) {
-    const a = this.candidates()[0];
-    if (a) this.process(a).warm(system);
-  }
-  async open(system: string) {
-    const cfg = loadConfig();
-    const models: Model[] = this.candidates().map((a) => ({ open: async (prompt: string) => {
-      const session = await this.process(a).open(prompt);
-      return {
-        close: () => session.close(),
-        send: async (text: string) => {
-          try { return await session.send(text); }
-          catch (error) {
-            const kind = classify(String(error));
-            if (kind) await reportFailure(a, kind, String(error), cfg, { model: this.model });
-            throw error;
-          }
-        },
-      };
-    } }));
-    if (!models.length) throw new Error("No Claude account available");
-    return new FallbackModel(models, undefined, (err) => classify(String(err)) !== null).open(system);
-  }
-}
-
 /** Multi-turn chat backed by a one-shot headless CLI (Codex, Antigravity, OpenCode, Devin). */
 export class OneShotCliModel implements Model {
   private run: typeof runOneShot;
@@ -369,13 +335,18 @@ export class OneShotCliModel implements Model {
           ...(opencodeServer !== undefined ? { opencodeServer } : {}),
         });
         const combined = `${out}\n${err}`.trim();
-        const kind = classify(combined);
-        if (kind) {
-          await reportFailure(this.opts.account, kind, combined, this.opts.cfg, { model: this.opts.model });
-          throw new Error(`${this.opts.cli}/${this.opts.account.name} ${kind}: ${combined.slice(-200)}`);
-        }
         if (timedOut) throw new Error("model timeout");
         const trimmed = out.trim();
+        // a successful turn with a valid JSON answer is never misread as a failure because its text mentions quota/auth
+        if (exitCode === 0 && parseTurn(trimmed)) {
+          history.push({ role: "user", text }, { role: "assistant", text: trimmed });
+          return trimmed;
+        }
+        const kind = classifyFor(this.opts.account, combined);
+        if (kind) {
+          await reportFailure(this.opts.account, kind, combined, this.opts.cfg, { model: resolvedModel(this.opts.cfg, this.opts.cli, this.opts.model) || undefined });
+          throw new Error(`${this.opts.cli}/${this.opts.account.name} ${kind}: ${combined.slice(-200)}`);
+        }
         if (!trimmed) throw new Error(`${this.opts.cli}/${this.opts.account.name} empty output`);
         if (exitCode !== 0 && !parseTurn(trimmed)) throw new Error(`${this.opts.cli}/${this.opts.account.name} exited ${exitCode}: ${combined.slice(-200)}`);
         history.push({ role: "user", text }, { role: "assistant", text: trimmed });
@@ -445,35 +416,62 @@ export class ChatBrainModel implements Model {
     this.opencodeServer = new OpenCodeWarmServer({ cfg: this.load });
     return this.opencodeServer;
   }
+  /** Stop warm spares that the current settings no longer select (processes running a live conversation are unaffected:
+   *  ClaudeProcessModel.shutdown only stops its unused spare). */
+  private pruneWarm(keepClaude: Set<string>, keepDevin: Set<string>) {
+    for (const [k, p] of this.processes) if (!keepClaude.has(k)) { p.shutdown(); this.processes.delete(k); }
+    for (const [k, p] of this.devinProcesses) if (!keepDevin.has(k)) { p.shutdown(); this.devinProcesses.delete(k); }
+  }
   warm(system: string) {
     const cfg = this.load();
     const steps = roleChain(cfg, "chat").filter((s) => hostAllowsCli(cfg, s.cli) && this.which(s.cli));
     const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
+    const keepClaude = new Set<string>(), keepDevin = new Set<string>();
+    let chosen: (() => void) | null = null;
     for (const step of steps) {
-      const acct = accounts(cfg, step.cli).find((a) => usable(a, step.model));
+      const modelFor = resolvedModel(cfg, step.cli, step.model);
+      const acct = accounts(cfg, step.cli).find((a) => usable(a, modelFor));
       if (!acct) continue;
-      if (step.cli === "claude") this.process(step.model, acct, timeoutMs).warm(system);
-      else if (step.cli === "devin" && this.useDevinProcess()) this.devinProcess(step.model, acct, timeoutMs).warm(system);
-      else if (step.cli === "opencode") this.warmOpenCodeServer()?.warm();
-      return;
+      if (step.cli === "claude") {
+        const k = `${step.model}:${acct.name}:${acct.auth ?? "default"}`;
+        keepClaude.add(k);
+        if (!chosen) chosen = () => { this.process(step.model, acct, timeoutMs).warm(system); };
+      } else if (step.cli === "devin" && this.useDevinProcess()) {
+        const k = `${step.model}:${acct.name}:${acct.auth ?? "default"}`;
+        keepDevin.add(k);
+        if (!chosen) chosen = () => { this.devinProcess(step.model, acct, timeoutMs).warm(system); };
+      } else if (step.cli === "opencode") {
+        if (!chosen) chosen = () => { this.warmOpenCodeServer()?.warm(); };
+      }
     }
+    this.pruneWarm(keepClaude, keepDevin);
+    chosen?.();
   }
   async open(system: string) {
     const cfg = this.load();
     const timeoutMs = (cfg.router?.timeout_seconds ?? 45) * 1000;
     const steps = roleChain(cfg, "chat").filter((s) => hostAllowsCli(cfg, s.cli) && this.which(s.cli));
-    const anyUsable = steps.some((s) => accounts(cfg, s.cli).some((a) => usable(a, s.model)));
+    // warm spares from an earlier settings value are shut down now (live conversations own their own processes)
+    const keepClaude = new Set<string>(), keepDevin = new Set<string>();
+    for (const s of steps) for (const a of accounts(cfg, s.cli)) {
+      const k = `${s.model}:${a.name}:${a.auth ?? "default"}`;
+      if (s.cli === "claude") keepClaude.add(k);
+      else if (s.cli === "devin") keepDevin.add(k);
+    }
+    this.pruneWarm(keepClaude, keepDevin);
+    const anyUsable = steps.some((s) => { const m = resolvedModel(cfg, s.cli, s.model); return accounts(cfg, s.cli).some((a) => usable(a, m)); });
     const candidates: Model[] = [];
     const labels: string[] = [];
     for (const step of steps) {
       const list = accounts(cfg, step.cli);
-      const tries = anyUsable ? list.filter((a) => usable(a, step.model)) : list.slice(0, 1);
+      const modelFor = resolvedModel(cfg, step.cli, step.model);
+      const tries = anyUsable ? list.filter((a) => usable(a, modelFor)) : list.slice(0, 1);
       for (const a of tries) {
-        labels.push(`${step.cli}/${step.model || "default"} (${a.name})`);
+        labels.push(`${step.cli}/${step.model || modelFor || "default"} (${a.name})`);
         if (step.cli === "claude" || (step.cli === "devin" && this.useDevinProcess())) {
           candidates.push({
             open: async (prompt: string) => {
-              if (anyUsable && !usable(a, step.model)) throw new Error(`${step.cli}/${a.name} unavailable`);
+              if (anyUsable && !usable(a, modelFor)) throw new Error(`${step.cli}/${a.name} unavailable`);
               const session = step.cli === "claude"
                 ? await this.process(step.model, a, timeoutMs).open(prompt)
                 : await this.devinProcess(step.model, a, timeoutMs).open(prompt);
@@ -482,8 +480,8 @@ export class ChatBrainModel implements Model {
                 send: async (text: string) => {
                   try { return await session.send(text); }
                   catch (error) {
-                    const kind = classify(String(error));
-                    if (kind) await reportFailure(a, kind, String(error), cfg, { model: step.model });
+                    const kind = classifyFor(a, String(error));
+                    if (kind) await reportFailure(a, kind, String(error), cfg, { model: modelFor || undefined });
                     throw error;
                   }
                 },
@@ -502,7 +500,7 @@ export class ChatBrainModel implements Model {
           });
           candidates.push({
             open: async (prompt: string) => {
-              if (anyUsable && !usable(a, step.model)) throw new Error(`${step.cli}/${a.name} unavailable`);
+              if (anyUsable && !usable(a, modelFor)) throw new Error(`${step.cli}/${a.name} unavailable`);
               return oneShot.open(prompt);
             },
           });
@@ -573,7 +571,7 @@ How to decide:
   routine run) about X is open is that task's next step — amend it. create_task refuses a likely duplicate and names it.
 - ${L(`"remember / always do this / note this"`, `"记住/以后都这样/记下来"`)} or a standing rule for how the fleet should work: remember it (pick the file that fits;
   agents/<name>/memory.md when it only concerns one agent's kind of work). If it also asks for work, do both.
-- A complaint or change request about a product (Noop, NSH, ...) is work, not a rule: create_task only, never remember it.
+- A complaint or change request about a product is work, not a rule: create_task only, never remember it.
   Read it together with the owner's previous messages: one in a series of product changes belongs to that series. When
   you cannot tell, do not remember; say what you took it as, so the owner can correct you.
 - A memory is wrong, outdated or should go (${L(`"delete that one", "that is wrong"`, `"删掉那条", "记错了"`)}): find it with read_memory (query), then edit_memory; only when the
@@ -820,16 +818,20 @@ export async function routeWithoutModel(st: ToolStore, o: { text: string; reply?
 
 export function logBrain(m: BrainIn, out: BrainOut, receivedAt: number) {
   try {
-    mkdirSync(HOME_DIR, { recursive: true });
+    mkdirSync(HOME_DIR, { recursive: true, mode: 0o700 });
     const sent = m.sentAt ? Date.parse(m.sentAt) : NaN;
-    appendFileSync(join(HOME_DIR, "brain.jsonl"), JSON.stringify({
+    const file = join(HOME_DIR, "brain.jsonl");
+    const line = redact(JSON.stringify({
       at: new Date().toISOString(), text: m.text.slice(0, 120),
       // owner pressed send → daemon has it (the Worker→daemon hop), and → reply posted
       transport_ms: Number.isFinite(sent) ? receivedAt - sent : undefined,
       first_reply_ms: out.ms.first_reply, end_to_end_ms: Number.isFinite(sent) && out.ms.first_reply ? receivedAt - sent + out.ms.first_reply : undefined,
       model_ms: out.ms.model, total_ms: out.ms.total, rounds: out.rounds, fallback: out.fallback,
       calls: out.calls.map((c) => ({ tool: c.tool, ok: c.ok, ...(c.error ? { error: c.error } : {}) })),
-    }) + "\n");
+    }));
+    if (!existsSync(file)) writeFileSync(file, "", { mode: 0o600 });
+    try { chmodSync(file, 0o600); } catch {}
+    appendFileSync(file, line + "\n");
   } catch {}
 }
 

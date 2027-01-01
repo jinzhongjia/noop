@@ -2,12 +2,15 @@
 // Accounts are per machine (credentials never enter the shared data repo):
 //   ~/.noop/accounts/state.json      → cooldowns, auth status, pending logins
 import { Database } from "bun:sqlite";
-import { existsSync, statSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, openSync, rmSync, statSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { type Cfg, AGENT_CLIS, L, P, allowedClis, cliName, commitPush, executionClis, executionModel, failoverAllowed, hm, hostAllowsCli, hostName, journal, refreshHeartbeat, setBeatAccounts, which, HOME_DIR } from "./core";
 import { notify } from "./notify";
 import { serverNow } from "./sync";
+import { writeFileAtomic } from "./integrity";
+import { cliCommand, startModel } from "./runner";
+import { spawnBounded } from "./spawn";
 
 const HOME = join(HOME_DIR, "accounts");
 const STATE = join(HOME, "state.json");
@@ -48,9 +51,44 @@ type AState = {
 type State = { accounts: Record<string, AState>; seq: number; alerted?: Record<string, string>; login_seq?: Record<string, number> };
 
 const load = (): State => (existsSync(STATE) ? JSON.parse(readFileSync(STATE, "utf8")) : { accounts: {}, seq: 0 });
-const save = (s: State) => { mkdirSync(HOME, { recursive: true }); writeFileSync(STATE, JSON.stringify(s, null, 2), { mode: 0o600 }); };
+const save = (s: State) => {
+  mkdirSync(HOME, { recursive: true, mode: 0o700 });
+  try { chmodSync(HOME, 0o700); } catch {}
+  writeFileAtomic(STATE, JSON.stringify(s, null, 2), { mode: 0o600 });
+  try { chmodSync(STATE, 0o600); } catch {}
+};
 const key = (a: Account) => `${a.cli}-${a.name}`;
 const userHome = () => process.env.HOME || homedir();
+
+/** One read-change-write of accounts/state.json at a time across processes (daemon, CLI login helpers). */
+export function updateState<T>(fn: (s: State) => T): T {
+  mkdirSync(HOME, { recursive: true, mode: 0o700 });
+  const lock = join(HOME, "state.lock");
+  let denied = 0;
+  for (;;) {
+    try { closeSync(openSync(lock, "wx")); break; } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "EPERM" && process.platform === "win32") {
+        denied ||= Date.now();
+        if (Date.now() - denied > 2000) throw e;
+        Bun.sleepSync(5);
+        continue;
+      }
+      if (code !== "EEXIST") throw e;
+      denied = 0;
+      try { if (Math.abs(Date.now() - statSync(lock).mtimeMs) > 5000) rmSync(lock, { force: true }); } catch {}
+      Bun.sleepSync(5);
+    }
+  }
+  try { const s = load(), out = fn(s); save(s); return out; } finally { rmSync(lock, { force: true }); }
+}
+
+/** Model the CLI is actually configured to run: an explicit model, else the CLI's own config default. */
+export function resolvedModel(cfg: Cfg, cli: string, model?: string): string {
+  const chosen = (model ?? executionModel(cfg, cli)).trim();
+  if (chosen) return chosen;
+  try { return startModel(cli, cliCommand(cli, cfg, false, [], { model: "" })) ?? ""; } catch { return ""; }
+}
 
 /** The single account a CLI on this machine has: its own login. */
 export function defaultAccount(cli: string): Account {
@@ -198,7 +236,8 @@ const LOGIN_HINTS: Record<string, string> = { claude: "claude /login", codex: "c
 /** Pick an available (cli, account) honoring preference order. */
 export function pickAccount(cfg: Cfg, clis: string[], modelOrMeta?: string | Record<string, string>): Account | null {
   for (const cli of clis) {
-    const model = typeof modelOrMeta === "string" ? modelOrMeta : executionModel(cfg, cli, modelOrMeta);
+    const raw = typeof modelOrMeta === "string" ? modelOrMeta : executionModel(cfg, cli, modelOrMeta);
+    const model = resolvedModel(cfg, cli, raw);
     for (const a of accounts(cfg, cli)) if (usable(a, model)) return a;
   }
   return null;
@@ -213,13 +252,19 @@ const OTHER_CLI: Record<string, string[]> = Object.fromEntries(AGENT_CLIS.map((c
 export function failoverAccount(cfg: Cfg, failed: Account | null, wanted: string[], installed: (cli: string) => boolean = (c) => hostAllowsCli(cfg, c) && which(c), crossOk: (cli: string) => boolean = () => true, exclude: (a: Account) => boolean = () => false, meta?: Record<string, string>): Account | null {
   const same = failed ? [failed.cli] : wanted;
   const first = same.filter(installed);
-  for (const cli of first) for (const a of accounts(cfg, cli)) if (usable(a, executionModel(cfg, cli, meta)) && !(failed && key(a) === key(failed)) && !exclude(a)) return a;
+  for (const cli of first) {
+    const model = resolvedModel(cfg, cli, executionModel(cfg, cli, meta));
+    for (const a of accounts(cfg, cli)) if (usable(a, model) && !(failed && key(a) === key(failed)) && !exclude(a)) return a;
+  }
   const execOrder = executionClis(cfg);
   const others = [...new Set([
     ...wanted.filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)),
     ...execOrder.filter((c) => c && !first.includes(c) && installed(c) && crossOk(c)),
   ])];
-  for (const cli of others) for (const a of accounts(cfg, cli)) if (usable(a, executionModel(cfg, cli, meta)) && !exclude(a)) return a;
+  for (const cli of others) {
+    const model = resolvedModel(cfg, cli, executionModel(cfg, cli, meta));
+    for (const a of accounts(cfg, cli)) if (usable(a, model) && !exclude(a)) return a;
+  }
   return null;
 }
 
@@ -238,14 +283,15 @@ export function taskAccount(cfg: Cfg, meta: Record<string, string>, installed: (
  *  since another account would fail the same way. Used by one-shot calls (the judge) that have no task to requeue. */
 export async function onAccounts<T>(cfg: Cfg, cli: string, attempt: (a: Account) => Promise<{ result: T | null; output: string }>, opts?: { onlyUsable?: boolean; model?: string }): Promise<T | null> {
   const list = accounts(cfg, cli);
-  const tries = list.filter((a) => usable(a, opts?.model));
+  const model = resolvedModel(cfg, cli, opts?.model);
+  const tries = list.filter((a) => usable(a, model));
   if (opts?.onlyUsable && !tries.length) return null;
   for (const a of tries.length ? tries : list.slice(0, 1)) {
     const { result, output } = await attempt(a);
     if (result !== null) return result;
-    const kind = classify(output);
+    const kind = classifyFor(a, output);
     if (!kind) break;
-    await reportFailure(a, kind, output, cfg, { model: opts?.model });
+    await reportFailure(a, kind, output, cfg, { model: model || undefined });
   }
   return null;
 }
@@ -311,6 +357,18 @@ export function classify(output: string): Failure {
   if (NETWORK.test(tail)) return null; // the same network carries every account: no login, cooldown or failover helps
   if (AUTH.test(tail)) return "auth";
   if (QUOTA.test(tail)) return "quota";
+  return null;
+}
+
+/** A gateway 403 (forbidden / no available accounts / model not granted) is account-specific: cool this account and
+ *  fail over instead of failing the run on every CLI behind the same gateway. */
+const GATEWAY_403 = /(?:API Error[:\s]+|HTTP|status(?:\s*code)?[:\s=]+|\[api_error_status=)?\s*403\b|\b403\s+Forbidden\b|\bForbidden\b[^\n]*(?:gateway|account|model|token|permission)/i;
+export function classifyFor(account: Pick<Account, "cli" | "auth">, output: string): Failure {
+  const kind = classify(output);
+  if (kind) return kind;
+  const tail = output.slice(-4000);
+  if (networkBlocked(tail)) return null;
+  if (accountGateway(account) && GATEWAY_403.test(tail)) return "auth";
   return null;
 }
 
@@ -385,7 +443,7 @@ export function quotaCooldownUntil(current: string | undefined, output: string):
 
 export async function reportFailure(a: Account, kind: Failure, output: string, cfg: Cfg, opts?: { model?: string; resetsAt?: string }) {
   if (!kind) return;
-  const s = load();
+  const { st, gateway } = updateState((s) => {
   const st = (s.accounts[key(a)] ??= {});
   const host = hostName(cfg);
   const model = opts?.model?.trim() || "";
@@ -436,7 +494,8 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     if (st.told !== `gateway:${day}`) {
       st.told = `gateway:${day}`;
       journal(host, `${key(a)} gateway auth failed → cooldown 1h (no OAuth login for gateway accounts)`);
-      const other = cliName(OTHER_CLI[a.cli]?.[0] ?? "claude");
+      const alertCli = executionClis(cfg).find((c) => c !== a.cli && which(c)) ?? OTHER_CLI[a.cli]?.find((c) => which(c)) ?? OTHER_CLI[a.cli]?.[0] ?? AGENT_CLIS.find((c) => c !== a.cli)!;
+      const other = cliName(alertCli);
       const where = a.cli === "claude" ? "~/.claude/settings.json (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN)"
         : a.cli === "codex" ? "~/.codex/config.toml ([model_providers.*]: experimental_bearer_token / env_key / base_url)"
         : a.cli === "agy" ? "GEMINI_API_KEY (modelProvider in ~/.gemini/antigravity-cli/settings.json)" : `${a.cli}'s own settings`;
@@ -454,7 +513,8 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
     }
     st.needs_login = true;
   }
-  save(s);
+  return { st, gateway };
+  });
   if (kind === "auth" && !gateway && loginRetryDue(st)) await startLogin(a, cfg);
   await alertIfAllExhausted(cfg);
 }
@@ -463,11 +523,13 @@ export async function reportFailure(a: Account, kind: Failure, output: string, c
  *  time) but nothing on this machine can fix it, so tell the owner at most once every 6 hours instead of
  *  waking the medic on every run. */
 export async function reportNetworkBlock(cfg: Cfg, host: string) {
-  const s = load();
-  const last = s.alerted?.network ? Date.parse(s.alerted.network) : 0;
-  if (Date.now() - last < 6 * 3600_000) return;
-  (s.alerted ??= {}).network = new Date().toISOString();
-  save(s);
+  const changed = updateState((s) => {
+    const last = s.alerted?.network ? Date.parse(s.alerted.network) : 0;
+    if (Date.now() - last < 6 * 3600_000) return false;
+    (s.alerted ??= {}).network = new Date().toISOString();
+    return true;
+  });
+  if (!changed) return;
   journal(host, `🌐 the model API refused this machine's network (VPN / proxy / unsupported region); runs keep retrying`);
   await notify(L(`${host} cannot reach the model API: it refuses this machine's network (a VPN, proxy, or an unsupported region). Signing in again does not help — check the VPN or proxy on that machine and pick an exit in a supported country.`,
     `${host} 连不上模型 API：对方拒绝了这台机器的网络（VPN、代理或不支持的地区）。重新登录没用——请检查那台机器上的 VPN/代理，换一个受支持地区的节点。`), cfg, { kind: "notice" });
@@ -536,11 +598,8 @@ export function opencodeLoginTarget(integrations: OpencodeIntegration[], signedI
 async function opencodeList(operation: string): Promise<any[]> {
   for (let i = 0; i < 3; i++) {
     try {
-      const p = Bun.spawn(["opencode", "api", operation], { stdout: "pipe", stderr: "ignore" });
-      const timer = setTimeout(() => p.kill(), 60_000);
-      const out = await new Response(p.stdout).text();
-      clearTimeout(timer);
-      const list = (await p.exited) === 0 ? JSON.parse(out).data ?? [] : [];
+      const p = await spawnBounded(["opencode", "api", operation], { timeoutMs: 60_000 });
+      const list = p.code === 0 && !p.timedOut ? JSON.parse(p.out).data ?? [] : [];
       if (Array.isArray(list) && list.length) return list;
     } catch {}
     await Bun.sleep(3000);
@@ -558,7 +617,7 @@ async function loginCommand(a: Account, cfg?: Cfg): Promise<{ cmd: string[]; nee
   // devin prints a sign-in URL and reads the code from the page in its TUI
   if (a.cli === "devin") return { cmd: ["devin", "auth", "login", "--force-manual-token-flow"], needsCode: true };
   if (a.cli === "opencode") {
-    const model = String(cfg?.clis?.opencode?.model ?? "");
+    const model = cfg ? resolvedModel(cfg, "opencode", executionModel(cfg, "opencode")) : "";
     const [integrations, providers] = await Promise.all([opencodeList("integration.list"), model.includes("/") ? opencodeList("provider.list") : []]);
     const t = opencodeLoginTarget(integrations, opencodeCredentials().providers, model, providers);
     return t ? { cmd: ["opencode", "auth", "login", t[0], "--method", t[1]], needsCode: false } : null;
@@ -575,7 +634,10 @@ export function loginSpawn(cli: string, cmd: string[], platform: string = proces
   // codex, opencode and agy print plain text and read a code from stdin; devin, like claude, needs a terminal
   // (from a pipe it reads EOF and cancels)
   if (cli === "codex" || cli === "opencode" || cli === "agy") return { argv: cmd, pty: false };
-  if (platform === "linux" && hasScript) return { argv: ["script", "-qfec", cmd.map((c) => `'${c}'`).join(" "), "/dev/null"], pty: false };
+  if (platform === "linux" && hasScript) {
+    const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+    return { argv: ["script", "-qfec", cmd.map(q).join(" "), "/dev/null"], pty: false };
+  }
   if (platform === "darwin") return { argv: cmd, pty: true };
   return { argv: cmd, pty: false };
 }
@@ -751,7 +813,18 @@ export async function handleLoginAction(cfg: Cfg, cli: string, action: string, i
   if (action === "code") {
     if (!id || typeof code !== "string") return;
     const p = pending.get(id);
-    if (p && p.account === k && submitLoginCode(id, code)) journal(host, `🔑 ${id} login code submitted from the app`);
+    if (p && p.account === k && submitLoginCode(id, code)) {
+      journal(host, `🔑 ${id} login code submitted from the app`);
+      // clear the code from the synced file as soon as it is consumed: it must not travel to the cloud again
+      try {
+        const all = JSON.parse(readFileSync(LOGIN_FILE(), "utf8")) ?? {};
+        if (all?.[host]?.[cli]?.code !== undefined) {
+          delete all[host][cli].code;
+          writeFileAtomic(LOGIN_FILE(), JSON.stringify(all, null, 2));
+          await commitPush(`[${host}] login code consumed ${cli}`).catch(() => {});
+        }
+      } catch {}
+    }
     return;
   }
   if (action === "cancel") {
@@ -1032,10 +1105,10 @@ export function getQuotaBackoff(a: Account): QuotaBackoff {
 }
 
 export function setQuotaBackoff(a: Account, backoff: QuotaBackoff | undefined): void {
-  const s = load();
-  const st = (s.accounts[key(a)] ??= {});
-  st.quota_backoff = backoff && (backoff.strikes > 0 || backoff.until) ? backoff : undefined;
-  save(s);
+  updateState((s) => {
+    const st = (s.accounts[key(a)] ??= {});
+    st.quota_backoff = backoff && (backoff.strikes > 0 || backoff.until) ? backoff : undefined;
+  });
 }
 
 function quotaSignature(q?: AccountQuota): string {
@@ -1050,54 +1123,52 @@ function maxIso(a: string | undefined, b: string): string {
 
 /** Record passive stream or on-demand API/CLI quota observation without unnecessary disk writes. */
 export function recordObservedQuota(a: Account, quota: AccountQuota, opts?: { rejected?: boolean; rejectedResetAt?: string | null; authoritative?: boolean }): void {
-  const s = load();
-  const st = (s.accounts[key(a)] ??= {});
-  const unchanged = quotaSignature(st.quota) === quotaSignature(quota);
-  if (unchanged && !opts?.rejected && !opts?.authoritative) return;
-
   const nowMs = Date.now();
-  st.quota = quota;
-  let dirty = !unchanged;
-
-  if (opts?.rejected) {
-    const resetMs = opts.rejectedResetAt ? Date.parse(opts.rejectedResetAt) : NaN;
-    const until = Number.isFinite(resetMs) && resetMs > nowMs
-      ? new Date(resetMs + 60_000).toISOString()
-      : new Date(nowMs + 60 * 60_000).toISOString();
-    st.cooldown_until = maxIso(st.cooldown_until, until);
-    st.last_error = "rate_limit_event: rejected";
-    dirty = true;
-  } else if (a.cli === "claude" || a.cli === "codex" || a.cli === "opencode") {
-    const exhaustedResets = quota.windows
-      .filter((w) => CORE_QUOTA_WINDOWS.has(w.id) && w.used_pct >= 100 && w.reset_at && Date.parse(w.reset_at) > nowMs)
-      .map((w) => Date.parse(w.reset_at!));
-    if (exhaustedResets.length) {
-      const until = new Date(Math.max(...exhaustedResets) + 60_000).toISOString();
+  updateState((s) => {
+    const st = (s.accounts[key(a)] ??= {});
+    const unchanged = quotaSignature(st.quota) === quotaSignature(quota);
+    if (unchanged && !opts?.rejected && !opts?.authoritative) return;
+    st.quota = quota;
+    let dirty = !unchanged;
+    if (opts?.rejected) {
+      const resetMs = opts.rejectedResetAt ? Date.parse(opts.rejectedResetAt) : NaN;
+      const until = Number.isFinite(resetMs) && resetMs > nowMs
+        ? new Date(resetMs + 60_000).toISOString()
+        : new Date(nowMs + 60 * 60_000).toISOString();
       st.cooldown_until = maxIso(st.cooldown_until, until);
+      st.last_error = "rate_limit_event: rejected";
       dirty = true;
-    } else if (opts?.authoritative && !quota.error && quota.status !== "exhausted" && st.cooldown_until && !st.needs_login) {
-      st.cooldown_until = undefined;
-      st.told = undefined;
-      dirty = true;
-    }
-  } else if (a.cli === "agy" && quota.windows.length > 0) {
-    if (quota.windows.every((w) => w.used_pct >= 100)) {
-      const resets = quota.windows
-        .filter((w) => w.reset_at && Date.parse(w.reset_at) > nowMs)
+    } else if (a.cli === "claude" || a.cli === "codex" || a.cli === "opencode") {
+      const exhaustedResets = quota.windows
+        .filter((w) => CORE_QUOTA_WINDOWS.has(w.id) && w.used_pct >= 100 && w.reset_at && Date.parse(w.reset_at) > nowMs)
         .map((w) => Date.parse(w.reset_at!));
-      if (resets.length) {
-        const until = new Date(Math.min(...resets) + 60_000).toISOString();
+      if (exhaustedResets.length) {
+        const until = new Date(Math.max(...exhaustedResets) + 60_000).toISOString();
         st.cooldown_until = maxIso(st.cooldown_until, until);
         dirty = true;
+      } else if (opts?.authoritative && !quota.error && quota.status !== "exhausted" && st.cooldown_until && !st.needs_login) {
+        st.cooldown_until = undefined;
+        st.told = undefined;
+        dirty = true;
       }
-    } else if (opts?.authoritative && !quota.error && quota.status !== "exhausted" && st.cooldown_until && !st.needs_login) {
-      st.cooldown_until = undefined;
-      st.told = undefined;
-      dirty = true;
+    } else if (a.cli === "agy" && quota.windows.length > 0) {
+      if (quota.windows.every((w) => w.used_pct >= 100)) {
+        const resets = quota.windows
+          .filter((w) => w.reset_at && Date.parse(w.reset_at) > nowMs)
+          .map((w) => Date.parse(w.reset_at!));
+        if (resets.length) {
+          const until = new Date(Math.min(...resets) + 60_000).toISOString();
+          st.cooldown_until = maxIso(st.cooldown_until, until);
+          dirty = true;
+        }
+      } else if (opts?.authoritative && !quota.error && quota.status !== "exhausted" && st.cooldown_until && !st.needs_login) {
+        st.cooldown_until = undefined;
+        st.told = undefined;
+        dirty = true;
+      }
     }
-  }
-
-  if (dirty) save(s);
+    void dirty;
+  });
 }
 
 export function formatQuotaCompact(q?: AccountQuota): string {

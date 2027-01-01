@@ -6,6 +6,7 @@ import { existsSync, unlinkSync } from "node:fs";
 import { type Cfg, type HostBeat, L, P, atFollowupLimit, journal, list, matches, nextId, now, onlineHosts, readDoc, writeDoc } from "./core";
 import { withdrawDecision } from "./decisions";
 import { mergeCardPrs } from "./waits";
+import { spawnBounded } from "./spawn";
 
 export type Meta = Record<string, string>;
 export type Task = { meta: Meta; folder: "waiting" | "blocked"; body?: string };
@@ -214,10 +215,21 @@ export function trackedPrs(m: Meta, body = ""): string[] {
   return [...out];
 }
 
+const GH_TIMEOUT_MS = 20_000;
+const PR_TTL_MS = 60_000;
+const prStateCache = new Map<string, { at: number; value: string }>();
+const ciApprovalCache = new Map<string, { at: number; value: boolean }>();
+
 /** A merge is a wake-up event, not proof that all acceptance criteria are met. "STATE closedAt", e.g. "MERGED 2026-01-02T03:04:05Z" or "OPEN". */
 function prState(ref: string): string {
+  const hit = prStateCache.get(ref);
+  if (hit && Date.now() - hit.at < PR_TTL_MS) return hit.value;
   const [repo, n] = ref.split("#");
-  try { return Bun.spawnSync(["gh", "pr", "view", n, "-R", repo, "--json", "state,closedAt", "-q", '.state + " " + (.closedAt // "")'], { stdout: "pipe", stderr: "ignore" }).stdout.toString().trim(); } catch { return ""; }
+  try {
+    const value = Bun.spawnSync(["gh", "pr", "view", n, "-R", repo, "--json", "state,closedAt", "-q", '.state + " " + (.closedAt // "")'], { stdout: "pipe", stderr: "ignore", timeout: GH_TIMEOUT_MS }).stdout.toString().trim();
+    prStateCache.set(ref, { at: Date.now(), value });
+    return value;
+  } catch { return ""; }
 }
 
 /** Every tracked PR was already merged or closed when the task was created: the links are background (a follow-up
@@ -228,14 +240,44 @@ export const settledBeforeTask = (m: Meta, closedAt: (string | undefined)[]) =>
 /** Head-commit workflow runs that will never start on their own: GitHub holds them until a maintainer clicks
     "Approve and run" (fork/first-time contributors, protected environments). One graphql call per PR. */
 function ciNeedsApproval(ref: string): boolean {
+  const hit = ciApprovalCache.get(ref);
+  if (hit && Date.now() - hit.at < PR_TTL_MS) return hit.value;
   const [full, n] = ref.split("#");
   const [owner, name] = full.split("/");
   const q = `{repository(owner:"${owner}",name:"${name}"){pullRequest(number:${Number(n)}){state commits(last:1){nodes{commit{checkSuites(first:50){nodes{status conclusion}}}}}}}}`;
   try {
-    const out = Bun.spawnSync(["gh", "api", "graphql", "-f", `query=${q}`], { stdout: "pipe", stderr: "ignore" }).stdout.toString();
+    const out = Bun.spawnSync(["gh", "api", "graphql", "-f", `query=${q}`], { stdout: "pipe", stderr: "ignore", timeout: GH_TIMEOUT_MS }).stdout.toString();
     const pr = JSON.parse(out)?.data?.repository?.pullRequest;
-    return pr?.state === "OPEN" && approvalPending(pr.commits?.nodes?.[0]?.commit?.checkSuites?.nodes ?? []);
+    const value = pr?.state === "OPEN" && approvalPending(pr.commits?.nodes?.[0]?.commit?.checkSuites?.nodes ?? []);
+    ciApprovalCache.set(ref, { at: Date.now(), value });
+    return value;
   } catch { return false; }
+}
+
+/** Asynchronously refresh the gh cache for tracked PR refs before supervise() runs inside the data lock: one bounded
+ *  call per PR (deduplicated across waiting/blocked tasks), never holding the lock while GitHub answers. */
+export async function prefetchPrStates(refs: string[]): Promise<void> {
+  const now = Date.now();
+  const todo = [...new Set(refs)].filter((r) => {
+    const ps = prStateCache.get(r), ci = ciApprovalCache.get(r);
+    return !(ps && now - ps.at < PR_TTL_MS && ci && now - ci.at < PR_TTL_MS);
+  });
+  await Promise.all(todo.map(async (ref) => {
+    const [full, n] = ref.split("#");
+    if (!full || !n) return;
+    const [owner, name] = full.split("/");
+    if (!owner || !name) return;
+    const ps = await spawnBounded(["gh", "pr", "view", n, "-R", full, "--json", "state,closedAt", "-q", '.state + " " + (.closedAt // "")'], { timeoutMs: GH_TIMEOUT_MS });
+    if (ps.code === 0) prStateCache.set(ref, { at: Date.now(), value: ps.out.trim() });
+    const q = `{repository(owner:"${owner}",name:"${name}"){pullRequest(number:${Number(n)}){state commits(last:1){nodes{commit{checkSuites(first:50){nodes{status conclusion}}}}}}}}`;
+    const ci = await spawnBounded(["gh", "api", "graphql", "-f", `query=${q}`], { timeoutMs: GH_TIMEOUT_MS });
+    if (ci.code === 0) {
+      try {
+        const pr = JSON.parse(ci.out)?.data?.repository?.pullRequest;
+        ciApprovalCache.set(ref, { at: Date.now(), value: !!pr && pr.state === "OPEN" && approvalPending(pr.commits?.nodes?.[0]?.commit?.checkSuites?.nodes ?? []) });
+      } catch {}
+    }
+  }));
 }
 /** Pure: unit-tested. */
 export const approvalPending = (suites: { status?: string; conclusion?: string | null }[]) =>

@@ -3,6 +3,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { killTree } from "./spawn";
 
 export type ModelOption = { id: string; name?: string };
 export type ModelCatalogEntry = { models: ModelOption[]; at: string; fp: string; error?: string };
@@ -92,7 +93,7 @@ async function spawnInTemp<T>(argv: string[], timeoutMs: number, drive: (io: Spa
   const dir = mkdtempSync(join(tmpdir(), "noop-models-"));
   let proc: ReturnType<typeof Bun.spawn>;
   try {
-    proc = Bun.spawn(argv, { cwd: dir, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    proc = Bun.spawn(argv, { cwd: dir, stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32" });
   } catch (e) {
     try { rmSync(dir, { recursive: true, force: true }); } catch {}
     throw e;
@@ -135,7 +136,7 @@ async function spawnInTemp<T>(argv: string[], timeoutMs: number, drive: (io: Spa
     } catch {}
   };
   const closeStdin = () => { try { stdin?.end?.(); } catch {} };
-  const kill = (sig: NodeJS.Signals) => { try { proc.kill(sig); } catch {} };
+  const kill = (sig: NodeJS.Signals) => { try { killTree(proc, sig); } catch {} };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs / 1000}s`)), timeoutMs);

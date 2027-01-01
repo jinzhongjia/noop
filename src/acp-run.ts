@@ -13,7 +13,7 @@
 //   --deny-all  every permission request is rejected (one-shot answers that need no tools)
 // Output, one object per line: {type:"text",text} {type:"tool",name,input} {type:"plan",entries} {type:"thought"}
 // {type:"session",sessionId} {type:"result",stopReason} {type:"error",message}. No hub imports.
-import { mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { blockedBy } from "./gate-match";
 
 export type AcpEvent =
@@ -126,14 +126,35 @@ export function restoreAuthState(file: string, before: string | null, picked: st
 type AuthRuns = { before: string | null; picked: string[]; runs: Record<string, string> };
 const alive = (pid: string) => { try { process.kill(Number(pid), 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } };
 function withAuthLock<T>(file: string, fn: (sidecar: string) => T): T {
-  const lock = `${file}.noop-lock`;
+  const lock = `${file}.noop-lock`, pidFile = `${lock}/pid`;
+  const me = String(process.pid);
   for (let i = 0; ; i++) {
-    try { mkdirSync(lock); break; } catch {
-      try { if (i >= 100 || Date.now() - statSync(lock).mtimeMs > 10_000) { rmdirSync(lock); continue; } } catch {}
+    try {
+      mkdirSync(lock);
+      try { writeFileSync(pidFile, me); } catch {}
+      break;
+    } catch {
+      // stale only when the recorded holder is gone (or the lock is ancient and has no pid)
+      try {
+        let holder = "";
+        try { holder = readFileSync(pidFile, "utf8").trim(); } catch {}
+        const old = Date.now() - statSync(lock).mtimeMs > 60_000;
+        if ((holder && !alive(holder)) || (!holder && old) || i >= 400) {
+          let now = ""; try { now = readFileSync(pidFile, "utf8").trim(); } catch {}
+          if (now === holder) { rmSync(lock, { recursive: true, force: true }); continue; }
+        }
+      } catch {}
       Bun.sleepSync(50);
     }
   }
-  try { return fn(`${file}.noop-runs`); } finally { try { rmdirSync(lock); } catch {} }
+  try { return fn(`${file}.noop-runs`); }
+  finally {
+    try {
+      let holder = "";
+      try { holder = readFileSync(pidFile, "utf8").trim(); } catch {}
+      if (!holder || holder === me) rmSync(lock, { recursive: true, force: true });
+    } catch {}
+  }
 }
 const readRuns = (sidecar: string): AuthRuns | null => {
   try {

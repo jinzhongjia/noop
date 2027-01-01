@@ -54,7 +54,7 @@ export async function notify(text: string, cfg: Cfg, o: NotifyOpts = {}): Promis
   } catch (e) { console.error("ntfy failed", e); }
   try {
     if (n.slack_bot_token && n.slack_channel) {
-      const r = await post("https://slack.com/api/chat.postMessage", { channel: n.slack_channel, text },
+      const r = await post("https://slack.com/api/chat.postMessage", { channel: encodeURIComponent(n.slack_channel), text },
         { Authorization: `Bearer ${n.slack_bot_token}` });
       if (r.ok) { ids.push(`slack:${r.ts}`); for (const f of files) await slackUpload(n, f, r.ts).catch(() => {}); }
       else console.error("slack:", r.error);
@@ -84,24 +84,24 @@ export async function pollReplies(cfg: Cfg, ids: Set<string>): Promise<Reply[]> 
   const n = cfg.notify ?? {};
   const msgs: { text: string; source: string; ts: number }[] = [];
   try {
-    if (n.slack_bot_token && n.slack_channel) {
-      const r = await (await fetch(`https://slack.com/api/conversations.history?channel=${n.slack_channel}&limit=50`,
+    if (n.slack_bot_token && n.slack_channel && n.slack_owner_user_id) {
+      const r = await (await fetch(`https://slack.com/api/conversations.history?channel=${encodeURIComponent(n.slack_channel)}&limit=50`,
         { headers: { Authorization: `Bearer ${n.slack_bot_token}` } })).json() as any;
       for (const m of r.messages ?? []) {
-        if (m.bot_id || (n.slack_owner_user_id && m.user !== n.slack_owner_user_id)) continue;
+        if (m.bot_id || m.user !== n.slack_owner_user_id) continue;
         msgs.push({ text: m.text ?? "", source: "slack", ts: parseFloat(m.ts) * 1000 });
       }
-    }
+    } else if (n.slack_bot_token && n.slack_channel) console.error("slack poll skipped: notify.slack_owner_user_id is not set");
   } catch (e) { console.error("slack poll failed", e); }
   try {
-    if (n.discord_bot_token && n.discord_channel) {
-      const r = await (await fetch(`https://discord.com/api/v10/channels/${n.discord_channel}/messages?limit=50`,
+    if (n.discord_bot_token && n.discord_channel && n.discord_owner_user_id) {
+      const r = await (await fetch(`https://discord.com/api/v10/channels/${encodeURIComponent(n.discord_channel)}/messages?limit=50`,
         { headers: discordHeaders(n) })).json() as any[];
       for (const m of Array.isArray(r) ? r : []) {
-        if (m.author?.bot || (n.discord_owner_user_id && m.author?.id !== n.discord_owner_user_id)) continue;
+        if (m.author?.bot || m.author?.id !== n.discord_owner_user_id) continue;
         msgs.push({ text: m.content ?? "", source: "discord", ts: Date.parse(m.timestamp) });
       }
-    }
+    } else if (n.discord_bot_token && n.discord_channel) console.error("discord poll skipped: notify.discord_owner_user_id is not set");
   } catch (e) { console.error("discord poll failed", e); }
   const found = new Map<string, Reply>();
   for (const m of msgs.sort((a, b) => a.ts - b.ts)) {

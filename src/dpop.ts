@@ -95,15 +95,19 @@ const run = (cmd: string[], input?: string) => {
 
 /** macOS login Keychain via /usr/bin/security. The secret goes in on stdin (`security -i`), never on a command line that
  *  `ps` could show. Exit 44 = item not found, 45 = already exists. */
+/** Account names become Keychain `-a` arguments and shell-like fields of `security -i`: no control chars, quotes or backslashes. */
+const validKeychainAccount = (account: string) => typeof account === "string" && account.length > 0 && account.length <= 512 && !/[\x00-\x1f\x7f"'\\]/.test(account);
 export const macKeychain: SecretBackend = {
   name: "macOS Keychain",
   get(account) {
+    if (!validKeychainAccount(account)) throw new Error("invalid account name for the macOS Keychain");
     const r = run(["security", "find-generic-password", "-s", SERVICE, "-a", account, "-w"]);
     if (r.code === 0) return r.out.trim();
     if (r.code === 44) return null;
     throw new Error(`the macOS Keychain could not be read (security exit ${r.code}: ${r.err.slice(0, 160)}); unlock it with: security unlock-keychain`);
   },
   set(account, value) {
+    if (!validKeychainAccount(account)) throw new Error("invalid account name for the macOS Keychain");
     const r = run(["security", "-i"], `add-generic-password -s ${SERVICE} -a ${JSON.stringify(account)} -j "noop device key (DPoP)" -w ${value}\n`);
     if (r.code === 0 && !/error|already exists/i.test(r.err + r.out)) return true;
     if (/already exists|duplicate/i.test(r.err + r.out)) return false;

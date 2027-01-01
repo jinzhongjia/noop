@@ -10,7 +10,7 @@ import "./test-isolation";
 // sync-base/ (content of each path as last synced; used to revert and to merge appends), sync.lock (cross-process).
 // Modes: remote (noop.toml has [cloud] url + [server] token) · HUB_SYNC=local (no remote; commits are no-ops) ·
 //        HUB_SYNC_FAKE=<sqlite file> (offline tests: the real Worker module over bun:sqlite, in-process).
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { hostname } from "node:os";
 import { machineName } from "./machine";
@@ -63,7 +63,7 @@ export function removeHubTomlKeys(section: string, keys: string[]) {
 }
 
 // ------------------------------------------------------------------ transport
-export type Reply = { status: number; json: any } | null; // null = network failure
+export type Reply = { status: number; json: any; headers?: Headers } | null; // null = network failure
 export type Transport = ((path: string, init?: { method?: string; body?: unknown }) => Promise<Reply>) & { meter?: { requests: number; rowsWritten: number } };
 let transport: Transport | null | undefined;
 export function setTransport(t: Transport | null) { transport = t; }
@@ -94,7 +94,7 @@ function httpTransport(url: string, token: string, jkt?: string): Transport {
         headers: { "Content-Type": "application/json", "X-Noop-Host": process.env.HUB_HOST || machineName() }, signal: AbortSignal.timeout(60_000),
       });
       noteServerDate(r.headers.get("date"), sentAt, Date.now());
-      return { status: r.status, json: await r.json().catch(() => ({})) };
+      return { status: r.status, json: await r.json().catch(() => ({})), headers: r.headers };
     } catch { return null; }
   };
 }
@@ -149,6 +149,7 @@ export function adoptCloudUrl(url: unknown): boolean {
   if (!cur || cur === next) return false;
   writeHubToml({ cloud: { url: next } });
   transport = undefined;
+  for (const fn of cloudAdopted) try { fn(next); } catch {}
   console.error(`sync: the hub moved, now syncing with ${next}`);
   return true;
 }
@@ -162,6 +163,7 @@ const lastPull = new Map<string, number>(), lastPush = new Map<string, number>()
 export function clearPullDebounce(): void { lastPull.delete(HOME()); }
 // when journals/heartbeats last went up, and when a commit with them was last tried (a 429 counts), per mirror
 const lastPeriodic = new Map<string, number>(), lastPeriodicTry = new Map<string, number>();
+const retryAfterAt = new Map<string, number>(); // per mirror: Worker 429 Retry-After
 
 // ------------------------------------------------------------------ state
 type Entry = { v: number; h: string; m: number; s: number };
@@ -255,7 +257,7 @@ function noteSkipped(rel: string, bytes: number) {
   console.error(`sync: skipping ${rel} (${bytes} bytes > ${MAX_FILE}); keep large files outside the data folder`);
 }
 
-export type Change = { path: string; base_version: number; content?: string; deleted?: true; _bytes?: Uint8Array; _hash?: string };
+export type Change = { path: string; base_version: number; content?: string; deleted?: true; _bytes?: Uint8Array; _hash?: string; _m?: number; _s?: number };
 
 /** Local changes vs. the recorded state. Updates mtime/size stamps of unchanged files in `st`. */
 export function scan(st: State): Change[] {
@@ -276,7 +278,7 @@ export function scan(st: State): Change[] {
     if (e && e.h === h) { e.m = m; e.s = s; continue; }
     if (isDamaged(rel, data)) { noteDamaged(rel, data, "local"); continue; } // zero-filled by a crash: keep the good copy upstream and in sync-base
     damageSeen.delete(seenKey(rel));
-    changes.push({ path: rel, base_version: e?.v ?? 0, content: b64(data), _bytes: data, _hash: h });
+    changes.push({ path: rel, base_version: e?.v ?? 0, content: b64(data), _bytes: data, _hash: h, _m: m, _s: s });
   }
   // deletions first: the Worker assigns revs in this order, so x/y is gone everywhere before x is written as a file
   const gone: Change[] = [];
@@ -287,15 +289,38 @@ export function scan(st: State): Change[] {
 // ------------------------------------------------------------------ cross-process lock (CLI commands vs. the daemon)
 async function withLock<T>(fn: () => Promise<T>): Promise<T> {
   mkdirSync(HOME(), { recursive: true });
+  const lock = LOCK(), ownerFile = `${lock}/owner`;
+  const owner = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const deadline = Date.now() + 60_000;
   for (;;) {
-    try { mkdirSync(LOCK()); break; } catch {
-      try { if (Date.now() - statSync(LOCK()).mtimeMs > 120_000) { rmSync(LOCK(), { recursive: true, force: true }); continue; } } catch { continue; }
-      if (Date.now() > deadline) throw new Error(`sync: lock ${LOCK()} held for over a minute`);
+    try {
+      mkdirSync(lock);
+      try { writeFileSync(ownerFile, owner); } catch {}
+      break;
+    } catch {
+      try {
+        const st = statSync(existsSync(ownerFile) ? ownerFile : lock);
+        if (Date.now() - st.mtimeMs > 120_000) {
+          // only remove a lock whose owner token is still the stale one we observed
+          let cur = "";
+          try { cur = readFileSync(ownerFile, "utf8"); } catch {}
+          if (!existsSync(ownerFile) || Date.now() - st.mtimeMs > 120_000) {
+            try { if (!cur || readFileSync(ownerFile, "utf8") === cur) rmSync(lock, { recursive: true, force: true }); } catch {}
+            continue;
+          }
+        }
+      } catch { continue; }
+      if (Date.now() > deadline) throw new Error(`sync: lock ${lock} held for over a minute`);
       await Bun.sleep(50);
     }
   }
-  try { return await fn(); } finally { rmSync(LOCK(), { recursive: true, force: true }); }
+  const heartbeat = setInterval(() => { try { utimesSync(ownerFile, new Date(), new Date()); } catch {} }, 30_000);
+  heartbeat.unref?.();
+  try { return await fn(); }
+  finally {
+    clearInterval(heartbeat);
+    try { if (!existsSync(ownerFile) || readFileSync(ownerFile, "utf8") === owner) rmSync(lock, { recursive: true, force: true }); } catch {}
+  }
 }
 
 // ------------------------------------------------------------------ pull
@@ -385,17 +410,24 @@ function applyRemote(st: State, f: Remote): "ok" | "merged" | "lost" {
 export type PullProgress = (files: number, bytes: number) => void;
 
 let afterPull: (() => void) | undefined;
+const afterPullMore: (() => void)[] = [];
 /** A local follow-up to a successful pull (e.g. reconciling a moved task's restored active copy). Runs under sync's lock
  *  for every pull, including those inside commitPush and a reset. It must not call back into sync. */
 export function setAfterPull(fn: () => void) { afterPull = fn; }
+/** Additional read-only follow-ups (status push, etc.); must not call back into sync. */
+export function addAfterPull(fn: () => void) { afterPullMore.push(fn); }
+const cloudAdopted: ((url: string) => void)[] = [];
+export function onCloudAdopted(fn: (url: string) => void) { cloudAdopted.push(fn); }
 
-async function _pull(st: State, t: Transport, progress?: PullProgress): Promise<{ ok: boolean; lost: Set<string>; seen: Set<string> }> {
+async function _pull(st: State, t: Transport, progress?: PullProgress): Promise<{ ok: boolean; lost: Set<string>; seen: Set<string>; head?: number }> {
   const lost = new Set<string>(), seen = new Set<string>();
+  let head: number | undefined;
   let files = 0, bytes = 0;
   for (let page = 0; page < 10_000; page++) {
     const r = await t(`/api/files/changes?since=${st.rev}`);
     if (!r || r.status !== 200) { if (r) console.error(`sync: pull failed ${r.status} ${JSON.stringify(r.json).slice(0, 200)}`); return { ok: false, lost, seen }; }
     if (!Array.isArray(r.json?.files) || typeof r.json.rev !== "number") { console.error(`sync: pull got a malformed reply ${JSON.stringify(r.json).slice(0, 200)}`); return { ok: false, lost, seen }; }
+    if (typeof r.json.head === "number") head = r.json.head;
     for (const f of r.json.files as Remote[]) { seen.add(f.path); if (applyRemote(st, f) === "lost") lost.add(f.path); }
     st.rev = r.json.rev;
     saveState(st);
@@ -407,7 +439,8 @@ async function _pull(st: State, t: Transport, progress?: PullProgress): Promise<
     if (!r.json.more) break;
   }
   if (afterPull) try { afterPull(); } catch (e) { console.error(`sync: after-pull step failed: ${e}`); }
-  return { ok: true, lost, seen };
+  for (const fn of afterPullMore) try { fn(); } catch {}
+  return { ok: true, lost, seen, ...(head !== undefined ? { head } : {}) };
 }
 
 export async function pull(opts: { force?: boolean; progress?: PullProgress } = {}): Promise<boolean> {
@@ -461,10 +494,12 @@ function recordCommitted(st: State, changes: Change[], files: { path: string; ve
   for (const f of files) {
     const c = byPath.get(f.path);
     if (f.deleted) { delete st.files[f.path]; setBase(f.path, null); continue; }
-    st.files[f.path] = { v: f.version, h: f.hash ?? c?._hash ?? "", ...stamp(f.path) };
+    const cur = stamp(f.path);
+    st.files[f.path] = { v: f.version, h: f.hash ?? c?._hash ?? "", ...cur };
     if (c?._bytes) setBase(f.path, c._bytes);
-    // edited again while the request was in flight → force a rehash next scan
-    if (c?._hash && f.hash !== c._hash) st.files[f.path].m = -1;
+    // edited again while the request was in flight (stamp captured in scan differs from disk now) or hash mismatch → rehash
+    const moved = c && (c._m === undefined || c._s === undefined || cur.m !== c._m || cur.s !== c._s);
+    if (moved || (c?._hash && f.hash !== c._hash)) st.files[f.path].m = -1;
     // a same-size rewrite inside the filesystem's timestamp tick would keep this stamp and never be pushed
     else if (Date.now() - st.files[f.path].m < 2000) st.files[f.path].m = -1;
   }
@@ -491,11 +526,45 @@ function pushable(changes: Change[], force?: boolean): Change[] {
 
 const wire = (c: Change[]) => c.map(({ _bytes, _hash, ...w }) => w);
 
+
+const CHUNK_FILES = 100, CHUNK_BYTES = 8_000_000;
+/** Split a commit into bounded chunks (max 100 files / 8 MB), never splitting a task's move (delete+write of one task id). */
+export function chunkChanges(changes: Change[]): Change[][] {
+  const taskOf = (p: string) => {
+    const m = p.match(/(?:^|\/)tasks\/[^/]+\/(T-[^/]+\.md)$/);
+    return m ? m[1]! : "";
+  };
+  const groups: Change[][] = [];
+  const byTask = new Map<string, Change[]>();
+  for (const c of changes) {
+    const id = taskOf(c.path);
+    if (!id) { groups.push([c]); continue; }
+    const g = byTask.get(id);
+    if (g) g.push(c); else { const ng = [c]; byTask.set(id, ng); groups.push(ng); }
+  }
+  const sizeOf = (c: Change) => (c.content?.length ?? 0) + c.path.length + 64;
+  const chunks: Change[][] = [];
+  let cur: Change[] = [], bytes = 0;
+  for (const g of groups) {
+    const gBytes = g.reduce((n, c) => n + sizeOf(c), 0);
+    if (cur.length && (cur.length + g.length > CHUNK_FILES || bytes + gBytes > CHUNK_BYTES)) {
+      chunks.push(cur); cur = []; bytes = 0;
+    }
+    if (!cur.length && g.length > CHUNK_FILES) { // an oversized paired group: send as is
+      chunks.push(g); continue;
+    }
+    cur.push(...g); bytes += gBytes;
+  }
+  if (cur.length) chunks.push(cur);
+  return chunks;
+}
+
 /** Commit all local changes. true = pushed (or nothing to do / local mode / only changes that wait, see pushable:
  *  journals and heartbeats go up once per LAZY_PUSH_MS); false = lost a race or offline. force: push those too. */
 export async function commitPush(msg: string, opts: { force?: boolean } = {}): Promise<boolean> {
   const t = await getTransport();
   if (!t) return true;
+  if (Date.now() < (retryAfterAt.get(HOME()) ?? 0)) return false; // Worker asked us to wait (429 Retry-After)
   return withLock(async () => {
     const st = loadState();
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -503,22 +572,44 @@ export async function commitPush(msg: string, opts: { force?: boolean } = {}): P
       if (!changes.length) { saveState(st); return true; }
       const send = pushable(changes, opts.force);
       if (!send.length) { saveState(st); return true; } // the rest waits locally, see pushable
-      const r = await t("/api/files/commit", { method: "POST", body: { msg, changes: wire(send) } });
-      if (!r) { saveState(st); return false; } // offline: changes stay pending locally
-      const pushed = (ok: boolean) => {
-        const at = syncTiming.now();
-        lastPush.set(HOME(), at);
-        if (send.some((c) => periodic(c.path))) { lastPeriodicTry.set(HOME(), at); if (ok) lastPeriodic.set(HOME(), at); }
-      };
-      if (r.status === 429) { pushed(false); saveState(st); return false; } // over the Worker's budget: later
-      if (r.status === 200) { recordCommitted(st, send, r.json.files); pushed(true); saveState(st); return true; }
-      if (r.status !== 409) { console.error(`sync: commit rejected ${r.status}: ${JSON.stringify(r.json).slice(0, 300)}`); saveState(st); return false; }
-      const conflicts: string[] = r.json.conflicts ?? [];
-      const { ok, lost, seen } = await _pull(st, t);
-      if (!ok) return false;
-      // a real race leaves the winner's row after our rev, so the pull brings it; none at all → the Worker was replaced
-      if (conflicts.length && !conflicts.some((p) => seen.has(p))) { if (!(await rebase(st, t))) return false; continue; }
-      if (conflicts.some((p) => lost.has(p))) return false; // someone else won (e.g. claimed the task)
+      const chunks = chunkChanges(send);
+      let retry = false;
+      for (const chunk of chunks) {
+        const r = await t("/api/files/commit", { method: "POST", body: { msg, changes: wire(chunk) } });
+        if (!r) { saveState(st); return false; } // offline: changes stay pending locally
+        const pushed = (ok: boolean) => {
+          const at = syncTiming.now();
+          lastPush.set(HOME(), at);
+          if (chunk.some((c) => periodic(c.path))) { lastPeriodicTry.set(HOME(), at); if (ok) lastPeriodic.set(HOME(), at); }
+        };
+        if (r.status === 429) {
+          pushed(false); saveState(st);
+          // honor Retry-After (seconds or HTTP date) before trying again
+          const ra = r.headers?.get("retry-after")?.trim() ?? "";
+          const sec = /^\d+$/.test(ra) ? Number(ra) : Number.isFinite(Date.parse(ra)) ? Math.max(0, (Date.parse(ra) - Date.now()) / 1000) : 0;
+          if (sec > 0) retryAfterAt.set(HOME(), Date.now() + Math.min(sec, 3600) * 1000);
+          return false;
+        }
+        if (r.status === 200) { recordCommitted(st, chunk, r.json.files); pushed(true); saveState(st); continue; }
+        if (r.status !== 409) { console.error(`sync: commit rejected ${r.status}: ${JSON.stringify(r.json).slice(0, 300)}`); saveState(st); return false; }
+        const conflicts: string[] = r.json.conflicts ?? [];
+        const beforeRev = st.rev;
+        const head409 = typeof r.json?.head === "number" ? r.json.head : undefined;
+        const { ok, lost, seen, head } = await _pull(st, t);
+        if (!ok) return false;
+        // a real race leaves the winner's row after our rev, so the pull brings it; none at all → the Worker was replaced
+        if (conflicts.length && !conflicts.some((p) => seen.has(p))) {
+          const serverHead = head409 ?? head;
+          const replaced = serverHead !== undefined ? serverHead < beforeRev : true; // older Worker/fake omitted head
+          if (replaced) { if (!(await rebase(st, t))) return false; retry = true; break; }
+          return false;
+        }
+        if (conflicts.some((p) => lost.has(p))) return false; // someone else won (e.g. claimed the task)
+        // a real race: pull brought the winner's version; retry remaining chunks after randomized jitter
+        retry = true; break;
+      }
+      if (!retry) return true;
+      await Bun.sleep(Math.floor(50 + Math.random() * 150 * (attempt + 1)));
     }
     return false;
   });

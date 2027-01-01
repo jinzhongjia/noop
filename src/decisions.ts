@@ -1,7 +1,8 @@
 // Decisions: agent asks → AI judge (owner's precedents & principles) → only unprecedented taste calls reach the owner.
-import { existsSync, unlinkSync, appendFileSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, unlinkSync, appendFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import {
-  type Cfg, L, P, agentName, journal, list, newTask, nextId, now, precedents, readPolicies, readMemory, readDoc, readTail, today, writeDoc,
+  type Cfg, L, P, agentName, journal, list, newTask, nextId, now, precedents, readPolicies, readMemory, readDoc, readTail, roleChain, today, validOwnerRepo, writeDoc,
 } from "./core";
 import { notify } from "./notify";
 import { pendingInbound } from "./server";
@@ -98,7 +99,7 @@ export function parseDirectAction(input: unknown): DirectAction | null {
   }
   if (!raw || typeof raw !== "object" || raw.kind !== "pr_merge") return null;
   const repo = typeof raw.repo === "string" ? raw.repo : "";
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
+  if (!validOwnerRepo(repo)) return null;
   const pr = raw.pr;
   if (typeof pr !== "number" || !Number.isInteger(pr) || pr <= 0) return null;
   const head = typeof raw.head === "string" ? raw.head : "";
@@ -178,7 +179,8 @@ ${readTail(P("memory", "judge-feedback.md"), 6000) || "(none)"}
 ${precedents(60) || "(none)"}
 
 `;
-  const prompt = `${unmentionSkills(shared, codexSkillNames(P()))}# Question ${id} from agent ${meta.agent} (task ${meta.task})
+  const usesCodex = roleChain(cfg, "judge").some((s) => s.cli === "codex");
+  const prompt = `${usesCodex ? unmentionSkills(shared, codexSkillNames(P())) : shared}# Question ${id} from agent ${meta.agent} (task ${meta.task})
 ${meta.question}
 Recommendation: ${meta.recommendation}
 ${body}
@@ -678,7 +680,8 @@ export function overrideJudge(id: string, answer: string, src: string, host: str
 }
 
 export const recentJudgeIds = () =>
-  new Set(list(P("decisions", "closed")).slice(-30).map((p) => readDoc(p).meta)
+  new Set(list(P("decisions", "closed")).map((p) => { let m = 0; try { m = statSync(p).mtimeMs; } catch {} return { p, m }; })
+    .sort((a, b) => b.m - a.m).slice(0, 30).map(({ p }) => readDoc(p).meta)
     .filter((m) => m.answered_by === "judge").map((m) => m.id));
 
 /**
@@ -711,7 +714,7 @@ function repoSlug(taskId?: string): string | null {
   for (const st of ["active", "waiting", "inbox", "done", "blocked"]) {
     const f = P("tasks", st, `${taskId}.md`);
     if (!existsSync(f)) continue;
-    const repo = (readDoc(f).meta.repo ?? "").replace(/^~/, process.env.HOME ?? "");
+    const repo = (readDoc(f).meta.repo ?? "").replace(/^~/, homedir());
     if (!repo || !existsSync(repo)) return null;
     const r = Bun.spawnSync(["git", "-C", repo, "remote", "get-url", "origin"], { stdout: "pipe" });
     return r.stdout.toString().trim().match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(\.git)?$/)?.[1] ?? null;

@@ -1,13 +1,13 @@
 import "./test-isolation";
 // noop core — shared files as the world (stigmergy; synced via the owner's Worker, src/sync.ts), task queue, agent runner, journal, memory.
 import { OFFLINE_AFTER_MINUTES } from "../cloud/src/budget";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, renameSync, rmSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
 import { homedir, networkInterfaces } from "node:os";
 import { machineName } from "./machine";
 import { simulatorFault, simulatorFaultSince } from "./simulator";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import * as sync from "./sync";
-import { isDamaged, recoverMemory, snapshotMemory } from "./integrity";
+import { isDamaged, recoverMemory, snapshotMemory, writeFileAtomic } from "./integrity";
 import { BUILTIN_ROUTINES } from "./builtin-routines";
 import { COMPILED } from "./self";
 import { type ModelOption, loadModelCatalog } from "./models";
@@ -43,7 +43,22 @@ function merge(a: any, b: any): any {
 export const isEnglish = (): boolean => /^en/i.test(String(loadConfig().owner?.language ?? ""));
 export const L = (en: string, zh: string): string => (isEnglish() ? en : zh);
 
+const CONFIG_FILES = () => [sync.hubTomlPath(), P("config.toml"), P("settings.json"), P("config.local.toml"), P("fleet", "hub.json")];
+let cfgCache: { key: string; cfg: Cfg } | null = null;
+/** Key for the config cache: (mtimeMs, size) of every file loadConfig reads. A missing file is part of the key too. */
+function configKey(): string {
+  let key = [process.env.HUB_SLACK_BOT_TOKEN ?? "", process.env.HUB_SLACK_CHANNEL ?? "", process.env.HUB_SLACK_WEBHOOK ?? "",
+    process.env.HUB_DISCORD_BOT_TOKEN ?? "", process.env.HUB_DISCORD_CHANNEL ?? "", process.env.HUB_DISCORD_WEBHOOK ?? ""].join("\0");
+  for (const f of CONFIG_FILES()) {
+    let sig: string;
+    try { const st = statSync(f); sig = `${st.mtimeMs}:${st.size}`; } catch { sig = "-"; }
+    key += `|${f}:${sig}`;
+  }
+  return key;
+}
 export function loadConfig(): Cfg {
+  const key = configKey();
+  if (cfgCache?.key === key) return cfgCache.cfg;
   const read = (f: string) => (existsSync(P(f)) ? Bun.TOML.parse(readFileSync(P(f), "utf8")) : {});
   // noop.toml = machine-local bootstrap (Worker url + machine token), outside DATA because DATA itself comes from the Worker
   // settings.json = changes made from the UI (shared via the data repo), applied over config.toml; config.local.toml wins last
@@ -81,6 +96,7 @@ export function loadConfig(): Cfg {
     discord_bot_token: "HUB_DISCORD_BOT_TOKEN", discord_channel: "HUB_DISCORD_CHANNEL", discord_webhook: "HUB_DISCORD_WEBHOOK",
   };
   for (const [k, env] of Object.entries(envMap)) if (process.env[env]) cfg.notify[k] = process.env[env];
+  cfgCache = { key, cfg };
   return cfg;
 }
 
@@ -189,6 +205,13 @@ export function locked<T>(fn: () => Promise<T> | T): Promise<T> {
   const run = chain.then(fn, fn);
   chain = run.catch(() => {});
   return run;
+}
+
+/** Environment without Noop's own credentials and local state (matching src/term.ts): used for child shells/agents. */
+export function stripHubEnv(env: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(env)) if (v != null && !/^(NOOP_|HUB_|SECRETS_KEK)/.test(k)) out[k] = v;
+  return out;
 }
 
 export const hasRemote = async () => (await sync.syncMode()) === "remote";
@@ -305,7 +328,7 @@ export function writeDoc(path: string, meta: Record<string, string | undefined>,
   mkdirSync(dirname(path), { recursive: true });
   const head = Object.entries(meta).filter(([, v]) => v !== undefined)
     .map(([k, v]) => `${k}: ${String(v).replace(/\n/g, " ")}`).join("\n");
-  writeFileSync(path, `---\n${head}\n---\n${asText(body).trimEnd()}\n`);
+  writeFileAtomic(path, `---\n${head}\n---\n${asText(body).trimEnd()}\n`);
 }
 
 export const list = (dir: string, re = /\.md$/) =>
@@ -319,23 +342,34 @@ export const fileId = (path: string) => (path.split(/[\\/]/).pop() ?? path).repl
 let idTag = "";
 export const setIdTag = (tag: string) => { idTag = tag; };
 
+const idHighWater = new Map<string, number>();
 export function nextId(prefix: string, dir: string): string {
-  let max = 0;
-  const walk = (d: string) => {
-    for (const e of readdirSync(d, { withFileTypes: true })) {
-      if (e.isDirectory()) walk(join(d, e.name));
-      const m = e.name.match(new RegExp(`^${prefix}-${idTag}(\\d+)`));
-      if (m) max = Math.max(max, +m[1]);
-    }
-  };
-  if (existsSync(dir)) walk(dir);
+  const ck = `${dir}|${prefix}|${idTag}`;
+  let max = idHighWater.get(ck);
+  const exists = existsSync(dir);
+  if (max === undefined || !exists) {
+    let hi = max !== undefined && exists ? max : 0;
+    const walk = (d: string) => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        if (e.isDirectory()) walk(join(d, e.name));
+        const m = e.name.match(new RegExp(`^${prefix}-${idTag}(\\d+)`));
+        if (m) hi = Math.max(hi, +m[1]);
+      }
+    };
+    if (existsSync(dir)) walk(dir);
+    max = hi;
+    idHighWater.set(ck, max);
+  }
   // the local mirror can lag other hosts: never hand out an id whose file already exists in any state folder
   const taken = (id: string) => existsSync(dir) && readdirSync(dir, { withFileTypes: true })
     .some((e) => e.isDirectory() ? existsSync(join(dir, e.name, `${id}.md`)) : e.name === `${id}.md`);
   let n = max + 1;
   while (taken(`${prefix}-${idTag}${String(n).padStart(4, "0")}`)) n++;
+  idHighWater.set(ck, n);
   return `${prefix}-${idTag}${String(n).padStart(4, "0")}`;
 }
+/** Forget the nextId high-water marks (tests clearing a data folder in place). */
+export function resetIdCache() { idHighWater.clear(); }
 
 /**
  * Whether `host` is the fleet's primary (runs routines, the judge, the server, mints untagged ids). Named by
@@ -407,6 +441,13 @@ export const hostAllowsCli = (cfg: Cfg, cli: string, host = hostName(cfg)): bool
   const allowed = hostClis(cfg, host);
   return !allowed || allowed.includes(cli);
 };
+/** GitHub `owner/name` validated strictly: no leading dash, no "." / ".." components, bounded lengths. */
+export const OWNER_REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
+export function validOwnerRepo(repo: string): boolean {
+  if (!OWNER_REPO_RE.test(repo)) return false;
+  const name = repo.slice(repo.indexOf("/") + 1);
+  return name !== "." && name !== ".." && !name.startsWith("-");
+}
 let detected: { at: number; tags: string[] } | null = null;
 /** Tags found on this machine, re-checked every 10 minutes (installing Xcode or an emulator shows up without a restart). */
 export function detectedTags(): string[] {
@@ -428,9 +469,27 @@ export function detectedTags(): string[] {
 /** Capabilities of this machine: os:<linux|macos|windows>, host:<name>, detected tags (android, ios…), config [host].caps,
  *  and the owner's tags for it; "-tag" in the owner's list removes a detected one that is wrong. `ios` is left out while
  *  the simulators do not answer (backend/src/simulator.ts), even when the owner set it. */
+const whichCapsCache = new Map<string, { ok: boolean; at: number }>();
+const whichFns = new WeakMap<Function, number>();
+let whichFnSeq = 0;
+const whichFnId = () => {
+  const fn = Bun.which as unknown as Function;
+  let id = whichFns.get(fn);
+  if (!id) { id = ++whichFnSeq; whichFns.set(fn, id); }
+  return id;
+};
+/** Which() with a 60 s TTL, keyed by PATH and the live Bun.which function (so a test's spy is never cached over). */
+function whichCached(bin: string): boolean {
+  const key = `${process.env.PATH ?? ""}\0${bin}\0${whichFnId()}`;
+  const hit = whichCapsCache.get(key);
+  if (hit && Date.now() - hit.at < 60_000) return hit.ok;
+  const ok = which(bin);
+  whichCapsCache.set(key, { ok, at: Date.now() });
+  return ok;
+}
 export function hostCaps(cfg: Cfg): string[] {
   const os = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux";
-  const clis = [...AGENT_CLIS.filter((c) => hostAllowsCli(cfg, c)), "gh", "cargo", "bun", "node"].filter((c) => which(c)).map((c) => `cli:${c}`);
+  const clis = [...AGENT_CLIS.filter((c) => hostAllowsCli(cfg, c)), "gh", "cargo", "bun", "node"].filter((c) => whichCached(c)).map((c) => `cli:${c}`);
   const owner = ownerTags(cfg, hostName(cfg));
   const hidden = owner.filter((t) => t.startsWith("-")).map((t) => t.slice(1));
   if (simulatorFault()) hidden.push("ios");
@@ -529,21 +588,7 @@ export const findBin = (bin: string): string | null =>
   Bun.which(bin, process.env.PATH !== undefined ? { PATH: process.env.PATH } : undefined);
 export const which = (bin: string) => findBin(bin) !== null;
 
-/** The argv to spawn for `cmd`. On Windows an npm-installed CLI (`codex`) is a `.cmd` shim, and Bun refuses to pass an
- *  argument holding `"` (the TOML strings of `-c approval_policy="never"` or an MCP server) through cmd.exe, so every
- *  Codex run crashed before it started. Run the shim's Node entry point directly instead; anything else is unchanged. */
-export function unshim(cmd: string[], platform: string = process.platform, find: (bin: string) => string | null = findBin): string[] {
-  if (platform !== "win32" || !cmd.length) return cmd;
-  const bin = find(cmd[0]!);
-  if (!bin || !/\.(cmd|bat)$/i.test(bin)) return cmd;
-  let text = "";
-  try { text = readFileSync(bin, "utf8"); } catch { return cmd; }
-  const entry = text.match(/"%(?:dp0%|~dp0)\\?([^"%]+\.[cm]?js)"/i)?.[1];
-  if (!entry) return cmd;
-  const dir = dirname(bin);
-  const node = existsSync(join(dir, "node.exe")) ? join(dir, "node.exe") : find("node") ?? "node";
-  return [node, join(dir, entry), ...cmd.slice(1)];
-}
+export { unshim } from "./spawn";
 
 /** The agent CLIs Noop can run tasks with, in the default order: Claude, Codex, Antigravity (`agy`), OpenCode, Devin. */
 export const AGENT_CLIS = ["claude", "codex", "agy", "opencode", "devin"];
@@ -647,7 +692,9 @@ export function defaultFallbackChain(cfg: Cfg, role: FallbackRole): FallbackStep
 }
 
 export function roleChain(cfg: Cfg, role: FallbackRole): FallbackStep[] {
-  return cleanFallbackSteps(cfg.fallbacks?.[role], { uniqueCli: role === "execution" }) ?? defaultFallbackChain(cfg, role);
+  // same-CLI model fallbacks are allowed when the configured models are distinct; callers that need distinct CLIs
+  // (executionClis, executionModel, saveSettings) dedupe by CLI themselves
+  return cleanFallbackSteps(cfg.fallbacks?.[role]) ?? defaultFallbackChain(cfg, role);
 }
 
 export function effectiveFallbacks(cfg: Cfg): FallbacksMap {
@@ -844,6 +891,9 @@ export const setBeatAccounts = (fn: (cfg: Cfg) => unknown[]) => { beatAccounts =
 
 /** The heartbeat's `seen` is stamped in the server's time: other machines judge "online" by it, and a machine with a
  *  wrong clock otherwise drops off the fleet while it runs (T-12561). */
+let onHeartbeatHook: ((cfg: Cfg) => void) | null = null;
+export const setOnHeartbeat = (fn: ((cfg: Cfg) => void) | null) => { onHeartbeatHook = fn; };
+
 export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   let accounts: unknown[] | undefined;
   try { accounts = beatAccounts?.(cfg); } catch {}
@@ -852,7 +902,8 @@ export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), paused_since: pausedSince(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), release: runningRelease(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
+  writeFileAtomic(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), paused_since: pausedSince(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), release: runningRelease(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
+  try { onHeartbeatHook?.(cfg); } catch {}
 }
 
 /** Rewrite this machine's heartbeat from its last busy/stats (a login state change made between ticks). */
@@ -889,12 +940,12 @@ export function onlineWorkers(cfg: Cfg): HostBeat[] {
 export const reqList = (s?: string) => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);
 
 /** Should this host leave the task for a preferred, currently-online host? */
-function yieldToPreferred(meta: Record<string, string>, caps: string[], cfg: Cfg): boolean {
+function yieldToPreferred(meta: Record<string, string>, caps: string[], cfg: Cfg, hosts = onlineHosts(cfg)): boolean {
   const prefer = reqList(meta.prefer);
   if (!prefer.length || prefer.every((r) => caps.includes(r))) return false;
   const waitMs = (cfg.fleet?.prefer_wait_minutes ?? 10) * 60_000;
   if (Date.now() - Date.parse(meta.created) > waitMs) return false; // waited long enough
-  return onlineHosts(cfg).some((h) => h.host !== hostName(cfg) && prefer.every((r) => h.caps.includes(r)));
+  return hosts.some((h) => h.host !== hostName(cfg) && prefer.every((r) => h.caps.includes(r)));
 }
 
 /** The owner's machine priority (`fleet.host_priority`, e.g. { "omarchy-lb": 10, "macbook": -5 }; settable from settings.json).
@@ -911,14 +962,14 @@ export const hostHasRoom = (h: HostBeat): boolean => {
 
 /** Leave the task for a higher-priority online machine that can run it and has room. Like `prefer`, the wait lapses after
  *  `prefer_wait_minutes`, so a busy or broken preferred machine never holds the queue. */
-function yieldToPriority(meta: Record<string, string>, cfg: Cfg): boolean {
+function yieldToPriority(meta: Record<string, string>, cfg: Cfg, hosts = onlineHosts(cfg)): boolean {
   const table = cfg.fleet?.host_priority;
   if (!table || !Object.keys(table).length) return false;
   const waitMs = (cfg.fleet?.prefer_wait_minutes ?? 10) * 60_000;
   const since = Date.parse(meta.planned || meta.created);
   if (!Number.isNaN(since) && Date.now() - since > waitMs) return false;
   const me = hostName(cfg), mine = hostPriority(cfg, me), prefer = reqList(meta.prefer);
-  return onlineHosts(cfg).some((h) => h.host !== me && hostPriority(cfg, h.host) > mine && matches(meta, h.caps)
+  return hosts.some((h) => h.host !== me && hostPriority(cfg, h.host) > mine && matches(meta, h.caps)
     && prefer.every((r) => h.caps.includes(r)) && hostHasRoom(h));
 }
 
@@ -929,7 +980,7 @@ const heartPressure = (s: any): number => (s?.cpuBusyPct == null ? (s?.loadRatio
  *  and nothing says so: evolve-deep T-0032 sat 9h behind the 25% free-memory gate on the only online host, which sat
  *  at 17% of 24 GB. Like yieldToPreferred, that gate lapses after `heavy_wait_minutes` — memory only: the CPU side
  *  still holds, and allowedParallel already refuses to dispatch anything below the hard memory floor. */
-function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heavyOk: boolean): boolean {
+function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heavyOk: boolean, hosts = onlineHosts(cfg)): boolean {
   if (meta.weight !== "heavy") return false;
   if (!heavyOk) {
     const created = Date.parse(meta.created ?? "");
@@ -937,7 +988,7 @@ function yieldHeavy(meta: Record<string, string>, cfg: Cfg, myLoad: number, heav
     return myLoad >= (cfg.resources?.heavy_max_load ?? 0.5); // never start heavy work on a saturated host
   }
   const me = hostName(cfg);
-  return onlineHosts(cfg).some((h) => h.host !== me && matches(meta, h.caps) && h.stats
+  return hosts.some((h) => h.host !== me && matches(meta, h.caps) && h.stats
     && heartPressure(h.stats) + 0.2 < myLoad && h.busy === 0);
 }
 
@@ -979,11 +1030,12 @@ export function exclusiveRunning(host: string, ids?: Set<string>): string | null
  *  of being claimed and put back — each such round trip is two commits to the Durable Object. */
 export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0, canStart: (meta: Record<string, string>) => boolean = () => true, benchBusy = false): string | null {
   const caps = hostCaps(cfg);
+  const hosts = onlineHosts(cfg);
   const rank: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
   const cands = list(P("tasks", "inbox"), /^T-.*\.md$/)
     .map((p) => ({ p, m: readDoc(p).meta }))
     // the planner decides where a task runs first; unplanned tasks wait for it (at most plan_wait_minutes)
-    .filter(({ m }) => m.id && (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg) && !yieldToPriority(m, cfg) && !yieldHeavy(m, cfg, myLoad, heavyOk) && !(benchBusy && isBench(m)) && canStart(m))
+    .filter(({ m }) => m.id && (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg, hosts) && !yieldToPriority(m, cfg, hosts) && !yieldHeavy(m, cfg, myLoad, heavyOk, hosts) && !(benchBusy && isBench(m)) && canStart(m))
     .sort((a, b) => (rank[a.m.priority] ?? 2) - (rank[b.m.priority] ?? 2) || a.p.localeCompare(b.p));
   const top = cands[0];
   if (!top) return null;
@@ -1080,7 +1132,7 @@ export function remember(agent: string, lessons: string[] | undefined, source: s
     .map(asText).map((l) => l.trim()).filter(Boolean);
   if (!list.length) return;
   const f = P("agents", agent, "memory.md");
-  if (!existsSync(f)) { mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, `# ${agent} memory\n\n`); }
+  if (!existsSync(f)) { mkdirSync(dirname(f), { recursive: true }); writeFileAtomic(f, `# ${agent} memory\n\n`); }
   const lines = readFileSync(f, "utf8").split("\n");
   const seen = new Map<string, number>(); // normalized text -> line index of the lesson already on file
   lines.forEach((ln, i) => { const p = parseLessonLine(ln); if (p) seen.set(normLesson(p.text), i); });
@@ -1103,7 +1155,7 @@ export function remember(agent: string, lessons: string[] | undefined, source: s
       fresh.push(lessonLine({ text, source, date: today(), ttl }));
     }
   }
-  if (touched) writeFileSync(f, lines.join("\n"));
+  if (touched) writeFileAtomic(f, lines.join("\n"));
   if (fresh.length) appendFileSync(f, fresh.join("\n") + "\n");
   archiveExpiredLessons(f, source);
   archiveAgentMemory(f, source);
@@ -1116,7 +1168,7 @@ export function archiveExpiredLessons(f: string, source: string, now = today()):
   lines.forEach((ln, i) => { const p = parseLessonLine(ln); if (p && lessonExpired(p, now)) moved.add(i); });
   if (!moved.size) return [];
   const written = writeArchive(f, lines.filter((_, i) => moved.has(i)), `${source}, expired ttl`);
-  writeFileSync(f, lines.filter((_, i) => !moved.has(i)).join("\n"));
+  writeFileAtomic(f, lines.filter((_, i) => !moved.has(i)).join("\n"));
   return written;
 }
 
@@ -1153,7 +1205,7 @@ export function consolidateMemory(f: string, clusters: ConsolidationCluster[], s
   report.after = out.length;
   if (opts.dryRun) return report;
   writeArchive(f, removed, `${source}, consolidated`);
-  writeFileSync(f, out);
+  writeFileAtomic(f, out);
   return report;
 }
 
@@ -1182,7 +1234,7 @@ function writeArchive(f: string, old: string[], source: string): string[] {
     while (existsSync(out) && readFileSync(out, "utf8").split("\n").length + Math.min(ARCHIVE_LINES, old.length - k) > ARCHIVE_LINES + 10);
     const chunk = old.slice(k, k + ARCHIVE_LINES).join("\n") + "\n";
     if (existsSync(out)) appendFileSync(out, chunk);
-    else writeFileSync(out, `# archived memory (oldest entries, moved verbatim; ${source}, ${day})\n\n${chunk}`);
+    else writeFileAtomic(out, `# archived memory (oldest entries, moved verbatim; ${source}, ${day})\n\n${chunk}`);
     written.push(out);
   }
   return written;
@@ -1201,7 +1253,7 @@ export function archiveAgentMemory(f: string, source: string): string[] {
   }
   if (!moved.size) return [];
   const written = writeArchive(f, lines.filter((_, i) => moved.has(i)), source);
-  writeFileSync(f, lines.filter((_, i) => !moved.has(i)).join("\n"));
+  writeFileAtomic(f, lines.filter((_, i) => !moved.has(i)).join("\n"));
   return written;
 }
 
@@ -1284,16 +1336,21 @@ export function readAll(dir: string, tail = 12000, keep: string[] = [], loaded =
   const skipped: string[] = [];
   const extraSkipped: string[] = [];
   const known: string[] = [];
+  const cache = new Map<string, string>();
   const files = list(dir).filter((p) => {
     const name = basename(p);
     if (opts.skip?.has(name)) { extraSkipped.push(name); return false; }
     if (!keep.includes(name) && (MEMORY_LOGS.has(name) || isMemoryArchive(name))) { skipped.push(name); return false; }
-    if (loaded && !keep.includes(name) && loaded.includes(readFileSync(p, "utf8").trim())) { known.push(name); return false; }
+    if (loaded && !keep.includes(name)) {
+      const text = readFileSync(p, "utf8");
+      if (loaded.includes(text.trim())) { known.push(name); return false; }
+      cache.set(p, text);
+    }
     return true;
   });
   const parts = files.map((p) => {
     const name = basename(p);
-    const raw = readFileSync(p, "utf8").trim();
+    const raw = (cache.get(p) ?? readFileSync(p, "utf8")).trim();
     const text = opts.transform ? opts.transform(name, raw) : raw;
     return { name, text: `### ${name}\n${text}` };
   }).sort((a, b) => rank(a.name) - rank(b.name));
@@ -1368,10 +1425,21 @@ export function taskJournal(meta: Record<string, string>, days = 1, tail = 1500)
   return [text, `Full journal: ${P("journal")}`].filter(Boolean).join("\n");
 }
 
+const metaCache = new Map<string, { stamp: string; meta: Record<string, string> }>();
+/** Front-matter of a decision file, cached by (mtimeMs, size): precedents() only needs the headers. */
+function metaCached(p: string): Record<string, string> {
+  let stamp = "-";
+  try { const st = statSync(p); stamp = `${st.mtimeMs}:${st.size}`; } catch { return {}; }
+  const hit = metaCache.get(p);
+  if (hit?.stamp === stamp) return hit.meta;
+  const meta = readDoc(p).meta;
+  metaCache.set(p, { stamp, meta });
+  return meta;
+}
 export function precedents(n = 30): string {
   // the latest answers, not the last file names: by name every P-… batch and D-C… card sorts after every D-0… card
   const at = (m: Record<string, string>) => m.answered ?? m.created ?? "";
-  return list(P("decisions", "closed")).map((p) => readDoc(p).meta)
+  return list(P("decisions", "closed")).map((p) => metaCached(p))
     .filter((m) => !m.superseded_by && m.answered_by !== "system")
     .sort((a, b) => (at(a) < at(b) ? -1 : at(a) > at(b) ? 1 : 0)).slice(-n)
     .map((meta) => `- ${meta.id} [${meta.agent}] Q: ${meta.question}\n  → **${meta.answer}** (by ${meta.answered_by})`).join("\n");

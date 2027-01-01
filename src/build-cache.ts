@@ -29,17 +29,35 @@ const pidAlive = (pid: number): boolean => {
 
 function withPoolLock<T>(repoDir: string, fn: () => T): T {
   mkdirSync(repoDir, { recursive: true });
-  const lock = join(repoDir, ".pool.lock");
+  const lock = join(repoDir, ".pool.lock"), pidFile = join(lock, "pid");
+  const me = String(process.pid);
   for (let i = 0; ; i++) {
-    try { mkdirSync(lock); break; } catch (e) {
+    try {
+      mkdirSync(lock);
+      try { writeFileSync(pidFile, me); } catch {}
+      break;
+    } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       try {
-        if (i >= 100 || Date.now() - statSync(lock).mtimeMs > 10 * 60_000) { rmSync(lock, { recursive: true, force: true }); continue; }
+        let holder = "";
+        try { holder = readFileSync(pidFile, "utf8").trim(); } catch {}
+        const old = Date.now() - statSync(lock).mtimeMs > 10 * 60_000;
+        if ((holder && !pidAlive(Number(holder))) || (!holder && old) || i >= 400) {
+          let now = ""; try { now = readFileSync(pidFile, "utf8").trim(); } catch {}
+          if (now === holder) { rmSync(lock, { recursive: true, force: true }); continue; }
+        }
       } catch {}
       Bun.sleepSync(25);
     }
   }
-  try { return fn(); } finally { try { rmSync(lock, { recursive: true, force: true }); } catch {} }
+  try { return fn(); }
+  finally {
+    try {
+      let holder = "";
+      try { holder = readFileSync(pidFile, "utf8").trim(); } catch {}
+      if (!holder || holder === me) rmSync(lock, { recursive: true, force: true });
+    } catch {}
+  }
 }
 
 export type CargoLease = {
