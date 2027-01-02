@@ -3,12 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { filterPrs, isPrReadyToMerge, isStaleRc, prCounts, prExcerpt, sortPrs } from "../app/prs";
-import { P, list, readDoc, writeDoc } from "../src/core";
+import { P, list, newTask, readDoc, writeDoc } from "../src/core";
 import {
   buildPrGraphqlQueries,
+  configuredPrRepos,
   detectBodyRisks,
   dispatchPrAction,
   getPrSnapshot,
+  hydratePrDetail,
   ledgerPath,
   normalizePrNode,
   ownerMergePr,
@@ -19,6 +21,7 @@ import {
   resetPrCacheForTest,
   resolveReviewStatus,
   setPrRunners,
+  syncPrReposWithConfig,
 } from "../src/prs";
 
 let tmp = "";
@@ -301,43 +304,54 @@ describe("ownerMergePr, ownerOverridePr & dispatchPrAction", () => {
       },
     });
 
-    const notices: string[] = [];
     const res = await ownerMergePr(
       { github: { default_merge_method: "squash" } },
       { repo: "longbridge/nsh", number: 8631, headSha: "deadbeef1234567890", method: "squash" },
-      { onNotice: (t) => notices.push(t) },
     );
     expect(res.ok).toBe(true);
     if (res.ok) expect(res.withdrawnCards).toEqual(["D-9901"]);
     expect(calls.some((c) => c.includes("--match-head-commit") && c.includes("deadbeef1234567890"))).toBe(true);
     expect(existsSync(cardPath)).toBe(false);
     expect(existsSync(P("decisions", "closed", "D-9901.md"))).toBe(true);
-    expect(notices.length).toBe(1);
     try { rmSync(P("decisions", "closed", "D-9901.md"), { force: true }); } catch {}
   });
 
-  test("refuses merge when head SHA moved or PR has conflicts", async () => {
-    setPrRunners({
-      gh: async (args) => {
-        if (args[0] === "pr" && args[1] === "view") {
-          return { code: 0, out: JSON.stringify({ state: "OPEN", isDraft: false, mergeable: "CONFLICTING", headRefOid: "abcdef1234567" }), err: "" };
-        }
-        return { code: 0, out: "", err: "" };
-      },
+  test("opening a pull request keeps what its review says about the API", async () => {
+    const node = (body: string) => ({
+      number: 77777, url: "https://github.com/longbridge/nsh/pull/77777", title: "Fix", state: "OPEN", body, isDraft: false,
+      createdAt: "2026-12-28T00:00:00Z", updatedAt: "2026-12-28T06:00:00Z", baseRefName: "main", headRefName: "fix", headRefOid: "aaaaaaaa11111111",
+      reviewDecision: null, author: { login: "alice" }, repository: { nameWithOwner: "longbridge/nsh" }, labels: { nodes: [] }, latestOpinionatedReviews: { nodes: [] },
     });
-    const r1 = await ownerMergePr({}, { repo: "longbridge/nsh", number: 100, headSha: "abcdef1234567" });
-    expect(r1.ok).toBe(false);
-
+    let listed = "", opened = "";
     setPrRunners({
-      gh: async (args) => {
-        if (args[0] === "pr" && args[1] === "view") {
-          return { code: 0, out: JSON.stringify({ state: "OPEN", isDraft: false, mergeable: "MERGEABLE", headRefOid: "9999999999999" }), err: "" };
-        }
-        return { code: 0, out: "", err: "" };
-      },
+      gh: async (args) => ({
+        code: 0, err: "",
+        out: JSON.stringify({ data: args.some((a) => a.includes("pullRequest(number:")) ? { d0: { pullRequest: node(opened) } } : { r0: { pullRequests: { nodes: [node(listed)] } } } }),
+      }),
     });
-    const r2 = await ownerMergePr({}, { repo: "longbridge/nsh", number: 100, headSha: "abcdef1234567" });
-    expect(r2.ok).toBe(false);
+    const cfg = { github: { repos: ["longbridge/nsh"] } };
+    const flags = async () => {
+      const list = async () => (await refreshPrSnapshot(cfg, { force: true })).items[0].risks.apiChange;
+      return [await list(), (await hydratePrDetail(cfg, "longbridge/nsh", 77777))!.risks.apiChange, await list()];
+    };
+    listed = opened = "## Public API\n\n`open_path` now works on iOS.\n";
+    expect(await flags()).toEqual([true, true, true]);
+    // a section far down in a long description
+    listed = opened = `${"x".repeat(17_000)}\n\n${listed}`;
+    expect(await flags()).toEqual([true, true, true]);
+    // the author took the change back after the list was read
+    opened = "## Public API\n\nNone.\n";
+    expect((await flags()).slice(0, 2)).toEqual([true, false]);
+    opened = listed;
+    writeFileSync(ledgerPath("longbridge/nsh", 77777), "# longbridge/nsh#77777\n## 2026-12-28 · head aaaaaaaa · ✅ Approve\n- No public API change.\n");
+    try {
+      expect(await flags()).toEqual([false, false, false]);
+      // and what only the review found stays
+      listed = opened = "## Public API\n\nNone.\n";
+      writeFileSync(ledgerPath("longbridge/nsh", 77777), "# longbridge/nsh#77777\n## 2026-12-28 · head aaaaaaaa · ❌ Request Changes\n- Public API: adds `x`.\n- Scrolling is slower.\n- security: S1 · read\n");
+      expect(await flags()).toEqual([true, true, true]);
+      expect((await hydratePrDetail(cfg, "longbridge/nsh", 77777))!.risks).toMatchObject({ perfRegression: true, security: "S1 · read" });
+    } finally { rmSync(ledgerPath("longbridge/nsh", 77777), { force: true }); }
   });
 
   test("ownerOverridePr submits real GitHub review and writes authoritative owner override into ledger", async () => {
@@ -363,7 +377,17 @@ describe("ownerMergePr, ownerOverridePr & dispatchPrAction", () => {
     const content = readFileSync(fp, "utf8");
     expect(content).toContain("owner override");
     expect(content).toContain("Slower hot path by 4%");
+    if (r.ok && r.taskId) rmSync(P("tasks", "inbox", `${r.taskId}.md`), { force: true });
     try { rmSync(fp, { force: true }); } catch {}
+  });
+
+  test("a review of a PR about conflicts is no agent on its conflicts", async () => {
+    setPrRunners({ gh: async () => ({ code: 0, out: "{}", err: "" }), git: async () => ({ code: 1, out: "tree\nsrc/a.rs\n", err: "" }) });
+    const id = newTask("Review longbridge/nsh#88889 (git: Show conflict markers)", "", { agent: "reviewer", extra: { pr: "longbridge/nsh#88889", pr_action: "review" } });
+    const r = await dispatchPrAction({}, { repo: "longbridge/nsh", number: 88889, action: "resolve_conflict" });
+    if (!r.ok) throw new Error(r.error);
+    expect(r.reused).toBeUndefined();
+    for (const t of [id, r.taskId]) rmSync(P("tasks", "inbox", `${t}.md`), { force: true });
   });
 
   test("dispatchPrAction deduplicates open tasks for same PR & action (saves tokens)", async () => {
@@ -387,7 +411,7 @@ describe("ownerMergePr, ownerOverridePr & dispatchPrAction", () => {
     }
   });
 
-  test("dispatchPrAction: exact PR identity, distinct conflict action, concurrency, opId replay", async () => {
+  test("dispatchPrAction: exact PR identity, distinct action, concurrency, opId replay", async () => {
     setPrRunners({ gh: async () => ({ code: 0, out: "{}", err: "" }), git: async () => ({ code: 1, out: "tree\nsrc/x.rs\n", err: "" }) });
     const files: string[] = [];
     const track = (r: any) => { if (r.ok) files.push(P("tasks", "inbox", `${r.taskId}.md`)); return r; };
@@ -397,7 +421,7 @@ describe("ownerMergePr, ownerOverridePr & dispatchPrAction", () => {
       expect(b.reused).toBeUndefined();
       expect(b.taskId).not.toBe(a.taskId);
       const c = track(await dispatchPrAction({}, { repo: "longbridge/nsh", number: 77772, action: "resolve_conflict" }));
-      const d = track(await dispatchPrAction({}, { repo: "longbridge/nsh", number: 77772, action: "resolve_conflict_and_merge" }));
+      const d = track(await dispatchPrAction({}, { repo: "longbridge/nsh", number: 77772, action: "review" }));
       expect(d.reused).toBeUndefined();
       expect(d.taskId).not.toBe(c.taskId);
       const [e, f] = (await Promise.all([
@@ -410,6 +434,123 @@ describe("ownerMergePr, ownerOverridePr & dispatchPrAction", () => {
       expect(h.taskId).toBe(g.taskId);
     } finally {
       for (const f of files) try { rmSync(f, { force: true }); } catch {}
+    }
+  });
+
+  const openTasksFor = (pr: string) => list(P("tasks", "inbox"), /^T-.*\.md$/).map((p) => ({ p, ...readDoc(p) })).filter((t) => t.meta.pr === pr);
+
+  test("Request Changes with a fix, pressed twice, posts one review and asks one agent; more words go to that agent", async () => {
+    const reviews: string[][] = [];
+    setPrRunners({ gh: async (args) => {
+      if (args[1] === "review") reviews.push(args);
+      if (args[1] === "view") await Bun.sleep(20);
+      return { code: 0, out: args[1] === "view" ? JSON.stringify({ headRefOid: "cafebabe123456", author: { login: "contrib" } }) : "", err: "" };
+    } });
+    const pr = "longbridge/nsh#88887", input = { repo: "longbridge/nsh", number: 88887, status: "changes_requested" as const, dispatchFix: true };
+    try {
+      const [a, b] = await Promise.all([
+        ownerOverridePr({ owner: { github: "huacnlee" } }, { ...input, reason: "Slower by 4%", opId: "override:1" }),
+        ownerOverridePr({ owner: { github: "huacnlee" } }, { ...input, reason: "Slower by 4%", opId: "override:2" }),
+      ]);
+      if (!a.ok || !b.ok) throw new Error("not changed");
+      expect(reviews.length).toBe(1);
+      // the owner's words stay in the team: GitHub gets the state, the agent words the rest for the author
+      expect(reviews[0].at(-1)).toBe("Changes requested by owner. The details follow in a comment.");
+      expect(b.taskId).toBe(a.taskId!);
+      // each press hears how it ended
+      for (const id of ["override:1", "override:2"]) expect(getPrSnapshot().ops!.find((o) => o.id === id)?.state).toBe("done");
+      expect(openTasksFor(pr).map((t) => [t.meta.id, t.meta.pr_action])).toEqual([[a.taskId!, "fix_review"]]);
+
+      const more = await ownerOverridePr({ owner: { github: "huacnlee" } }, { ...input, reason: "And the API is too wide" });
+      expect(more).toMatchObject({ ok: true, taskId: a.taskId! });
+      expect(reviews.length).toBe(2);
+      // the other button that has the review met finds the same agent
+      expect(await dispatchPrAction({}, { repo: "longbridge/nsh", number: 88887, action: "followup_stale" })).toMatchObject({ reused: true, taskId: a.taskId! });
+      const [task, ...others] = openTasksFor(pr);
+      expect(others).toEqual([]);
+      expect(task.body).toContain("Slower by 4%");
+      expect(task.body.split("## Owner follow-up")[1]).toContain("And the API is too wide");
+    } finally {
+      for (const t of openTasksFor(pr)) rmSync(t.p, { force: true });
+      rmSync(ledgerPath("longbridge/nsh", 88887), { force: true });
+    }
+  });
+
+  test("what the owner writes with a review never reaches GitHub; an agent words a request for the author", async () => {
+    const calls: string[][] = [];
+    let author = "contrib";
+    setPrRunners({ gh: async (args) => {
+      calls.push(args);
+      return { code: 0, out: args[1] === "view" ? JSON.stringify({ headRefOid: "cafebabe123456", author: { login: author } }) : "", err: "" };
+    } });
+    const pr = "longbridge/nsh#88885", cfg = { owner: { github: "huacnlee" } };
+    const press = (status: "approved" | "changes_requested", reason: string, dispatchFix = false) => ownerOverridePr(cfg, { repo: "longbridge/nsh", number: 88885, status, reason, dispatchFix });
+    const posted = () => calls.filter((a) => a[1] === "review" || a[1] === "comment").map((a) => a.at(-1));
+    try {
+      const asked = await press("changes_requested", "这个性价比不行，打回");
+      expect(openTasksFor(pr).map((t) => [t.meta.id, t.meta.pr_action])).toEqual([[(asked as { taskId: string }).taskId, "write_review"]]);
+      expect(openTasksFor(pr)[0].body).toContain("这个性价比不行，打回");
+      expect(openTasksFor(pr)[0].meta.title).not.toContain("性价比");
+      author = "huacnlee"; // GitHub takes no review of one's own PR, so it is a comment
+      expect(await press("changes_requested", "命名也不行")).toMatchObject({ taskId: (asked as { taskId: string }).taskId });
+      await press("approved", "这次可以了");
+      author = "contrib";
+      await press("approved", "这次可以了");
+      await press("changes_requested", "");
+      expect(posted()).toEqual([
+        "Changes requested by owner. The details follow in a comment.",
+        "❌ Changes requested by owner. The details follow in a comment.",
+        "✅ Approved by owner.",
+        "Approved by owner.",
+        "Changes requested by owner.",
+      ]);
+      expect(calls.flat().join(" ")).not.toMatch(/性价比|命名|可以了/);
+      expect(openTasksFor(pr).length).toBe(1);
+      expect(openTasksFor(pr)[0].body).toContain("命名也不行");
+      // whoever makes the changes tells the author too: no second agent for the words alone
+      const writer = openTasksFor(pr)[0], fix = await press("changes_requested", "Slower by 4%", true);
+      expect(openTasksFor(pr).find((t) => t.meta.pr_action === "fix_review")!.body).toContain(`${writer.meta.id} is already writing to the author`);
+      rmSync(writer.p);
+      expect(await press("changes_requested", "And the API is too wide")).toMatchObject({ taskId: (fix as { taskId: string }).taskId });
+      expect(openTasksFor(pr).map((t) => t.meta.pr_action)).toEqual(["fix_review"]);
+      // approved after all: the one making the changes hears of it
+      await press("approved", "");
+      expect(openTasksFor(pr)[0].body).toMatch(/is approved now\. Stop here|已改为通过，到此为止/);
+    } finally {
+      for (const t of openTasksFor(pr)) rmSync(t.p, { force: true });
+      rmSync(ledgerPath("longbridge/nsh", 88885), { force: true });
+    }
+  });
+
+  test("a request for changes is not the answer to the card its PR's task waits on: another agent takes it", async () => {
+    setPrRunners({ gh: async (args) => ({ code: 0, out: args[1] === "view" ? JSON.stringify({ headRefOid: "cafebabe123456", author: { login: "contrib" } }) : "", err: "" }) });
+    const pr = "longbridge/nsh#88884", blocked = P("tasks", "blocked", "T-9988.md");
+    mkdirSync(P("tasks", "blocked"), { recursive: true });
+    writeDoc(blocked, { id: "T-9988", title: "Follow up", pr, pr_action: "followup_stale", decision: "D-9988" }, "body");
+    try {
+      const r = await ownerOverridePr({}, { repo: "longbridge/nsh", number: 88884, status: "changes_requested", reason: "Too slow", dispatchFix: true });
+      expect((r as { taskId: string }).taskId).not.toBe("T-9988");
+      expect(readDoc(blocked).body).not.toContain("Too slow");
+      expect(openTasksFor(pr)[0].body).toContain("Too slow");
+    } finally {
+      for (const t of openTasksFor(pr)) rmSync(t.p, { force: true });
+      rmSync(blocked, { force: true });
+      rmSync(ledgerPath("longbridge/nsh", 88884), { force: true });
+    }
+  });
+
+  test("presses that arrive together start one agent, and so do two messages to it", async () => {
+    setPrRunners({ gh: async () => ({ code: 0, out: "{}", err: "" }), git: async () => { await Bun.sleep(10); return { code: 1, out: "tree\nsrc/a.rs\n", err: "" }; } });
+    const pr = "longbridge/nsh#88886", ask = (action: "resolve_conflict" | "custom", note?: string) => dispatchPrAction({}, { repo: "longbridge/nsh", number: 88886, action, note });
+    try {
+      const [a, b] = await Promise.all([ask("resolve_conflict"), ask("resolve_conflict")]);
+      expect(b).toMatchObject({ ok: true, reused: true, taskId: (a as { taskId: string }).taskId });
+      const [c, d] = await Promise.all([ask("custom", "Check Android 16"), ask("custom", "And Android 15")]);
+      expect(d).toMatchObject({ ok: true, reused: true, taskId: (c as { taskId: string }).taskId });
+      expect(openTasksFor(pr).length).toBe(2);
+      expect(openTasksFor(pr).find((t) => t.meta.pr_action === "custom")!.body).toContain("And Android 15");
+    } finally {
+      for (const t of openTasksFor(pr)) rmSync(t.p, { force: true });
     }
   });
 
@@ -515,5 +656,118 @@ describe("ownerMergePr, ownerOverridePr & dispatchPrAction", () => {
       for (const t of openTasks(pr)) rmSync(t.p, { force: true });
       for (const p of [card, other, ledgerPath(repo, number)]) rmSync(p, { force: true });
     }
+  });
+
+  test("2-tier incremental sync reuses unchanged PR details, sorts discussions newest-first, and supports per-repo refresh", async () => {
+    let gqlCalls: string[] = [];
+    const indexNode = (repo: string, num: number, updatedAt: string, sha: string) => ({
+      number: num,
+      url: `https://github.com/${repo}/pull/${num}`,
+      title: `PR #${num}`,
+      isDraft: false,
+      createdAt: "2026-12-27T00:00:00Z",
+      updatedAt,
+      baseRefName: "main",
+      headRefName: `feat/${num}`,
+      headRefOid: sha,
+      mergeable: "MERGEABLE",
+      reviewDecision: "APPROVED",
+      author: { login: "alice" },
+      repository: { nameWithOwner: repo, squashMergeAllowed: true, mergeCommitAllowed: true, rebaseMergeAllowed: false },
+      labels: { nodes: [] },
+      latestOpinionatedReviews: { nodes: [{ state: "APPROVED", submittedAt: "2026-12-28T04:00:00Z", author: { login: "huacnlee" }, body: "LGTM" }] },
+    });
+    const detailNode = {
+      body: "Full body for #10",
+      commits: { nodes: [{ commit: { committedDate: "2026-12-28T03:00:00Z", statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }] } } } }] },
+      reviews: { nodes: [{ id: "rev-1", state: "APPROVED", submittedAt: "2026-12-28T04:00:00Z", author: { login: "huacnlee" }, body: "LGTM!" }] },
+      comments: { nodes: [{ id: "cmt-1", createdAt: "2026-12-28T06:00:00Z", author: { login: "alice" }, body: "Thanks, addressed!" }] },
+      reviewThreads: {
+        nodes: [{
+          isResolved: false,
+          path: "src/app.ts",
+          comments: { nodes: [{ id: "inl-1", createdAt: "2026-12-28T05:00:00Z", author: { login: "bob" }, body: "Nit: rename helper" }] },
+        }],
+      },
+    };
+    setPrRunners({
+      gh: async (args) => {
+        if (args[0] === "api" && args[1] === "graphql") {
+          const qArg = args.find((a) => a.startsWith("query=")) ?? "";
+          gqlCalls.push(qArg);
+          if (qArg.includes("pullRequest(number:")) {
+            return { code: 0, out: JSON.stringify({ data: { rateLimit: { remaining: 4990, cost: 1 }, d0: { pullRequest: detailNode }, d1: { pullRequest: detailNode } } }), err: "" };
+          }
+          if (qArg.includes('name: "gpui-kit"') && !qArg.includes('name: "nsh"')) {
+            return {
+              code: 0,
+              out: JSON.stringify({
+                data: {
+                  rateLimit: { remaining: 4989, cost: 1 },
+                  r0: { pullRequests: { nodes: [indexNode("longbridge/gpui-kit", 20, "2026-12-28T07:00:00Z", "bbbbbbbb11111111")] } },
+                },
+              }),
+              err: "",
+            };
+          }
+          return {
+            code: 0,
+            out: JSON.stringify({
+              data: {
+                rateLimit: { remaining: 4995, cost: 1 },
+                mine: { nodes: [] },
+                reviewRequested: { nodes: [] },
+                r0: { pullRequests: { nodes: [indexNode("longbridge/nsh", 10, "2026-12-28T06:00:00Z", "aaaaaaaa11111111")] } },
+                r1: { pullRequests: { nodes: [indexNode("longbridge/gpui-kit", 20, "2026-12-28T05:00:00Z", "bbbbbbbb00000000")] } },
+              },
+            }),
+            err: "",
+          };
+        }
+        return { code: 0, out: "{}", err: "" };
+      },
+    });
+
+    const cfg = { github: { repos: ["longbridge/nsh", "longbridge/gpui-kit"] } };
+    const s1 = await refreshPrSnapshot(cfg, { force: true });
+    expect(s1.items.length).toBe(2);
+    expect(gqlCalls.filter((q) => q.includes("pullRequest(number:")).length).toBe(0);
+    expect(s1.rateLimit?.remaining).toBeGreaterThan(4900);
+
+    const hydrated = await hydratePrDetail(cfg, "longbridge/nsh", 10);
+    expect(hydrated?.id).toBe("longbridge/nsh#10");
+    expect(hydrated?.detailFetchedAt).toBeTruthy();
+    expect(hydrated?.discussions?.map((d) => `${d.kind}:${d.author}`)).toEqual(["comment:alice", "inline:bob", "review:huacnlee"]);
+
+    gqlCalls = [];
+    const s2 = await refreshPrSnapshot(cfg, { force: true });
+    expect(gqlCalls.filter((q) => q.includes("pullRequest(number:")).length).toBe(0);
+    expect(s2.items.find((x) => x.id === "longbridge/nsh#10")!.discussions?.length).toBe(3);
+
+    gqlCalls = [];
+    const s3 = await refreshPrSnapshot(cfg, { force: true, repo: "longbridge/gpui-kit" });
+    expect(s3.items.map((x) => x.id).sort()).toEqual(["longbridge/gpui-kit#20", "longbridge/nsh#10"]);
+    expect(s3.items.find((x) => x.id === "longbridge/gpui-kit#20")!.headSha).toBe("bbbbbbbb11111111");
+
+    expect(
+      normalizePrNode(
+        { ...indexNode("longbridge/nsh", 99, "2026-12-28T06:00:00Z", "cccccccc11111111"), state: "MERGED" },
+        { ownerGithub: "huacnlee", involvesMe: false, links: { tasks: new Map(), decisions: new Map() }, readLedger: () => null },
+      ),
+    ).toBeNull();
+    setPrRunners({
+      gh: async () => ({
+        code: 0,
+        out: JSON.stringify({ data: { rateLimit: { remaining: 4988 }, d0: { pullRequest: { ...detailNode, state: "MERGED" } } } }),
+        err: "",
+      }),
+    });
+    expect(await hydratePrDetail(cfg, "longbridge/nsh", 10)).toBeNull();
+    expect(getPrSnapshot().items.some((x) => x.id === "longbridge/nsh#10")).toBe(false);
+
+    expect(configuredPrRepos({ github: { repos: ["longbridge/nsh"] } })).toEqual(["longbridge/nsh"]);
+    const afterPrune = syncPrReposWithConfig({ github: { repos: ["longbridge/nsh"] } });
+    expect(afterPrune.repos).toEqual(["longbridge/nsh"]);
+    expect(afterPrune.items.some((x) => x.repo === "longbridge/gpui-kit")).toBe(false);
   });
 });

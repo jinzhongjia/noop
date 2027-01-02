@@ -14,7 +14,7 @@ import { discordStatus } from "./discord";
 import { refreshAllQuotas } from "./quota";
 import { refreshModelCatalogs } from "./models";
 import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setTerminalHost, setScreenHost, setMirror, starFromOwner, settingsView, status, cancelTask, requestHostLogin } from "./server";
-import { dispatchPrAction, getPrSnapshot, onPrsChanged, ownerEditPrTitle, ownerMergePr, ownerOverridePr, refreshPrSnapshot, shouldAutoRefreshPrs } from "./prs";
+import { dispatchPrAction, getPrSnapshot, hydratePrDetail, onPrsChanged, ownerEditPrTitle, ownerMergePr, ownerOverridePr, refreshPrSnapshot, shouldAutoRefreshPrs } from "./prs";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
 
@@ -229,20 +229,33 @@ export function startCloudBridge(cfg: Cfg) {
       after = it.seq; saveCursor();
       await pushState({});
     } else if (it.type === "pr_refresh") {
-      await refreshPrSnapshot(loadConfig(), { force: it.force === true }).catch((e) => console.error(`pr refresh: ${e}`));
+      await refreshPrSnapshot(loadConfig(), { force: it.force === true, repo: typeof it.repo === "string" ? it.repo : undefined }).catch((e) => console.error(`pr refresh: ${e}`));
       await pushPrs(true);
+    } else if (it.type === "pr_detail") {
+      after = it.seq; saveCursor();
+      void hydratePrDetail(loadConfig(), String(it.repo ?? ""), Number(it.number))
+        .catch((e) => console.error(`pr detail: ${e}`))
+        .finally(() => { void pushPrs(true); });
+      return;
     } else if (it.type === "pr_merge") {
-      await ownerMergePr(loadConfig(), it, { onNotice: (text) => appendEvent({ from: "hub", kind: "notice", text }) }).catch((e) => console.error(`pr merge: ${e}`));
-      await pushPrs(true);
-      await pushStatus(true);
+      // Advance cursor and run concurrently so a slow chat turn or repo refresh never delays an owner's PR merge.
+      after = it.seq; saveCursor();
+      void ownerMergePr(loadConfig(), it, { onNotice: (text) => appendEvent({ from: "hub", kind: "notice", text }) })
+        .catch((e) => console.error(`pr merge: ${e}`))
+        .finally(async () => { await pushPrs(true); await pushStatus(true); });
+      return;
     } else if (it.type === "pr_title") {
-      await ownerEditPrTitle(loadConfig(), it).catch((e) => console.error(`pr title: ${e}`));
-      await pushPrs(true);
-      await pushStatus(true);
+      after = it.seq; saveCursor();
+      void ownerEditPrTitle(loadConfig(), it)
+        .catch((e) => console.error(`pr title: ${e}`))
+        .finally(async () => { await pushPrs(true); await pushStatus(true); });
+      return;
     } else if (it.type === "pr_override") {
-      await ownerOverridePr(loadConfig(), it).catch((e) => console.error(`pr override: ${e}`));
-      await pushPrs(true);
-      await pushStatus(true);
+      after = it.seq; saveCursor();
+      void ownerOverridePr(loadConfig(), it)
+        .catch((e) => console.error(`pr override: ${e}`))
+        .finally(async () => { await pushPrs(true); await pushStatus(true); });
+      return;
     } else if (it.type === "pr_action") {
       await dispatchPrAction(loadConfig(), { ...it, opId: it.opId || `cloud-inbox:${base(cfg)}:${it.seq}` }).catch((e) => console.error(`pr action: ${e}`));
       await pushPrs(true);

@@ -11,6 +11,7 @@ import { WakeWatch } from "./stall";import { prefetchPrStates, supervise, tracke
 import { githubStarved } from "./github";import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onAnswer, onSettingsSaved, startServer, status as hubStatus } from "./server";
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, workDirsView, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";import { startCloudBridge, startWorkerBridge } from "./cloud";
+import { setPrTaskTalk, startMergeQueue } from "./prs";
 import { superviseTerm } from "./term";import { superviseScreen } from "./screen";import { adoptCloudUrl, clearPullDebounce, clockSkewMs } from "./sync";import { newerParkedCopy, newestParkedCopies, proposeBatch, type ProposalNotify, resolveProposals, retireParkedCopy } from "./autonomy";import { AGENT_CLIS, L, allowedClis, cliPolicy, isPrimary, knownWorkers, whyUnservable, normalizeRequires } from "./core";import { guide as uiGuide, isCardReply } from "../app/genui";import { accountsInfo, pendingLoginIds, pickAccount, processLoginRequests, refreshIdentities, retryLogins, submitLoginCode, taskAccount } from "./accounts";import { channels, resolveChannels } from "./channels";
 import { watchSimulator } from "./simulator";
 import { refreshModelCatalogs } from "./models";import { superviseSlack } from "./slack";
@@ -643,13 +644,15 @@ async function daemon(cfg: Cfg) {
   }));
   if (isPrimary(cfg, host)) startCloudBridge(cfg);
   else stopWorkerBridge = startWorkerBridge(cfg, () => { clearPullDebounce(); wakeDaemon(); });
+  // a merge the owner has to look at again; what Noop settles by itself shows on the PR only
+  if (isPrimary(cfg, host)) startMergeQueue({ onNotice: (text) => { appendEvent({ from: "hub", kind: "notice", text }); } });
   superviseTerm(host, { load: loadConfig }); // remote terminal in Home: where config.local.toml or the owner (Settings → Machines) switched it on (src/term.ts)
   superviseScreen(host, { load: loadConfig }); // WebRTC remote screen control via noop-screen sidecar (src/screen.ts)
   // optional Slack watch (Settings → Slack): one Socket Mode connection, no AI until a message concerns the owner (src/slack.ts)
   if (isPrimary(cfg, host)) superviseSlack(host, (fn) => locked(async () => { await _pull(); if (fn() !== null) await _commitPush(`[${host}] slack batch`); }));
   // optional Discord community watch (Settings → Discord): one Gateway connection, no AI until a watched channel speaks (src/discord.ts)
   if (isPrimary(cfg, host)) discord.superviseDiscord(host, (fn) => locked(async () => { await _pull(); if (fn() !== null) await _commitPush(`[${host}] discord batch`); }));
-  const appendFollowUp = (tid: string, text: string) => locked(async () => {
+  const appendFollowUp = (tid: string, text: string, answersCard = true) => locked(async () => {
     await _pull();
     for (const dir of ["inbox", "active", "waiting", "blocked", "done", "failed"]) {
       const f = P("tasks", dir, `${tid}.md`);
@@ -657,9 +660,11 @@ async function daemon(cfg: Cfg) {
       const { meta } = readDoc(f);
       // waiting on the owner's card: what they write on the task is their answer to it
       if (dir === "blocked" && meta.decision && existsSync(P("decisions", "open", `${meta.decision}.md`))) {
+        if (!answersCard) return "";
         answerFromChat(String(meta.decision), text, false);
         return String(meta.title ?? tid);
       }
+      if (!answersCard && (dir === "blocked" || dir === "done" || dir === "failed")) return "";
       if (dir === "blocked" || dir === "done" || dir === "failed") { // a task is a conversation: talking to a finished one continues it, under the same id
         reopenTask(f, text);
         journal(host, `💬 ${tid} reopened by owner: ${text.slice(0, 80)}`);
@@ -677,6 +682,7 @@ async function daemon(cfg: Cfg) {
     }
     return "";
   });
+  setPrTaskTalk(async (tid, text) => !!(await appendFollowUp(tid, text, false)));
   setCancelTask((tid, done) => closeTask(host, tid, done));
   // A new task from the owner's chat (created by the chat brain, or by create_task over MCP). It carries the channel's
   // recent conversation and the task it continues, so terse follow-ups ("不行，…", "这个细节记下来") keep their meaning.

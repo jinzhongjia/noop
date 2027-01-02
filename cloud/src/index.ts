@@ -217,6 +217,12 @@ export const routeKey = (req: Request) => {
 };
 
 type Ev = { id: string; ts: string; from: string; kind: string; text: string; ref?: string; [k: string]: unknown };
+
+/** The base branch and review the app showed at the press: the host may read the message much later. */
+const prSeen = (b: { baseRef?: unknown; ledgerSeen?: unknown }) => ({
+  ...(typeof b.baseRef === "string" && b.baseRef ? { baseRef: b.baseRef.slice(0, 250) } : {}),
+  ...(typeof b.ledgerSeen === "string" ? { ledgerSeen: b.ledgerSeen.slice(0, 200) } : {}),
+});
 /** One line of a security alert: its label and value. */
 type Fact = [label: string, value: string];
 /** A security alert as the client draws it (the event's `security`); the event's text says the same for mail and older clients. */
@@ -1074,7 +1080,7 @@ export class Hub extends DurableObject<Env> {
       { path: (p) => p.startsWith("/media/"), access: "any", handle: (c) => this.mediaGet(c) },
       { path: "/api/status", access: "any", handle: () => json(this.statusView()) },
       { methods: ["GET"], path: "/api/prs", access: "any", handle: () => json(this.get("prs") ?? { items: [], repos: [], updatedAt: "", ops: [] }) },
-      { methods: ["POST"], path: (p) => p === "/api/prs/refresh" || p === "/api/prs/merge" || p === "/api/prs/title" || p === "/api/prs/override" || p === "/api/prs/action", access: "owner", handle: (c) => this.prsPost(c) },
+      { methods: ["POST"], path: (p) => p === "/api/prs/refresh" || p === "/api/prs/detail" || p === "/api/prs/merge" || p === "/api/prs/title" || p === "/api/prs/override" || p === "/api/prs/action", access: "owner", handle: (c) => this.prsPost(c) },
       // allow-list (read-only on the Worker)
       { methods: ["GET"], path: "/api/allow-ips", access: "any", handle: (c) => json(this.allowView(c.req)) },
       { methods: ["PUT"], path: "/api/allow-ips", access: "any", handle: async (c) => { await c.req.text().catch(() => ""); return json({ error: L("The IP allow-list is set on the Worker deployment, not in the app: run `wrangler secret put HUB_ALLOW_IPS`, then redeploy.", "IP 白名单不能在客户端修改：在部署 Worker 的机器上运行 `wrangler secret put HUB_ALLOW_IPS`，然后重新部署（redeploy）。") }, 409); } },
@@ -1397,12 +1403,22 @@ export class Hub extends DurableObject<Env> {
   private async prsPost(c: AuthedCtx): Promise<Response> {
     const { p, req } = c;
     if (p === "/api/prs/refresh") {
-      const { force } = (await req.json().catch(() => ({}))) as { force?: unknown };
-      this.toInbox({ type: "pr_refresh", force: force === true });
+      const b = (await req.json().catch(() => ({}))) as { force?: unknown; repo?: unknown };
+      const repoRaw = typeof b.repo === "string" ? b.repo.trim().toLowerCase() : "";
+      const repo = repoRaw && validRepo(repoRaw) ? repoRaw : "";
+      this.toInbox({ type: "pr_refresh", force: b.force === true, ...(repo ? { repo } : {}) });
+      return json({ ok: true, queued: true });
+    }
+    if (p === "/api/prs/detail") {
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown };
+      const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
+      if (!validRepo(repo) || !Number.isInteger(number) || number <= 0)
+        return json({ error: "repo and number required" }, 400);
+      this.toInbox({ type: "pr_detail", repo, number });
       return json({ ok: true, queued: true });
     }
     if (p === "/api/prs/merge") {
-      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; headSha?: unknown; method?: unknown; subject?: unknown; body?: unknown; title?: unknown; deleteBranch?: unknown };
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; headSha?: unknown; method?: unknown; subject?: unknown; body?: unknown; title?: unknown; deleteBranch?: unknown; baseRef?: unknown; ledgerSeen?: unknown };
       const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number), headSha = String(b.headSha ?? "").trim();
       const method = typeof b.method === "string" && ["squash", "merge", "rebase"].includes(b.method) ? b.method : undefined;
       const subject = typeof b.subject === "string" ? b.subject.trim().slice(0, 256) : "";
@@ -1411,7 +1427,7 @@ export class Hub extends DurableObject<Env> {
       if (!validRepo(repo) || !Number.isInteger(number) || number <= 0 || !/^[0-9a-f]{7,40}$/i.test(headSha))
         return json({ error: "repo, number and headSha required" }, 400);
       const opId = `merge:${repo}#${number}:${Date.now()}`;
-      this.toInbox({ type: "pr_merge", repo, number, headSha, ...(method ? { method } : {}), ...(subject ? { subject } : {}), ...(body !== undefined ? { body } : {}), ...(title ? { title } : {}), deleteBranch: b.deleteBranch === true, opId });
+      this.toInbox({ type: "pr_merge", repo, number, headSha, ...(method ? { method } : {}), ...(subject ? { subject } : {}), ...(body !== undefined ? { body } : {}), ...(title ? { title } : {}), ...prSeen(b), deleteBranch: b.deleteBranch === true, opId });
       return json({ ok: true, queued: true, opId });
     }
     if (p === "/api/prs/title") {
@@ -1435,14 +1451,15 @@ export class Hub extends DurableObject<Env> {
       return json({ ok: true, queued: true, opId });
     }
     if (p === "/api/prs/action") {
-      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; action?: unknown; note?: unknown };
+      const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; action?: unknown; note?: unknown; headSha?: unknown; baseRef?: unknown; ledgerSeen?: unknown };
       const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
-      const allowed = new Set(["resolve_conflict", "resolve_conflict_and_merge", "followup_stale", "review", "fix_ci", "custom"]);
+      const allowed = new Set(["resolve_conflict", "resolve_conflict_and_merge", "followup_stale", "review", "fix_ci", "cancel_merge", "custom"]);
       const action = typeof b.action === "string" && allowed.has(b.action) ? b.action : "";
       if (!validRepo(repo) || !Number.isInteger(number) || number <= 0 || !action)
         return json({ error: "repo, number and action required" }, 400);
       const opId = `action:${action}:${repo}#${number}:${Date.now()}`;
-      this.toInbox({ type: "pr_action", repo, number, action, note: typeof b.note === "string" ? b.note.slice(0, 1200) : "", opId });
+      this.toInbox({ type: "pr_action", repo, number, action, note: typeof b.note === "string" ? b.note.slice(0, 1200) : "",
+        ...(typeof b.headSha === "string" && /^[0-9a-f]{40}$/i.test(b.headSha) ? { headSha: b.headSha } : {}), ...prSeen(b), opId });
       return json({ ok: true, queued: true, opId });
     }
     return json({ error: "not found" }, 404);
