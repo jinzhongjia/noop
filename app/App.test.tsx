@@ -441,8 +441,10 @@ describe("channel", () => {
     await app.wait(300);
     await app.scroll("id:timeline", -2500);
     await app.waitFor("label:Back to bottom");
-    const onScreen = () => app.texts().filter((t) => t.startsWith("Read message"));
-    const before = onScreen();
+    // one row's place, not the list of rows: it goes on mounting rows above the view for a moment after the scroll
+    const rows = app.texts().filter((t) => t.startsWith("Read message"));
+    const row = `text:${rows[Math.floor(rows.length / 2)]}`;
+    const before = app.layout(row)!.y;
     await app.type("id:composer", "顺带一句");
     await app.keyboard.press("mod+enter");
     // it says so at once, as the bubble does, not after the hold for Undo and the hub's answer
@@ -450,7 +452,7 @@ describe("channel", () => {
     expect(posts.length).toBe(0);
     expect(app.shows("label:Back to bottom")).toBe(true); // still reading where it was
     expect(app.shows("text:/new messages/")).toBe(false); // the owner's own message is not news to them
-    expect(onScreen().filter((t) => !before.includes(t))).toEqual([]);
+    expect(app.layout(row)!.y).toBe(before);
     await app.waitUntil(() => !app.shows("id:send-status"), { timeout: 4000 });
     // a second one, sent while the first one's status still shows, gets its own and that one goes away too
     for (const text of ["再来一句", "还有一句"]) {
@@ -525,14 +527,14 @@ describe("channel", () => {
 
     // Further up, what is on screen does not change.
     await app.scroll("id:timeline", -1500);
-    const onScreen = () => app.texts().filter((t) => t.startsWith("Tail message"));
-    const before = onScreen();
-    expect(before.length).toBeGreaterThan(0);
+    // one row's place, not the list of rows: it goes on mounting rows above the view for a moment after the scroll
+    const rows = app.texts().filter((t) => t.startsWith("Tail message"));
+    const row = `text:${rows[Math.floor(rows.length / 2)]}`;
+    const before = app.layout(row)!.y;
     await arrive("Further below");
     await app.waitFor("2 new messages", { timeout: 10000 });
     await app.wait(300);
-    // Rows mounted around the viewport come and go; none from nearer the end may appear.
-    expect(onScreen().filter((t) => !before.includes(t))).toEqual([]);
+    expect(app.layout(row)!.y).toBe(before);
 
     // Back at the end, new messages show by themselves.
     await app.press("label:Back to bottom");
@@ -1009,7 +1011,7 @@ describe("channel", () => {
     const posts: { text: string; reply_to?: string }[] = [];
     const app = await open("./App.tsx", { storage: STORAGE, network: hub(posts), width: 1200, height: 800, platform: "macos" });
     await app.waitFor("id:opt-D-0001-B");
-    expect(app.shows("text:要不要升级依赖？")).toBe(true);
+    await app.waitFor("text:要不要升级依赖？"); // the sidebar loads on its own, after the conversation at times
     await app.press("id:opt-D-0001-B");
     // the sidebar's 待你决定 drops it the moment the answer is chosen, before it is even posted
     expect(app.shows("text:要不要升级依赖？")).toBe(false);
