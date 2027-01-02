@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { WakeWatch, quietLimitMinutes, stallCheck, suspendedMs } from "../src/stall";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { classify } from "../src/accounts";
+import type { Cfg } from "../src/core";
+import { STALLED, runAgent } from "../src/runner";
+import { shellBash } from "../src/shell";
+import { WakeWatch, accountSpent, quietLimitMinutes, stallCheck, suspendedMs } from "../src/stall";
 
 const TICK = 30_000, STALL = 20 * 60_000;
 
@@ -65,4 +72,40 @@ test("an owner request made in the second of the wake is not held back", () => {
   w.beat(woke);
   const created = new Date(Math.floor(woke / 1000) * 1000).toISOString();
   expect(w.mayStart({ created, source: "owner@chat" }, woke + 900)).toBe(true);
+});
+
+// the events of T-J1356 (jason-macmini-sg, 2026-12-31), shortened
+const LIMIT = "You've hit your monthly spend limit · raise it at clau.de/usage-credits · your 5-hour limit resets 2:30am (Asia/Singapore)";
+const spentResult = { type: "result", subtype: "success", is_error: true, api_error_status: 429, terminal_reason: "api_error", stop_reason: "stop_sequence", result: LIMIT };
+const openBuild = { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1", task_type: "local_bash" }] };
+
+/** Print the events, then stay open for `seconds` as Claude does while a background command runs. */
+async function replay(events: object[], seconds: number) {
+  const dir = mkdtempSync(join(tmpdir(), "noop-spent-"));
+  const lines = events.map((e) => JSON.stringify(e)).join("\n");
+  const cfg = { clis: { claude: { command: [shellBash(), "-c", `printf "%s\\n" "$1"; exec sleep ${seconds}`, "stream-json", lines] } } } as unknown as Cfg;
+  const from = Date.now();
+  try { return { out: await runAgent("claude", "", dir, cfg, join(dir, "run.log")), ms: Date.now() - from }; }
+  finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test("a run whose account is used up does not wait for its background command", async () => {
+  const { out, ms } = await replay([openBuild, spentResult], 20);
+  expect(ms).toBeLessThan(10_000);
+  expect(out).not.toContain(STALLED); // a stall reruns on the same account
+  expect(classify(out)).toBe("quota"); // this moves it to the next one
+}, 30_000);
+
+test("any other end of a turn still waits for the background command", async () => {
+  const { out, ms } = await replay([openBuild, { type: "result", subtype: "success", is_error: false, result: "waiting for the build" }], 2);
+  expect(ms).toBeGreaterThan(1_900);
+  expect(out).toContain("waiting for the build");
+}, 30_000);
+
+test("only a limit counts as a used-up account", () => {
+  expect(accountSpent(spentResult)).toBe(true);
+  expect(accountSpent({ ...spentResult, api_error_status: 500 })).toBe(false);
+  expect(accountSpent({ ...spentResult, result: "Server is temporarily limiting requests (not your usage limit)" })).toBe(false);
+  expect(accountSpent({ type: "result", is_error: false })).toBe(false);
+  expect(accountSpent({ type: "assistant" })).toBe(false);
 });
