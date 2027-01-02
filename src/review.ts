@@ -14,7 +14,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, stat
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { type Cfg, P, ROOT, validOwnerRepo, hostName, now, readDoc, signature } from "./core";
 import { parsePrRef } from "./merge";
-import { type HeadChange, headChange } from "./head-change";
+import { type HeadChange, headChange } from "./merge-queue";
 import { type GhRunner, apiSectionOf, changesNothing, compareCheckout, defaultGh, ledgerPath, parseReviewLedger, runBounded } from "./prs";
 import { shellBash } from "./shell";
 

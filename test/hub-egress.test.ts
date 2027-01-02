@@ -6,7 +6,8 @@ import { join } from "node:path";
 // Bearer headers that belong to other services, not the hub: each is a separate flow with its own token.
 const OTHER_TOKENS: Record<string, string> = {
   "slack.ts": "Slack bot token", "notify.ts": "Slack bot / ntfy tokens", "quota.ts": "model provider keys / OAuth access tokens",
-  "guest.ts": "guest worker token (not the hub token; the guest's own invite flow)", "sessions.ts": "redaction regex only", "redact.ts": "redaction regex only", "server.ts": "parsing an incoming header",
+  "guest.ts": "guest worker token (not the hub token; the guest's own invite flow)", "prs.ts": "GitHub GraphQL API token",
+  "sessions.ts": "redaction regex only", "redact.ts": "redaction regex only", "server.ts": "parsing an incoming header",
 };
 
 test("no src file builds a hub Bearer header outside hubFetch", () => {

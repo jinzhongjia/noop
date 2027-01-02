@@ -113,7 +113,11 @@ Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/c
 
 - **Pull Requests decision workspace** (upstream `c06c08d` #745 and its follow-ups `6342dd5`, `41eedd4`, `c9aa33f`,
   `5c86fe3`, `c1cf50a`, `3d28ae7`), ported on request: `src/prs.ts`, `app/prs/PrsPage.tsx`, `app/prs.ts`, the
-  Settings → GitHub section and the Worker's `/api/prs/*` routes. **Not taken:** upstream's removal of the Channels
+  Settings → GitHub section and the Worker's `/api/prs/*` routes. Backend persistent `src/merge-queue.ts` (replacing
+  `src/head-change.ts`), 2-tier incremental GraphQL sync (`hydratePrDetail`, disk cache, rate-limit tracking,
+  `syncPrReposWithConfig`), private owner-words review overrides (`fix_review` / `write_review`) and `cancel_merge` are
+  now ported (keeping fork repo/path validation, `opId` replay guard, collision-safe `compareCheckout` paths and
+  budget-gated pushes); the `app/prs/*` UI rewrite follows next. **Not taken:** upstream's removal of the Channels
   section from the sidebar, its sidebar and Settings restyle, and the Settings command editor; the fork keeps its own.
 
 ## Still tied to upstream

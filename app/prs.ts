@@ -9,7 +9,22 @@ export type PrActionKind =
   | "followup_stale"
   | "review"
   | "fix_ci"
+  /** Changing what a review asked for: started with Request Changes, not by a button of its own. */
+  | "fix_review"
+  /** Telling the author what a Request Changes is about, without changing the PR. */
+  | "write_review"
+  | "cancel_merge"
   | "custom";
+
+/** The owner pressed Merge and the PR is not merged yet. Noop keeps at it by itself, except in `held`. */
+export type PrMergeRequest = {
+  /** merging: trying now or again shortly. waiting: GitHub does not allow it yet. resolving: an agent is on the conflicts.
+   *  held: Noop stopped, the owner has to look and press Merge again. */
+  state: "merging" | "waiting" | "resolving" | "held";
+  note: string;
+  at: string;
+  taskId?: string;
+};
 
 export type PrCheck = {
   name: string;
@@ -36,6 +51,11 @@ export type PrLedgerEntry = {
   matchesHead: boolean;
 };
 
+/** Names the ledger's last verdict when it is Request Changes; "" otherwise. Sent with a press of Merge, so that the host
+ *  can tell a review the owner merged over from one that came in later. */
+export const prLedgerRejection = (e: PrLedgerEntry | undefined): string =>
+  e?.verdict === "changes_requested" ? [e.date, e.headSha, e.round, e.taskId].map((x) => x ?? "").join("|") : "";
+
 export type PrReviewComment = {
   author: string;
   state: string;
@@ -48,6 +68,8 @@ export type PrLinkedTask = {
   title: string;
   state: string;
   agent: string;
+  /** What it does for the PR; absent when nobody can tell. */
+  action?: PrActionKind;
   updatedAt?: string;
   /** Latest private run conclusion (internal to Noop, not posted externally). */
   summary?: string;
@@ -60,6 +82,17 @@ export type PrPrivateReport = {
   name: string;
   kind: "file" | "media";
   subtitle?: string;
+};
+
+export type PrDiscussionItem = {
+  id: string;
+  kind: "review" | "comment" | "inline";
+  author: string;
+  avatarUrl?: string;
+  state?: string;
+  path?: string;
+  body: string;
+  at: string;
 };
 
 export type PrStoryItem = {
@@ -81,6 +114,7 @@ export type PrItem = {
   /** Clean 2–3 line summary stripped of boilerplate markdown. */
   excerpt: string;
   author: string;
+  authorAvatar?: string;
   isDraft: boolean;
   createdAt: string;
   updatedAt: string;
@@ -112,6 +146,10 @@ export type PrItem = {
   /** Relative data-repo path to the full internal ledger file, e.g. `reviews/longbridge__nsh#8625.md`. */
   ledgerPath?: string;
   latestReview?: PrReviewComment;
+  /** All GitHub reviews, PR comments, and inline review replies from everyone, newest first. */
+  discussions?: PrDiscussionItem[];
+  /** ISO timestamp when full PR details (body, discussions, CI checks) were last hydrated for this head/updatedAt. */
+  detailFetchedAt?: string;
   unresolvedThreads: number;
   ci: {
     state: "passed" | "failed" | "pending" | "none";
@@ -132,6 +170,7 @@ export type PrItem = {
   /** The owner's answer to a decision card that the approval of this very commit rests on. */
   ownerAccepted?: { id: string; at: string };
   involvesMe: boolean;
+  merge?: PrMergeRequest;
 };
 
 export type PrOp = {
@@ -148,15 +187,36 @@ export type PrSnapshot = {
   items: PrItem[];
   repos: string[];
   updatedAt: string;
+  /** Per-repo last successful sync ISO timestamp (enables instant local-first switching + lazy single-repo sync). */
+  repoUpdatedAt?: Record<string, string>;
   refreshing?: boolean;
   error?: string;
   defaultMergeMethod?: PrMergeMethod;
   ops?: PrOp[];
+  rateLimit?: { remaining: number; resetAt?: string };
 };
 
-export type PrFilter = "all" | "ready" | "conflicts" | "stale_rc" | "attention";
+export type PrFilter = "ready" | "merging" | "conflicts" | "changes" | "pending" | "all" | "stale_rc" | "attention";
 
 export const STALE_RC_DAYS = 7;
+
+/** The owner already pressed Merge and Noop is taking care of the rest: nothing to do here. */
+export function isPrMergeRequested(pr: PrItem): boolean {
+  return !!pr.merge && pr.merge.state !== "held";
+}
+
+const OPEN_TASK = new Set(["active", "inbox", "waiting", "parked", "blocked"]);
+/** Both change the PR until its review is met. */
+const FIXES_REVIEW = new Set<PrActionKind | undefined>(["followup_stale", "fix_review"]);
+/** A task that does `does` covers a press of `action`: another agent for it would only do the work twice. */
+export function coversPrAction(does: PrActionKind | undefined, action: PrActionKind): boolean {
+  return does === action || (action === "resolve_conflict" && does === "resolve_conflict_and_merge") || ((FIXES_REVIEW.has(action) || action === "write_review") && FIXES_REVIEW.has(does));
+}
+
+/** The open task that already does this for the PR. */
+export function prTaskFor(pr: PrItem, action: PrActionKind): PrLinkedTask | undefined {
+  return [pr.activeTask, ...(pr.linkedTasks ?? [])].find((t) => !!t && OPEN_TASK.has(t.state) && coversPrAction(t.action, action));
+}
 
 /** The tasks a press of the PR's star is about: those of its tasks that are starred, or else the one it is mainly for (the
  *  task whose branch it is, then an open one, then the newest). The star itself is kept by the task, never by the PR. */
@@ -184,8 +244,14 @@ export function isStaleRc(pr: PrItem): boolean {
   return pr.reviewStatus === "changes_requested" && pr.staleRcDays >= STALE_RC_DAYS;
 }
 
+/** Every PR held by Request Changes, conflicting and draft ones too: the list to push forward. */
+export function isPrChangesRequested(pr: PrItem): boolean {
+  return pr.reviewStatus === "changes_requested";
+}
+
 /** Needs owner attention beyond quick merge: conflict, stale RC, or needs_decision / risk flag. */
 export function needsPrAttention(pr: PrItem): boolean {
+  if (isPrMergeRequested(pr)) return false;
   return pr.mergeable === "CONFLICTING" || pr.reviewStatus === "needs_decision" || isStaleRc(pr) || hasPrRisk(pr);
 }
 
@@ -218,6 +284,12 @@ export function sortPrs(items: PrItem[]): PrItem[] {
   });
 }
 
+/** The oldest verdict first. */
+function sortByWait(items: PrItem[]): PrItem[] {
+  const since = (pr: PrItem) => pr.reviewedAt || pr.updatedAt || "";
+  return [...items].sort((a, b) => since(a).localeCompare(since(b)));
+}
+
 export function filterPrs(
   items: PrItem[],
   opts: { filter?: PrFilter; repo?: string; query?: string } = {},
@@ -225,11 +297,16 @@ export function filterPrs(
   const f = opts.filter ?? "all";
   const repo = (opts.repo ?? "").trim().toLowerCase();
   const q = (opts.query ?? "").trim().toLowerCase();
-  return sortPrs(
+  const sort = f === "changes" ? sortByWait : sortPrs;
+  return sort(
     items.filter((pr) => {
       if (repo && pr.repo.toLowerCase() !== repo) return false;
+      if (f === "merging") { if (!isPrMergeRequested(pr)) return false; }
+      else if (f !== "all" && isPrMergeRequested(pr)) return false;
       if (f === "ready" && !isPrReadyToMerge(pr)) return false;
       if (f === "conflicts" && pr.mergeable !== "CONFLICTING") return false;
+      if (f === "changes" && !isPrChangesRequested(pr)) return false;
+      if (f === "pending" && (isPrReadyToMerge(pr) || pr.mergeable === "CONFLICTING" || isPrChangesRequested(pr))) return false;
       if (f === "stale_rc" && !isStaleRc(pr)) return false;
       if (f === "attention" && !needsPrAttention(pr)) return false;
       if (q) {
@@ -242,16 +319,22 @@ export function filterPrs(
 }
 
 export function prCounts(items: PrItem[]) {
-  let ready = 0, conflicts = 0, staleRc = 0, attention = 0, approved = 0, rc = 0;
+  let ready = 0, conflicts = 0, changes = 0, pending = 0, staleRc = 0, attention = 0, approved = 0, rc = 0, merging = 0;
   for (const pr of items) {
     if (pr.reviewStatus === "approved") approved++;
     if (pr.reviewStatus === "changes_requested") rc++;
-    if (isPrReadyToMerge(pr)) ready++;
-    if (pr.mergeable === "CONFLICTING") conflicts++;
+    if (isPrMergeRequested(pr)) { merging++; continue; }
+    const isReady = isPrReadyToMerge(pr);
+    const isConflict = pr.mergeable === "CONFLICTING";
+    const isChanges = isPrChangesRequested(pr);
+    if (isReady) ready++;
+    if (isConflict) conflicts++;
+    if (isChanges) changes++;
+    if (!isReady && !isConflict && !isChanges) pending++;
     if (isStaleRc(pr)) staleRc++;
     if (needsPrAttention(pr)) attention++;
   }
-  return { total: items.length, ready, approved, rc, conflicts, staleRc, attention };
+  return { total: items.length, ready, approved, rc, conflicts, changes, pending, staleRc, attention, merging };
 }
 
 /** Clean short excerpt from a GitHub PR markdown body (2–3 readable lines, skipping HTML comments & boilerplate headers). */

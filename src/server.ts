@@ -40,11 +40,13 @@ import {
   dispatchPrAction,
   getPrSnapshot,
   githubSettingsPatch,
+  hydratePrDetail,
   onPrsChanged,
   ownerEditPrTitle,
   ownerMergePr,
   ownerOverridePr,
   refreshPrSnapshot,
+  syncPrReposWithConfig,
 } from "./prs";
 import { isCardReply } from "../app/genui/reply";
 
@@ -578,6 +580,7 @@ export async function saveSettings(patch: Record<string, unknown>) {
     if (!Object.keys(next.fleet).length) delete next.fleet;
   }
   writeFileAtomic(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
+  if ("github" in clean) syncPrReposWithConfig(loadConfig());
   await settingsHook?.(JSON.stringify(clean));
   return settingsView();
 }
@@ -906,8 +909,13 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
       if (url.pathname === "/api/status") return json(status());
       if (url.pathname === "/api/prs" && req.method === "GET") return json(getPrSnapshot());
       if (url.pathname === "/api/prs/refresh" && req.method === "POST") {
-        const b = (await req.json().catch(() => ({}))) as { force?: boolean };
-        return json(await refreshPrSnapshot(loadConfig(), { force: b.force === true }));
+        const b = (await req.json().catch(() => ({}))) as { force?: boolean; repo?: string };
+        return json(await refreshPrSnapshot(loadConfig(), { force: b.force === true, repo: typeof b.repo === "string" ? b.repo : undefined }));
+      }
+      if (url.pathname === "/api/prs/detail" && req.method === "POST") {
+        const b = (await req.json().catch(() => ({}))) as { repo?: string; number?: number };
+        const item = await hydratePrDetail(loadConfig(), String(b.repo ?? ""), Number(b.number));
+        return item ? json({ ok: true, item }) : json({ error: "PR not found" }, 404);
       }
       if (url.pathname === "/api/prs/merge" && req.method === "POST") {
         const b = (await req.json().catch(() => ({}))) as any;

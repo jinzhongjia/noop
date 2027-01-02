@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import type {
-  PrCheck, PrItem, PrLedgerEntry, PrLinkedTask, PrMergeMethod, PrPrivateReport, PrReviewComment, PrReviewSource, PrReviewStatus, PrRiskFlags, PrStoryItem,
+  PrActionKind, PrCheck, PrDiscussionItem, PrItem, PrLedgerEntry, PrLinkedTask, PrMergeMethod, PrPrivateReport, PrReviewComment, PrReviewSource, PrReviewStatus, PrRiskFlags, PrStoryItem,
 } from "../app/prs";
 import { prExcerpt, STALE_RC_DAYS } from "../app/prs";
 import { parseTaskBody, prLinks, taskPrs } from "../cloud/src/tools";
@@ -13,19 +13,25 @@ const repoOk = (r: string) => validOwnerRepo(r);
 
 // ------------------------------------------------------------------ GraphQL fetch & normalization
 
-const PR_NODE_FIELDS = `
-  url number title body isDraft createdAt updatedAt
+/** Tier-1 fast index fields: fetches up to 100 open PRs/repo with full `body` (~2.2s, 2 points) so clicking ANY PR renders Description in 0ms; excludes slow commits/mergeable. */
+const PR_INDEX_FIELDS = `
+  url number state title body isDraft createdAt updatedAt
   baseRefName headRefName headRefOid maintainerCanModify
   additions deletions changedFiles
-  mergeable mergeStateStatus reviewDecision
-  author { login }
+  reviewDecision
+  author { login avatarUrl(size: 64) }
   headRepository { nameWithOwner }
   repository { nameWithOwner squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed }
-  labels(first: 20) { nodes { name } }
-  reviewThreads(first: 50) { nodes { isResolved } }
-  latestOpinionatedReviews(last: 10) { nodes { state submittedAt body author { login } } }
-  reviews(last: 10) { nodes { state submittedAt body author { login } } }
-  comments(last: 12) { nodes { body createdAt author { login } } }
+  labels(first: 10) { nodes { name } }
+  latestOpinionatedReviews(last: 5) { nodes { state submittedAt author { login } commit { oid } } }
+`;
+
+/** Tier-2 detail fields: hydrated on-demand for discussions & CI checks (~400ms, excludes slow git test-merge `mergeable` which refreshes in background). */
+const PR_DETAIL_FIELDS = `
+  state body
+  reviewThreads(first: 25) { nodes { isResolved comments(last: 6) { nodes { body createdAt path author { login avatarUrl(size: 64) } } } } }
+  reviews(last: 15) { nodes { state submittedAt body author { login avatarUrl(size: 64) } } }
+  comments(last: 20) { nodes { body createdAt author { login avatarUrl(size: 64) } } }
   commits(last: 1) {
     nodes {
       commit {
@@ -48,25 +54,34 @@ const PR_NODE_FIELDS = `
 export function buildPrGraphqlQueries(repos: string[], includePersonal = true): string[] {
   const queries: string[] = [];
   const valid = repos.filter((r) => repoOk(r));
-  // Batch up to 8 repos per GraphQL request to stay well under GitHub's node/timeout ceiling.
-  const CHUNK_SIZE = 8;
+  // Small chunks of 4 repos run serially (never parallel fan-out) with lightweight Tier-1 index fields + rateLimit telemetry.
+  const CHUNK_SIZE = 4;
   const chunks: string[][] = [];
   for (let i = 0; i < valid.length; i += CHUNK_SIZE) chunks.push(valid.slice(i, i + CHUNK_SIZE));
   if (!chunks.length) chunks.push([]);
 
   chunks.forEach((chunk, idx) => {
-    const parts: string[] = [];
+    const parts: string[] = ["rateLimit { remaining cost resetAt }"];
     if (idx === 0 && includePersonal) {
-      parts.push(`mine: search(query: "is:pr is:open archived:false author:@me", type: ISSUE, first: 35) { nodes { ... on PullRequest { ${PR_NODE_FIELDS} } } }`);
-      parts.push(`reviewRequested: search(query: "is:pr is:open archived:false review-requested:@me", type: ISSUE, first: 35) { nodes { ... on PullRequest { ${PR_NODE_FIELDS} } } }`);
+      parts.push(`mine: search(query: "is:pr is:open archived:false author:@me", type: ISSUE, first: 30) { nodes { ... on PullRequest { ${PR_INDEX_FIELDS} } } }`);
+      parts.push(`reviewRequested: search(query: "is:pr is:open archived:false review-requested:@me", type: ISSUE, first: 30) { nodes { ... on PullRequest { ${PR_INDEX_FIELDS} } } }`);
     }
     chunk.forEach((r, i) => {
       const [owner, name] = r.split("/");
-      parts.push(`r${i}: repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { pullRequests(states: OPEN, first: 30, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ${PR_NODE_FIELDS} } } }`);
+      parts.push(`r${i}: repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { pullRequests(states: OPEN, first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ${PR_INDEX_FIELDS} } } }`);
     });
-    if (parts.length) queries.push(`query { ${parts.join("\n")} }`);
+    if (parts.length > 1) queries.push(`query { ${parts.join("\n")} }`);
   });
   return queries;
+}
+
+export function buildPrDetailBatchQuery(batch: { repo: string; number: number }[]): string {
+  const parts = ["rateLimit { remaining cost resetAt }"];
+  batch.forEach((item, i) => {
+    const [owner, name] = item.repo.split("/");
+    parts.push(`d${i}: repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { pullRequest(number: ${item.number}) { number repository { nameWithOwner } ${PR_DETAIL_FIELDS} } }`);
+  });
+  return `query { ${parts.join("\n")} }`;
 }
 
 const GREEN_CHECK = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
@@ -104,7 +119,7 @@ export function normalizeCi(rollup: any): PrItem["ci"] {
 }
 
 /** Latest meaningful review or Noop verdict comment from GitHub. */
-function pickLatestReview(node: any): PrReviewComment | undefined {
+export function pickLatestReview(node: any): PrReviewComment | undefined {
   const candidates: PrReviewComment[] = [];
   for (const r of node.reviews?.nodes ?? []) {
     if (!r) continue;
@@ -126,6 +141,67 @@ function pickLatestReview(node: any): PrReviewComment | undefined {
   return candidates[0];
 }
 
+/** All GitHub reviews, PR comments, and inline review thread replies from everyone, strictly newest-first. */
+export function collectDiscussions(node: any): PrDiscussionItem[] {
+  const out: PrDiscussionItem[] = [];
+  const seen = new Set<string>();
+  const add = (item: PrDiscussionItem) => {
+    const key = `${item.author}|${item.at}|${item.body.slice(0, 80)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(item);
+  };
+  let seq = 0;
+  for (const r of node.reviews?.nodes ?? []) {
+    if (!r) continue;
+    const body = String(r.body ?? "").trim();
+    const state = String(r.state ?? "").toUpperCase();
+    if (!body && state !== "APPROVED" && state !== "CHANGES_REQUESTED") continue;
+    add({
+      id: `rev-${++seq}`,
+      kind: "review",
+      author: String(r.author?.login ?? "unknown"),
+      ...(r.author?.avatarUrl ? { avatarUrl: String(r.author.avatarUrl) } : {}),
+      state,
+      body: body.slice(0, 2000),
+      at: String(r.submittedAt ?? ""),
+    });
+  }
+  for (const c of node.comments?.nodes ?? []) {
+    if (!c) continue;
+    const body = String(c.body ?? "").trim();
+    if (!body) continue;
+    const state = body.startsWith("✅") ? "APPROVED" : body.startsWith("❌") ? "CHANGES_REQUESTED" : undefined;
+    add({
+      id: `cmt-${++seq}`,
+      kind: "comment",
+      author: String(c.author?.login ?? "unknown"),
+      ...(c.author?.avatarUrl ? { avatarUrl: String(c.author.avatarUrl) } : {}),
+      ...(state ? { state } : {}),
+      body: body.slice(0, 2000),
+      at: String(c.createdAt ?? ""),
+    });
+  }
+  for (const t of node.reviewThreads?.nodes ?? []) {
+    for (const c of t?.comments?.nodes ?? []) {
+      if (!c) continue;
+      const body = String(c.body ?? "").trim();
+      if (!body) continue;
+      add({
+        id: `inl-${++seq}`,
+        kind: "inline",
+        author: String(c.author?.login ?? "unknown"),
+        ...(c.author?.avatarUrl ? { avatarUrl: String(c.author.avatarUrl) } : {}),
+        path: c.path ? String(c.path) : undefined,
+        body: body.slice(0, 1500),
+        at: String(c.createdAt ?? ""),
+      });
+    }
+  }
+  out.sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
+  return out.slice(0, 25);
+}
+
 /** Authoritative review status:
  *  1. Owner override in trusted local ledger (matching current head)
  *  2. Real GitHub review state (`reviewDecision` or `latestOpinionatedReviews` from non-authors)
@@ -134,7 +210,7 @@ function pickLatestReview(node: any): PrReviewComment | undefined {
 export function resolveReviewStatus(opts: {
   author: string;
   reviewDecision?: string | null;
-  opinionatedReviews?: { state?: string; author?: { login?: string }; submittedAt?: string }[];
+  opinionatedReviews?: { state?: string; author?: { login?: string }; submittedAt?: string; commit?: { oid?: string } | null }[];
   labels?: string[];
   ledger?: PrLedgerEntry;
   unreviewedHead?: boolean;
@@ -188,8 +264,11 @@ export function resolveReviewStatus(opts: {
     }
   }
 
+  // Pushed to since every Request Changes on it: the review has the next move.
+  const asked = realReviews.filter((r) => String(r.state ?? "").toUpperCase() === "CHANGES_REQUESTED");
+  const answered = status === "changes_requested" && source === "github" && asked.length > 0 && asked.every((r) => r.commit?.oid && r.commit.oid !== opts.headSha);
   const stale = Boolean(
-    opts.unreviewedHead ||
+    opts.unreviewedHead || answered ||
     (opts.ledger && opts.ledger.verdict !== "note" && !opts.ledger.matchesHead && source !== "github" && source !== "owner"),
   );
   const hasApprovedLabel = (opts.labels ?? []).some((l) => l.toLowerCase() === "approved");
@@ -218,6 +297,16 @@ const taskIndex = new Map<string, IndexedTask>();
 /** Finished tasks older than this are not searched for PRs; one that a PR itself names (its branch, its ledger) still is found. */
 const LINK_DAYS = 21;
 
+/** What a task was asked to do for its PR; undefined when only its own words can tell. */
+export function taskPrAction(meta: Record<string, any>): PrActionKind | undefined {
+  const asked = String(meta.pr_action ?? "");
+  return asked && asked !== "custom" ? (asked as PrActionKind) : undefined;
+}
+
+export function clearPrLinksCache() {
+  cachedLinks = null;
+}
+
 export function resetPrLinksCache() {
   cachedLinks = null;
   taskIndex.clear();
@@ -242,11 +331,13 @@ function indexTask(path: string, state: string, st = statSync(path)): IndexedTas
   }
   if (!keys.length && !meta.prs) keys = extractKeys(body.slice(0, 1800));
   const summary = lastRun?.summary?.trim().slice(0, 400);
+  const action = taskPrAction(meta);
   const item: PrLinkedTask = {
     id,
     title: meta.title ?? id,
     state: state === "waiting" && (meta.wake_at || meta.wait_kind) ? "parked" : state,
     agent: meta.agent ?? "lead",
+    ...(action ? { action } : {}),
     updatedAt: meta.finished ?? meta.started ?? meta.created ?? lastRun?.ts,
     ...(summary ? { summary } : {}),
   };
@@ -278,8 +369,8 @@ const byTaskOrder = (a: PrLinkedTask, b: PrLinkedTask) =>
 const TASKS_PER_PR = 10;
 
 /** Scan local tasks (open, and finished in the last LINK_DAYS) & open decisions (cached 15s so switching repos stays instant). */
-export async function scanLocalPrLinks(): Promise<LocalPrLinks> {
-  if (cachedLinks && Date.now() - cachedLinks.at < 15_000) {
+export async function scanLocalPrLinks(opts: { noCache?: boolean } = {}): Promise<LocalPrLinks> {
+  if (!opts.noCache && cachedLinks && Date.now() - cachedLinks.at < 15_000) {
     return cachedLinks.value;
   }
   const tasks = new Map<string, PrLinkedTask[]>();
@@ -319,7 +410,7 @@ export async function scanLocalPrLinks(): Promise<LocalPrLinks> {
     }
   }
   const value: LocalPrLinks = { tasks, reports, decisions, task: linkedTaskById };
-  cachedLinks = { at: Date.now(), value };
+  if (!opts.noCache) cachedLinks = { at: Date.now(), value };
   return value;
 }
 
@@ -351,9 +442,12 @@ export function normalizePrNode(
   const repo = String(node?.repository?.nameWithOwner ?? "").toLowerCase();
   const number = Number(node?.number ?? 0);
   if (!repo || !number) return null;
+  // Never surface already merged or closed PRs (even if GitHub's search index or cache lagged).
+  if (node?.state && String(node.state).toUpperCase() !== "OPEN") return null;
 
   const id = `${repo}#${number}`;
-  const body = String(node.body ?? "");
+  const fullBody = String(node.body ?? "");
+  const body = fullBody.slice(0, 8000);
   const headSha = String(node.headRefOid ?? "");
   const author = String(node.author?.login ?? "unknown");
   const labels = (node.labels?.nodes ?? []).map((l: any) => String(l?.name ?? "")).filter(Boolean);
@@ -368,7 +462,7 @@ export function normalizePrNode(
   const parsedLedger = ledgerRaw
     ? parseReviewLedger(ledgerRaw, headSha)
     : { rounds: [], reportPaths: [], risks: { apiChange: false, perfRegression: false }, approvedOn: [] };
-  const risks = detectBodyRisks(body, parsedLedger.risks, parsedLedger.currentHeadText ?? "");
+  const risks = detectBodyRisks(fullBody, parsedLedger.risks, parsedLedger.currentHeadText ?? "");
 
   const resolved = resolveReviewStatus({
     author,
@@ -468,9 +562,10 @@ export function normalizePrNode(
     number,
     url: String(node.url ?? `https://github.com/${repo}/pull/${number}`),
     title: String(node.title ?? ""),
-    body: body.slice(0, 4000),
+    body: body.slice(0, 8000),
     excerpt: prExcerpt(body),
     author,
+    ...(node.author?.avatarUrl ? { authorAvatar: String(node.author.avatarUrl) } : {}),
     isDraft: Boolean(node.isDraft),
     createdAt: String(node.createdAt ?? ""),
     updatedAt: String(node.updatedAt ?? ""),
@@ -497,6 +592,7 @@ export function normalizePrNode(
     ...(parsedLedger.rounds.length ? { ledgerRounds: parsedLedger.rounds } : {}),
     ...(ledgerRaw ? { ledgerPath: relLedger } : {}),
     latestReview: pickLatestReview(node),
+    discussions: collectDiscussions(node),
     unresolvedThreads,
     ci,
     activeTask,
