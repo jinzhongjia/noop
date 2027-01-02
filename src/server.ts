@@ -598,6 +598,18 @@ export async function setTerminalHost(host: string, enabled: boolean) {
   await settingsHook?.(`terminal ${host} ${enabled ? "on" : "off"}`);
 }
 
+/** The owner switched a machine's remote screen control on or off (Worker already verified 2FA). */
+export async function setScreenHost(host: string, enabled: boolean) {
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(host)) return;
+  const cur = existsSync(P("settings.json")) ? JSON.parse(readFileSync(P("settings.json"), "utf8")) : {};
+  const hosts: Record<string, boolean> = { ...(cur.screen?.hosts ?? {}) };
+  if (enabled) hosts[host] = true; else delete hosts[host];
+  const next = { ...cur, screen: { ...(cur.screen ?? {}), hosts } };
+  if (!Object.keys(hosts).length) { delete next.screen.hosts; if (!Object.keys(next.screen).length) delete next.screen; }
+  writeFileSync(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
+  await settingsHook?.(`screen ${host} ${enabled ? "on" : "off"}`);
+}
+
 const ID = /^\s*([DLP]-[A-Z]?\d{4})\b[\s:：,，\-]*([\s\S]*)$/;
 
 /** Owner said something (local chat or via the cloud inbox): answer an open D-/P-/L- item, or hand it to lead. */

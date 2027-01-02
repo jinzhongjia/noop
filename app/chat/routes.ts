@@ -3,6 +3,7 @@ import type { PhoneSection } from "../settings/settings-store";
 export type Route =
   | { name: "channel" }
   | { name: "terminal"; host: string; task?: string; repo?: string }
+  | { name: "screen"; host: string }
   | { name: "team" }
   | { name: "task"; id: string }
   | { name: "machines" }

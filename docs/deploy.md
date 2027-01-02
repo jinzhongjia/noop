@@ -94,6 +94,11 @@ bunx wrangler secret put HUB_OWNER_EMAIL     # 允许登录的邮箱，多个用
 - `HUB_MOVED_TO`（Worker 迁移到新地址）：绑定了 DPoP 的令牌签的是旧地址（htu），迁移后在新地址上会因 `dpop_htu` 失败，需要在迁移后重新运行 `noop init` 换发新令牌。
 - `HUB_LANG`：界面语言，设为 `en` 用英文，否则默认简体中文。
 - `HUB_TELEMETRY`：设为 `off` 关闭每日使用统计上报。
+- 远程控制 STUN/TURN（可选，仅用于信令下发短期凭据，Worker 严禁中转音视频或键鼠）：
+  - Cloudflare Calls TURN：`HUB_CF_TURN_TOKEN_ID`、`HUB_CF_TURN_API_TOKEN`
+  - 自建 coturn（HMAC-SHA1 短期凭据）：`HUB_TURN_URLS`、`HUB_TURN_SECRET`
+  - 静态回退与自定义 STUN：`HUB_TURN_USERNAME`、`HUB_TURN_CREDENTIAL`、`HUB_STUN_URLS`、`HUB_TURN_TTL`（默认 3600 秒）
+  - 守护进程侧也可用 `NOOP_SCREEN_BIN`、`NOOP_STUN_URLS`、`NOOP_TURN_URLS`、`NOOP_TURN_SECRET` 覆盖。
 - `HUB_VAPID_PUBLIC` / `HUB_VAPID_PRIVATE`：Web Push 密钥对，**可选**。不设置时 Worker 会自动生成一对密钥并持久化在 Durable Object 里，之后一直复用；如果显式设置了这两个密钥，则以配置的为准。一般不用手动设置。
 - 其他来自 `cloud/wrangler.toml` 和 `cloud/src/index.ts` 的 `Env` 的可选项：`HUB_MOVED_TO`（把 Worker 迁移到新地址时，旧地址转发所有请求到新 Worker）、`HUB_DAILY_WRITE_BUDGET`（部署级别的 SQLite 行数写入限制/节流）、`NOOP_VERSION` / `NOOP_REV`（Worker 部署时的 `git describe` 和提交，由 `mise run deploy:worker` 用 `--var` 自动注入，网页面板的设置页「云端 Worker」一行显示它们）、`NOOP_BUILD`（使用统计里报告的构建日期，未设置时显示 `unknown`，可在 `wrangler.toml` 的 `[vars]` 里配置）。
 

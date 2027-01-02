@@ -18,6 +18,11 @@ routes = [{ pattern = "noop.nvimer.org", custom_domain = true }]
 #   SECRETS_KEK      key-encryption key for shared secrets / MCP OAuth state (lets HUB_TOKEN rotate; see docs/deploy.md)
 #   HUB_LANG         "en" for English text, otherwise Simplified Chinese
 #   HUB_TELEMETRY    "off" turns off the daily usage report
+#   HUB_STUN_URLS    comma/space separated STUN URLs (defaults to Cloudflare + Google STUN)
+#   HUB_CF_TURN_TOKEN_ID / HUB_CF_TURN_API_TOKEN  Cloudflare Calls short-lived TURN credentials
+#   HUB_TURN_URLS / HUB_TURN_SECRET               coturn TURN REST HMAC-SHA1 short-lived credentials
+#   HUB_TURN_USERNAME / HUB_TURN_CREDENTIAL       static TURN credential fallback
+#   HUB_TURN_TTL     TURN credential TTL in seconds (60..86400, default 3600)
 # Optional vars:
 #   HUB_DPOP         "off" | "warn" (default) | "require": DPoP proofs for machine tokens
 #   NOOP_BUILD       build date shown in usage statistics; may be unset ("unknown")

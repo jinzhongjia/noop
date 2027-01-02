@@ -114,7 +114,76 @@ export function TerminalSwitch(props: { hub: Hub; host: string; onOpen: () => vo
   );
 }
 
-export function MachineDetail(props: { hub: Hub; host: string; wide: boolean; settings: Settings; prefs: Prefs; onTask: (id: string) => void; onTerminal: () => void }) {
+/**
+ * Settings → Machines → one machine: switch its remote screen control on or off (WebRTC P2P H.264 + dual DataChannels).
+ * Stays completely hidden when the backend does not expose `/api/screen/hosts`.
+ */
+export function ScreenSwitch(props: { hub: Hub; host: string; onOpen: () => void }) {
+  const on = signal(false), online = signal(false), asking = signal(false), busy = signal(false), loaded = signal(false);
+  const totp = signal(""), error = signal("");
+  const load = async () => {
+    const r = await props.hub.api("GET", "/api/screen/hosts").catch(() => null);
+    if (!r?.ok) return;
+    const d = r.data as { hosts?: string[]; enabled?: string[] };
+    on.set((d.enabled ?? []).includes(props.host)); online.set((d.hosts ?? []).includes(props.host)); loaded.set(true);
+  };
+  // Poll only inside a bounded window (page open or a toggle just made): a host enabled by its own config is
+  // legitimately online && !on forever and must not cost a Worker request every few seconds.
+  let pollUntil = Date.now() + 60_000;
+  void load();
+  const poll = setInterval(() => { if (Date.now() < pollUntil && untracked(on) !== untracked(online)) void load(); }, 5000);
+  cleanup(() => clearInterval(poll));
+  const set = async (enabled: boolean, code = "") => {
+    busy.set(true); error.set("");
+    try {
+      const r = await props.hub.api("POST", "/api/screen/enable", { host: props.host, enabled, ...(code ? { totp: code } : {}) });
+      if (!r.ok) { error.set(String(r.data.error ?? `HTTP ${r.status}`)); totp.set(""); return; }
+      on.set(enabled); asking.set(false); totp.set("");
+      pollUntil = Date.now() + 60_000;
+      if (!enabled) online.set(false);
+    } finally { busy.set(false); }
+  };
+  const toggle = (next: boolean) => { if (next) { asking.set(true); error.set(""); } else { asking.set(false); void set(false); } };
+  const config = () => online() && !on();
+  return (
+    <If when={loaded()}>
+      <View style={{ gap: 8, marginTop: 4 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <Text style={{ fontSize: 14, color: colors.muted }}>{L("Remote screen", "远程桌面")}</Text>
+          <If when={!config()}>
+            <Switch testID={`screen-enabled-${props.host}`} label={L("Remote screen", "远程桌面")} checked={on() || asking()} disabled={busy()} onChange={toggle} />
+          </If>
+          <If when={config()}>
+            <Text testID={`screen-config-${props.host}`} style={{ fontSize: 13, color: colors.faint }}>{L("On in this machine's config.local.toml", "已在这台机器的 config.local.toml 开启")}</Text>
+          </If>
+          <If when={online()}>
+            <Button testID={`screen-${props.host}`} label={L("Remote screen", "打开远程桌面")} variant="secondary" onPress={props.onOpen} />
+          </If>
+          <If when={on() && !online()}>
+            <Text testID={`screen-waiting-${props.host}`} style={{ fontSize: 13, color: colors.faint }}>{L("Waiting for the machine to pick it up", "等待这台机器启动远程桌面")}</Text>
+          </If>
+        </View>
+        <If when={asking()}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <Input
+              autoComplete="off" autoCorrect={false} testID="screen-enable-totp" keyboardType="number-pad" maxLength={6}
+              accessibilityLabel={L("2FA code", "两步验证码")} placeholder={L("2FA code", "两步验证码")}
+              value={totp()} onChange={({ value }) => totp.set(value)} onSubmit={() => { void set(true, untracked(totp).trim()); }}
+              style={{ width: 140, fontFamily: MONO, fontSize: 15, color: colors.text }}
+            />
+            <Button testID="screen-enable-confirm" label={L("Turn on", "开启")} variant="primary" disabled={busy()} onPress={() => { void set(true, untracked(totp).trim()); }} />
+            <Button testID="screen-enable-cancel" label={L("Cancel", "取消")} variant="secondary" onPress={() => { asking.set(false); error.set(""); totp.set(""); }} />
+          </View>
+        </If>
+        <If when={error()}>
+          <Text testID="screen-enable-error" style={{ fontSize: 13, color: colors.muted }}>{error()}</Text>
+        </If>
+      </View>
+    </If>
+  );
+}
+
+export function MachineDetail(props: { hub: Hub; host: string; wide: boolean; settings: Settings; prefs: Prefs; onTask: (id: string) => void; onTerminal: () => void; onScreen: () => void }) {
   const h = () => props.hub.status()?.hosts.find((x) => x.host === props.host);
   if (!props.settings.view()) void props.settings.load();
   const section = (title: string) => (
@@ -167,6 +236,7 @@ export function MachineDetail(props: { hub: Hub; host: string; wide: boolean; se
               <RevLink host={h()!} />
             </If>
             <TerminalSwitch hub={props.hub} host={props.host} onOpen={props.onTerminal} />
+            <ScreenSwitch hub={props.hub} host={props.host} onOpen={props.onScreen} />
             <If when={h()!.lan}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 <Text style={{ fontSize: 14, color: colors.muted }}>{L("LAN IP", "局域网 IP")}</Text>

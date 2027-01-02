@@ -12,7 +12,7 @@ import { githubStarved } from "./github";import { ackInbound, answerFromChat, ap
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, workDirsView, logBrain, think } from "./brain";
 import { isWrite, runTool } from "../cloud/src/tools";import { startCloudBridge, startWorkerBridge } from "./cloud";
 import { setPrTaskTalk, startMergeQueue } from "./prs";
-import { superviseTerm } from "./term";import { adoptCloudUrl, clearPullDebounce, clockSkewMs } from "./sync";import { newerParkedCopy, newestParkedCopies, proposeBatch, type ProposalNotify, resolveProposals, retireParkedCopy } from "./autonomy";import { AGENT_CLIS, L, allowedClis, cliPolicy, isPrimary, knownWorkers, whyUnservable, normalizeRequires } from "./core";import { guide as uiGuide, isCardReply } from "../app/genui";import { accountsInfo, pendingLoginIds, pickAccount, processLoginRequests, refreshIdentities, retryLogins, submitLoginCode, taskAccount } from "./accounts";import { channels, resolveChannels } from "./channels";
+import { superviseTerm } from "./term";import { superviseScreen } from "./screen";import { adoptCloudUrl, clearPullDebounce, clockSkewMs } from "./sync";import { newerParkedCopy, newestParkedCopies, proposeBatch, type ProposalNotify, resolveProposals, retireParkedCopy } from "./autonomy";import { AGENT_CLIS, L, allowedClis, cliPolicy, isPrimary, knownWorkers, whyUnservable, normalizeRequires } from "./core";import { guide as uiGuide, isCardReply } from "../app/genui";import { accountsInfo, pendingLoginIds, pickAccount, processLoginRequests, refreshIdentities, retryLogins, submitLoginCode, taskAccount } from "./accounts";import { channels, resolveChannels } from "./channels";
 import { watchSimulator } from "./simulator";
 import { refreshModelCatalogs } from "./models";import { superviseSlack } from "./slack";
 import * as discord from "./discord";
@@ -647,6 +647,7 @@ async function daemon(cfg: Cfg) {
   // a merge the owner has to look at again; what Noop settles by itself shows on the PR only
   if (isPrimary(cfg, host)) startMergeQueue({ onNotice: (text) => { appendEvent({ from: "hub", kind: "notice", text }); } });
   superviseTerm(host, { load: loadConfig }); // remote terminal in Home: where config.local.toml or the owner (Settings → Machines) switched it on (src/term.ts)
+  superviseScreen(host, { load: loadConfig }); // WebRTC remote screen control via noop-screen sidecar (src/screen.ts)
   // optional Slack watch (Settings → Slack): one Socket Mode connection, no AI until a message concerns the owner (src/slack.ts)
   if (isPrimary(cfg, host)) superviseSlack(host, (fn) => locked(async () => { await _pull(); if (fn() !== null) await _commitPush(`[${host}] slack batch`); }));
   // optional Discord community watch (Settings → Discord): one Gateway connection, no AI until a watched channel speaks (src/discord.ts)

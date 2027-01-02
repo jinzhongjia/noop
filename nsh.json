@@ -58,6 +58,11 @@
         "https",
         "mailto"
       ]
+    },
+    "webview": {
+      "hosts": [
+        "*"
+      ]
     }
   },
   "icon": {

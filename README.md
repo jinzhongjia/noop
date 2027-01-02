@@ -41,6 +41,42 @@ Open your Noop address on any device and sign in with a code sent to your email.
 
 Then just talk to it. When it needs you, you'll get a notification with the choices; answer right there.
 
+## Remote control
+
+Noop includes low-latency P2P WebRTC remote screen control (`sidecar/noop-screen`):
+
+- **Signaling only on the Worker**: `cloud/src/screen.ts` forwards only `rtc.offer`, `rtc.answer`, `rtc.ice`, and `rtc.close` JSON frames and issues short-lived STUN/TURN credentials. Media and keyboard/mouse input never pass through the Durable Object.
+- **P2P data plane**: one SendOnly low-latency H.264 video track (zero B-frames, NACK/TWCC, PLI/FIR keyframe recovery) plus two DataChannels: `motion` (`ordered: false, maxRetransmits: 0`, 13-byte little-endian binary frames) and `input` (`ordered: true`, JSON for keyboard, mouse buttons, wheel, clipboard, and quality).
+- **Rust sidecar (`sidecar/noop-screen`)**: built with `str0m` (Sans-IO, `aws-lc-rs`) + `tokio` (`tokio::select!`). Capture and input per platform: ScreenCaptureKit + VideoToolbox + CGEvent (macOS, native); FFmpeg `gdigrab` + H.264 + SendInput (Windows); FFmpeg `x11grab` + VA-API or libx264 + `xdotool`/`ydotool` (Linux). `source = "mock"` produces a test pattern and is meant for tests only.
+
+Build and test the sidecar:
+
+```sh
+mise run build:sidecar   # cargo build --release --manifest-path sidecar/noop-screen/Cargo.toml
+mise run test:sidecar    # unit + WebRTC P2P loopback tests with --source mock
+```
+
+Enable on a machine in `config.local.toml` (or via **Settings → Machines** with 2FA):
+
+```toml
+[screen]
+enabled = true
+# binary = "/path/to/noop-screen"   # optional; or set NOOP_SCREEN_BIN
+# source = "auto"                   # auto | native | ffmpeg | mock
+```
+
+Optional TURN credentials (Worker secrets in `cloud/`):
+
+- **Cloudflare Calls TURN**: `HUB_CF_TURN_TOKEN_ID`, `HUB_CF_TURN_API_TOKEN`
+- **coturn / TURN REST (HMAC-SHA1)**: `HUB_TURN_URLS`, `HUB_TURN_SECRET`
+- **Static fallback / STUN**: `HUB_TURN_USERNAME`, `HUB_TURN_CREDENTIAL`, `HUB_STUN_URLS`, `HUB_TURN_TTL`
+
+OS permissions required on the controlled host:
+
+- **macOS**: Screen Recording and Accessibility (System Settings → Privacy & Security).
+- **Windows**: interactive desktop session, and `ffmpeg` on `PATH` (it does all the capture and encoding).
+- **Linux**: an X11 session (`DISPLAY` set; Wayland is not supported, capture uses `x11grab`), `ffmpeg` with `x11grab` and libx264 on `PATH` (VA-API is used when a render node is present), and an input tool on `PATH`: `xdotool` is recommended, `ydotool` (with its daemon running) is supported. The sidecar does not write to `/dev/uinput` itself.
+
 ## Usage statistics
 
 Usage statistics are **off by default**; nothing is sent unless you explicitly opt in. If enabled, Noop uses the original author's [NsMetry](https://github.com/huacnlee/nsmetry) instance on Cloudflare (no cookies, no fingerprinting, no IP address kept):

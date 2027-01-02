@@ -41,6 +41,7 @@ import { cliName } from "../settings/AccountsSettings";
 import logoDark from "../logo-dark.png";
 import logoLight from "../logo-light.png";
 import { createTerminalState, TerminalPage } from "../terminal/TerminalPage";
+import { ScreenPage } from "../screen/ScreenPage";
 import { ChannelHeader, Sidebar } from "../shell/Sidebar";
 import { HelpSheet } from "../shell/HelpSheet";
 import { RulesList, RuleDoc } from "../rules/RulesPage";
@@ -654,7 +655,7 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
   // Not on the terminal page: there every key is the shell's (typing `clear` with a decision waiting hit R, which replied
   // to it and left the page for the chat).
   effect(() => {
-    if (top().name === "terminal") return;
+    if (top().name === "terminal" || top().name === "screen") return;
     cleanup(keymap.bind(
       {
         "/": () => c.focus(),
@@ -672,7 +673,7 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
   // The same moves with Alt work while typing, so the cursor never has to leave the composer.
   // (not on the terminal page, where Alt+letter is the shell's: readline's Alt+B, Alt+F, Alt+R…)
   effect(() => {
-    if (top().name === "terminal") return;
+    if (top().name === "terminal" || top().name === "screen") return;
     cleanup(keymap.bind(
       {
         "alt+j": () => step(1),
@@ -956,6 +957,7 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
       case "reports": return L("Reports", "报告");
       case "machines": return L("Machines", "机器");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
+      case "screen": return L(`Screen ${r.host}`, `远程桌面 ${r.host}`);
       case "terminal": return r.task ? L(`Terminal ${r.host} · ${r.task}`, `终端 ${r.host} · ${r.task}`) : L(`Terminal ${r.host}`, `终端 ${r.host}`);
       case "notify": return L("Notifications", "通知");
       case "settings": return phoneSectionTitle(r.section);
@@ -1082,7 +1084,8 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
       );
       case "reports": return <ReportsPage docs={allReports()} wide={wide()} width={chatRoom()} store={docs} env={richEnv} onOpen={(d) => docs.reading.set({ src: d.src, name: d.name, at: docs.readerAt() })} />;
       case "machines": return <MachinesPage status={hub.status()} connected={hub.conn() === "live"} shown={top() === r && lifecycle() !== "background"} wide={wide()} logo={{ dark: logoDark, light: logoLight }} since={(iso) => since(iso)} accountTitle={accountTitle} onMachine={(host) => nav.push({ name: "host", host })} onTask={openTask} />;
-      case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} settings={settings} prefs={props.prefs} onTask={openTask} onTerminal={() => nav.push({ name: "terminal", host: r.host })} />;
+      case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} settings={settings} prefs={props.prefs} onTask={openTask} onTerminal={() => nav.push({ name: "terminal", host: r.host })} onScreen={() => nav.push({ name: "screen", host: r.host })} />;
+      case "screen": return <ScreenPage hub={hub} host={r.host} wide={wide()} />;
       case "terminal": return <TerminalPage hub={hub} host={r.host} task={r.task} repo={r.repo} wide={wide()} term={term} />;
       case "team":
         return (
