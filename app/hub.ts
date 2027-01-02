@@ -1,6 +1,7 @@
 // noop: the server's shapes and the pure logic of the timeline (no UI, no I/O), shared by App.tsx and the tests.
 import { L } from "./i18n";
 import { isWaiting } from "./badge";
+import type { AwayHost, Hardware } from "./state/machines";
 
 export type Kind = "notice" | "decision" | "menu" | "proposals" | "login" | "owner" | "system";
 
@@ -79,6 +80,8 @@ export type HostInfo = {
   stats?: { loadRatio?: number; load1?: number; cores?: number; memFreePct?: number; diskFreeGB?: number; diskFreePct?: number; [k: string]: unknown };
   os?: string;
   arch?: string;
+  /** What it is: its model, processor and case; absent until the machine runs a version that says. */
+  hw?: Hardware;
   /** Its private IPv4 address on the local network, when the machine found one. */
   lan?: string;
   clis?: string[];
@@ -184,6 +187,10 @@ export type Status = {
   recent?: TaskInfo[];
   decisions: { id: string; kind: string; question?: string; held: boolean; task?: string }[];
   hosts: HostInfo[];
+  /** Whether the primary answers the Worker: while it does not, the rest is the last it said. Absent on a hub without a Worker. */
+  hub?: { online?: boolean; seen?: string };
+  /** Machines seen in the last two weeks that are offline now; absent on an older hub. */
+  away?: AwayHost[];
   /** The Cloudflare Worker's own build: release (git describe) and commit; absent fields mean it was deployed without them. */
   worker?: { version?: string; rev?: string };
   /** The owner's latest "update every machine" request. */

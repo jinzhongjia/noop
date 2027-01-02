@@ -48,6 +48,8 @@
 | `cloud/` | the Worker: `index.ts` (routes, auth, feed), `files.ts`, `smtp.ts`, `push.ts` |
 | `app/` | the NSH client: `nsh package app` builds the native apps, `mise run build:web` the web package the Worker serves (`app/dist/web/noop`) |
 | `app/genui/`, `src/genui.ts` | interactive cards in messages (OpenUI Lang via `@openuidev/lang-core`, drawn natively; Markdown elsewhere): see [genui.md](genui.md) |
+| `app/machines/`, `app/state/machines.ts`, `app/ui/machine-art.tsx` | the Machines page: a map of the hub, the machines and the agents at each. People share pictures of the map, so it never shows a task title, an address or an account; those belong in the lists under it |
+| `src/hardware.ts` | what a machine is (model, processor, kind of case), read once and sent with its heartbeat |
 | `templates/` | default config, agents, policies and memory seeded into a new install |
 
 Machine-local files live in `HOME_DIR` (`$NOOP_HOME`, else `~/.noop`, falling back to an existing `~/.agent-hub`): `noop.toml` (Worker URL + machine token), `sync.json`, `sync-base/` (last synced content of each file), `memory-snapshots/<day>/` (one copy of the memory files per day, newest 14 kept, never synced), `data/` (the mirror), `accounts/state.json` (login state, cooldowns, handled login requests), logs.

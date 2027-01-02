@@ -74,6 +74,16 @@
       "backgroundColor": "#25262a",
       "boxShadow": "0 1px 0 rgba(0,0,0,0.4), 0 16px 32px -10px rgba(0,0,0,0.6)",
       "borderColor": "#36383c"
+    },
+    "stage": {
+      "backgroundImage": "radial-gradient(70% 55% at 50% 0%, rgba(88,166,255,0.2), rgba(88,166,255,0))",
+      "boxShadow": "none"
+    },
+    "node": {
+      "boxShadow": "0 1px 2px rgba(0,0,0,0.3), 0 8px 22px rgba(0,0,0,0.3)"
+    },
+    "hub": {
+      "boxShadow": "0 0 0 7px rgba(88,166,255,0.12), 0 10px 32px rgba(88,166,255,0.38)"
     }
   },
   "light": {
@@ -151,6 +161,16 @@
       "backgroundColor": "#f9f9f6",
       "boxShadow": "0 1px 0 rgba(20,20,10,0.04), 0 12px 28px -10px rgba(20,20,10,0.22)",
       "borderColor": "#cdcdc5"
+    },
+    "stage": {
+      "backgroundImage": "radial-gradient(70% 55% at 50% 0%, rgba(9,105,218,0.13), rgba(9,105,218,0))",
+      "boxShadow": "none"
+    },
+    "node": {
+      "boxShadow": "0 1px 2px rgba(15,23,42,0.05), 0 8px 22px rgba(15,23,42,0.06)"
+    },
+    "hub": {
+      "boxShadow": "0 0 0 7px rgba(9,105,218,0.08), 0 10px 28px rgba(9,105,218,0.3)"
     }
   }
 }

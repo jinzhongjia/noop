@@ -5,6 +5,7 @@ export type Route =
   | { name: "terminal"; host: string; task?: string; repo?: string }
   | { name: "team" }
   | { name: "task"; id: string }
+  | { name: "machines" }
   | { name: "host"; host: string }
   | { name: "notify" }
   | { name: "settings"; section: PhoneSection }

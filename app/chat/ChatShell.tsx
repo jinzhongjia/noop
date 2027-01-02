@@ -36,13 +36,17 @@ import { createPush, createSettings, systemNotifications, type NotifyState } fro
 import { TeamSettings } from "../settings/TeamSettings";
 import { PhoneMember, PhoneNotify, PhoneRoutine, PhoneSettings, PhoneSettingsSection, phoneSectionTitle } from "../settings/PhoneSettings";
 import { MachineDetail } from "../hosts/MachineDetail";
+import { MachinesPage } from "../machines/MachinesPage";
+import { cliName } from "../settings/AccountsSettings";
+import logoDark from "../logo-dark.png";
+import logoLight from "../logo-light.png";
 import { createTerminalState, TerminalPage } from "../terminal/TerminalPage";
 import { ChannelHeader, Sidebar } from "../shell/Sidebar";
 import { HelpSheet } from "../shell/HelpSheet";
 import { RulesList, RuleDoc } from "../rules/RulesPage";
 import { TaskDetail } from "../tasks/TaskDetail";
 import { TaskHistory } from "../tasks/TaskHistory";
-import { CHANNEL_HEAD, type Folded, type TaskActs, toggleStar } from "../tasks/task-meta";
+import { CHANNEL_HEAD, type Folded, type TaskActs, since, toggleStar } from "../tasks/task-meta";
 import { PrsPage } from "../prs/PrsPage";
 import { imageType, textDocName } from "../hub";
 import type { TrayChat } from "../tray";
@@ -145,11 +149,11 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
   });
   /** Shows a page over the channel, in place of the one shown (the sidebar's pages are siblings). */
   const show = (...routes: Route[]) => { drawer.set(false); nav.setRoutes([CHANNEL, ...routes]); };
-  const openHost = (h: string) => show({ name: "host", host: h });
+  const accountTitle = (a: { cli: string; name: string; label?: string }) => a.label || (a.name && a.name !== "default" && a.name !== "api" ? a.name : cliName(a.cli));
   /** A task: from a machine's page it goes on top (back returns to the machine), else in place. */
   const openTask = (id: string) => {
     const t = untracked(top);
-    if (t.name === "host" || t.name === "tasks" || t.name === "prs" || t.name === "reports" || (t.name === "channel" && untracked(scope))) { drawer.set(false); nav.push({ name: "task", id }); }
+    if (t.name === "machines" || t.name === "host" || t.name === "tasks" || t.name === "prs" || t.name === "reports" || (t.name === "channel" && untracked(scope))) { drawer.set(false); nav.push({ name: "task", id }); }
     else show({ name: "task", id });
   };
   let repoEpoch = 0;
@@ -707,8 +711,8 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
       onIgnore={(ref) => void c.answer(ref, IGNORE)}
       task={() => { const t = top(); return t.name === "task" ? t.id : null; }}
       onTask={openTask}
-      machine={() => { const t = top(); return t.name === "host" ? t.host : null; }}
-      onMachine={openHost}
+      machines={() => top().name === "machines" || top().name === "host"}
+      onMachines={() => show({ name: "machines" })}
       onSettings={openTeam}
       onRules={() => openRules()}
       prs={() => top().name === "prs"}
@@ -950,6 +954,7 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
       case "tasks": return L("All tasks", "全部任务");
       case "prs": return L("Pull Requests", "合并请求");
       case "reports": return L("Reports", "报告");
+      case "machines": return L("Machines", "机器");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
       case "terminal": return r.task ? L(`Terminal ${r.host} · ${r.task}`, `终端 ${r.host} · ${r.task}`) : L(`Terminal ${r.host}`, `终端 ${r.host}`);
       case "notify": return L("Notifications", "通知");
@@ -1076,6 +1081,7 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
         />
       );
       case "reports": return <ReportsPage docs={allReports()} wide={wide()} width={chatRoom()} store={docs} env={richEnv} onOpen={(d) => docs.reading.set({ src: d.src, name: d.name, at: docs.readerAt() })} />;
+      case "machines": return <MachinesPage status={hub.status()} connected={hub.conn() === "live"} shown={top() === r && lifecycle() !== "background"} wide={wide()} logo={{ dark: logoDark, light: logoLight }} since={(iso) => since(iso)} accountTitle={accountTitle} onMachine={(host) => nav.push({ name: "host", host })} onTask={openTask} />;
       case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} settings={settings} prefs={props.prefs} onTask={openTask} onTerminal={() => nav.push({ name: "terminal", host: r.host })} />;
       case "terminal": return <TerminalPage hub={hub} host={r.host} task={r.task} repo={r.repo} wide={wide()} term={term} />;
       case "team":

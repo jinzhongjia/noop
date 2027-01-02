@@ -183,10 +183,12 @@ export interface Finish {
  * hard 1-point drop under what stands up and a 1-point inner shade in what
  * is sunk; only floating surfaces (menus, glass) cast a soft
  * shadow. `hover` and `pressed` are a raised control's states, `fill` a
- * slider's or a meter's run of the accent.
+ * slider's or a meter's run of the accent. `stage`, `node` and `hub` are
+ * the Machines page's map: its ground lit from the hub, a machine's card
+ * and the hub's tile.
  */
 export const finish = themed<
-  Record<"card" | "inset" | "field" | "raised" | "hover" | "pressed" | "light" | "accent" | "track" | "fill" | "knob" | "pill" | "chip" | "glass" | "menu", Finish>
+  Record<"card" | "inset" | "field" | "raised" | "hover" | "pressed" | "light" | "accent" | "track" | "fill" | "knob" | "pill" | "chip" | "glass" | "menu" | "stage" | "node" | "hub", Finish>
 >(finishes.dark, finishes.light);
 
 export type Tone = "neutral" | "accent" | "info" | "warn" | "danger" | "up" | "down";

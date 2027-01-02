@@ -6,7 +6,8 @@ import { alpha, Badge, Button, colors, Count, Icon, IconButton, Indicator, Input
 import { desktopChrome, EDGE_FADE, fadeBottom, fadeTop, sidebarInset } from "../ui/chrome";
 import logoDark from "../logo-dark.png";
 import logoLight from "../logo-light.png";
-import { answeredIds, isQueued, loadOf, needsLabel, waiting, type TaskInfo } from "../hub";
+import { answeredIds, isQueued, needsLabel, waiting, type TaskInfo } from "../hub";
+import { fleetTotals } from "../state/machines";
 import { prCounts } from "../prs";
 import type { Hub } from "../net/hub-client";
 import type { Channels } from "../state/channels";
@@ -53,8 +54,9 @@ export function Sidebar(props: {
   onIgnore: (ref: string) => void;
   task: () => string | null;
   onTask: (id: string) => void;
-  machine: () => string | null;
-  onMachine: (host: string) => void;
+  /** The Machines page, or one machine's, is shown. */
+  machines: () => boolean;
+  onMachines: () => void;
   onSettings: () => void;
   onRules: () => void;
   prs: () => boolean;
@@ -80,6 +82,7 @@ export function Sidebar(props: {
   const showArchived = signal(false);
   const archivedChannels = () => props.channels.list().filter((c) => c.status === "archived" && c.slug !== props.channel());
   const s = () => props.hub.status();
+  const fleet = computed(() => fleetTotals(s()));
   const prStats = computed(() => prCounts(props.hub.prs().items));
   const activeList = computed(() => s()?.active ?? []);
   const recentList = computed(() => s()?.recent ?? []);
@@ -198,6 +201,15 @@ export function Sidebar(props: {
                 </If>
               }>
                 <Badge testID="sidebar-prs-ready" label={String(prStats().ready)} variant="success" solid size="sm" pill />
+              </If>
+            </SidebarRow>
+            <SidebarRow onPress={props.onMachines} selected={props.machines()} title={L(`Machines, ${fleet().online} online, ${fleet().working} at work`, `机器，${fleet().online} 台在线，${fleet().working} 个在工作`)}>
+              <Icon name="machines" size={17} tint={props.machines() ? colors.text : colors.muted} />
+              <Text testID="sidebar-machines" style={{ ...rowText(), color: props.machines() ? colors.text : colors.muted }}>{L("Machines", "机器")}</Text>
+              <If when={s()}>
+                <Text testID="sidebar-machines-note" style={{ fontSize: 12, color: fleet().online ? colors.faint : colors.warn, fontVariant: ["tabular-nums"] }}>
+                  {fleet().working ? L(`${fleet().working} at work`, `${fleet().working} 个在工作`) : L(`${fleet().online} online`, `${fleet().online} 台在线`)}
+                </Text>
               </If>
             </SidebarRow>
             <SidebarRow onPress={props.onReports} selected={props.reports()} title={L("Reports", "报告")}>
@@ -334,22 +346,6 @@ export function Sidebar(props: {
                 </Each>
               </If>
             </If>
-          </If>
-
-          <SideHeading title={L("Machines", "机器")} count={s()?.hosts.length || undefined} />
-          <Each of={s()?.hosts ?? []} key={(h) => h.host}>
-            {(h) => (
-              <SidebarRow onPress={() => props.onMachine(h().host)} selected={props.machine() === h().host} title={L(`Load ${loadOf(h())}% · Disk ${h().stats?.diskFreeGB ?? "?"} GB free · ${h().busy ?? 0} running`, `负载 ${loadOf(h())}% · 磁盘 ${h().stats?.diskFreeGB ?? "?"}GB · ${h().busy ?? 0} 个运行中`)}>
-                <Indicator status="online" />
-                <Text style={rowText()}>{h().host}</Text>
-                <If when={(h().busy ?? 0) > 0}>
-                  <Text style={{ fontSize: 13, color: colors.muted, fontVariant: ["tabular-nums"] }}>{L(`${h().busy} running`, `${h().busy} 运行中`)}</Text>
-                </If>
-              </SidebarRow>
-            )}
-          </Each>
-          <If when={!s()?.hosts.length}>
-            <SideEmpty text={L("No machines online", "没有在线机器")} />
           </If>
 
           <If when={queue().some((q) => q.n && q.key !== "done" && q.key !== "proposed")}>

@@ -51,6 +51,7 @@ import {
   Replace,
   ScrollText,
   Search,
+  Server,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -144,6 +145,7 @@ const ICONS = {
   "star-filled": Star.replace(/\/%3E/g, " fill='currentColor'/%3E"),
   "wrench": Wrench,
   "message-square": MessageSquare,
+  "machines": Server,
 } satisfies Record<string, string>;
 
 export type IconName = keyof typeof ICONS;
