@@ -8,6 +8,7 @@ import { simulatorFault, simulatorFaultSince } from "./simulator";
 import { COMPILED } from "./self";
 import { DEFAULT_REPO, REV, VERSION } from "./version";
 import { OFFLINE_AFTER_MINUTES } from "../cloud/src/budget";
+import { hardware, type Hardware } from "./hardware";
 import { type Cfg, CODE, HOME_DIR, P, L, hostName, loadConfig, now } from "./config";
 import { asText, list, nextId, writeDoc } from "./docs";
 import { writeFileAtomic } from "./integrity";
@@ -230,6 +231,7 @@ export type HostBeat = { host: string; caps: string[]; seen: string; busy: numbe
   /** The noop code this host runs: its commit and that commit's page. */ rev?: string; rev_url?: string;
   /** Its release label: the tag it was built from ("v1.4.6", or "v1.4.6-3-gabc1234" past a tag); absent from older daemons. */ release?: string;
   /** Its private IPv4 address on the local network; absent when none can be found. */ lan?: string;
+  /** Its model, processor and kind of case (hardware.ts); older heartbeats omit it. */ hw?: Hardware;
   /** Per running task: when its agent last showed a sign of life and what it was doing. */ activity?: Record<string, Activity>;
   /** Its AI accounts: how each signs in, as whom, its state, and which one runs next (src/accounts.ts accountsInfo). */ accounts?: unknown[];
   /** The model ids each installed agent CLI reports on this machine (src/models.ts). */ models?: Record<string, ModelOption[]> };
@@ -303,7 +305,7 @@ export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileAtomic(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), paused_since: pausedSince(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), release: runningRelease(), lan: lanAddress(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
+  writeFileAtomic(f, JSON.stringify({ host, caps: hostCaps(cfg), paused: pausedTags(), paused_since: pausedSince(), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), release: runningRelease(), lan: lanAddress(), hw: hardware(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts, models } satisfies HostBeat, null, 2));
   try { onHeartbeatHook?.(cfg); } catch {}
 }
 
@@ -327,6 +329,12 @@ export function onlineHosts(cfg: Cfg): HostBeat[] {
   return list(P("fleet", "hosts"), /\.json$/).map((p) => JSON.parse(readFileSync(p, "utf8")) as HostBeat)
     .filter((h) => Date.now() - Date.parse(h.seen) < staleMs);
 }
+
+const AWAY_DAYS = 14;
+/** Worker machines that are offline now but were seen in the last two weeks: a laptop asleep, a PC switched off. Later
+ *  than that a machine counts as given up. */
+export const awayHosts = (online: Set<string>, hosts = knownHosts(), now = Date.now()): HostBeat[] =>
+  hosts.filter((h) => !h.worker_disabled && !online.has(h.host) && now - Date.parse(h.seen) < AWAY_DAYS * 86_400_000);
 
 /** When each host last sent a heartbeat, online or not (ms). */
 export const lastSeen = (): Map<string, number> =>

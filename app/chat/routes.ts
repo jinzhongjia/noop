@@ -6,6 +6,7 @@ export type Route =
   | { name: "screen"; host: string }
   | { name: "team" }
   | { name: "task"; id: string }
+  | { name: "machines" }
   | { name: "host"; host: string }
   | { name: "notify" }
   | { name: "settings"; section: PhoneSection }

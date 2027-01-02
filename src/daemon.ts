@@ -6,6 +6,7 @@ import { startScopes } from "./scope";import { describeLeftovers, reapLeftovers,
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { bridgeRestart, stayAwake } from "./awake";
+import { readHardware } from "./hardware";
 import { WakeWatch } from "./stall";import { prefetchPrStates, supervise, trackedPrs, type Withdrawn } from "./supervisor";import { collect } from "./sessions";
 import { githubStarved } from "./github";import { ackInbound, answerFromChat, appendEvent, cancelTask, feed, handleOwnerMessage, mediaDays, wordsToAnsweredCard, pendingInbound, pruneMedia, recentChat, setApplyOp, setCancelTask, onAnswer, onSettingsSaved, startServer, status as hubStatus } from "./server";
 import { addFollowUp, isAck, reopenTask, routeWithoutModel, type BrainOut, ChatBrainModel, systemPrompt, dataActs, localStore, githubItem, modelConfigView, workDirsView, logBrain, think } from "./brain";
@@ -785,6 +786,7 @@ async function daemon(cfg: Cfg) {
   // a worker host must not sleep while the daemon runs; the result is in the start line so every host's state is visible
   wake = new WakeWatch();
   wake.start();
+  void readHardware(); // the next heartbeats carry it
   let awake = await stayAwake();
   const awakeNote = "how" in awake ? `awake: ${awake.how}` : L(`⚠️ cannot keep this host awake: ${awake.error}`, `⚠️ 无法阻止本机睡眠：${awake.error}`);
   await announceStart(cfg, awakeNote);

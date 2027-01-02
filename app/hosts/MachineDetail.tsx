@@ -10,6 +10,8 @@ import type { Prefs } from "../state/prefs";
 import type { Settings } from "../settings/settings-store";
 import { MachineAccounts } from "../settings/AccountsSettings";
 import { PrimaryBadge } from "../settings/Controls";
+import { hardwareLine, machineKind, workingOn } from "../state/machines";
+import { MachinePortrait } from "../ui/machine-art";
 import { ago, since } from "../tasks/task-meta";
 import { displayName } from "../identity";
 
@@ -216,15 +218,20 @@ export function MachineDetail(props: { hub: Hub; host: string; wide: boolean; se
     <Scroll style={{ flex: 1 }}>
       <View style={{ width: "100%", maxWidth: size.column, alignSelf: "center", paddingHorizontal: props.wide ? 32 : 16, paddingVertical: 24 }}>
         <If when={h()} else={<Text style={{ fontSize: 15, color: colors.muted }}>{L(`${props.host} is offline.`, `${props.host} 现在不在线。`)}</Text>}>
-          <View style={{ gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: props.wide ? 28 : 16 }}>
+          <MachinePortrait kind={machineKind(h()!)} mood={workingOn(h()!) ? "working" : "idle"} wide={props.wide} />
+          <View style={{ flex: 1, minWidth: 0, gap: 8 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Indicator status="online" />
-              <Text style={{ userSelect: "text", fontSize: 20, fontWeight: "600", color: colors.text }}>{h()!.host}</Text>
+              <Text style={{ flexShrink: 1, minWidth: 0, userSelect: "text", fontSize: 20, fontWeight: "600", color: colors.text }}>{h()!.host}</Text>
               <If when={h()!.primary}><PrimaryBadge host={h()!.host} /></If>
             </View>
             <Text style={{ fontSize: 14, color: colors.muted }}>
               {[L("Online", "在线"), [h()!.os ?? osOf(h()!), h()!.arch].filter(Boolean).join(" "), h()!.seen ? L(`Seen ${ago(h()!.seen)}`, `心跳 ${ago(h()!.seen)}`) : "", L(`${h()!.busy ?? 0} running`, `${h()!.busy ?? 0} 个运行中`)].filter(Boolean).join(" · ")}
             </Text>
+            <If when={h()!.hw?.model || h()!.hw?.chip}>
+              <Text testID={`hw-${h()!.host}`} style={{ fontSize: 14, color: colors.muted }}>{[h()!.hw?.model, hardwareLine(h()!)].filter(Boolean).join(" · ")}</Text>
+            </If>
             <If when={h()!.rev}>
               <RevLink host={h()!} />
             </If>
@@ -236,6 +243,7 @@ export function MachineDetail(props: { hub: Hub; host: string; wide: boolean; se
                 <Text testID={`lan-${h()!.host}`} style={{ userSelect: "text", fontFamily: MONO, fontSize: 13, color: colors.text }}>{props.prefs.priv(h()!.lan!)}</Text>
               </View>
             </If>
+          </View>
           </View>
           {section(L("Resources", "资源"))}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>

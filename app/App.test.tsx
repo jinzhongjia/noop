@@ -22,6 +22,12 @@ const events = [
   { id: "e5", ts: ts(5), from: "hub", kind: "system", text: "⚙️ 设置已更新：{\"routines\":{}}" },
   { id: "e6", ts: ts(6), from: "dev@linux-box", kind: "notice", text: "T-0005 修好了，见 https://github.com/acme/app/pull/42" },
 ];
+/** The sidebar lists no machines: one is a press on its card on the Machines page. */
+const openMachine = async (app: Awaited<ReturnType<typeof open>>) => {
+  await app.press("id:sidebar-machines");
+  await app.waitFor("id:machine-linux-box");
+  await app.press("id:machine-linux-box");
+};
 const status = {
   tasks: { proposed: 1, inbox: 2, active: 1, blocked: 0, failed: 0, done: 9 },
   active: [{ id: "T-0007", title: "截图检查 gallery", agent: "dev", host: "linux-box" }],
@@ -605,7 +611,8 @@ describe("channel", () => {
     expect(app.shows("text:/设置已更新/")).toBe(false);
     await app.waitFor("截图检查 gallery");
     expect(app.shows("Needs your decision")).toBe(true);
-    expect(app.shows("text:/linux-box/")).toBe(true);
+    expect(app.shows("text:/linux-box/")).toBe(false); // machines are on their own page, behind one entry
+    expect(app.shows("1 at work")).toBe(true);
     expect(app.shows("text:/Queued 2/")).toBe(true);
   });
 
@@ -1121,10 +1128,10 @@ describe("channel", () => {
     expect(posts[0]).toMatchObject({ text: "再加个截图", reply_to: "T-0009" });
   });
 
-  test("a machine in the sidebar opens its page, and its tasks open theirs", async () => {
+  test("the sidebar's Machines entry leads to a machine's page, and its tasks open theirs", async () => {
     const app = await open("./App.tsx", { storage: STORAGE, network: hub([]), width: 1200, height: 800, platform: "macos" });
     await app.waitFor("Channel");
-    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await openMachine(app);
     await app.waitFor("Machine linux-box");
     await app.waitFor("Running");
     await app.waitFor("60% used");
@@ -1141,7 +1148,7 @@ describe("channel", () => {
       network: { ...hub([]), [`GET ${URL}/api/status`]: { body: { ...status, hosts: [host] } } },
     });
     await app.press("label:Menu");
-    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await openMachine(app);
     await app.waitFor("Running");
     expect(app.shows("截图检查 gallery")).toBe(true);
   });
@@ -1393,7 +1400,7 @@ describe("channel", () => {
       storage: STORAGE, width: 1200, height: 800, platform: "macos",
       network: { ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 } },
     });
-    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await openMachine(app);
     await app.waitFor("id:rev-linux-box");
     expect(app.shows("c1cc085")).toBe(true);
     await app.waitFor("id:lan-linux-box");
@@ -1419,7 +1426,7 @@ describe("channel", () => {
         [`POST ${URL}/api/term/ticket`]: (r: { body?: string | null }) => { asked.push(JSON.parse(r.body!)); return { status: 404, body: { error: "That machine has no terminal on", code: "host_offline" } }; },
       },
     });
-    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await openMachine(app);
     await app.press("id:terminal-linux-box");
     await app.waitFor("That machine has no terminal on"); // opening the page asks for the shell at once, with no code and the shell's saved id
     expect(asked.length).toBe(1);
@@ -1481,7 +1488,7 @@ describe("channel", () => {
         },
       },
     });
-    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await openMachine(app);
     await app.waitFor("id:term-enabled-linux-box");
     expect(app.shows("id:terminal-linux-box")).toBe(false); // no shell on offer yet
     await app.press("id:term-enabled-linux-box");
@@ -3228,17 +3235,20 @@ describe("phones", () => {
     await app.waitUntil(() => !app.shows("id:drawer"));
   });
 
-  test("the sidebar opens from the left; a machine opens its page and back returns to the channel", async () => {
+  test("the sidebar opens from the left; a machine opens from the Machines page, and back retraces the way", async () => {
     const app = await open("./App.tsx", { storage: { ...STORAGE, "hub.notifyAsked": "1" }, width: 390, height: 844, network: hub([]) });
     await app.waitFor("id:composer");
     expect(app.shows("Needs your decision")).toBe(false);
     await app.press("label:Menu");
     await app.waitFor("Needs your decision");
-    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await openMachine(app);
     await app.waitFor("60% used");
     await app.waitUntil(() => !app.shows("Needs your decision"));
     await app.back();
-    await app.waitUntil(() => !app.shows("60% used"));
+    await app.waitFor("id:fleet-map");
+    expect(app.shows("60% used")).toBe(false);
+    await app.back();
+    await app.waitUntil(() => !app.shows("id:fleet-map"));
     expect(app.shows("id:composer")).toBe(true);
   });
 
@@ -3909,7 +3919,7 @@ describe("commands", () => {
       ...server(posts, puts, updates),
       [`GET ${URL}/api/status`]: { body: st },
     } });
-    await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+    await openMachine(app);
     await app.waitFor("id:machine-accounts-linux-box");
     await app.waitFor("id:account-linux-box-claude");
     await app.waitFor("id:account-enabled-linux-box-claude");
@@ -4231,7 +4241,7 @@ test("channels share per-message read state with main chat, and Menu can mark al
   } });
   // The main chat reads everything at or above its newest row on screen, so the result arrives while a machine page is open.
   await app.waitFor("Channel");
-  await app.press("label:Load 42% · Disk 120 GB free · 1 running");
+  await openMachine(app);
   await app.waitFor("Machine linux-box");
   later.push(older);
   await sync(app);

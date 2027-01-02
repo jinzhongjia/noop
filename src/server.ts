@@ -21,7 +21,7 @@ import { type AccountInfo, type LoginRequest, LOGIN_FILE, accountsInfo, handleLo
 import { refreshAllQuotas } from "./quota";
 import { loadModelCatalog, refreshModelCatalogs } from "./models";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, HOME_DIR, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, cleanFallbackSteps, configuredWorkDirs, defaultFallbacks, effectiveFallbacks, executionClis, fileId, fleetClis, hostName, hostPriority, normalizeWorkDirList, ownerTags, sanitizeWorkDirs, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, watchClis, which } from "./core";
+import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, HOME_DIR, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, awayHosts, cleanFallbackSteps, configuredWorkDirs, defaultFallbacks, effectiveFallbacks, executionClis, fileId, fleetClis, hostName, hostPriority, normalizeWorkDirList, ownerTags, sanitizeWorkDirs, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, watchClis, which } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -314,6 +314,8 @@ const taskStore = () => localStore({ acts: {}, status: () => ({}), feed: () => [
 /** The fleet's primary: the one [fleet] primary names, else this machine (only the primary serves the API). */
 const primaryHost = (cfg: Cfg | null) => String(cfg?.fleet?.primary ?? "") || (cfg ? hostName(cfg) : "");
 
+const capOf = (caps: string[], prefix: string) => caps.find((c) => c.startsWith(prefix))?.slice(prefix.length);
+
 function hostViews(active: TaskView[], finished: TaskView[], cfg: Cfg | null = null, knownHosts: ReturnType<typeof onlineHosts> | null = null) {
   if (cfg === null) { try { cfg = loadConfig(); } catch {} }
   const me = cfg ? hostName(cfg) : "";
@@ -324,8 +326,8 @@ function hostViews(active: TaskView[], finished: TaskView[], cfg: Cfg | null = n
   return (knownHosts ?? onlineHosts(cfg ?? {})).map((h) => ({
     ...h,
     primary: h.host === primary,
-    os: h.caps.find((c) => c.startsWith("os:"))?.slice(3),
-    arch: h.caps.find((c) => c.startsWith("arch:"))?.slice(5),
+    os: capOf(h.caps, "os:"),
+    arch: capOf(h.caps, "arch:"),
     clis: h.caps.filter((c) => c.startsWith("cli:")).map((c) => c.slice(4)),
     // every machine reports its own accounts in its heartbeat; this machine's are read live
     accounts: (() => { try {
@@ -371,6 +373,8 @@ export function status() {
     stars: starredTasks([...active, ...others]),
     channels_revision: Bun.hash(JSON.stringify(channels())).toString(36),
     hosts: hostViews(active, others.filter((t) => t.state === "done" || t.state === "failed"), cfg, beats),
+    /** Machines seen lately that are offline now; what they last reported about work is not true any more, so it stays out. */
+    away: (() => { try { return awayHosts(new Set(beats.map((h) => h.host))).map(({ host, caps, seen, hw }) => ({ host, caps, seen, hw, os: capOf(caps, "os:"), arch: capOf(caps, "arch:") })); } catch { return []; } })(),
   };
 }
 const idLines = (idx: Map<string, string[]>, path: string) => idx.get(fileId(path)) ?? [];
