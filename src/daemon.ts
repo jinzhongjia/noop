@@ -2,7 +2,7 @@ import { relaxablePins } from "./pins";
 import { usageHeartbeat } from "./telemetry";import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";import { type Cfg, HOME_DIR, P, _commitPush, _pull, claim, guardMemory, heartbeat, hostCaps, hostAllowsCli, hostName, journal, list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, pickTask, exclusiveRunning, benchSlots, benchTasks, readDoc, which, workerDisabled, writeDoc } from "./core";
 import { applyApprovedConfig, expireConfigCards, isConfigCard, proposeModelConfig, proposeWorkDirs } from "./model-proposal";import { amendDecision, closeDecision, IGNORE, ignoreDecision, overrideJudge, recentJudgeIds, routeDecision, isWithdrawn, judge, tellWithdrawn, tryDirectAction, type DirectActionResult } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
-import { startScopes } from "./scope";import { reapTaskTmp } from "./tasktmp";import { agentProcs } from "./runner";import { maybeCompactMemory, writeRules } from "./rules";import { CHECKED_FALLBACK_MIN, tooManyWakes } from "./waits";import { leaseHeld, recoverLease, resetAgents } from "./bench";import { allowedParallel, canRunHeavy, ensureDisk, heldForOwner, openTaskIds, pressureOf, sample, settling } from "./resources";
+import { startScopes } from "./scope";import { describeLeftovers, reapLeftovers, taskClosed } from "./leftovers";import { reapTaskTmp } from "./tasktmp";import { agentProcs } from "./runner";import { maybeCompactMemory, writeRules } from "./rules";import { CHECKED_FALLBACK_MIN, tooManyWakes } from "./waits";import { leaseHeld, recoverLease, resetAgents } from "./bench";import { allowedParallel, canRunHeavy, ensureDisk, heldForOwner, openTaskIds, pressureOf, sample, settling } from "./resources";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { bridgeRestart, stayAwake } from "./awake";
@@ -480,7 +480,11 @@ export async function tick(cfg: Cfg, background = false) {
   const diskLow = sample(cfg).diskFreeGB < (cfg.resources?.disk_min_gb ?? 30);
   if (diskLow || !background) await ensureDisk(cfg, host, busyRepos, (t) => notify(t, cfg));
   const open = openTaskIds();
-  void reapTaskTmp((id) => open.has(id) || runningIds.has(id)); // a run being parked is in no folder for a moment
+  const inUse = (id: string) => open.has(id) || runningIds.has(id); // a run being parked is in no folder for a moment
+  void reapTaskTmp(inUse);
+  void reapLeftovers((id) => !inUse(id) && taskClosed(id)).then((ended) => {
+    if (ended.length) journal(host, `🧹 ended ${ended.length} processes that closed tasks left running (${describeLeftovers(ended)})`);
+  });
   const queuedNow = list(P("tasks", "inbox"), /^T-.*\.md$/).length;
   const jobs: Promise<void>[] = [];
   const tried = new Set<string>(); // ids whose claim failed this tick: the next pick skips them
