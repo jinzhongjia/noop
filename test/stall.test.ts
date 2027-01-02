@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { classify } from "../src/accounts";
 import type { Cfg } from "../src/core";
 import { STALLED, runAgent } from "../src/runner";
-import { shellBash } from "../src/shell";
+import { pickBash, shellBash } from "../src/shell";
 import { WakeWatch, accountSpent, quietLimitMinutes, stallCheck, suspendedMs } from "../src/stall";
 
 const TICK = 30_000, STALL = 20 * 60_000;
@@ -79,11 +79,15 @@ const LIMIT = "You've hit your monthly spend limit · raise it at clau.de/usage-
 const spentResult = { type: "result", subtype: "success", is_error: true, api_error_status: 429, terminal_reason: "api_error", stop_reason: "stop_sequence", result: LIMIT };
 const openBuild = { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1", task_type: "local_bash" }] };
 
+// Git\bin\bash.exe starts the real bash as a child, which a kill of the launcher alone leaves running: prefer it on Windows
+const installed = pickBash({ path: "" });
+const bash = installed === "bash" ? shellBash() : installed;
+
 /** Print the events, then stay open for `seconds` as Claude does while a background command runs. */
 async function replay(events: object[], seconds: number) {
   const dir = mkdtempSync(join(tmpdir(), "noop-spent-"));
   const lines = events.map((e) => JSON.stringify(e)).join("\n");
-  const cfg = { clis: { claude: { command: [shellBash(), "-c", `printf "%s\\n" "$1"; exec sleep ${seconds}`, "stream-json", lines] } } } as unknown as Cfg;
+  const cfg = { clis: { claude: { command: [bash, "-c", `printf "%s\\n" "$1"; exec sleep ${seconds}`, "stream-json", lines] } } } as unknown as Cfg;
   const from = Date.now();
   try { return { out: await runAgent("claude", "", dir, cfg, join(dir, "run.log")), ms: Date.now() - from }; }
   finally { rmSync(dir, { recursive: true, force: true }); }
