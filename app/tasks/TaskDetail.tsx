@@ -1,7 +1,7 @@
-import { cleanup, computed, effect, Image, List, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, Image, List, openUrl, reduceMotion, signal, Text, untracked, View } from "nsh";
 import type { InputRef, JSX, ListRef } from "nsh";
 import { Input } from "nsh/base";
-import { Button, colors, composerGlass, Icon, IconButton, PageHeader, radius, size, tints, Tooltip, touch } from "../ui";
+import { alpha, Button, colors, composerGlass, corner, focusRing, Icon, IconButton, isDark, PageHeader, radius, size, tints, Tooltip, touch } from "../ui";
 import { MediaMenu } from "../ui/media-viewer";
 import { L } from "../i18n";
 import { activityLine, answeredIds, answerOf, choiceLabel, dayLabel, isAsk, isHub, isVideo, merge, needsLabel, rows, sentAt, taskConversation, withdrawalOf, type HubEvent, type TaskInfo } from "../hub";
@@ -15,8 +15,70 @@ import { OwnerBubble } from "../chat/OwnerBubble";
 import { PlanList, SectionHead, TaskDecisions, TaskOutputs } from "./TaskHelpers";
 import { confirmEndTask, clock, since, STATE_OF, AT_TASK_END, TASK_HEAD, type Folded, type TaskActs, type TaskRow } from "./task-meta";
 import { displayName } from "../identity";
+import { shortRepoName, type PrItem } from "../prs";
 
-export function TaskDetail(props: { hub: Hub; id: string; wide: boolean; env: RichEnv; docs: Docs; onFold?: (folded: Folded | null) => void; onActions?: (acts: TaskActs | null) => void; onTerminal?: (host: string, task: string) => void }) {
+/** A task's pull requests: the open ones open in the PRs page, the others link to GitHub. */
+function TaskPrs(props: { hub: Hub; ids: string[]; onOpenPr?: (prId: string) => void }) {
+  const byId = () => new Map(props.hub.prs().items.map((p) => [p.id.toLowerCase(), p]));
+  const live = (): PrItem[] => props.ids.map((id) => byId().get(id)).filter((p): p is PrItem => !!p);
+  const rest = () => props.ids.filter((id) => !byId().has(id));
+  const statusOf = (p: PrItem) => p.isDraft ? { icon: "git-pr-draft" as const, tint: colors.faint, label: L("Draft", "草稿") }
+    : p.mergeable === "CONFLICTING" ? { icon: "alert-triangle" as const, tint: colors.warn, label: L("Conflict", "有冲突") }
+    : p.reviewStatus === "approved" ? { icon: "check-circle" as const, tint: colors.up, label: L("Approved", "已通过") }
+    : p.reviewStatus === "changes_requested" ? { icon: "x-circle" as const, tint: colors.danger, label: L("Changes requested", "需修改") }
+    : p.reviewStatus === "needs_decision" ? { icon: "clock" as const, tint: colors.warn, label: L("Needs call", "待拍板") }
+    : { icon: "git-pr" as const, tint: colors.muted, label: L("Open", "开放") };
+  return (
+    <View testID="task-prs" style={{ marginTop: 14, gap: 6 }}>
+      <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.muted }}>{L("Pull requests", "关联 PR")}</Text>
+      <If when={live().length}>
+        <View style={{ gap: 4 }}>
+          <Each of={live()} key={(p) => p.id}>
+            {(p) => (
+              <View
+                role="button"
+                testID={`task-pr-open-${shortRepoName(p().repo)}#${p().number}`}
+                onPress={() => props.onOpenPr ? props.onOpenPr(p().id) : void openUrl(p().url).catch(() => {})}
+                hoverStyle={{ backgroundColor: alpha(colors.text, 0.08) }}
+                focusVisibleStyle={focusRing()}
+                style={{ minHeight: touch ? 42 : 34, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 6, borderRadius: corner.item, borderCurve: "continuous", backgroundColor: alpha(colors.text, isDark() ? 0.05 : 0.032), cursor: "default" }}
+              >
+                <Icon name={statusOf(p()).icon} size={14} tint={statusOf(p()).tint} />
+                <Text style={{ flexShrink: 0, fontSize: 12.5, fontWeight: "600", color: colors.muted, fontVariant: ["tabular-nums"] }}>{`${shortRepoName(p().repo)}#${p().number}`}</Text>
+                <Text style={{ flex: 1, minWidth: 0, fontSize: 13, color: colors.text, numberOfLines: 1 }}>{p().title}</Text>
+                <Text style={{ flexShrink: 0, fontSize: 12, color: statusOf(p()).tint }}>{statusOf(p()).label}</Text>
+                <Icon name="chevron" size={13} tint={colors.faint} />
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+      <If when={rest().length}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+          <Each of={rest()} key={(id) => id}>
+            {(id) => (
+              <View
+                role="link"
+                testID={`task-pr-${id()}`}
+                accessibilityLabel={L(`${id()} on GitHub`, `在 GitHub 打开 ${id()}`)}
+                onPress={() => void openUrl(`https://github.com/${id().replace("#", "/pull/")}`).catch(() => {})}
+                hoverStyle={{ backgroundColor: alpha(colors.text, 0.08) }}
+                focusVisibleStyle={focusRing()}
+                style={{ height: touch ? 36 : 26, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 9, borderRadius: corner.item, borderCurve: "continuous", backgroundColor: alpha(colors.text, isDark() ? 0.05 : 0.032), cursor: "default" }}
+              >
+                <Icon name="git-pr" size={13} tint={colors.muted} />
+                <Text style={{ fontSize: 12.5, color: colors.text, fontVariant: ["tabular-nums"] }}>{shortRepoName(id())}</Text>
+                <Icon name="external-link" size={11} tint={colors.faint} />
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+export function TaskDetail(props: { hub: Hub; id: string; wide: boolean; env: RichEnv; docs: Docs; onFold?: (folded: Folded | null) => void; onActions?: (acts: TaskActs | null) => void; onTerminal?: (host: string, task: string) => void; onOpenPr?: (prId: string) => void }) {
   // a task past the status snapshot's newest few is read on its own
   const older = signal<(TaskInfo & { decisions?: string[]; events?: HubEvent[] }) | null>(null);
   const missing = signal(false);
@@ -80,6 +142,12 @@ export function TaskDetail(props: { hub: Hub; id: string; wide: boolean; env: Ri
     return out;
   });
   const lastRun = computed(() => { const r = older()?.runs ?? t()?.runs ?? []; const x = r[r.length - 1]; return x && t()?.state !== "active" && x.summary ? x : null; });
+  /** Its pull requests: what it reported, and the open ones that name it (its branch, before the first result). */
+  const prIds = computed(() => [...new Set([
+    ...(older()?.prs ?? []),
+    ...(t()?.prs ?? []),
+    ...props.hub.prs().items.filter((p) => p.linkedTasks?.some((x) => x.id === props.id)).map((p) => p.id.toLowerCase()),
+  ])]);
   const conversation = computed(() => taskConversation({ ...older(), ...t(), id: props.id, title: t()?.title ?? "", agent: t()?.agent ?? "", request: older()?.request ?? t()?.request, runs: older()?.runs ?? t()?.runs }, talk()));
   const timeline = computed(() => rows(conversation()));
   const settled = computed(() => answeredIds(heard()));
@@ -181,6 +249,9 @@ export function TaskDetail(props: { hub: Hub; id: string; wide: boolean; env: Ri
         </If>
         <If when={decisions().length ? decisions() : null}>
           {(items) => <TaskDecisions items={items()} result={lastRun()} pending={(ref) => !settled().has(ref)} />}
+        </If>
+        <If when={prIds().length}>
+          <TaskPrs hub={props.hub} ids={prIds()} onOpenPr={props.onOpenPr} />
         </If>
         <If when={outputs().length ? outputs() : null}>
           {(paths) => <TaskOutputs hub={props.hub} paths={paths()} docs={props.docs} />}

@@ -6,6 +6,7 @@ import { L, lang } from "../i18n";
 import { alpha, Button, colors, corner, glass, hovered, Icon, IconButton, Indicator, iosGlass, isDark, Kbd, menuGlass, radius, size, Spinner, tints, touch } from "../ui";
 import { Mark } from "../ui/brand";
 import { noBackdropBlur } from "../ui/glass";
+import { starColor, starLabel } from "../ui/star";
 import { desktopChrome, paneGlass, READER_WIDTH, sidebarInset, surfaceEdge, windowMaterial } from "../ui/chrome";
 import { MediaViewer } from "../ui/media-viewer";
 import { chatScreen } from "../analytics";
@@ -42,7 +43,7 @@ import { HelpSheet } from "../shell/HelpSheet";
 import { RulesList, RuleDoc } from "../rules/RulesPage";
 import { TaskDetail } from "../tasks/TaskDetail";
 import { TaskHistory } from "../tasks/TaskHistory";
-import { CHANNEL_HEAD, type Folded, type TaskActs } from "../tasks/task-meta";
+import { CHANNEL_HEAD, type Folded, type TaskActs, toggleStar } from "../tasks/task-meta";
 import { PrsPage } from "../prs/PrsPage";
 import { imageType, textDocName } from "../hub";
 import type { TrayChat } from "../tray";
@@ -437,6 +438,15 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
   const taskFolds = signal<Record<string, Folded | null>>({});
   const taskActs = signal<Record<string, TaskActs | null>>({});
   const actsOf = (r: Route): TaskActs | null => (r.name === "task" ? taskActs()[r.id] ?? null : null);
+  /** The star of a task's page: every task has it, finished ones too. */
+  const starOf = (r: Route): { on: boolean; press: () => void } | null => {
+    if (r.name !== "task" || !hub.stars.ready()) return null;
+    const s = hub.status(), t = [...(s?.active ?? []), ...(s?.recent ?? [])].find((x) => x.id === r.id);
+    return { on: hub.stars.has(r.id), press: () => void toggleStar(hub.stars, t ?? { id: r.id, title: untracked(taskFolds)[r.id]?.title ?? r.id, agent: "" }) };
+  };
+  const StarButton = (p: { star: { on: boolean; press: () => void } }) => (
+    <IconButton testID="star-task" size={macHead() ? "sm" : undefined} label={starLabel(p.star.on)} icon={p.star.on ? "star-filled" : "star"} tone={p.star.on ? starColor() : undefined} onPress={() => p.star.press()} />
+  );
   /** A task's Done and Cancel, as the bar's other small buttons. */
   const TaskActButtons = (p: { acts: TaskActs }) => (
     <If when={!p.acts.busy} else={<Text style={{ fontSize: 13, color: colors.muted, paddingHorizontal: 6 }}>{L("Working…", "处理中…")}</Text>}>
@@ -1031,6 +1041,7 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
           {(f) => <FoldedTitle folded={f()} />}
         </If>
       </View>
+      <If when={starOf(p.route)}>{(s) => <StarButton star={s()} />}</If>
       <If when={actsOf(p.route)}>{(a) => <TaskActButtons acts={a()} />}</If>
       <If when={p.route === CHANNEL && !shownDoc() && latestDoc()}>
         <IconButton icon="document" size={macHead() ? "sm" : undefined} label={L("Reports", "报告")} onPress={() => show({ name: "reports" })} testID="doc-reopen" />
@@ -1043,15 +1054,17 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
   const content = (r: Route) => {
     switch (r.name) {
       case "channel": return channelPage();
-      case "task": return <TaskDetail hub={hub} id={r.id} env={richEnv} docs={docs} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} onTerminal={(host, task) => nav.push({ name: "terminal", host, task })} />;
+      case "task": return <TaskDetail hub={hub} id={r.id} env={richEnv} docs={docs} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} onTerminal={(host, task) => nav.push({ name: "terminal", host, task })} onOpenPr={(prId) => nav.push({ name: "prs", prId })} />;
       case "tasks": return <TaskHistory hub={hub} wide={wide()} onTask={openTask} />;
       case "prs": return (
         <PrsPage
           wide={wide() && chatRoom() >= PRS_BOTH}
+          selectedId={r.prId}
           bridge={{
             prs: hub.prs,
             api: hub.api,
             onRefresh: hub.refreshPrs,
+            stars: { ready: hub.stars.ready, has: hub.stars.has, toggle: (t) => toggleStar(hub.stars, t) },
             onOpenTask: openTask,
             onOpenDocFile: (path) => nav.push({ name: "doc", path }),
             onOpenMediaDoc: (path, name) => docs.reading.set({ src: mediaUrl(hub.cfg.url, hub.cfg.token, path), name, at: docs.readerAt() }),
@@ -1128,16 +1141,19 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
             // iOS draws the bar's trailing buttons itself: the channel's gear, a task's Done and Cancel (a lone symbol would press only
             // the first view of headerRight, so a task page must not inherit the channel's gear)
             ios={route === CHANNEL ? { headerLeftSymbol: "sidebar.left", headerRightSymbol: "gearshape" }
-              : actsOf(route) && !actsOf(route)!.busy ? { headerRightItems: [
-                { key: "finish-task", symbol: "checkmark", label: L("Done", "完成"), onPress: () => actsOf(route)?.finish() },
-                { key: "cancel-task", symbol: "xmark", label: L("Cancel task", "取消任务"), onPress: () => actsOf(route)?.cancel() },
+              : (starOf(route) || actsOf(route)) && !actsOf(route)?.busy ? { headerRightItems: [
+                ...(starOf(route) ? [{ key: "star-task", symbol: starOf(route)!.on ? "star.fill" : "star", label: starLabel(starOf(route)!.on), onPress: () => starOf(route)?.press() }] : []),
+                ...(actsOf(route) ? [
+                  { key: "finish-task", symbol: "checkmark", label: L("Done", "完成"), onPress: () => actsOf(route)?.finish() },
+                  { key: "cancel-task", symbol: "xmark", label: L("Cancel task", "取消任务"), onPress: () => actsOf(route)?.cancel() },
+                ] : []),
               ] } : undefined}
             headerTitle={
               // phones: a folded page's compact title replaces the system title until its head is back in sight
               systemHeader && folded(route) ? <FoldedTitle folded={folded(route)!} stacked /> : undefined
             }
             headerRight={systemHeader && route === CHANNEL ? <View style={{ flexDirection: "row", alignItems: "center" }}><IconButton icon="sliders" label={L("Settings", "设置")} onPress={openTeam} testID="settings-top" /></View>
-              : systemHeader && actsOf(route) ? <TaskActButtons acts={actsOf(route)!} /> : undefined}
+              : systemHeader && (starOf(route) || actsOf(route)) ? <View style={{ flexDirection: "row", alignItems: "center" }}><If when={starOf(route)}>{(s) => <StarButton star={s()} />}</If><If when={actsOf(route)}>{(a) => <TaskActButtons acts={a()} />}</If></View> : undefined}
             // Windows: the page's own opaque fill (the window's color) would hide the Acrylic under the floating pane.
             contentBackground={!(platform.os === "windows" && seeThrough(route))}
             style={{ backgroundColor: seeThrough(route) ? "transparent" : colors.background }}

@@ -2,7 +2,8 @@ import { L } from "../i18n";
 import { colors, statusColor, type IconName, type IndicatorStatus } from "../ui";
 import { showAlert } from "../layers";
 import type { Hub } from "../net/hub-client";
-import type { Row } from "../hub";
+import type { Row, TaskInfo } from "../hub";
+import type { Stars } from "../state/stars";
 
 /** A page whose head has scrolled out of sight: what its title bar shows in the head's place, and how to bring the head back. */
 export type Folded = { title: string; detail: string; reveal: () => void };
@@ -73,4 +74,10 @@ export async function confirmEndTask(id: string, done: boolean, running: boolean
       ],
     });
   return r.action === "end";
+}
+
+/** Stars a task, or takes its star back; says so when the hub did not take it. */
+export async function toggleStar(stars: Stars, t: Pick<TaskInfo, "id" | "title" | "agent" | "state">): Promise<void> {
+  if (await stars.toggle(t)) return;
+  await showAlert({ title: L(`Could not change the star of ${t.id}`, `没能更改 ${t.id} 的星标`), description: L("Check the connection and try again.", "请检查连接后重试。"), actions: [{ id: "ok", label: L("OK", "好") }] });
 }

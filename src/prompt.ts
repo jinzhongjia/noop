@@ -27,6 +27,8 @@ export type Result = {
   recommendation?: string;
   /** What the card asks the owner to accept or to look at; src/decisions.ts `cardLacks` checks the evidence. */
   about?: string[];
+  /** The pull requests this run worked on; kept on the task as `prs` (addTaskPrs). */
+  prs?: unknown[];
   lessons?: string[];
   attachments?: string[];
   /** Ask for a place in the owner's Briefing (src/briefing.ts); rationed per agent. */
@@ -82,6 +84,7 @@ const RESULT_SPEC = () => `Finish the work, then end your final reply with EXACT
   "options": ["A: <recommended> — consequence", "B: ... — consequence"],
   "recommendation": "A",
   "about": ["slower", "visible"],   // needs_decision only, omit what does not apply. "slower": asks to accept a case that is slower or uses more memory; summary then gives peak memory and main-against-main variation. "visible": owner would see a change on screen; attach the same scene before and after. A card lacking these comes back once
+  "prs": ["https://github.com/o/r/pull/12"],   // every pull request this task opened, pushed to, reviewed, merged or closed, not ones only mentioned: the PR's page shows this task's conversation; [] when none
   "action": {"kind": "pr_merge", "repo": "owner/repo", "pr": 12, "head": "<40-char head sha>", "method": "squash", "option": "A", "done_after": true},   // optional, only on a pure PR-merge needs_decision card: owner approval merges directly without waking an AI run; done_after false keeps the task queued for post-merge steps
   "lessons": ["durable lesson for your own memory (optional): only if without it you would likely get it wrong next time, it is needed often, or getting it wrong is costly; omit otherwise"],
   "attachments": ["/abs/path/screenshot.png", "/abs/path/recording.mp4", "/abs/path/report.md"],   // optional: shown to the owner; long report goes as a .md file, never "see file"

@@ -4,6 +4,7 @@ import { alpha, Button, colors, focusRing, hovered, Icon, type IndicatorStatus, 
 import { L } from "../i18n";
 import { dayRangeLabel, groupByDay, type TaskInfo } from "../hub";
 import type { Hub } from "../net/hub-client";
+import { starColor } from "../ui/star";
 import { clock, STATE_OF } from "./task-meta";
 
 const MONO = "monospace";
@@ -195,6 +196,7 @@ export function TaskHistory(props: { hub: Hub; wide: boolean; onTask: (id: strin
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
           <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
             <Text style={{ flex: 1, minWidth: 0, fontSize: 15, lineHeight: 21, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>{t.title}</Text>
+            <If when={props.hub.stars.has(t.id)}><View testID={`task-row-star-${t.id}`} style={{ alignSelf: "center" }}><Icon name="star-filled" size={12} tint={starColor()} /></View></If>
             <Text style={{ flexShrink: 0, fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>{clock(t.updated ?? "")}</Text>
           </View>
           <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>

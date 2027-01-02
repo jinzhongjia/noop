@@ -120,6 +120,27 @@ export function parseTaskBody(title: string | undefined, body: string) {
   return { request, runs };
 }
 
+/** The pull requests `text` links to ("owner/repo#12", lowercase), in order, each once. */
+export const prLinks = (text: string): string[] =>
+  [...new Set([...text.matchAll(/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/gi)].map((m) => `${m[1].toLowerCase()}#${m[2]}`))];
+const PR_ID = /^[\w.-]+\/[\w.-]+#\d+$/;
+/** The pull requests a task is about: the one it was started for (`pr`) and those its runs reported (`prs`, prompt.ts).
+ *  A task from before runs reported them: what its title and its last result link to. `prs: none` is a run's own answer. */
+export function taskPrs(meta: Record<string, string | undefined>, lastSummary = ""): string[] {
+  const known = `${meta.pr ?? ""},${meta.prs ?? ""}`.split(",").map((x) => x.trim().toLowerCase()).filter((x) => PR_ID.test(x));
+  return known.length || meta.prs ? [...new Set(known)] : [...new Set([...prLinks(meta.title ?? ""), ...summaryPrs(lastSummary)])];
+}
+/** The PRs a result's text stands for when nobody said which: a text that links many is a digest about other tasks' work. */
+const summaryPrs = (text: string) => { const all = prLinks(text); return all.length > 3 ? [] : all; };
+/** `prs` of a task after a run: what it had, and what this run worked on. A result that does not say leaves its summary's links. */
+export function addTaskPrs(had: string | undefined, said: unknown, summary = ""): string | undefined {
+  const now = Array.isArray(said)
+    ? said.flatMap((x) => (typeof x !== "string" ? [] : PR_ID.test(x.trim()) ? [x.trim().toLowerCase()] : prLinks(x)))
+    : summaryPrs(summary);
+  const all = [...new Set([...(had ?? "").split(",").map((x) => x.trim()).filter((x) => PR_ID.test(x)), ...now])];
+  return all.slice(-40).join(",") || (Array.isArray(said) ? "none" : had || undefined);
+}
+
 /** A task as the app shows it. Cancelled tasks live in rejected/, next to routine copies nobody approved. */
 const HISTORY_STATES = [...TASK_STATES, "rejected"] as const;
 const historyRow = (f: FileRow, folder: string) => {
@@ -166,7 +187,8 @@ export function taskInfo(st: ToolStore, id: string) {
     // the cards it asked: they belong to its conversation
     const decisions = ["open", "closed"].flatMap((w) => st.list(`decisions/${w}/`)).map((d) => parseDoc(d.text).meta).filter((m) => m.task === id && m.id).map((m) => String(m.id));
     const { meta, body } = parseDoc(f.text);
-    return { ...historyRow(f, s), ...parseTaskBody(meta.title, body), decisions };
+    const said = parseTaskBody(meta.title, body);
+    return { ...historyRow(f, s), ...said, decisions, prs: taskPrs(meta, said.runs.at(-1)?.summary) };
   }
   return null;
 }

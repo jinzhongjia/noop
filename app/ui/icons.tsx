@@ -57,6 +57,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Star,
   Sun,
   SunMoon,
   Terminal,
@@ -139,6 +140,8 @@ const ICONS = {
   "ellipsis": Ellipsis,
   "external-link": ExternalLink,
   "sparkles": Sparkles,
+  "star": Star,
+  "star-filled": Star.replace(/\/%3E/g, " fill='currentColor'/%3E"),
   "wrench": Wrench,
   "message-square": MessageSquare,
 } satisfies Record<string, string>;

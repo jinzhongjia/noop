@@ -1,8 +1,9 @@
 import { openUrl, Scroll, Text, View, type Signal, type ViewStyle } from "nsh";
 import { alpha, Badge, Button, colors, focusRing, Icon, IconButton, Indicator, isDark, mono, Spinner, tints, touch } from "../ui";
 import { L } from "../i18n";
-import { hasPrRisk, isStaleRc, type PrItem, type PrActionKind, type PrMergeMethod, type PrPrivateReport, type PrSnapshot } from "../prs";
-import { agoPhrase, agoShort, cleanProse, cleanTitle } from "./PrList";
+import { hasPrRisk, isStaleRc, prStarTasks, type PrItem, type PrActionKind, type PrMergeMethod, type PrPrivateReport, type PrSnapshot } from "../prs";
+import { starColor, starLabel } from "../ui/star";
+import { agoPhrase, agoShort, cleanProse, cleanTitle, type PrsHubBridge } from "./PrList";
 import { PrActionBar } from "./PrActionBar";
 import { PrDialogs } from "./PrDialogs";
 
@@ -138,8 +139,18 @@ export function PrDetail(props: {
   onMerge: (pr: PrItem, opts: { subject: string; body: string }) => void;
   onEditTitleSubmit: (pr: PrItem) => void;
   onOverrideSubmit: (pr: PrItem) => void;
+  stars?: PrsHubBridge["stars"];
 }) {
   const pr = props.pr;
+  const star = () => prStarTasks(pr(), (id) => !!props.stars?.has(id));
+  const canStar = () => star().tasks.length > 0;
+  const starText = () => (canStar() ? `${starLabel(star().on)} · ${star().tasks.map((t) => t.id).join(", ")}` : L("No linked task to star yet", "还没有关联任务，不能加星标"));
+  const pressStar = () => { for (const t of star().tasks) void props.stars?.toggle(t); };
+  const StarButton = (p: { sm?: boolean }) => (
+    <If when={!!props.stars?.ready()}>
+      <IconButton testID="pr-star" icon={star().on ? "star-filled" : "star"} size={p.sm ? "sm" : undefined} tone={star().on ? starColor() : undefined} disabled={!canStar()} label={starText()} onPress={pressStar} />
+    </If>
+  );
   const descExpanded = props.descExpanded;
   const ciExpanded = props.ciExpanded;
   const roundsExpanded = props.roundsExpanded;
@@ -218,7 +229,10 @@ export function PrDetail(props: {
           <If when={!props.wide}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
               <Button size="sm" variant="ghost" icon="back" label={L("Pull Requests", "返回列表")} onPress={() => props.onBack()} />
-              <Button size="sm" variant="ghost" icon="external-link" label="GitHub" onPress={() => void openUrl(pr().url).catch(() => {})} />
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <StarButton sm />
+                <Button size="sm" variant="ghost" icon="external-link" label="GitHub" onPress={() => void openUrl(pr().url).catch(() => {})} />
+              </View>
             </View>
           </If>
 
@@ -232,6 +246,7 @@ export function PrDetail(props: {
               <Text style={{ fontSize: 13, color: colors.faint }}>{agoPhrase(pr().updatedAt)}</Text>
               <If when={props.wide}>
                 <View style={{ marginLeft: "auto", flexDirection: "row", alignItems: "center", gap: 2 }}>
+                  <StarButton sm />
                   <IconButton
                     testID="pr-edit-title-btn"
                     icon="pencil"

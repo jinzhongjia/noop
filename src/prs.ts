@@ -35,7 +35,7 @@ import { localCheckout, workspaceRoot } from "./workspaces";
 import { spawnBounded } from "./spawn";
 
 import { ledgerPath, parseReviewLedger, detectBodyRisks, shaMatches } from "./pr-ledger";
-import { buildPrGraphqlQueries, normalizeCi, normalizePrNode, resolveReviewStatus, scanLocalPrLinks } from "./pr-graphql";
+import { buildPrGraphqlQueries, normalizeCi, normalizePrNode, resetPrLinksCache, resolveReviewStatus, scanLocalPrLinks } from "./pr-graphql";
 export * from "./pr-ledger";
 export * from "./pr-graphql";
 
@@ -131,6 +131,7 @@ export function resetPrCacheForTest() {
   snapshot = { items: [], repos: [], updatedAt: "", ops: [] };
   lastRefreshMs = 0;
   inflightRefresh = null;
+  resetPrLinksCache();
 }
 
 function recordOp(op: Omit<PrOp, "at">): PrOp {
@@ -166,7 +167,7 @@ export async function refreshPrSnapshot(cfg = loadConfig(), opts: { force?: bool
     snapshot = { ...snapshot, repos, defaultMergeMethod, refreshing: true, error: undefined };
 
     const queries = buildPrGraphqlQueries(repos, true);
-    const links = scanLocalPrLinks();
+    const links = await scanLocalPrLinks();
     const ownerGithub = String(cfg.owner?.github ?? "").trim();
     const byId = new Map<string, PrItem>();
     const errors: string[] = [];

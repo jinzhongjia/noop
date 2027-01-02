@@ -608,6 +608,8 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
     emit({ ...at(5), from: "hub", kind: "notice", ref: "T-0117", channel: "website", text: L("Started T-0117: drafting the launch blog post.", "开始 T-0117：起草发布博客。") });
   }
   let seeded = false;
+  /** Starred tasks: id → when, the newest last. */
+  const stars = new Map<string, string>([["T-0116", iso(20)]]);
   const ensure = () => { if (!seeded) { seeded = true; seed(); } };
 
   // ---------------------------------------------------------------- views
@@ -626,6 +628,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
     return {
       tasks: { proposed: 0, inbox: count("inbox"), active: count("active"), blocked: 0, failed: 0, done: count("done") + 40 },
       active,
+      stars: [...stars].reverse().flatMap(([id, at]) => tasks.filter((t) => t.id === id).map((t) => ({ id, title: t.title, agent: t.agent, state: t.state, updated: t.updated, starred_at: at }))),
       recent: tasks.filter((t) => t.state === "done").sort((a, b) => String(b.updated).localeCompare(String(a.updated))),
       decisions: cards.filter((c) => c.open).map(({ id, kind, question, held, task }) => ({ id, kind, question, held, ...(task ? { task } : {}) })),
       hosts: [host("studio", "macos", "arm64", ["claude", "codex", "opencode"], true), host("linux-box", "linux", "x64", ["claude", "codex"], false)],
@@ -854,6 +857,14 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         t.updated = t.finished = iso();
         delete t.activity;
         later(600, () => { say({ from: "hub", kind: "notice", ref: t.id, text: b.done ? L(`Marked ${t.id} as done.`, `已把 ${t.id} 标为完成。`) : L(`Cancelled ${t.id}.`, `已取消 ${t.id}。`) }); pushStatus(); });
+        return ok();
+      }
+      case "POST /api/tasks/star": {
+        const id = String(b.id ?? "");
+        if (!tasks.some((x) => x.id === id)) return { status: 400, data: { error: "id and on required" } };
+        stars.delete(id);
+        if (b.on) stars.set(id, iso());
+        pushStatus();
         return ok();
       }
       case "GET /api/channels": return ok(channelsView());

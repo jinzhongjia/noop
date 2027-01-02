@@ -1092,6 +1092,7 @@ export class Hub extends DurableObject<Env> {
       { methods: ["GET"], path: "/api/tasks", access: "any", handle: (c) => json(taskHistory(this.mcp.store(), { query: c.url.searchParams.get("q") ?? "", offset: Number(c.url.searchParams.get("offset")), limit: Number(c.url.searchParams.get("limit")), state: c.url.searchParams.get("state") ?? "", sort: c.url.searchParams.get("sort") ?? "" })) },
       { methods: ["GET"], path: "/api/tasks/get", access: "any", handle: (c) => this.taskGet(c) },
       { methods: ["POST"], path: "/api/tasks/cancel", access: "owner", handle: (c) => this.taskCancel(c) },
+      { methods: ["POST"], path: "/api/tasks/star", access: "owner", handle: (c) => this.taskStar(c) },
       { methods: ["GET"], path: "/api/channels", access: "any", handle: () => json(channelsView(this.mcp.store())) },
       { methods: ["GET"], path: "/api/channels/feed", access: "any", handle: (c) => this.channelFeed(c) },
       { methods: ["POST"], path: "/api/channels", access: "owner", handle: (c) => this.channelEdit(c) },
@@ -1494,6 +1495,13 @@ export class Hub extends DurableObject<Env> {
     const { id, done } = (await c.req.json().catch(() => ({}))) as { id?: string; done?: boolean };
     if (!id || !/^T-[\w]*\d{4}$/.test(id)) return json({ error: "id required" }, 400);
     this.toInbox({ type: "cancel", id, done: done === true });
+    return json({ ok: true });
+  }
+
+  private async taskStar(c: AuthedCtx): Promise<Response> {
+    const { id, on } = (await c.req.json().catch(() => ({}))) as { id?: unknown; on?: unknown };
+    if (typeof id !== "string" || !/^T-[A-Z]?\d{4,}$/.test(id) || typeof on !== "boolean") return json({ error: "id and on required" }, 400);
+    this.toInbox({ type: "star", id, on });
     return json({ ok: true });
   }
 

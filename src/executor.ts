@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";import { type Cfg, P, _commitPush, _pull, agentName, asText, claim, atFollowupLimit, fileId, hostAllowsCli, journal, list, locked, newTask, now, optText, isBench, readDoc, reconcileMoved, remember, which, writeDoc } from "./core";import { openCardIds, openDecision, returnIncomplete, ownerAnswered, ownerPickedMenu } from "./decisions";import { notify } from "./notify";
 import { type Brief, briefFor } from "./briefing";import { taskMarkEnv } from "./leftovers";import { taskTmpEnv } from "./tasktmp";import { KILLED, RUN_LIMIT, STALLED, type Result, type RunAgentOutcome, type RunLimits, agentProcs, buildPrompt, codexSkillNames, deadlinePrompt, hasResultBlock, isCliFailure, parseResult, runAgent, runLimits, supportsResume } from "./runner";import { RULES_FILE, loadedRules, writeRules } from "./rules";import { answersFollowUp, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, moveTarget, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta, waitReason } from "./waits";import { budget, sample } from "./resources";import { basename, join, resolve } from "node:path";import { evolutionMetrics } from "./metrics";
-import { githubStarved } from "./github";import { localAttachments } from "./server";import { cloudMedia } from "./cloud";import { L, cliName, allowedClis, executionModel, failoverAllowed, knownWorkers, normalizeRequires } from "./core";import { resultCard } from "./genui";import { withBlock } from "../app/genui";import { accountEnv, classify, classifyFor, cliUnavailable, failoverAccount, networkBlocked, reportFailure, reportNetworkBlock, resolvedModel as resolveModelName, taskAccount } from "./accounts";
+import { githubStarved } from "./github";import { localAttachments } from "./server";import { cloudMedia } from "./cloud";import { addTaskPrs } from "../cloud/src/tools";import { L, cliName, allowedClis, executionModel, failoverAllowed, knownWorkers, normalizeRequires } from "./core";import { resultCard } from "./genui";import { withBlock } from "../app/genui";import { accountEnv, classify, classifyFor, cliUnavailable, failoverAccount, networkBlocked, reportFailure, reportNetworkBlock, resolvedModel as resolveModelName, taskAccount } from "./accounts";
 import { approvalPrompt } from "./gates";import { channels, resolveChannels, taskChannels } from "./channels";import { taskWorkspace } from "./workspaces";import { acquireCargoTarget, hasCargoProject, releaseCargoTarget, sccacheEnv } from "./build-cache";import { parkedWaitBase } from "./waits-runner";
 import { getRunning, track } from "./runtime-state";
 
@@ -350,6 +350,8 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
     children.push(id);
     journal(host, `  ↳ ${id} → ${f.agent ?? agent}: ${f.title}`);
   }
+  const nextPrs = addTaskPrs(meta.prs, res.prs, res.summary);
+  if (nextPrs !== undefined) meta.prs = nextPrs; // every way out below writes `meta` back
   const done: Record<string, string | undefined> = { ...meta, channels: chans, cli_used: cli, finished: now(), status: res.status, gate_override: undefined, requeue_note: undefined, stalls: undefined, killed_runs: undefined };
   // followups asked for but not created are recorded, never dropped silently; a rerun re-emitting them is not news
   const left = asked.slice(spawn.length);

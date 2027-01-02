@@ -218,6 +218,8 @@ export function IconButton(props: {
   shortcut?: string;
   /** Shows as on (an open panel, a toggled mode). */
   selected?: boolean;
+  /** The glyph's own color, in place of muted and text. */
+  tone?: string;
   disabled?: boolean;
   /** Show `label` as a tooltip on hover (default on with a pointer). */
   tooltip?: boolean;
@@ -238,7 +240,7 @@ export function IconButton(props: {
   const over = signal(false);
   const showTip = () => !touch && props.tooltip !== false;
   // The glyph comes up from muted to the text color under the pointer and while selected.
-  const tint = () => (props.selected || (over() && !props.disabled) ? colors.text : colors.muted);
+  const tint = () => props.tone ?? (props.selected || (over() && !props.disabled) ? colors.text : colors.muted);
   return (
     <View
       role="button"

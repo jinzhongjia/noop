@@ -2,6 +2,7 @@ import { effect, lifecycle, signal, untracked } from "nsh";
 import { L } from "../i18n";
 import { type Attachment, type HubEvent, merge, type SettingsView, type Status, wsUrl } from "../hub";
 import { type PrSnapshot } from "../prs";
+import { createStars } from "../state/stars";
 import { hubFetch, openSocket, type Socket } from "../demo";
 import { type Config, ipBlocked } from "../state/prefs";
 
@@ -302,6 +303,6 @@ export function createHub(cfg: Config) {
     clearTimeout(foregroundTimer);
     socket?.close();
   };
-  return { events, status, prs, loadPrs, refreshPrs, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
+  return { events, status, stars: createStars(status, api), prs, loadPrs, refreshPrs, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
 }
 export type Hub = ReturnType<typeof createHub>;
