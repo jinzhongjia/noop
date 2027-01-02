@@ -1134,9 +1134,10 @@ export class Hub extends DurableObject<Env> {
   private async host2fa(c: AuthedCtx): Promise<Response> {
     const { req, url, p, m } = c;
     const host = req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机");
-    if (p === "/api/host/2fa" && m === "GET") { // also what `noop security` can't see from config.toml: the live allow-list
+    if (p === "/api/host/2fa" && m === "GET") { // also what `noop security` can't see from config.toml: live secrets/policy
       const t = this.totp(), allow = parsedAllow(this.env.HUB_ALLOW_IPS);
       return json({ bound: !!t, since: t?.bound ?? null, allow_ips: this.env.HUB_ALLOW_IPS?.trim() ? allow.nets.length : null,
+        owners: this.owners(), mail: !!this.mailer(),
         dpop: { mode: this.mode(), ...machineCounts(this.sql), warnings: this.dpopWarnings }, kek: !!this.env.SECRETS_KEK });
     }
     if (p === "/api/host/2fa/setup" && m === "POST") {

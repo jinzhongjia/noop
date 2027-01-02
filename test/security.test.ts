@@ -124,3 +124,54 @@ test("security check reports a bad local finding instead of throwing when no OS 
   );
   expect(out.some((f) => f.level === "bad" && f.area === "本机" && /secret store|系统密钥库/.test(f.text))).toBe(true);
 });
+
+test("security check prefers live Worker owners and mail readiness and uses live owners for session audit", async () => {
+  const { securityReport } = await import("../src/security");
+  const real = globalThis.fetch;
+  const baseCfg = { cloud: { url: "https://hub.example" }, server: { token: "x".repeat(48) } } as any;
+  const mockWorker = (status: Record<string, unknown>, sessions: Record<string, unknown>[] = []) => {
+    globalThis.fetch = (async (input: any) => {
+      const u = String(input);
+      if (u.endsWith("/api/host/2fa")) {
+        return new Response(JSON.stringify(status), { status: 200, headers: { "content-type": "application/json", date: new Date().toUTCString() } });
+      }
+      if (u.includes("table=sessions")) {
+        return new Response(JSON.stringify({ rows: sessions }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (u.includes("/api/host/export")) {
+        return new Response(JSON.stringify({ rows: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response("{}", { status: 404 });
+    }) as any;
+  };
+  try {
+    // 1. Live Worker configured while local config has no [email] section at all
+    mockWorker({ bound: true, since: Date.now(), allow_ips: null, owners: ["owner@example.com"], mail: true });
+    const okOut = await securityReport(baseCfg, "arch", false);
+    expect(okOut.some((f) => f.level === "ok" && f.area === "Worker" && f.text.includes("owner@example.com"))).toBe(true);
+    expect(okOut.some((f) => f.level === "ok" && f.area === "Worker" && /Email sending is configured|发信已配置/.test(f.text))).toBe(true);
+    expect(okOut.filter((f) => f.area === "Worker" && f.level === "bad")).toEqual([]);
+
+    // 2. Live Worker missing HUB_OWNER_EMAIL and mail config
+    mockWorker({ bound: true, since: Date.now(), allow_ips: null, owners: [], mail: false });
+    const missingOut = await securityReport({ ...baseCfg, email: { to: "local@example.com", from: "noop@example.com" } }, "arch", false);
+    expect(missingOut.some((f) => f.level === "bad" && f.area === "Worker" && f.text.includes("HUB_OWNER_EMAIL"))).toBe(true);
+    expect(missingOut.some((f) => f.level === "warn" && f.area === "Worker" && /HUB_SMTP \/ HUB_MAIL_FROM/.test(f.text))).toBe(true);
+
+    // 3. Session audit flags a stranger email using live Worker owners even when local [email] is empty
+    mockWorker(
+      { bound: true, since: Date.now(), allow_ips: null, owners: ["owner@example.com"], mail: true },
+      [{ email: "stranger@example.com", scope: "owner", ua: "browser", last_seen: Date.now() }],
+    );
+    const auditOut = await securityReport(baseCfg, "arch", false);
+    expect(auditOut.some((f) => f.level === "bad" && f.area === "Worker" && f.text.includes("stranger@example.com"))).toBe(true);
+
+    // 4. Backward compatibility: older Worker omitting owners/mail falls back to local config.toml
+    mockWorker({ bound: true, since: Date.now(), allow_ips: null });
+    const legacyOut = await securityReport({ ...baseCfg, email: { to: "legacy@example.com", from: "noop@example.com" } }, "arch", false);
+    expect(legacyOut.some((f) => f.level === "ok" && f.area === "Worker" && f.text.includes("legacy@example.com"))).toBe(true);
+    expect(legacyOut.some((f) => f.level === "ok" && f.area === "Worker" && /Email sending is configured|发信已配置/.test(f.text))).toBe(true);
+  } finally {
+    globalThis.fetch = real;
+  }
+});
