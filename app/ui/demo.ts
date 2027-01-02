@@ -11,7 +11,7 @@ export { ui, tint } from "./palette";
  * off a disabled control. */
 export const hoverFill = () => ({ backgroundColor: tint(ui().text, 0.05) });
 
-/** The keyboard focus (`focusStyle`, `focus-visible:`): a 2-point ring of
+/** The keyboard focus (`focusVisibleStyle`, `focus-visible:`): a 2-point ring of
  * `info` inside the view's edge, so a card's `overflow: hidden` and rounded
  * corners do not clip it. */
 export { focusRing } from "./theme";
@@ -93,7 +93,7 @@ export function button(kind: ButtonKind = "secondary", o?: ButtonOptions) {
     get activeStyle() {
       return __kind(kind, o) === "secondary" ? finish.pressed : { opacity: 0.85 };
     },
-    get focusStyle() {
+    get focusVisibleStyle() {
       const k = __kind(kind, o);
       // a filled primary or accent button has no edge that can show the ring, so its focus is the halo
       return focusRing(0, k === "primary" || k === "accent");
@@ -149,7 +149,7 @@ export function field(o?: FieldOptions) {
     get hoverStyle() {
       return __read<boolean | undefined>(o?.invalid) ? {} : { borderColor: ui().faint };
     },
-    get focusStyle() {
+    get focusVisibleStyle() {
       return focusRing();
     },
     disabledStyle: { opacity: 0.5 },

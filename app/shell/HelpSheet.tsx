@@ -30,6 +30,7 @@ export function HelpSheet(props: { open: boolean; onClose: () => void }) {
     <Dialog
       testID="help"
       open={props.open}
+      autoFocus={false}
       animation="fade"
       onOpenChange={({ open }) => !open && props.onClose()}
       backdropClass="bg-scrim"

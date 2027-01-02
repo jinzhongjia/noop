@@ -1834,6 +1834,36 @@ describe("images", () => {
     expect(app.shows("id:composer")).toBe(true);
   });
 
+  for (const platform of ["macos", "linux"] as const) {
+    test(`a report opened with the mouse shows no focus ring on its toolbar until Tab (${platform})`, async () => {
+      const report = { id: "r1", ts: ts(8), from: "lead@mac", kind: "notice", text: "推送通知梳理完成", attachments: ["/media/1762650000000-push-notifications.md"] };
+      const app = await open("./App.tsx", {
+        ...desk, platform,
+        network: { ...hub([], [report]), [`GET ${URL}/media/*`]: { body: "# T-9170 Push notifications" } },
+      });
+      const ringed = () => ["zoom-out", "zoom-in", "download", "expand", "close"].filter((id) => app.viewStyle(`id:doc-${id}`)?.borderColors?.some((c) => !c.endsWith("00")));
+      await app.waitFor("id:doc-attachment");
+      await app.type("id:composer", "草稿");
+      await app.press("id:doc-attachment");
+      await app.waitUntil(() => app.shows("text:T-9170 Push notifications"));
+      expect(ringed()).toEqual([]);
+      // keys that move no focus light nothing up, and what is typed does not reach the composer behind the dialog
+      await app.keyboard.press("ArrowDown");
+      await app.keyboard.press("a");
+      expect(ringed()).toEqual([]);
+      expect(app.value("id:composer")).toBe("草稿");
+      // a press on a button is the pointer's focus: no ring either
+      await app.press("id:doc-zoom-in");
+      await app.waitUntil(() => app.shows("text:113%"));
+      expect(ringed()).toEqual([]);
+      await app.keyboard.press("Tab");
+      await app.waitUntil(() => ringed().length === 1);
+      await app.keyboard.press("Escape");
+      await app.waitUntil(() => !app.shows("id:doc-reader"));
+      expect(app.value("id:composer")).toBe("草稿");
+    });
+  }
+
   test("the Reports page under the main chat lists every report, shows the newest and switches between them", async () => {
     const old = { id: "r0", ts: new Date(Date.now() - 8 * 86_400_000).toISOString(), from: "lead@mac", kind: "notice", text: "旧报告", attachments: ["/media/1762000000000-stale.md"] };
     const first = { id: "r1", ts: ts(6), from: "lead@mac", kind: "notice", text: "第一份", attachments: ["/media/1762650000000-alpha.md"] };
