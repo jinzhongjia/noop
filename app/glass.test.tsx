@@ -15,7 +15,7 @@ const alphaOf = (color?: string | null): number => {
   return /^#[0-9a-f]{8}$/i.test(color) ? Number.parseInt(color.slice(7), 16) / 255 : 1;
 };
 
-type Styles = Record<string, { backgroundColor?: string; backdropFilter?: string; glassEffect?: string; glassTintColor?: string }>;
+type Styles = Record<string, { backgroundColor?: string; backdropFilter?: string; glassEffect?: string; glassTintColor?: string; boxShadow?: string }>;
 
 for (const colorScheme of ["dark", "light"] as const) describe(`the composer, pills and Merge are glass (${colorScheme})`, () => {
   test("Liquid Glass shows through a tint, with no fill over it", async () => {
@@ -36,6 +36,32 @@ for (const colorScheme of ["dark", "light"] as const) describe(`the composer, pi
     for (const [name, style] of Object.entries(styles)) {
       expect([name, /blur\(/.test(style.backdropFilter ?? "")]).toEqual([name, true]);
       expect([name, alphaOf(style.backgroundColor) <= MAX_BLUR_FILL]).toEqual([name, true]);
+    }
+  });
+
+  test("on Windows a button is a plain fill with an even edge", async () => {
+    const app = await open("./fixtures/glass.tsx", { platform: "windows", colorScheme, height: 4000 });
+    const buttons: Record<string, { rest: Styles[string]; hover?: Styles[string]; press?: Styles[string] }> = JSON.parse(app.texts("id:buttons")[0]);
+    expect(Object.keys(buttons)).toHaveLength(7);
+    for (const [name, { rest, hover, press }] of Object.entries(buttons)) {
+      // A blur there picks up the button's own shadow and the color of the button beside it.
+      expect([name, rest.backdropFilter, rest.glassEffect]).toEqual([name, undefined, undefined]);
+      // No lit top edge (a white crescent along the corners) and no drop shadow under a see-through fill.
+      expect([name, name === "primary" ? rest.boxShadow === "none" : /^inset 0 0 0 1px [^)]+\)$/.test(rest.boxShadow ?? "")]).toEqual([name, true]);
+      expect([name, new Set([rest.backgroundColor, hover?.backgroundColor, press?.backgroundColor]).size]).toEqual([name, 3]);
+    }
+    const floating: Styles = JSON.parse(app.texts("id:floating")[0]);
+    for (const [name, style] of Object.entries(floating)) {
+      expect([name, /blur\(/.test(style.backdropFilter ?? ""), /inset 0 -?1px/.test(style.boxShadow ?? "")]).toEqual([name, true, false]);
+    }
+  });
+
+  for (const platform of ["ios", "macos", "android", "web"] as const) test(`buttons keep their own look (${platform})`, async () => {
+    const app = await open("./fixtures/glass.tsx", { platform, colorScheme, height: 4000 });
+    const buttons: Record<string, { rest: Styles[string]; hover?: unknown; press?: unknown }> = JSON.parse(app.texts("id:buttons")[0]);
+    for (const [name, { rest, hover, press }] of Object.entries(buttons)) {
+      // The system has no version here: Apple's and a browser's draw the blur, an old Android the plain fill.
+      expect([name, /blur\(/.test(rest.backdropFilter ?? ""), !hover && !press]).toEqual([name, platform !== "android", platform !== "android"]);
     }
   });
 });

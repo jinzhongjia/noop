@@ -11,7 +11,7 @@ import type { InputRef, JSX, ViewStyle } from "nsh";
 import { cleanup, signal, Text, View } from "nsh";
 import { Input as BaseInput, NumberInput as BaseNumberInput, OtpInput, type OtpInputRef, Switch as BaseSwitch } from "nsh/base";
 import { Icon, type IconName } from "./icons";
-import { glassSuccessInk, hasLiquidGlass, liquidGlassButton } from "./glass";
+import { flatButtonState, glassSuccessInk, hasLiquidGlass, liquidGlassButton } from "./glass";
 import { alpha, colors, fieldFocus, focusRing, isDark, motion, tints } from "./theme";
 import { controlFont, controlMetrics, corner, duration, edge, fill, font, leading, press as give, size, space, touch } from "./tokens";
 import { follow, Spinner } from "./feedback";
@@ -107,6 +107,8 @@ export function Button(props: {
     if (idle() || props.checked) return undefined;
     if (props.glass) {
       if (hasLiquidGlass) return undefined;
+      const flat = flatButtonState(variant(), "hover");
+      if (flat) return flat;
       return variant() === "primary" || variant() === "success" ? { opacity: 0.92 } : { backgroundColor: isDark() ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.96)" };
     }
     switch (variant()) {
@@ -129,6 +131,8 @@ export function Button(props: {
     if (idle() || props.checked) return undefined;
     if (props.glass) {
       if (hasLiquidGlass) return {};
+      const flat = flatButtonState(variant(), "press");
+      if (flat) return flat;
       return variant() === "primary" || variant() === "success" ? { opacity: 0.82 } : { opacity: 0.88 };
     }
     switch (variant()) {

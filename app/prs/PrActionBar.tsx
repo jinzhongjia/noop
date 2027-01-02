@@ -5,7 +5,7 @@ import type { MenuItem } from "nsh/desktop";
 import { L } from "../i18n";
 import { isPrMergeRequested, isPrReadyToMerge, isStaleRc, prStarTasks, type PrActionKind, type PrItem, type PrMergeMethod } from "../prs";
 import { Button, colors, focusRing, Icon, IconButton, isDark, Spinner, touch, type IconName } from "../ui";
-import { glassSuccessInk, liquidGlassButton } from "../ui/glass";
+import { flatButtonState, glassSuccessInk, liquidGlassButton } from "../ui/glass";
 import { menuBox, menuEnter, MenuPanel, menuRow, menuRowCorner, menuRowHover, MenuRow, MenuSep } from "../ui/menu";
 import { starColor, starLabel } from "../ui/star";
 import { mergeLabel, prActionOn, prActionOnLabel, prHeld, prPending, type PrMerge } from "./merge";
@@ -225,8 +225,8 @@ export function PrActionBar(props: {
               accessibilityLabel={merging() ? L("Merging pull request…", "正在合并 PR…") : L("Merge pull request", "合并 PR")}
               accessibilityState={{ disabled: merging() || held() }}
               onPress={() => !merging() && !held() && merge.confirm(pr())}
-              hoverStyle={merging() || held() ? undefined : { opacity: 0.92 }}
-              activeStyle={merging() || held() ? undefined : { transform: [{ scale: 0.98 }], opacity: 0.88 }}
+              hoverStyle={merging() || held() ? undefined : (flatButtonState("success", "hover") ?? { opacity: 0.92 })}
+              activeStyle={merging() || held() ? undefined : { transform: [{ scale: 0.98 }], ...(flatButtonState("success", "press") ?? { opacity: 0.88 }) }}
               focusVisibleStyle={focusRing()}
               style={{
                 minWidth: 92,
@@ -369,8 +369,8 @@ export function PrActionBar(props: {
             role="button"
             testID="pr-more-btn"
             accessibilityLabel={L("More actions", "更多操作")}
-            hoverStyle={{ opacity: 0.92 }}
-            activeStyle={{ transform: [{ scale: 0.96 }], opacity: 0.88 }}
+            hoverStyle={flatButtonState("secondary", "hover") ?? { opacity: 0.92 }}
+            activeStyle={{ transform: [{ scale: 0.96 }], ...(flatButtonState("secondary", "press") ?? { opacity: 0.88 }) }}
             focusVisibleStyle={focusRing()}
             style={{
               width: touch ? 34 : 30,

@@ -29,6 +29,16 @@ export const noBackdropBlur =
  */
 export type FloatingMaterial = "liquid" | "blur" | "opaque";
 const floatingMaterial: FloatingMaterial = hasLiquidGlass ? "liquid" : noBackdropBlur ? "opaque" : "blur";
+/**
+ * A button's material. On Windows it is a plain fill, though a blur is drawn there: a button lies on a flat page, so all its
+ * blur picks up is its own shadow and the color of the button beside it, which reads as dirt in the fill.
+ */
+const buttonMaterial: FloatingMaterial = isWindows ? "opaque" : floatingMaterial;
+/**
+ * The edge of a blurred surface on Windows: one even hairline and a lift. The lit top edge of the other systems (an inset
+ * white line) comes out there as a thick white crescent along a capsule's corners.
+ */
+const windowsEdge = (lift: string): string => `inset 0 0 0 1px ${isDark() ? "rgba(255,255,255,0.12)" : "rgba(15,23,42,0.10)"}, ${lift}`;
 
 /**
  * X-style crystal-clear Liquid Glass pill or circular floating button.
@@ -101,7 +111,9 @@ export function clearGlassPill(opts: {
       : tone === "danger"
         ? alpha(colors.danger, dark ? 0.72 : 0.78)
         : dark ? "rgba(14, 17, 23, 0.72)" : "rgba(255, 255, 255, 0.78)";
-  const rim = dark
+  const rim = isWindows
+    ? windowsEdge(dark ? "0 4px 14px rgba(0,0,0,0.32)" : "0 4px 14px rgba(15,23,42,0.08)")
+    : dark
     ? "inset 0 1px 0 rgba(255,255,255,0.22), inset 0 -0.5px 0 rgba(255,255,255,0.10), 0 4px 18px rgba(0,0,0,0.36)"
     : "inset 0 1px 0 rgba(255,255,255,0.92), 0 0 0 0.5px rgba(0,0,0,0.10), 0 4px 16px rgba(0,0,0,0.08)";
   return {
@@ -154,7 +166,10 @@ export function clearComposerGlass(cornerRadius: number, active = false, materia
       ? (dark ? "rgba(20, 24, 32, 0.68)" : "rgba(255, 255, 255, 0.72)")
       : (dark ? "rgba(18, 22, 29, 0.52)" : "rgba(255, 255, 255, 0.56)"),
     backdropFilter: "blur(24px) saturate(1.6)",
-    boxShadow: dark
+    // on Windows the border alone is the edge
+    boxShadow: isWindows
+      ? (dark ? "0 6px 24px rgba(0,0,0,0.30)" : "0 4px 18px rgba(0,0,0,0.07)")
+      : dark
       ? "inset 0 1px 0 rgba(255,255,255,0.12), 0 6px 24px rgba(0,0,0,0.30)"
       : "inset 0 1px 0 rgba(255,255,255,0.9), 0 4px 18px rgba(0,0,0,0.07)",
   };
@@ -240,7 +255,9 @@ export function toastGlassSurface(radius = 12): ViewStyle {
     borderWidth: 0,
     backdropFilter: "blur(24px) saturate(1.6)",
     backgroundColor: dark ? "rgba(20, 24, 31, 0.80)" : "rgba(255, 255, 255, 0.84)",
-    boxShadow: dark
+    boxShadow: isWindows
+      ? windowsEdge(dark ? "0 8px 24px rgba(0,0,0,0.32)" : "0 8px 24px rgba(0,0,0,0.10)")
+      : dark
       ? "inset 0 1px 0 rgba(255,255,255,0.12), 0 0 0 0.5px rgba(0,0,0,0.45), 0 8px 24px rgba(0,0,0,0.32)"
       : "inset 0 1px 0 rgba(255,255,255,0.90), 0 0 0 0.5px rgba(0,0,0,0.10), 0 8px 24px rgba(0,0,0,0.10)",
   };
@@ -262,12 +279,53 @@ type GlassButton = "primary" | "success" | "secondary" | "outline" | "ghost" | "
 /** The label of the green button (Merge): the color itself over a light tint of it, not white on a solid block. */
 export const glassSuccessInk = (): string => (isDark() ? "#5fe3a1" : "#0b7a45");
 
-/**
- * Interactive glass capsule button: native Liquid Glass on macOS and iOS 26+, a frosted capsule elsewhere. Its color is the
- * glass's own tint. Only `primary` has a fill as well: its label is the page's color, which a tint alone may not carry.
- */
-export function liquidGlassButton(variant: GlassButton, disabled = false, material = floatingMaterial): ViewStyle {
+/** The flat button's fill at rest, under the pointer and pressed: a step stronger each, in the button's own color. */
+function flatButtonFill(variant: GlassButton, state: "rest" | "hover" | "press"): string {
   const dark = isDark();
+  const step = state === "rest" ? 0 : state === "hover" ? 1 : 2;
+  switch (variant) {
+    case "primary":
+      return step ? alpha(colors.accentFill, step === 1 ? 0.88 : 0.78) : colors.accentFill;
+    case "success":
+      return dark ? `rgba(52, 211, 138, ${[0.18, 0.25, 0.31][step]})` : `rgba(24, 168, 102, ${[0.14, 0.21, 0.28][step]})`;
+    case "danger":
+      return alpha(colors.danger, (dark ? [0.18, 0.25, 0.31] : [0.1, 0.16, 0.22])[step]);
+    case "tinted":
+      return alpha(colors.accent, (dark ? [0.18, 0.25, 0.31] : [0.1, 0.16, 0.22])[step]);
+    default:
+      return dark ? `rgba(255, 255, 255, ${[0.08, 0.13, 0.17][step]})` : ["#ffffff", "#f3f5f7", "#e9ecf0"][step];
+  }
+}
+
+/** A flat button's hover and press. Nothing where the glass is drawn or blurred: those have their own. */
+export function flatButtonState(variant: GlassButton, state: "hover" | "press", material = buttonMaterial): ViewStyle | undefined {
+  return material === "opaque" ? { backgroundColor: flatButtonFill(variant, state) } : undefined;
+}
+
+/**
+ * Interactive glass capsule button: native Liquid Glass on macOS and iOS 26+, a flat capsule with an even hairline on Windows
+ * and Linux, a frosted one elsewhere. Its color is the glass's own tint. Only `primary` has a fill as well: its label is the
+ * page's color, which a tint alone may not carry.
+ */
+export function liquidGlassButton(variant: GlassButton, disabled = false, material = buttonMaterial): ViewStyle {
+  const dark = isDark();
+  if (material === "opaque") {
+    const edge =
+      variant === "success"
+        ? dark ? "rgba(52, 211, 138, 0.20)" : "rgba(11, 122, 69, 0.18)"
+        : variant === "danger"
+          ? alpha(colors.danger, dark ? 0.22 : 0.18)
+          : variant === "tinted"
+            ? alpha(colors.accent, dark ? 0.22 : 0.18)
+            : dark ? "rgba(255, 255, 255, 0.09)" : "rgba(15, 23, 42, 0.13)";
+    return {
+      borderRadius: 999,
+      borderCurve: "circular",
+      borderWidth: 0,
+      backgroundColor: flatButtonFill(variant, "rest"),
+      boxShadow: variant === "primary" ? "none" : `inset 0 0 0 1px ${edge}`,
+    };
+  }
   if (material === "liquid") {
     const tint =
       variant === "success"
@@ -312,7 +370,7 @@ export function liquidGlassButton(variant: GlassButton, disabled = false, materi
     borderCurve: "circular",
     borderWidth: 0,
     backgroundColor: bg,
-    ...(material === "opaque" ? {} : { backdropFilter: "blur(20px) saturate(1.6)" }),
+    backdropFilter: "blur(20px) saturate(1.6)",
     boxShadow: rim,
   };
 }
