@@ -16,7 +16,7 @@ import { createTimelineWindow } from "../timeline";
 import { notificationFor, type NotifyRules } from "../notify";
 import {
   answeredIds, choicesOf, dayLabel, greeting, isAsk, mediaUrl, merge, rows,
-  type HubEvent, type Row, type TaskInfo,
+  type HubEvent, type Row, type SettingsView, type TaskInfo,
 } from "../hub";
 import { isRead, isSettingsUpdate } from "../read";
 import { badgeCount } from "../badge";
@@ -48,6 +48,9 @@ import { TaskDetail } from "../tasks/TaskDetail";
 import { TaskHistory } from "../tasks/TaskHistory";
 import { CHANNEL_HEAD, type Folded, type TaskActs, since, toggleStar } from "../tasks/task-meta";
 import { PrsPage } from "../prs/PrsPage";
+import type { PrsBar, PrsHubBridge } from "../prs/PrCommon";
+import { createPrMerge, PrMergeDialog, tellPrOp } from "../prs/merge";
+import { forgetPrRows, type PrRowsHost } from "../prs/PrRows";
 import { imageType, textDocName } from "../hub";
 import type { TrayChat } from "../tray";
 import type { MenuChat } from "../app-menu";
@@ -71,6 +74,14 @@ const drawerGlass = (): ViewStyle => ({
   borderWidth: 0,
   boxShadow: iosGlass ? "none" : "0 0 32px rgba(0,0,0,0.12)",
 });
+
+/** The repositories whose PRs the team follows: what was saved, else what the primary reports. */
+function configuredRepos(view: SettingsView | null): string[] {
+  const saved = (view?.current?.github as { repos?: unknown } | undefined)?.repos;
+  const reported = view?.effective?.github?.repos;
+  const list: unknown[] = Array.isArray(saved) ? saved : Array.isArray(reported) ? reported : [];
+  return [...new Set(list.map((x) => String(x).trim().toLowerCase()).filter(Boolean))];
+}
 
 export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwitchHub: (c: Config) => void; openRef?: string | null; onConnection: () => void; onDisconnect: () => void; onTray?: (chat: TrayChat | null) => void; onMenu?: (chat: MenuChat | null) => void }) {
   const hub = props.hub;
@@ -156,6 +167,47 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
     if (t.name === "machines" || t.name === "host" || t.name === "tasks" || t.name === "prs" || t.name === "reports" || (t.name === "channel" && untracked(scope))) { drawer.set(false); nav.push({ name: "task", id }); }
     else show({ name: "task", id });
   };
+  const prBridge: PrsHubBridge = {
+    prs: hub.prs,
+    configuredRepos: () => configuredRepos(settings.view()),
+    events: hub.events,
+    api: hub.api,
+    onRefresh: hub.refreshPrs,
+    onLoadPrs: hub.loadPrs,
+    onLoadDetail: hub.loadPrDetail,
+    onSendToTask: (taskId, text, act) => hub.send(text, taskId, [], true, undefined, undefined, act).then(() => {}),
+    nameOf: displayName,
+    pendingPrOps: hub.pendingPrOps,
+    prOpSettled: hub.prOpSettled,
+    onMarkPrOpPending: hub.markPrOpPending,
+    onClearPrOpPending: hub.clearPrOpPending,
+    onPatchPrOptimistic: hub.patchPrOptimistic,
+    stars: { ready: hub.stars.ready, has: hub.stars.has, toggle: (t) => toggleStar(hub.stars, t) },
+    onOpenTask: openTask,
+    onOpenDocFile: (path) => nav.push({ name: "doc", path }),
+    onOpenMediaDoc: (path, name) => docs.reading.set({ src: mediaUrl(hub.cfg.url, hub.cfg.token, path), name, at: docs.readerAt() }),
+    mediaSrc: (path) => mediaUrl(hub.cfg.url, hub.cfg.token, path),
+    onOpenDecision: (id) => { nav.popToRoot(); pick(id); },
+    onOpenGithubSettings: () => {
+      if (wide()) { settings.tab.set("github"); show({ name: "team" }); }
+      else nav.push({ name: "settings", section: "github" });
+    },
+    onToast: settings.toast.show,
+  };
+  // Merging from a message: the same confirmation as on the PR's page, over the conversation.
+  const prMerge = createPrMerge(prBridge);
+  const openPrPage = (id: string) => { drawer.set(false); nav.push({ name: "pr", id }); };
+  const prHost: PrRowsHost = {
+    bridge: prBridge,
+    onOpen: openPrPage,
+    onMerge: (pr) => {
+      prMerge.useDefaultMethod(pr);
+      prMerge.confirm(pr);
+      if (!pr.detailFetchedAt || pr.detailFetchedAt < pr.updatedAt) void hub.loadPrDetail(pr.repo, pr.number);
+    },
+  };
+  effect(() => tellPrOp(prBridge));
+  cleanup(forgetPrRows);
   let repoEpoch = 0;
   let repoKey = "";
   let repoIndex: RepoIndex = EMPTY_REPOS;
@@ -231,6 +283,25 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
   const readerWide = signal(false);
   /** The width beside the navigation sidebar: the page's room. */
   const chatRoom = () => windowSize().width - (wide() && sidebarOpen() ? size.sidebar : 0);
+  /** The PR page shows its list and the selected PR side by side; without the room, a PR is a page of its own over the list. */
+  const prsBoth = computed(() => wide() && chatRoom() >= PRS_BOTH);
+  const prId = signal<string | null>(null);
+  const openPrs = () => { prId.set(null); show({ name: "prs" }); };
+  const selectPr = (id: string | null) => {
+    const t = untracked(top);
+    if (!id || (untracked(prsBoth) && t.name !== "pr")) { prId.set(id); return; }
+    if (t.name !== "prs" && t.name !== "pr") return;
+    prId.set(id);
+    if (t.name === "prs") nav.push({ name: "pr", id });
+    else if (t.name === "pr" && t.id !== id) nav.replace({ name: "pr", id });
+  };
+  // An iPad turned, a window widened: the open PR moves beside the list (`PrsPage` opens its page the other way).
+  effect(() => {
+    if (!prsBoth()) return;
+    const routes = untracked(nav.routes);
+    const list = routes.findIndex((r) => r.name === "prs");
+    if (list >= 0 && routes.some((r, i) => i > list && r.name === "pr")) nav.setRoutes(routes.filter((r, i) => i < list || r.name !== "pr"));
+  });
   /**
    * macOS, wide: the chat floats as a pane of clear Liquid Glass inset from the window's edges, on the window's glass (the
    * sidebar material), with no fill of its own, a faint hairline rim drawing its edge, and no shadow (a shadow under a
@@ -440,6 +511,14 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
   // Pages whose head has scrolled under the bar, which then carries a compact title instead; back at the head it unfolds.
   const taskFolds = signal<Record<string, Folded | null>>({});
   const taskActs = signal<Record<string, TaskActs | null>>({});
+  /** iOS: a Pull Requests page's actions, in its navigation bar. */
+  const prBars = signal<Record<string, PrsBar>>({});
+  const prBarKey = (r: Route) => (r.name === "pr" ? r.id : r.name);
+  const prBarOf = (r: Route): PrsBar | null => (r.name === "prs" || r.name === "pr" ? prBars()[prBarKey(r)] ?? null : null);
+  const setPrBar = platform.os === "ios" ? (r: Route) => (bar: PrsBar | null) => prBars.update((m) => {
+    const { [prBarKey(r)]: _, ...rest } = m;
+    return bar ? { ...rest, [prBarKey(r)]: bar } : rest;
+  }) : null;
   const actsOf = (r: Route): TaskActs | null => (r.name === "task" ? taskActs()[r.id] ?? null : null);
   /** The star of a task's page: every task has it, finished ones too. */
   const starOf = (r: Route): { on: boolean; press: () => void } | null => {
@@ -637,8 +716,10 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
   }));
   cleanup(() => props.onMenu?.(null));
 
+  /** The conversation's own keys rest while a dialog is over it. */
+  const uncovered = (run: () => unknown) => () => { if (!untracked(layers).length) run(); };
   // Shortcuts. Single keys never fire while typing (`notEditing`).
-  keymap.bind("mod+enter", c.submit, { when: "always" });
+  keymap.bind("mod+enter", uncovered(c.submit), { when: "always" });
   keymap.bind("mod+k", () => c.focus(), { when: "always" });
   // Mod+Z recalls a held message only while the draft is empty and one is held; otherwise the key stays with the
   // composer, whose own undo / redo must keep working.
@@ -649,7 +730,7 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
   });
   keymap.bind("mod+,", openTeam, { when: "always" });
   keymap.bind("mod+b", () => setSidebarOpen(!untracked(sidebarOpen)), { when: "always" });
-  keymap.bind("mod+shift+p", () => show({ name: "prs" }), { when: "always" });
+  keymap.bind("mod+shift+p", openPrs, { when: "always" });
   keymap.bind("mod+shift+l", props.prefs.toggleTheme, { when: "always" });
   // Not on the terminal page: there every key is the shell's (typing `clear` with a decision waiting hit R, which replied
   // to it and left the page for the chat).
@@ -659,12 +740,12 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
       {
         "/": () => c.focus(),
         "shift+/": () => help.set(!untracked(help)),
-        j: () => step(1),
-        k: () => step(-1),
-        r: () => target() && reply(target()!),
+        j: uncovered(() => step(1)),
+        k: uncovered(() => step(-1)),
+        r: uncovered(() => target() && reply(target()!)),
         g: jumpToEnd,
         "shift+g": jumpToEnd,
-        ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [String(i + 1), () => choose(i)])),
+        ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [String(i + 1), uncovered(() => choose(i))])),
       },
       { when: "notEditing" },
     ));
@@ -675,11 +756,11 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
     if (top().name === "terminal") return;
     cleanup(keymap.bind(
       {
-        "alt+j": () => step(1),
-        "alt+k": () => step(-1),
-        "alt+r": () => target() && reply(target()!),
+        "alt+j": uncovered(() => step(1)),
+        "alt+k": uncovered(() => step(-1)),
+        "alt+r": uncovered(() => target() && reply(target()!)),
         "alt+g": jumpToEnd,
-        ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`alt+${i + 1}`, () => choose(i)])),
+        ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`alt+${i + 1}`, uncovered(() => choose(i))])),
       },
       { when: "always" },
     ));
@@ -715,8 +796,8 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
       onMachines={() => show({ name: "machines" })}
       onSettings={openTeam}
       onRules={() => openRules()}
-      prs={() => top().name === "prs"}
-      onPrs={() => show({ name: "prs" })}
+      prs={() => top().name === "prs" || top().name === "pr"}
+      onPrs={openPrs}
       tasks={() => top().name === "tasks"}
       onTasks={() => show({ name: "tasks" })}
       reports={() => top().name === "reports"}
@@ -874,6 +955,7 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
                           target={target}
                           aboutContexts={aboutContexts}
                           tasksById={tasksById}
+                          prHost={prHost}
                           onAnswer={c.answer}
                           onReply={reply}
                           onCardReply={(t, ev) => c.send(t, ev.ref && /^T-\d{4,}$/.test(ev.ref) ? ev.ref : null)}
@@ -953,6 +1035,7 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
       case "task": return L(`Task ${r.id}`, `任务 ${r.id}`);
       case "tasks": return L("All tasks", "全部任务");
       case "prs": return L("Pull Requests", "合并请求");
+      case "pr": return r.id.slice(r.id.lastIndexOf("/") + 1).replace("#", " #");
       case "reports": return L("Reports", "报告");
       case "machines": return L("Machines", "机器");
       case "host": return L(`Machine ${r.host}`, `机器 ${r.host}`);
@@ -1057,29 +1140,18 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
   const content = (r: Route) => {
     switch (r.name) {
       case "channel": return channelPage();
-      case "task": return <TaskDetail hub={hub} id={r.id} env={richEnv} docs={docs} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} onTerminal={(host, task) => nav.push({ name: "terminal", host, task })} onOpenPr={(prId) => nav.push({ name: "prs", prId })} />;
+      case "task": return <TaskDetail hub={hub} id={r.id} env={richEnv} docs={docs} wide={wide()} onFold={(f) => taskFolds.update((m) => ({ ...m, [r.id]: f }))} onActions={(a) => taskActs.update((m) => ({ ...m, [r.id]: a }))} onTerminal={(host, task) => nav.push({ name: "terminal", host, task })} onOpenPr={(prId) => openPrPage(prId)} />;
       case "tasks": return <TaskHistory hub={hub} wide={wide()} onTask={openTask} />;
       case "prs": return (
         <PrsPage
-          wide={wide() && chatRoom() >= PRS_BOTH}
-          selectedId={r.prId}
-          bridge={{
-            prs: hub.prs,
-            api: hub.api,
-            onRefresh: hub.refreshPrs,
-            stars: { ready: hub.stars.ready, has: hub.stars.has, toggle: (t) => toggleStar(hub.stars, t) },
-            onOpenTask: openTask,
-            onOpenDocFile: (path) => nav.push({ name: "doc", path }),
-            onOpenMediaDoc: (path, name) => docs.reading.set({ src: mediaUrl(hub.cfg.url, hub.cfg.token, path), name, at: docs.readerAt() }),
-            onOpenDecision: (id) => { nav.popToRoot(); pick(id); },
-            onOpenGithubSettings: () => {
-              if (wide()) { settings.tab.set("github"); show({ name: "team" }); }
-              else nav.push({ name: "settings", section: "github" });
-            },
-            onToast: settings.toast.show,
-          }}
+          wide={prsBoth()}
+          bridge={prBridge}
+          selectedId={prId()}
+          onSelect={selectPr}
+          onBar={setPrBar?.(r)}
         />
       );
+      case "pr": return <PrsPage alone onBar={setPrBar?.(r)} wide={false} bridge={prBridge} selectedId={r.id} onSelect={selectPr} onGone={() => nav.remove(r)} />;
       case "reports": return <ReportsPage docs={allReports()} wide={wide()} width={chatRoom()} store={docs} env={richEnv} onOpen={(d) => docs.reading.set({ src: d.src, name: d.name, at: docs.readerAt() })} />;
       case "machines": return <MachinesPage status={hub.status()} connected={hub.conn() === "live"} shown={top() === r && lifecycle() !== "background"} wide={wide()} logo={{ dark: logoDark, light: logoLight }} since={(iso) => since(iso)} accountTitle={accountTitle} onMachine={(host) => nav.push({ name: "host", host })} onTask={openTask} />;
       case "host": return <MachineDetail hub={hub} host={r.host} wide={wide()} settings={settings} prefs={props.prefs} onTask={openTask} onTerminal={() => nav.push({ name: "terminal", host: r.host })} />;
@@ -1139,7 +1211,7 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
             animation={wide() && index() <= 1 ? "none" : "default"}
             title={titleOf(route)}
             header={systemHeader ? undefined : <Bar route={route} />}
-            headerBackTitle={backTitle(route)}
+            headerBackTitle={route.name === "prs" && platform.os === "ios" ? "PRs" : backTitle(route)}
             headerLeft={systemHeader && route === CHANNEL && !wide() ? <IconButton icon="menu" label={L("Menu", "菜单")} onPress={() => drawer.set(true)} /> : undefined}
             // iOS draws the bar's trailing buttons itself: the channel's gear, a task's Done and Cancel (a lone symbol would press only
             // the first view of headerRight, so a task page must not inherit the channel's gear)
@@ -1150,13 +1222,14 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
                   { key: "finish-task", symbol: "checkmark", label: L("Done", "完成"), onPress: () => actsOf(route)?.finish() },
                   { key: "cancel-task", symbol: "xmark", label: L("Cancel task", "取消任务"), onPress: () => actsOf(route)?.cancel() },
                 ] : []),
-              ] } : undefined}
+              ] }
+              : prBarOf(route) ? { headerRightItems: prBarOf(route)!.items() } : undefined}
             headerTitle={
               // phones: a folded page's compact title replaces the system title until its head is back in sight
-              systemHeader && folded(route) ? <FoldedTitle folded={folded(route)!} stacked /> : undefined
+              systemHeader && folded(route) ? <FoldedTitle folded={folded(route)!} stacked /> : prBarOf(route)?.title?.()
             }
             headerRight={systemHeader && route === CHANNEL ? <View style={{ flexDirection: "row", alignItems: "center" }}><IconButton icon="sliders" label={L("Settings", "设置")} onPress={openTeam} testID="settings-top" /></View>
-              : systemHeader && (starOf(route) || actsOf(route)) ? <View style={{ flexDirection: "row", alignItems: "center" }}><If when={starOf(route)}>{(s) => <StarButton star={s()} />}</If><If when={actsOf(route)}>{(a) => <TaskActButtons acts={a()} />}</If></View> : undefined}
+              : systemHeader && (starOf(route) || actsOf(route)) ? <View style={{ flexDirection: "row", alignItems: "center" }}><If when={starOf(route)}>{(s) => <StarButton star={s()} />}</If><If when={actsOf(route)}>{(a) => <TaskActButtons acts={a()} />}</If></View> : prBarOf(route)?.right()}
             // Windows: the page's own opaque fill (the window's color) would hide the Acrylic under the floating pane.
             contentBackground={!(platform.os === "windows" && seeThrough(route))}
             style={{ backgroundColor: seeThrough(route) ? "transparent" : colors.background }}
@@ -1218,6 +1291,8 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
           <View testID="doc-sheet" style={{ flex: 1 }}>{readerPane()}</View>
         </Sheet>
       </If>
+
+      <PrMergeDialog bridge={prBridge} merge={prMerge} />
 
       <SettingsToast state={settings.toast} />
       <If when={toast()}>

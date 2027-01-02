@@ -1,111 +1,58 @@
+import type { JSX } from "nsh";
 import { List, reduceMotion, Text, View, type InputRef, type Signal, type ViewStyle } from "nsh";
 import { L } from "../i18n";
 import {
   isStaleRc, prCounts, prStarTasks, shortRepoName, type PrFilter, type PrItem, type PrSnapshot,
 } from "../prs";
 import {
-  alpha, Button, colors, corner, duration, focusRing, Icon, IconButton, Indicator, isDark, SearchField, Segmented, Spinner, tints, touch,
+  alpha, Button, colors, corner, duration, focusRing, Icon, IconButton, isDark, SearchField, Segmented, Spinner, tints, touch,
 } from "../ui";
 import { starColor } from "../ui/star";
-
-export type PrsHubBridge = {
-  prs: () => PrSnapshot;
-  api: (method: string, path: string, body?: unknown) => Promise<{ ok: boolean; status: number; data: Record<string, unknown> }>;
-  onRefresh: (force?: boolean) => Promise<void>;
-  onOpenTask: (id: string) => void;
-  onOpenDocFile: (path: string) => void;
-  onOpenMediaDoc: (path: string, name: string) => void;
-  /** The owner's starred tasks: a PR's star is its task's. Absent or not ready (an older hub): no star is offered. */
-  stars?: { ready: () => boolean; has: (id: string) => boolean; toggle: (t: { id: string; title: string; agent: string; state: string }) => Promise<void> };
-  onOpenDecision: (id: string) => void;
-  onOpenGithubSettings?: () => void;
-  onToast?: (msg: string, tone?: "success" | "danger") => void;
-};
-/** Clean display copy: strip markdown inline backticks and leading status emojis so the UI stays refined and editorial. */
-export function cleanTitle(raw: string): string {
-  return raw.replace(/`([^`]+)`/g, "$1").trim();
-}
-
-export function cleanProse(raw: string): string {
-  return raw
-    .replace(/^[\s✅❌⚠️💡🟢🔴🟡]+/u, "")
-    .replace(/`([^`]+)`/g, "$1")
-    .trim();
-}
-
-export function agoShort(iso: string | undefined): string {
-  if (!iso) return "";
-  const ms = Date.now() - Date.parse(iso);
-  if (!Number.isFinite(ms) || ms < 0) return "";
-  const min = Math.floor(ms / 60_000);
-  if (min < 1) return L("just now", "刚刚");
-  if (min < 60) return L(`${min}m`, `${min}分钟前`);
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return L(`${hr}h`, `${hr}小时前`);
-  const d = Math.floor(hr / 24);
-  return L(`${d}d`, `${d}天前`);
-}
-
-export function agoPhrase(iso: string | undefined): string {
-  if (!iso) return "";
-  const ms = Date.now() - Date.parse(iso);
-  if (!Number.isFinite(ms) || ms < 0) return "";
-  const min = Math.floor(ms / 60_000);
-  if (min < 1) return L("just now", "刚刚");
-  if (min < 60) return L(`${min}m ago`, `${min} 分钟前`);
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return L(`${hr}h ago`, `${hr} 小时前`);
-  const d = Math.floor(hr / 24);
-  return L(`${d}d ago`, `${d} 天前`);
-}
-
-/** Quiet inline repo filter link — zero pill clutter. */
-function RepoLink(props: { label: string; active: boolean; onPress: () => void }) {
-  return (
-    <View
-      role="button"
-      accessibilityState={{ selected: props.active }}
-      onPress={props.onPress}
-      hoverStyle={{ opacity: 0.85 }}
-      focusVisibleStyle={focusRing()}
-      style={{ paddingVertical: 2, paddingHorizontal: 6, borderRadius: 5, backgroundColor: props.active ? alpha(colors.text, 0.07) : "transparent", cursor: "default" }}
-    >
-      <Text style={{ fontSize: 12, fontWeight: props.active ? "600" : "400", color: props.active ? colors.text : colors.faint }}>
-        {props.label}
-      </Text>
-    </View>
-  );
-}
+import { mergeLabel, prPending } from "./merge";
+import { cleanTitle, PrRepoMenu, repoPrCount, type PrsHubBridge } from "./PrCommon";
 
 export function PrList(props: {
   bridge: PrsHubBridge;
   wide: boolean;
-  filter: Signal<PrFilter>;
-  repoFilter: Signal<string>;
+  /** The page's navigation bar carries the project menu, search and refresh (iOS). */
+  inBar: boolean;
+  filter: () => PrFilter;
+  pickFilter: (next: PrFilter) => void;
+  reposList: () => string[];
+  activeRepo: () => string;
+  pickRepo: (repo: string) => void;
   query: Signal<string>;
   searchOpen: Signal<boolean>;
-  counts: () => ReturnType<typeof prCounts>;
+  setSearchRef: (r: InputRef) => void;
+  toggleSearch: () => void;
+  refreshList: () => void;
+  listButtons: () => JSX.Element;
+  repoItems: () => PrItem[];
   filtered: () => PrItem[];
-  reposWithPrs: () => string[];
+  counts: () => ReturnType<typeof prCounts>;
   current: () => PrItem | null;
-  pickPr: (id: string | null) => void;
+  onSelect: (id: string | null) => void;
 }) {
-  const b = props.bridge;
-  const snap = () => b.prs();
-  const { filter, repoFilter, query, searchOpen, counts, filtered, reposWithPrs, current, pickPr } = props;
-  let searchRef: InputRef | undefined;
+  const snap = () => props.bridge.prs();
+  const { filter, query, searchOpen } = props;
 
   const prRow = (pr: () => PrItem) => {
-    const isSel = () => props.wide && current()?.id === pr().id;
+    const isSel = () => props.wide && props.current()?.id === pr().id;
     const conflict = () => pr().mergeable === "CONFLICTING";
+    /** The author answered a Request Changes: the next step is the review's. */
+    const pushedSince = () => pr().reviewStatus === "changes_requested" && pr().reviewStale;
+    const starred = () => prStarTasks(pr(), (id) => !!props.bridge.stars?.has(id)).on;
+    const pendingOp = () => prPending(props.bridge, pr().id);
+    const merging = () => pendingOp() === "merge";
+    const overriding = () => pendingOp() === "override";
     const statusIcon = (): { fg: string; icon: Parameters<typeof Icon>[0]["name"]; weight: number } => {
       const p = pr();
+      // Distinct scannable semantics: Approved = green, Open = blue, RC = red, Needs call = amber, Draft = grey.
       if (p.isDraft) return { fg: colors.faint, icon: "git-pr-draft", weight: 2.2 };
       if (p.reviewStatus === "approved") return { fg: colors.up, icon: "check-circle", weight: 2.5 };
       if (p.reviewStatus === "changes_requested") return { fg: colors.danger, icon: "x-circle", weight: 2.5 };
       if (p.reviewStatus === "needs_decision") return { fg: colors.warn, icon: "clock", weight: 2.35 };
-      if (p.activeTask) return { fg: colors.info, icon: "git-pr", weight: 2.3 };
-      return { fg: colors.muted, icon: "git-pr", weight: 2.2 };
+      return { fg: colors.info, icon: "git-pr", weight: 2.3 };
     };
     const rowBg = (): ViewStyle =>
       isSel()
@@ -119,7 +66,7 @@ export function PrList(props: {
         testID={`pr-row-${pr().repo.replace("/", "-")}-${pr().number}`}
         accessibilityLabel={`${pr().repo}#${pr().number} ${cleanTitle(pr().title)}`}
         accessibilityState={{ selected: isSel() }}
-        onPress={() => pickPr(pr().id)}
+        onPress={() => props.onSelect(pr().id)}
         hoverStyle={isSel() ? undefined : { backgroundColor: alpha(colors.text, isDark() ? 0.045 : 0.03) }}
         activeStyle={{ backgroundColor: alpha(colors.text, isDark() ? 0.12 : 0.085) }}
         focusVisibleStyle={focusRing()}
@@ -133,15 +80,18 @@ export function PrList(props: {
           marginVertical: 2,
           borderRadius: 10,
           borderCurve: "continuous",
+          opacity: pendingOp() ? 0.72 : 1,
           cursor: "default",
-          transitionProperty: "background-color",
+          transitionProperty: "background-color, opacity",
           transitionDuration: reduceMotion() ? 0 : duration.quick,
           ...rowBg(),
         }}
       >
-        {/* Crisp 14px bold hollow-ring status icon (CircleCheck / CircleX / Clock / GitPR) */}
+        {/* Crisp 14px bold hollow-ring status icon, or live spinner while merging / updating review on GitHub */}
         <View style={{ marginTop: 2.5, flexShrink: 0 }}>
-          <Icon name={statusIcon().icon} size={14} weight={statusIcon().weight} tint={statusIcon().fg} />
+          <If when={!!pendingOp()} else={<Icon name={statusIcon().icon} size={14} weight={statusIcon().weight} tint={statusIcon().fg} />}>
+            <Spinner size={14} tint={merging() ? colors.up : colors.warn} />
+          </If>
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
           <Text
@@ -156,43 +106,91 @@ export function PrList(props: {
             {cleanTitle(pr().title)}
           </Text>
 
-          {/* Quiet metadata + compact exception micro-icons */}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {/* Quiet metadata + uniform 12px exception micro-icons */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 15 }}>
             <Text
               style={{
                 flex: 1,
                 minWidth: 0,
                 fontSize: 11.5,
+                lineHeight: 15,
                 color: colors.faint,
                 fontVariant: ["tabular-nums"],
                 numberOfLines: 1,
               }}
             >
-              {`${shortRepoName(pr().repo)}#${pr().number} · ${agoShort(pr().updatedAt)}`}
+              {`#${pr().number} · ${pr().author} · ${agoShortSafe(pr().updatedAt)}`}
             </Text>
-            <If when={!!pr().activeTask}>
-              <Indicator status="running" />
-            </If>
-            <If when={conflict()}>
-              <Icon name="alert-triangle" size={13} tint={colors.warn} />
-            </If>
-            <If when={pr().risks.perfRegression}>
-              <Icon name="gauge" size={13} tint={colors.danger} />
-            </If>
-            <If when={pr().risks.apiChange}>
-              <Icon name="shield-alert" size={13} tint={colors.warn} />
-            </If>
-            <If when={isStaleRc(pr())}>
-              <Icon name="clock" size={13} tint={colors.danger} />
-            </If>
-            <If when={prStarTasks(pr(), (id) => !!b.stars?.has(id)).on}>
-              <View testID={`pr-row-star-${pr().number}`}><Icon name="star-filled" size={12} tint={starColor()} /></View>
+            <If when={!!pendingOp() || !!pr().merge || pr().activeTask?.state === "active" || conflict() || pr().risks.perfRegression || pr().risks.apiChange || isStaleRc(pr()) || pushedSince() || starred()}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5, height: 15, flexShrink: 0 }}>
+                <If when={merging()}>
+                  <Text testID={`pr-row-merging-${pr().number}`} style={{ fontSize: 11, fontWeight: "600", color: colors.up }}>
+                    {mergeLabel(pr())}
+                  </Text>
+                </If>
+                <If when={pr().merge?.state === "held" && !pendingOp()}>
+                  <Text testID={`pr-row-held-${pr().number}`} style={{ fontSize: 11, fontWeight: "600", color: colors.warn }}>
+                    {L("Not merged", "未合并")}
+                  </Text>
+                </If>
+                <If when={overriding()}>
+                  <Text testID={`pr-row-overriding-${pr().number}`} style={{ fontSize: 11, fontWeight: "600", color: colors.warn }}>
+                    {L("Updating…", "更新中…")}
+                  </Text>
+                </If>
+                <If when={!pendingOp() && !pr().merge && pr().activeTask?.state === "active"}>
+                  <Spinner size={11} tint={colors.info} />
+                </If>
+                <If when={pushedSince() && !pendingOp()}>
+                  <Text testID={`pr-row-pushed-${pr().number}`} style={{ fontSize: 11, fontWeight: "600", color: colors.info }}>
+                    {L("New commits", "有新提交")}
+                  </Text>
+                </If>
+                <If when={conflict() && !merging()}>
+                  <Icon name="alert-triangle" size={12} weight={2} tint={colors.warn} />
+                </If>
+                <If when={pr().risks.perfRegression}>
+                  <Icon name="gauge" size={12} weight={2} tint={colors.danger} />
+                </If>
+                <If when={pr().risks.apiChange}>
+                  <Icon name="shield-alert" size={12} weight={2} tint={colors.warn} />
+                </If>
+                <If when={isStaleRc(pr())}>
+                  <Icon name="clock" size={12} weight={2} tint={colors.danger} />
+                </If>
+                <If when={starred()}>
+                  <View testID={`pr-row-star-${pr().number}`}><Icon name="star-filled" size={12} tint={starColor()} /></View>
+                </If>
+              </View>
             </If>
           </View>
         </View>
       </View>
     );
   };
+
+  const agoShortSafe = (iso: string | undefined) => {
+    if (!iso) return "";
+    const ms = Date.now() - Date.parse(iso);
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    const min = Math.floor(ms / 60_000);
+    if (min < 1) return L("just now", "刚刚");
+    if (min < 60) return L(`${min}m`, `${min}分钟前`);
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return L(`${hr}h`, `${hr}小时前`);
+    return L(`${Math.floor(hr / 24)}d`, `${Math.floor(hr / 24)}天前`);
+  };
+
+  const repoMenu = (align: "start" | "center", trigger: JSX.Element) => (
+    <PrRepoMenu
+      repos={props.reposList()}
+      active={props.activeRepo()}
+      snap={snap()}
+      pickRepo={props.pickRepo}
+      align={align}
+      trigger={trigger}
+    />
+  );
 
   const listColumn = () => (
     <View
@@ -209,65 +207,103 @@ export function PrList(props: {
     >
       {/* Compact filter + repo/search toolbar — zero redundant summary noise */}
       <View style={{ paddingHorizontal: 12, paddingTop: 12, paddingBottom: 8, gap: 8 }}>
-        {/* Nex-style Liquid Glass capsule Segmented TabBar */}
+        {/* Nex-style Liquid Glass capsule Segmented TabBar (Ready first, remembers last tab) */}
         <Segmented<PrFilter>
           fill
           accessibilityLabel={L("Filter pull requests", "筛选 PR")}
           value={filter()}
-          onChange={filter.set}
+          onChange={(v) => props.pickFilter(v as PrFilter)}
           options={[
-            { value: "all", label: L("All", "全部"), count: counts().total, testID: "prs-filter-all" },
-            { value: "ready", label: L("Ready", "可合并"), count: counts().ready, testID: "prs-filter-ready" },
-            { value: "conflicts", label: L("Conflicts", "冲突"), count: counts().conflicts, testID: "prs-filter-conflicts" },
-            { value: "stale_rc", label: L("Stale", "滞留"), count: counts().staleRc, testID: "prs-filter-stale" },
+            { value: "ready", label: L("Ready", "可合并"), count: props.counts().ready, testID: "prs-filter-ready" },
+            { value: "conflicts", label: L("Conflicts", "冲突"), count: props.counts().conflicts, testID: "prs-filter-conflicts" },
+            { value: "changes", label: L("To fix", "待修改"), count: props.counts().changes, testID: "prs-filter-changes" },
+            { value: "pending", label: L("Review", "待审"), count: props.counts().pending, testID: "prs-filter-pending" },
           ]}
         />
 
-        {/* Single compact row: repo links on the left, search + refresh icons on the right */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 26 }}>
-          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 2 }}>
-            <If when={reposWithPrs().length > 1 || !!repoFilter()}>
-              <RepoLink label={L("All", "全部")} active={repoFilter() === ""} onPress={() => repoFilter.set("")} />
-              <Each of={reposWithPrs()} key={(r) => r}>
-                {(r) => (
-                  <RepoLink label={shortRepoName(r())} active={repoFilter() === r()} onPress={() => repoFilter.set(repoFilter() === r() ? "" : r())} />
-                )}
-              </Each>
-            </If>
-          </View>
-          <IconButton
-            testID="prs-search-toggle"
-            icon="search"
-            size="sm"
-            selected={searchOpen() || !!query()}
-            label={L("Search PRs", "搜索 PR")}
-            onPress={() => {
-              if (searchOpen() && !query()) {
-                searchOpen.set(false);
-              } else if (searchOpen()) {
-                searchRef?.focus();
-              } else {
-                searchOpen.set(true);
-                setTimeout(() => searchRef?.focus(), 20);
-              }
+        {/* Pressed and not merged yet: out of the way of what still needs a press, one tap away */}
+        <If when={props.counts().merging > 0 || filter() === "merging"}>
+          <View
+            role="button"
+            testID="prs-filter-merging"
+            accessibilityLabel={L("Pull requests being merged", "正在合并的 PR")}
+            accessibilityState={{ selected: filter() === "merging" }}
+            onPress={() => props.pickFilter(filter() === "merging" ? "ready" : "merging")}
+            hoverStyle={{ backgroundColor: alpha(colors.text, isDark() ? 0.08 : 0.05) }}
+            activeStyle={{ backgroundColor: alpha(colors.text, isDark() ? 0.12 : 0.085) }}
+            focusVisibleStyle={focusRing()}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 7,
+              height: touch ? 36 : 28,
+              paddingHorizontal: 10,
+              borderRadius: 8,
+              borderCurve: "continuous",
+              cursor: "default",
+              backgroundColor: filter() === "merging" ? tints.up : "transparent",
             }}
-          />
-          <IconButton
-            testID="prs-refresh"
-            icon="refresh"
-            size="sm"
-            label={L("Refresh PRs", "刷新 PR 列表")}
-            disabled={!!snap().refreshing}
-            onPress={() => void b.onRefresh(true)}
-          />
-        </View>
+          >
+            <Icon name="git-merge" size={13} weight={2.2} tint={colors.up} />
+            <Text style={{ flex: 1, minWidth: 0, fontSize: touch ? 14 : 12.5, fontWeight: "500", color: colors.text, numberOfLines: 1 }}>
+              {L("Noop is merging", "Noop 正在合并")}
+            </Text>
+            <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>{String(props.counts().merging)}</Text>
+          </View>
+        </If>
+
+        {/* Single compact row: per-project Dropdown Menu (no cross-repo "All" view) + search & single-repo refresh */}
+        <If when={!props.inBar}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 28 }}>
+            <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center" }}>
+              <If when={props.reposList().length > 0}>
+                {repoMenu("start", (
+                  <View
+                    role="button"
+                    testID="prs-repo-menu"
+                    accessibilityLabel={L("Switch repository", "切换项目")}
+                    hoverStyle={{ backgroundColor: colors.glassHover }}
+                    activeStyle={{ backgroundColor: colors.glassPressed }}
+                    focusVisibleStyle={focusRing()}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      height: 26,
+                      paddingLeft: 8,
+                      paddingRight: 7,
+                      borderRadius: 7,
+                      borderCurve: "continuous",
+                      backgroundColor: alpha(colors.text, isDark() ? 0.08 : 0.05),
+                      maxWidth: "100%",
+                      cursor: "default",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: "600",
+                        color: colors.text,
+                        numberOfLines: 1,
+                      }}
+                    >
+                      {props.activeRepo() ? shortRepoName(props.activeRepo()) : L("Select repo", "选择项目")}
+                    </Text>
+                    <Icon name="chevron-down" size={12} tint={colors.muted} />
+                  </View>
+                ))}
+              </If>
+            </View>
+            {props.listButtons()}
+          </View>
+        </If>
 
         {/* On-demand search field (auto-focuses when opened) */}
         <If when={searchOpen() || !!query()}>
           <SearchField
             pill
             autoFocus
-            inputRef={(r) => { searchRef = r; }}
+            inputRef={(r) => props.setSearchRef(r)}
             testID="prs-search"
             value={query()}
             onChange={query.set}
@@ -287,29 +323,36 @@ export function PrList(props: {
       {/* Virtualized PR List */}
       <List
         testID="prs-list"
-        each={filtered()}
+        each={props.filtered()}
         keyExtractor={(pr) => pr.id}
         estimatedItemSize={74}
         fadingEdgeLength={16}
         contentStyle={{ paddingTop: 2, paddingBottom: 24 }}
         style={{ flex: 1 }}
-        empty={() => (
-          <View style={{ padding: 36, alignItems: "center", gap: 10 }}>
-            <If when={snap().refreshing} else={<Icon name="git-pr" size={24} tint={colors.faint} />}>
-              <Spinner size={20} tint={colors.muted} />
-            </If>
-            <Text style={{ fontSize: 13.5, color: colors.muted, textAlign: "center", lineHeight: 20 }}>
-              {snap().refreshing
-                ? L("Fetching open pull requests…", "正在同步 GitHub PR…")
-                : snap().items.length
-                  ? L("Nothing in this view.", "当前筛选下没有 PR。")
-                  : L("No open pull requests yet. Configure GitHub repositories in Settings.", "暂无待处理 PR。可在全局设置的 GitHub 中管理关联仓库。")}
-            </Text>
-            <If when={!snap().refreshing && !snap().items.length && !!b.onOpenGithubSettings}>
-              <Button size="sm" variant="secondary" pill icon="sliders" label={L("GitHub settings…", "前往 GitHub 设置…")} onPress={() => b.onOpenGithubSettings?.()} />
-            </If>
-          </View>
-        )}
+        empty={() => {
+          const initialSyncing = () => !!snap().refreshing && props.repoItems().length === 0 && !query();
+          return (
+            <View style={{ padding: 36, alignItems: "center", gap: 10 }}>
+              <If when={initialSyncing()} else={<Icon name="git-pr" size={24} tint={colors.faint} />}>
+                <Spinner size={20} tint={colors.muted} />
+              </If>
+              <Text style={{ fontSize: 13.5, color: colors.muted, textAlign: "center", lineHeight: 20 }}>
+                {initialSyncing()
+                  ? props.activeRepo()
+                    ? L(`Fetching PRs for ${shortRepoName(props.activeRepo())}…`, `正在同步 ${shortRepoName(props.activeRepo())} 的 PR…`)
+                    : L("Fetching open pull requests…", "正在同步 GitHub PR…")
+                  : props.repoItems().length || !!query()
+                    ? L("Nothing in this view.", "当前筛选下没有 PR。")
+                    : props.activeRepo()
+                      ? L(`No open pull requests in ${shortRepoName(props.activeRepo())}.`, `${shortRepoName(props.activeRepo())} 暂无待处理 PR。`)
+                      : L("No open pull requests yet. Configure GitHub repositories in Settings.", "暂无待处理 PR。可在全局设置的 GitHub 中管理关联仓库。")}
+              </Text>
+              <If when={!initialSyncing() && !props.reposList().length && !!props.bridge.onOpenGithubSettings}>
+                <Button size="sm" variant="secondary" pill icon="sliders" label={L("GitHub settings…", "前往 GitHub 设置…")} onPress={() => props.bridge.onOpenGithubSettings?.()} />
+              </If>
+            </View>
+          );
+        }}
       >
         {(item) => prRow(item)}
       </List>

@@ -43,11 +43,13 @@ function TaskPrs(props: { hub: Hub; ids: string[]; onOpenPr?: (prId: string) => 
                 focusVisibleStyle={focusRing()}
                 style={{ minHeight: touch ? 42 : 34, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 6, borderRadius: corner.item, borderCurve: "continuous", backgroundColor: alpha(colors.text, isDark() ? 0.05 : 0.032), cursor: "default" }}
               >
-                <Icon name={statusOf(p()).icon} size={14} tint={statusOf(p()).tint} />
-                <Text style={{ flexShrink: 0, fontSize: 12.5, fontWeight: "600", color: colors.muted, fontVariant: ["tabular-nums"] }}>{`${shortRepoName(p().repo)}#${p().number}`}</Text>
-                <Text style={{ flex: 1, minWidth: 0, fontSize: 13, color: colors.text, numberOfLines: 1 }}>{p().title}</Text>
-                <Text style={{ flexShrink: 0, fontSize: 12, color: statusOf(p()).tint }}>{statusOf(p()).label}</Text>
-                <Icon name="chevron" size={13} tint={colors.faint} />
+                <View testID={`msg-pr-open-${shortRepoName(p().repo)}#${p().number}`} style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Icon name={statusOf(p()).icon} size={14} tint={statusOf(p()).tint} />
+                  <Text style={{ flexShrink: 0, fontSize: 12.5, fontWeight: "600", color: colors.muted, fontVariant: ["tabular-nums"] }}>{`${shortRepoName(p().repo)}#${p().number}`}</Text>
+                  <Text style={{ flex: 1, minWidth: 0, fontSize: 13, color: colors.text, numberOfLines: 1 }}>{p().title}</Text>
+                  <Text style={{ flexShrink: 0, fontSize: 12, color: statusOf(p()).tint }}>{statusOf(p()).label}</Text>
+                  <Icon name="chevron" size={13} tint={colors.faint} />
+                </View>
               </View>
             )}
           </Each>

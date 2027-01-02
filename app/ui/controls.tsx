@@ -235,7 +235,9 @@ export function IconButton(props: {
   const sm = () => props.size === "sm";
   // the same scale, fills, corner and press as `Button` (gpui-kit's icon-only button): a square of the size's height
   const m = () => metrics(sm());
-  const box = () => (primary() ? (touch ? 44 : 36) : m().height);
+  // The send button is a circle inside the room `size.send` takes; the press area around it lines up with the field.
+  const box = () => (primary() ? (touch ? 32 : 28) : m().height);
+  const around = () => (primary() ? (size.send - box()) / 2 : 0);
   const glyph = () => m().icon;
   const over = signal(false);
   const showTip = () => !touch && props.tooltip !== false;
@@ -251,32 +253,69 @@ export function IconButton(props: {
       onMouseEnter={() => over.set(true)}
       onMouseLeave={() => over.set(false)}
       tooltip={showTip() ? <Tooltip label={props.label} shortcut={props.shortcut} /> : undefined}
+      hitSlop={around()}
       hoverStyle={props.disabled ? undefined : primary() ? { opacity: 0.88 } : wash(fill.ghostHover)}
       activeStyle={props.disabled ? undefined : { ...(primary() ? { opacity: 0.78 } : wash(fill.ghostPress)), transform: [{ scale: give.control }] }}
-      focusVisibleStyle={focusRing()}
+      focusVisibleStyle={focusRing(0, primary())}
       style={{
         width: box(),
         height: box(),
+        margin: around(),
         flexShrink: 0,
         alignItems: "center",
         justifyContent: "center",
         borderRadius: primary() ? box() / 2 : corner.control,
-        borderCurve: "continuous",
-        borderWidth: 1,
+        borderCurve: primary() ? "circular" : "continuous",
+        borderWidth: primary() ? 0 : 1,
         borderColor: "transparent",
         opacity: props.disabled ? DISABLED : 1,
         cursor: "default",
         transitionProperty: "background-color, opacity, transform",
         transitionDuration: duration.settle,
         transitionTimingFunction: "ease-out",
-        ...(props.selected && !primary() ? wash(fill.selected) : {}),
+        ...(primary() ? { backgroundColor: colors.accentFill } : props.selected ? wash(fill.selected) : {}),
       }}
     >
       <If when={primary()} else={<Glyph name={props.icon} size={glyph()} tint={tint()} pop={props.pop !== false} />}>
-        <View style={{ width: touch ? 32 : 28, height: touch ? 32 : 28, borderRadius: touch ? 16 : 14, alignItems: "center", justifyContent: "center", backgroundColor: colors.accentFill }}>
-          <Icon name={props.icon} size={touch ? 18 : 16} tint={colors.onAccent} />
-        </View>
+        <Icon name={props.icon} size={touch ? 18 : 16} tint={colors.onAccent} />
       </If>
+    </View>
+  );
+}
+
+/**
+ * Closes a dialog or the settings, at the end of the header: a quiet filled circle. A dialog gives its first control
+ * the focus as it opens, often this one, so the ring is the keyboard's only: a click that opens the dialog shows none.
+ */
+export function CloseButton(props: { label: string; shortcut?: string; onPress: () => void; testID?: string }) {
+  return (
+    <View
+      role="button"
+      testID={props.testID}
+      accessibilityLabel={props.label}
+      onPress={() => props.onPress()}
+      tooltip={touch ? undefined : <Tooltip label={props.label} shortcut={props.shortcut} />}
+      hitSlop={(size.control - size.close) / 2}
+      hoverStyle={wash(fill.hover)}
+      activeStyle={{ ...wash(fill.press), transform: [{ scale: give.control }] }}
+      focusVisibleStyle={focusRing()}
+      style={{
+        width: size.close,
+        height: size.close,
+        flexShrink: 0,
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: size.close / 2,
+        borderWidth: 1,
+        borderColor: "transparent",
+        cursor: "default",
+        transitionProperty: "background-color, transform",
+        transitionDuration: duration.settle,
+        transitionTimingFunction: "ease-out",
+        ...wash(fill.rest),
+      }}
+    >
+      <Icon name="close" size={touch ? 16 : 14} tint={colors.text} />
     </View>
   );
 }

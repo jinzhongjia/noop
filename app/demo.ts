@@ -5,7 +5,7 @@ import { L } from "./i18n";
 import type { HubEvent, Status, TaskInfo, SettingsView } from "./hub";
 import type { Channel } from "./channels";
 import type { Hardware } from "./state/machines";
-import { sortPrs, type PrItem, type PrSnapshot } from "./prs";
+import { sortPrs, type PrActionKind, type PrItem, type PrSnapshot } from "./prs";
 
 /** normalizeUrl("demo"): the address that selects the demo. */
 export const DEMO_URL = "http://demo";
@@ -39,6 +39,8 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
   const files = new Map<string, { content: string; updated: string }>();
   const docs = new Map<string, string>();
   let demoPrs: PrItem[] = [];
+  /** As the settings list them: the page stays on its repository whatever happens to the PRs. */
+  let demoRepos: string[] = [];
   let demoPrOps: NonNullable<PrSnapshot["ops"]> = [];
   let demoSecrets: { name: string; updated: string }[] = [{ name: "DISCORD_BOT_TOKEN", updated: iso(60 * 24 * 3) }, { name: "SLACK_APP_TOKEN", updated: iso(60 * 24 * 3) }, { name: "SLACK_USER_TOKEN", updated: iso(60 * 24 * 3) }];
   const DEMO_IP = "203.0.113.7";
@@ -120,7 +122,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         number: 8625,
         url: "https://github.com/longbridge/nsh/pull/8625",
         title: "android: Skip predictive-back preview for side and top modal panels",
-        body: "Skips Android 14+ predictive-back vertical preview transform for side and top modal panels while keeping bottom sheets and centered dialogs unchanged.\n\n## Testing\n- Verified on Android 14 and Android 16 emulators.\n- Bottom sheets, cards and full-size dialogs keep the existing back preview.\n\n## Public API\nNone.",
+        body: "Skips Android 14+ predictive-back vertical preview transform for side and top modal panels while keeping bottom sheets and centered dialogs unchanged.\n\n## Motivation\nOn Android 14+ devices with predictive back gestures enabled, swiping back on a side drawer or top notification panel triggered a vertical translate preview meant only for bottom sheets. This caused clipped edges along the top status bar and awkward jumps when cancelling the gesture.\n\n## Changes\n- Check panel anchor bounds (`Edge::Bottom` vs `Edge::Left` / `Edge::Right` / `Edge::Top`) before attaching the predictive-back vertical preview interpolator.\n- Preserve existing back-gesture preview for bottom sheets, modal cards, and full-size dialogs.\n- Add unit tests covering side drawer, top sheet, bottom sheet, and medium-detent cancellation paths.\n\n## Testing\n- Verified on Android 14 (API 34) and Android 16 (API 36) emulators.\n- Confirmed bottom sheets, cards and full-size dialogs keep the existing back preview.\n\n## Public API\nNone.",
         excerpt: "Skips Android 14+ predictive-back vertical preview for side and top modal panels while preserving bottom sheets.",
         author: "H2Sxxa",
         isDraft: false,
@@ -150,9 +152,42 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
           summary: "Android 14 + 16 实机/模拟器验证通过：侧边与顶部面板不再误移，底部 Sheet 行为与 main 一致。无 Public API 变更，无性能回退。",
           matchesHead: true,
         },
-        ownerAccepted: { id: "D-0018", at: iso(25) },
         ledgerPath: "reviews/longbridge__nsh#8625.md",
+        ownerAccepted: { id: "D-0042", at: iso(40) },
         latestReview: { author: "huacnlee", state: "APPROVED", body: "✅ LGTM: verified on Android 14 & 16 emulators, no API change.", at: iso(25) },
+        discussions: [
+          {
+            id: "d-8625-1",
+            kind: "review",
+            author: "huacnlee",
+            state: "APPROVED",
+            body: "LGTM: verified on Android 14 & 16 emulators, side & top drawers stay steady during predictive back and no Public API changed.",
+            at: iso(25),
+          },
+          {
+            id: "d-8625-2",
+            kind: "comment",
+            author: "H2Sxxa",
+            body: "Updated `PanelOverlay.kt` to check panel bounds instead of role name, and added a regression test for medium-detent sheets. Ready for another look!",
+            at: iso(52),
+          },
+          {
+            id: "d-8625-3",
+            kind: "inline",
+            author: "cosformula",
+            path: "crates/nsh-android/kotlin/PanelOverlay.kt",
+            body: "Good catch checking `bounds.top` here — custom top banners also hit this branch when `role` is unset.",
+            at: iso(95),
+          },
+          {
+            id: "d-8625-4",
+            kind: "review",
+            author: "huacnlee",
+            state: "CHANGES_REQUESTED",
+            body: "Side sheet panels with custom roles are still missed by the role check. Please switch to checking the anchored edge / bounds instead.",
+            at: iso(180),
+          },
+        ],
         unresolvedThreads: 0,
         ci: {
           state: "pending",
@@ -243,7 +278,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         allowedMethods: ["squash"],
         reviewStatus: "changes_requested",
         reviewSource: "ledger",
-        reviewStale: false,
+        reviewStale: true,
         reviewedAt: iso(55),
         staleRcDays: 0,
         risks: {
@@ -262,6 +297,23 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
           matchesHead: true,
         },
         ledgerPath: "reviews/longbridge__nsh#8559.md",
+        discussions: [
+          {
+            id: "d-8559-1",
+            kind: "review",
+            author: "huacnlee",
+            state: "CHANGES_REQUESTED",
+            body: "Benchmark shows +3.2% regression in `prepare()` for inline views and +10 instructions in plain text `measure()`. Let's hoist the tight line-height guard outside the hot glyph loop.",
+            at: iso(55),
+          },
+          {
+            id: "d-8559-2",
+            kind: "comment",
+            author: "songkeys",
+            body: "Reproduced the +3.2% delta on M2 with 10k inline badges — moving the branch to paragraph setup now.",
+            at: iso(40),
+          },
+        ],
         unresolvedThreads: 1,
         ci: { state: "passed", total: 12, passed: 12, failed: 0, pending: 0, checks: [{ name: "cargo test", status: "passed" }] },
         privateReports: [
@@ -311,6 +363,23 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
           matchesHead: true,
         },
         ledgerPath: "reviews/longbridge__gpui-kit#5259.md",
+        discussions: [
+          {
+            id: "d-5259-1",
+            kind: "review",
+            author: "huacnlee",
+            state: "CHANGES_REQUESTED",
+            body: "Can we avoid adding a new `CarouselContent::spring` public method? Existing spring wrapper already covers custom physics without expanding the API surface.",
+            at: iso(60 * 24 * 11),
+          },
+          {
+            id: "d-5259-2",
+            kind: "comment",
+            author: "chrissantamaria",
+            body: "Opened this to support softer deceleration on large hero carousels. Happy to simplify if there's a preferred helper.",
+            at: iso(60 * 24 * 12),
+          },
+        ],
         unresolvedThreads: 2,
         ci: { state: "passed", total: 8, passed: 8, failed: 0, pending: 0, checks: [{ name: "cargo test", status: "passed" }] },
         privateReports: [
@@ -561,12 +630,14 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
           title: L("Review macOS secondary window vibrancy #8640", "审查 macOS 次窗口毛玻璃 #8640"),
           state: "active",
           agent: "reviewer",
+          action: "review",
           step: "Running macOS visual check…",
         },
         story: [{ at: iso(12), kind: "task", text: "Reviewer 正在 macOS 实机验证失焦渲染效果。", taskId: "T-0124" }],
         involvesMe: true,
       },
     ]);
+    demoRepos = [...new Set(demoPrs.map((x) => x.repo))];
 
     settingsView = {
       current: {},
@@ -608,6 +679,9 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
     emit({ ...at(40), from: "dev@linux-box", kind: "notice", ref: "T-0116", text: L("Fixed: the test raced the session cookie. PR #42 waits for it; 50 CI runs passed. [Report](/media/demo-report.md)", "修好了：测试和 session cookie 有竞争。PR #42 改为等待 cookie，CI 连跑 50 次全过。[报告](/media/demo-report.md)") });
     const d = cards[0];
     emit({ ...at(39), from: "hub", kind: "decision", ref: d.id, text: L(`${d.question}\n\nThe fix is small and CI is green. Recommended: A`, `${d.question}\n\n改动很小，CI 全绿。建议：A`), options: d.options });
+    emit({ ...at(30), from: "dev@linux-box", kind: "notice", text: L(
+      "Went through the open pull requests. https://github.com/longbridge/nsh/pull/8625 is approved and can be merged. https://github.com/longbridge/nsh/pull/8631 has conflicts with main, and https://github.com/longbridge/nsh/pull/8559 still slows down plain text.",
+      "看完了开放的 PR：https://github.com/longbridge/nsh/pull/8625 已通过，可以合并；https://github.com/longbridge/nsh/pull/8631 和 main 有冲突；https://github.com/longbridge/nsh/pull/8559 仍会拖慢纯文本。") });
     emit({ ...at(20), from: "hub", kind: "proposals", ref: "P-0007", text: L("Routines I could take over. Pick the ones to approve:\n1. Check broken links on the website every day\n2. Post a Friday summary of finished work", "这些例行工作我可以接手，选你要批准的：\n1. 每天检查网站死链\n2. 每周五总结完成的工作"), options: cards[1].options });
     emit({ ...at(5), from: "hub", kind: "notice", ref: "T-0117", channel: "website", text: L("Started T-0117: drafting the launch blog post.", "开始 T-0117：起草发布博客。") });
   }
@@ -634,7 +708,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
       tasks: { proposed: 0, inbox: count("inbox"), active: count("active"), blocked: 0, failed: 0, done: count("done") + 40 },
       active,
       stars: [...stars].reverse().flatMap(([id, at]) => tasks.filter((t) => t.id === id).map((t) => ({ id, title: t.title, agent: t.agent, state: t.state, updated: t.updated, starred_at: at }))),
-      recent: tasks.filter((t) => t.state === "done").sort((a, b) => String(b.updated).localeCompare(String(a.updated))),
+      recent: tasks.filter((t) => t.state === "done" || t.state === "discussion").sort((a, b) => String(b.updated).localeCompare(String(a.updated))),
       decisions: cards.filter((c) => c.open).map(({ id, kind, question, held, task }) => ({ id, kind, question, held, ...(task ? { task } : {}) })),
       hosts: [
         host("studio", "macos", "arm64", ["claude", "codex", "opencode"], { hw: { model: "Mac Studio", chip: "Apple M4 Max" }, cores: 16, gb: 64, cpu: 31, free: 46, lan: "192.168.1.10", primary: true }),
@@ -645,13 +719,6 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
       away: [{ host: "rack-01", caps: ["os:linux", "arch:x64"], seen: iso(60 * 7), os: "linux", arch: "x64", hw: { chip: "AMD EPYC 4464P 12-Core Processor", chassis: 23 } }],
       hub: { online: true, seen: iso(0) },
     };
-  }
-
-  /** The PR snapshot, with the default merge method the settings page saved. */
-  function prSnapshot(): PrSnapshot {
-    const saved = (settingsView?.current as { github?: { default_merge_method?: string } } | undefined)?.github?.default_merge_method;
-    const defaultMergeMethod = saved === "merge" || saved === "rebase" || saved === "squash" ? saved : "squash";
-    return { items: demoPrs, repos: [...new Set(demoPrs.map((x) => x.repo))], updatedAt: iso(0), defaultMergeMethod, ops: demoPrOps };
   }
 
   function channelsView(): { channels: Channel[] } {
@@ -750,24 +817,52 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         return ok({ events: events.filter((e) => !since || e.ts > since).slice(-300) });
       }
       case "GET /api/status": return ok(status());
-      case "GET /api/prs": return ok(prSnapshot());
+      case "GET /api/prs": {
+        const repos = demoRepos;
+        const repoUpdatedAt = Object.fromEntries(repos.map((r) => [r, iso(0)]));
+        return ok({
+          items: demoPrs.map((x) => (x.detailFetchedAt ? x : { ...x, detailFetchedAt: iso(0) })),
+          repos,
+          updatedAt: iso(0),
+          repoUpdatedAt,
+          defaultMergeMethod: "squash",
+          ops: demoPrOps,
+        } satisfies PrSnapshot);
+      }
       case "POST /api/prs/refresh": {
-        const snap = prSnapshot();
+        const repos = demoRepos;
+        const repoUpdatedAt = Object.fromEntries(repos.map((r) => [r, iso(0)]));
+        const snap: PrSnapshot = {
+          items: demoPrs.map((x) => (x.detailFetchedAt ? x : { ...x, detailFetchedAt: iso(0) })),
+          repos,
+          updatedAt: iso(0),
+          repoUpdatedAt,
+          defaultMergeMethod: "squash",
+          ops: demoPrOps,
+        };
         push({ $prs: snap });
         return ok(snap);
+      }
+      case "POST /api/prs/detail": {
+        const prId = `${String(b.repo ?? "").toLowerCase()}#${Number(b.number)}`;
+        const hit = demoPrs.find((x) => x.id === prId);
+        if (!hit) return notFound;
+        return ok({ ok: true, item: { ...hit, detailFetchedAt: iso(0) } });
       }
       case "POST /api/prs/merge": {
         const prId = `${String(b.repo ?? "").toLowerCase()}#${Number(b.number)}`;
         const hit = demoPrs.find((x) => x.id === prId);
         if (!hit) return { status: 400, data: { error: "PR not found" } };
-        if (hit.mergeable === "CONFLICTING") return { status: 400, data: { error: L("PR has merge conflicts.", "该 PR 存在代码冲突。") } };
-        const pinned = String(b.headSha ?? "").toLowerCase();
-        const live = hit.headSha.toLowerCase();
-        if (!pinned || !(live.startsWith(pinned) || pinned.startsWith(live))) return { status: 400, data: { error: L("The PR head changed; refresh and review again.", "PR 的 head 已变化，请刷新后重新确认。") } };
+        if (hit.mergeable === "CONFLICTING") {
+          const note = L("An agent is resolving the conflicts", "Agent 正在解决冲突");
+          demoPrs = demoPrs.map((x) => (x.id === prId ? { ...x, merge: { state: "resolving", note, at: iso(0) } } : x));
+          push({ $prs: { items: demoPrs, repos: demoRepos, updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+          return ok({ ok: true, waiting: true, message: `${prId}: ${note}` });
+        }
         demoPrs = demoPrs.filter((x) => x.id !== prId);
         const msg = L(`Merged ${prId} (${String(b.method ?? "squash")})`, `已合并 ${prId}（${String(b.method ?? "squash")}）`);
         demoPrOps = [{ id: `merge:${prId}`, prId, kind: "merge" as const, state: "done" as const, message: msg, at: iso(0) }, ...demoPrOps].slice(0, 10);
-        push({ $prs: prSnapshot() });
+        push({ $prs: { items: demoPrs, repos: demoRepos, updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
         say({ from: "hub", kind: "notice", text: `🔀 ${msg} — ${hit.title}` });
         return ok({ ok: true, message: msg });
       }
@@ -778,7 +873,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         demoPrs = demoPrs.map((x) => (x.id === prId ? { ...x, title } : x));
         const msg = L(`Updated title for ${prId}`, `已更新 ${prId} 标题`);
         demoPrOps = [{ id: `title:${prId}:${Date.now()}`, prId, kind: "action" as const, state: "done" as const, message: msg, at: iso(0) }, ...demoPrOps].slice(0, 10);
-        push({ $prs: prSnapshot() });
+        push({ $prs: { items: demoPrs, repos: demoRepos, updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
         return ok({ ok: true, title, message: msg });
       }
       case "POST /api/prs/override": {
@@ -787,21 +882,44 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         const reason = String(b.reason ?? "").trim();
         demoPrs = sortPrs(demoPrs.map((x) => x.id !== prId ? x : {
           ...x,
-          ownerAccepted: undefined,
           reviewStatus: nextStatus,
           reviewSource: "owner",
+          ownerAccepted: undefined,
           reviewStale: false,
           staleRcDays: 0,
           ledger: { date: iso(0).slice(0, 10), headSha: x.headSha.slice(0, 9), verdict: nextStatus === "approved" ? "approve" : "changes_requested", summary: reason || `Owner override: ${nextStatus}`, ownerOverride: true, matchesHead: true },
         }));
+        const fixing = nextStatus === "changes_requested" && b.dispatchFix === true;
+        const pr = demoPrs.find((x) => x.id === prId);
+        const id = pr?.activeTask?.action === "fix_review" ? pr.activeTask.id : `T-${String(++taskSeq).padStart(4, "0")}`;
+        if (fixing && pr && pr.activeTask?.id !== id) {
+          const title = L(`Make the requested changes on ${prId}`, `按意见修改 ${prId}`);
+          tasks.unshift({ id, title, agent: "dev", state: "active", host: "linux-box", created: iso(0), started: iso(0), updated: iso(0), cli: "claude", activity: { at: iso(0), step: "gh pr diff", steps: 1 } });
+          demoPrs = demoPrs.map((x) => (x.id === prId ? { ...x, activeTask: { id, title, state: "active", agent: "dev", action: "fix_review", step: "gh pr diff" } } : x));
+          pushStatus();
+        }
         const msg = nextStatus === "approved" ? L(`Marked ${prId} as Approved`, `已将 ${prId} 改为 Approved`) : L(`Marked ${prId} as Request Changes`, `已将 ${prId} 改为 Request Changes`);
         demoPrOps = [{ id: `override:${prId}:${Date.now()}`, prId, kind: "override" as const, state: "done" as const, message: msg, at: iso(0) }, ...demoPrOps].slice(0, 10);
-        push({ $prs: prSnapshot() });
-        return ok({ ok: true, message: msg });
+        push({ $prs: { items: demoPrs, repos: demoRepos, updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+        return ok({ ok: true, message: msg, ...(fixing ? { taskId: id } : {}) });
       }
       case "POST /api/prs/action": {
         const prId = `${String(b.repo ?? "").toLowerCase()}#${Number(b.number)}`;
         const action = String(b.action ?? "review");
+        if (action === "cancel_merge") {
+          demoPrs = demoPrs.map((x) => (x.id === prId ? { ...x, merge: undefined } : x));
+          push({ $prs: { items: demoPrs, repos: demoRepos, updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+          return ok({ ok: true, taskId: "", message: L(`Merge of ${prId} canceled`, `已取消合并 ${prId}`) });
+        }
+        if (action === "custom") { // the owner writes in the PR's conversation: a task that holds the discussion, answered there
+          const id = `T-${String(++taskSeq).padStart(4, "0")}`, pr = demoPrs.find((x) => x.id === prId), title = `${prId} ${pr?.title ?? ""}`.trim();
+          tasks.push({ id, title, agent: "lead", state: "discussion", request: String(b.note ?? ""), created: iso(0), updated: iso(0), finished: iso(0) });
+          demoPrs = demoPrs.map((x) => (x.id !== prId ? x : { ...x, linkedTasks: [{ id, title, state: "discussion", agent: "lead", updatedAt: iso(0) }, ...(x.linkedTasks ?? [])] }));
+          push({ $prs: { items: demoPrs, repos: demoRepos, updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
+          pushStatus();
+          work(say({ from: "owner", kind: "owner", ref: id, thread: true, text: String(b.note ?? "") }));
+          return ok({ ok: true, taskId: id, message: L(`In ${id}`, `在 ${id} 里讨论`) });
+        }
         const id = `T-${String(++taskSeq).padStart(4, "0")}`;
         const hit = demoPrs.find((x) => x.id === prId);
         const title = action === "resolve_conflict" || action === "resolve_conflict_and_merge"
@@ -810,10 +928,11 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
             ? L(`Follow up stale RC ${prId}`, `跟进滞留 RC ${prId}`)
             : L(`Review ${prId}`, `审查 ${prId}`);
         tasks.unshift({ id, title, agent: "dev", state: "active", host: "linux-box", created: iso(0), started: iso(0), updated: iso(0), cli: "claude", activity: { at: iso(0), step: "git merge origin/main", steps: 1 } });
-        demoPrs = demoPrs.map((x) => x.id !== prId ? x : { ...x, activeTask: { id, title, state: "active", agent: "dev", step: "git merge origin/main" } });
+        demoPrs = demoPrs.map((x) => x.id !== prId ? x : { ...x, activeTask: { id, title, state: "active", agent: "dev", action: action as PrActionKind, step: "git merge origin/main" },
+          ...(action === "resolve_conflict_and_merge" ? { merge: { state: "resolving" as const, note: L("An agent is resolving the conflicts", "Agent 正在解决冲突"), at: iso(0), taskId: id } } : {}) });
         const msg = L(`Dispatched ${id}`, `已派发任务 ${id}`);
         demoPrOps = [{ id: `action:${prId}:${Date.now()}`, prId, kind: "action" as const, state: "done" as const, message: msg, taskId: id, at: iso(0) }, ...demoPrOps].slice(0, 10);
-        push({ $prs: prSnapshot() });
+        push({ $prs: { items: demoPrs, repos: demoRepos, updatedAt: iso(0), defaultMergeMethod: "squash", ops: demoPrOps } });
         pushStatus();
         return ok({ ok: true, taskId: id, message: msg });
       }
@@ -822,7 +941,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         const prior = b.client_id ? events.find((e) => e.client_id === b.client_id) : undefined;
         if (prior) return ok(prior);
         const ev = say({ from: "owner", kind: "owner", text, ...(b.reply_to ? { ref: String(b.reply_to) } : {}), ...(b.client_id ? { client_id: String(b.client_id) } : {}),
-          ...(Array.isArray(b.attachments) && b.attachments.length ? { attachments: b.attachments as string[] } : {}), ...(b.thread ? { thread: true } : {}), ...(b.channel ? { channel: String(b.channel) } : {}) });
+          ...(Array.isArray(b.attachments) && b.attachments.length ? { attachments: b.attachments as string[] } : {}), ...(b.thread ? { thread: true } : {}), ...(b.thread && b.act ? { act: true } : {}), ...(b.channel ? { channel: String(b.channel) } : {}) });
         work(ev);
         return ok(ev);
       }

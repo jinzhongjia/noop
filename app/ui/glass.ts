@@ -246,6 +246,16 @@ export function toastGlassSurface(radius = 12): ViewStyle {
   };
 }
 
+
+/**
+ * What a form's system sheet draws over its own background. From iOS 26 a sheet below full height is Liquid Glass, which
+ * an opaque fill hides: only a wash goes over it, which keeps the page behind from reading through the fields. At full
+ * height, and on earlier iOS, the system's sheet is opaque, and so is this.
+ */
+export function sheetWash(full: boolean): ViewStyle {
+  return { backgroundColor: isLiquidIos && !full ? alpha(colors.popover, isDark() ? 0.6 : 0.5) : colors.popover };
+}
+
 /** What a button is for; it decides the color of its glass. */
 type GlassButton = "primary" | "success" | "secondary" | "outline" | "ghost" | "danger" | "tinted";
 

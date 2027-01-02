@@ -1,4 +1,4 @@
-import { cleanup, Clipboard, createAnimatedValue, effect, Image, platform, reduceMotion, signal, Text, token, untracked, View, windowSize } from "nsh";
+import { cleanup, Clipboard, computed, createAnimatedValue, effect, Image, platform, reduceMotion, signal, Text, token, untracked, View, windowSize } from "nsh";
 import type { Signal, ViewStyle } from "nsh";
 import { alpha, Badge, Button, cardFill, colors, font, glass, Icon, IconButton, leading, radius, size, touch } from "../ui";
 import { windowMaterial } from "../ui/chrome";
@@ -8,11 +8,12 @@ import { answerOf, choicesOf, choiceLabel, isAsk, isHub, recommended, TAGS, time
 import { displayName } from "../identity";
 import { hasUi } from "../genui";
 import { MediaRow } from "../media/Attachments";
-import { Rich, answersOf, firstLine, type RichEnv, type UiHost } from "../markdown/Rich";
+import { linkRepoRefs, Rich, answersOf, firstLine, type RichEnv, type UiHost } from "../markdown/Rich";
 import type { Docs } from "../docs/DocReader";
 import { SecurityCard, isSecurity } from "./SecurityCard";
 import { STATE_OF, taskOf } from "../tasks/task-meta";
 import type { Hub } from "../net/hub-client";
+import { PrRows, type PrRowsHost } from "../prs/PrRows";
 
 /** Messages the hub just confirmed: a quiet check beside their timestamp fades away. */
 export function createSentChecks() {
@@ -347,6 +348,8 @@ export function Message(props: {
   /** Memoized per-ref context and task lookup computed once by the chat view. */
   aboutContexts?: () => Map<string, string>;
   tasksById?: () => Map<string, TaskInfo>;
+  /** Pull request rows the app draws under a reply that names them. */
+  prHost?: PrRowsHost;
 }) {
   const e = props.event;
   const ask = isAsk(e);
@@ -368,6 +371,7 @@ export function Message(props: {
     const shared = props.aboutContexts?.().get(e.ref) ?? props.hub.events().filter((x) => x.ref === e.ref && x.id !== e.id).map((x) => x.text).join("\n");
     return [...(e.options ?? []), shared].filter(Boolean).join("\n");
   };
+  const prIds = computed(() => (ask || isHub(e.from) ? [] : linkedPrRefs(e.text, about)));
   const body = (
     <View selectable style={{ gap: 10 }}>
       <Rich env={props.env} text={ask ? e.text.replace(/\n*^(?:建议：|Recommended: ).*$/m, "").trimEnd() : e.text} muted={e.kind === "system" && isHub(e.from)} context={about()} ui={ui} />
@@ -481,6 +485,9 @@ export function Message(props: {
         <If when={props.taskRef && replyable ? (props.tasksById?.().get(e.ref!) ?? taskOf(props.hub, e.ref!)) : null}>
           {(t) => <TaskRefLine id={e.ref!} title={t().title} state={t().state} env={props.env} />}
         </If>
+        <If when={!!props.prHost && prIds().length}>
+          <PrRows host={props.prHost!} ids={prIds()} />
+        </If>
         <If when={touch && e.text.trim()}>
           <MsgActions id={e.id} text={e.text} show={() => touch || over()} unread={props.unread} onToggleRead={props.onToggleRead} onReply={e.ref && !(ask && !done()) ? () => props.onReply(e.ref!, replyable ? firstLine(e.text) : undefined) : undefined} />
         </If>
@@ -502,4 +509,12 @@ export function TaskRefLine(props: { id: string; title: string; state?: string; 
       </If>
     </View>
   );
+}
+
+
+/** The GitHub links of a message as it shows them, a bare "#747" included, as PR ids ("owner/repo#747"), each once. */
+function linkedPrRefs(text: string, context: () => string): string[] {
+  if (!/#\d|github\.com\//.test(text)) return [];
+  const linked = linkRepoRefs(text, /#\d/.test(text) ? context() : "");
+  return [...new Set([...linked.matchAll(/https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:pull|issues)\/(\d+)/g)].map((m) => `${m[1]}#${m[2]}`.toLowerCase()))];
 }

@@ -8,7 +8,7 @@ const pr = {
   id: "acme/web#7", repo: "acme/web", number: 7, url: "https://github.com/acme/web/pull/7", title: "Fix login", body: "", excerpt: "", author: "me", isDraft: false,
   createdAt: at(80), updatedAt: at(20), baseRef: "main", headRef: "agent/T-0005-login", headSha: "aaaa", additions: 1, deletions: 1, changedFiles: 1, mergeable: "MERGEABLE",
   allowedMethods: ["squash"], reviewStatus: "approved", reviewSource: "github", reviewStale: false, staleRcDays: 0, risks: { apiChange: false, perfRegression: false },
-  unresolvedThreads: 0, ci: { state: "none", total: 0, passed: 0, failed: 0, pending: 0, checks: [] }, involvesMe: true,
+  unresolvedThreads: 0, ci: { state: "none", total: 0, passed: 0, failed: 0, pending: 0, checks: [] }, involvesMe: true, detailFetchedAt: at(1),
   linkedTasks: [{ id: "T-0005", title: done.title, state: "done", agent: "lead" }],
 };
 const start = (o: { pr?: unknown; status?: unknown; star?: (r: { body?: string | null }) => { status?: number; body: unknown } }) => open("./App.tsx", {
@@ -21,7 +21,7 @@ const start = (o: { pr?: unknown; status?: unknown; star?: (r: { body?: string |
     [`GET ${url}/api/status`]: { body: o.status ?? empty },
     [`GET ${url}/api/channels`]: { body: { channels: [] } },
     [`GET ${url}/api/prs`]: { body: { items: [o.pr ?? pr], repos: ["acme/web"], updatedAt: at(1), ops: [] } },
-    [`GET ${url}/api/tasks/get`]: {
+    [`GET ${url}/api/tasks/get?*`]: {
       body: {
         ...done,
         request: "Please fix the login page",
@@ -81,6 +81,19 @@ test("a task's page lists its pull requests: the open one that names it, and the
   await app.waitFor("id:task-pr-acme/web#12");
   await app.press("id:task-pr-open-web#7");
   await app.waitFor("id:pr-detail-title");
+});
+
+test("a pull request shows the whole conversation of its task: the request, what was said, its files and the result", async () => {
+  const app = await start({});
+  await app.press("id:sidebar-prs");
+  await app.waitFor("text:Fix login");
+  await app.press("text:Fix login");
+  await app.press("id:pr-tab-chat");
+  await app.waitFor("id:pr-chat-task-title");
+  await app.waitFor("text:Please fix the login page");
+  await app.waitFor("text:Found the cause.");
+  await app.waitFor("id:pr-chat-doc-report.md");
+  await app.waitFor("text:The login page works again.");
 });
 
 test("a pull request's star is its task's: the press stars the task, and the list of stars shows that task", async () => {

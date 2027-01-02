@@ -13,7 +13,8 @@ export type Route =
   | { name: "routine"; routine: string }
   | { name: "rules" }
   | { name: "tasks" }
-  | { name: "prs"; prId?: string }
+  | { name: "prs" }
+  | { name: "pr"; id: string }
   | { name: "reports" }
   | { name: "doc"; path: string };
 export const CHANNEL: Route = { name: "channel" };

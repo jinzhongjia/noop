@@ -6,7 +6,7 @@ import { colors, finish, motion, toneColor, type Tone } from "./theme";
 
 export * from "./theme";
 export { Segmented } from "./segmented";
-export { follow, Spinner } from "./feedback";
+export { follow, Spinner, ThinkingDots } from "./feedback";
 export * from "./popup";
 export * from "./data-table";
 export * from "./slider";
@@ -362,4 +362,5 @@ export { Tooltip, TooltipContent } from "./tooltip";
 export * from "./tokens";
 export * from "./glass";
 export * from "./controls";
+export * from "./form-sheet";
 export * from "./page";

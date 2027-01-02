@@ -26,6 +26,14 @@ export type HubEvent = {
   withdrawn?: string;
   /** A hub housekeeping notice about changed team settings: hidden from the chat and never counted unread. */
   settings_updated?: boolean;
+  /** The owner's message this answers (its id). */
+  re?: string;
+  /** With an answer in a discussion: what the team could do about it. Sent back with `act`, it is done. */
+  proposal?: string;
+  /** The owner's message is an agreed order, not something to talk about. */
+  act?: boolean;
+  /** An answer is being prepared; the event with the same `re` replaces it. */
+  thinking?: boolean;
 };
 
 /** A security alert's parts: its facts as label and value, the raw User-Agent behind the device, what to do. */
@@ -136,6 +144,8 @@ export type TaskInfo = {
   steps?: { day?: string; time?: string; host?: string; kind?: string; text: string }[];
   /** The pull requests it worked on ("owner/repo#12"). */
   prs?: string[];
+  /** What was discussed about it, from its file: the feed only holds the newest messages. */
+  discussions?: { ts: string; question?: string; answer?: string; proposal?: string; decision?: string }[];
 };
 /** A task the owner starred; `state` is missing when its file is gone. */
 export type StarredTask = { id: string; title: string; agent?: string; state?: string; updated?: string; starred_at: string };

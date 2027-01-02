@@ -1,9 +1,9 @@
-import { effect, lifecycle, signal, untracked } from "nsh";
+import { effect, lifecycle, signal, Storage, untracked } from "nsh";
 import { L } from "../i18n";
 import { type Attachment, type HubEvent, merge, type SettingsView, type Status, wsUrl } from "../hub";
 import { type PrSnapshot } from "../prs";
 import { createStars } from "../state/stars";
-import { hubFetch, openSocket, type Socket } from "../demo";
+import { hubFetch, isDemo, openSocket, type Socket } from "../demo";
 import { type Config, ipBlocked } from "../state/prefs";
 
 export type Conn = "connecting" | "live" | "offline" | "unauthorized" | "blocked";
@@ -26,6 +26,9 @@ export function createHub(cfg: Config) {
   const events = signal<HubEvent[]>([]);
   const status = signal<Status | null>(null);
   const prs = signal<PrSnapshot>({ items: [], repos: [], updatedAt: "", ops: [] });
+  const prsCacheKey = `hub.prs.cache:${cfg.url}`;
+  const pendingPrOps = signal<Record<string, { kind: "merge" | "override"; at: number; opId?: string }>>({});
+  const prOpSettled = signal<{ prId: string; kind: "merge" | "override"; ok: boolean; gone?: boolean; message: string; at: number } | null>(null);
   const conn = signal<Conn>("connecting");
   const blockedIp = signal("");
   const loaded = signal(false);
@@ -38,6 +41,105 @@ export function createHub(cfg: Config) {
   let lastFrame = 0;
   let statusFetchedAt = 0, prsFetchedAt = 0;
   let statusLoading = false, prsLoading = false;
+  const detailInflight = new Set<string>();
+  let prsTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Presses the host has answered for, or has not in time, no longer hold their PR. */
+  function settlePrOps(next: PrSnapshot) {
+    const pending = untracked(pendingPrOps);
+    const ids = Object.keys(pending);
+    if (!ids.length) return;
+    const nowMs = Date.now();
+    let changed = false;
+    const remaining = { ...pending };
+    for (const id of ids) {
+      const entry = pending[id];
+      const op = (next.ops ?? []).find((o) =>
+        o.prId === id && o.kind === entry.kind
+        && (entry.opId ? o.id === entry.opId : (Date.parse(o.at) || 0) >= entry.at - 5_000),
+      );
+      const gone = !next.items.some((x) => x.id === id);
+      if (op?.state === "error") {
+        delete remaining[id];
+        changed = true;
+        prOpSettled.set({ prId: id, kind: entry.kind, ok: false, message: op.message || L("Operation failed.", "操作失败。"), at: nowMs });
+      } else if (op?.state === "done" || (entry.kind === "merge" && gone)) {
+        delete remaining[id];
+        changed = true;
+        prOpSettled.set({
+          prId: id,
+          kind: entry.kind,
+          ok: true,
+          gone,
+          message: op?.message || (entry.kind === "merge" ? L(`Merged ${id}`, `已合并 ${id}`) : L(`Updated ${id}`, `已更新 ${id}`)),
+          at: nowMs,
+        });
+      } else if (nowMs - entry.at > 90_000 && entry.kind === "merge" && next.items.some((x) => x.id === id && x.merge)) {
+        delete remaining[id];
+        changed = true;
+      } else if (nowMs - entry.at > 90_000) {
+        delete remaining[id];
+        changed = true;
+        prOpSettled.set({
+          prId: id,
+          kind: entry.kind,
+          ok: false,
+          message: entry.kind === "merge"
+            ? L(`Merge timed out for ${id}. Check host status or refresh.`, `${id} 合并超时，请检查主机状态或刷新确认。`)
+            : L(`Review update timed out for ${id}. Check host status or refresh.`, `${id} 状态改判超时，请检查主机状态或刷新确认。`),
+          at: nowMs,
+        });
+      }
+    }
+    if (changed) pendingPrOps.set(remaining);
+  }
+
+  function applyPrs(next: PrSnapshot, fromServer = true) {
+    if (prsTimer) { clearTimeout(prsTimer); prsTimer = undefined; }
+    if (fromServer) settlePrOps(next);
+    prs.set(next);
+    if (!isDemo(cfg.url)) {
+      try {
+        void Storage.setItem(prsCacheKey, JSON.stringify({ ...next, refreshing: false }));
+      } catch {
+        /* ignore quota / storage errors */
+      }
+    }
+  }
+
+  function markPrOpPending(prId: string, kind: "merge" | "override", opId?: string) {
+    const cur = untracked(pendingPrOps);
+    const prev = cur[prId];
+    const at = prev && prev.kind === kind ? prev.at : Date.now();
+    pendingPrOps.set({ ...cur, [prId]: { kind, at, ...(opId ? { opId } : prev?.kind === kind && prev.opId ? { opId: prev.opId } : {}) } });
+    setTimeout(() => { if (!disposed) settlePrOps(untracked(prs)); }, 91_000);
+  }
+
+  function clearPrOpPending(prId: string) {
+    const cur = untracked(pendingPrOps);
+    if (!(prId in cur)) return;
+    const next = { ...cur };
+    delete next[prId];
+    pendingPrOps.set(next);
+  }
+
+  function patchPrOptimistic(prId: string, patch: Partial<PrSnapshot["items"][number]>) {
+    const cur = untracked(prs);
+    applyPrs({ ...cur, items: cur.items.map((x) => (x.id === prId ? { ...x, ...patch } : x)) }, false);
+  }
+
+  // Local-first offline cache: show the last snapshot before the network answers.
+  if (!isDemo(cfg.url)) {
+    void Storage.getItem(prsCacheKey).then((raw) => {
+      if (disposed || !raw) return;
+      try {
+        const cached = JSON.parse(raw) as PrSnapshot;
+        if (Array.isArray(cached.items) && !untracked(prs).updatedAt) prs.set({ ...cached, refreshing: false });
+      } catch {
+        /* corrupt cache */
+      }
+    }).catch(() => {});
+  }
 
   const last = () => {
     const evs = untracked(events);
@@ -91,7 +193,7 @@ export function createHub(cfg: Config) {
       if (r.status === 401) { conn.set("unauthorized"); return; }
       if (r.ok) {
         const snap = (await r.json()) as PrSnapshot;
-        if (mine === prsEpoch) prs.set(snap);
+        if (mine === prsEpoch && (snap.updatedAt || !untracked(prs).items.length)) applyPrs(snap);
       } else if (r.status === 404) {
         prs.update((p) => ({
           ...p,
@@ -110,15 +212,26 @@ export function createHub(cfg: Config) {
     }
   }
 
-  async function refreshPrs(force = false) {
+  async function refreshPrs(force = false, repo?: string) {
+    if (prsTimer) clearTimeout(prsTimer);
     prs.update((p) => ({ ...p, refreshing: true, error: undefined }));
+    // Safety valve: never leave the UI stuck on a spinner if the primary is offline.
+    prsTimer = setTimeout(() => {
+      prsTimer = undefined;
+      if (!disposed) prs.update((p) => (p.refreshing ? { ...p, refreshing: false } : p));
+    }, 20_000);
     try {
-      const r = await hubFetch(`${cfg.url}/api/prs/refresh`, { method: "POST", headers, body: JSON.stringify({ force }) });
+      const r = await hubFetch(`${cfg.url}/api/prs/refresh`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ force, ...(repo ? { repo } : {}) }),
+      });
       if (r.ok) {
         const data = (await r.json()) as PrSnapshot & { queued?: boolean };
-        if (Array.isArray(data.items)) { prsEpoch++; prs.set(data); }
+        if (Array.isArray(data.items)) { prsEpoch++; applyPrs(data); }
         else if (!data.queued) await loadPrs();
       } else if (r.status === 404) {
+        if (prsTimer) { clearTimeout(prsTimer); prsTimer = undefined; }
         prs.update((p) => ({
           ...p,
           refreshing: false,
@@ -128,12 +241,54 @@ export function createHub(cfg: Config) {
           ),
         }));
       } else {
+        if (prsTimer) { clearTimeout(prsTimer); prsTimer = undefined; }
         const body = (await r.json().catch(() => ({}))) as { error?: string };
         prs.update((p) => ({ ...p, refreshing: false, error: body.error || `HTTP ${r.status}` }));
       }
     } catch (e) {
+      if (prsTimer) { clearTimeout(prsTimer); prsTimer = undefined; }
       prs.update((p) => ({ ...p, refreshing: false, error: e instanceof Error ? e.message : String(e) }));
     }
+  }
+
+  async function loadPrDetail(repo: string, number: number) {
+    const key = `${repo.toLowerCase()}#${number}`;
+    if (detailInflight.has(key)) return;
+    detailInflight.add(key);
+    try {
+      const r = await hubFetch(`${cfg.url}/api/prs/detail`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ repo, number }),
+      });
+      if (r.ok) {
+        const data = (await r.json()) as { item?: PrSnapshot["items"][number] };
+        if (data.item) {
+          const cur = untracked(prs);
+          applyPrs({ ...cur, items: cur.items.map((x) => (x.id === data.item!.id ? data.item! : x)) });
+        }
+      }
+    } catch {
+      /* offline or unsupported hub: keep Tier-1 data */
+    } finally {
+      setTimeout(() => detailInflight.delete(key), 15_000);
+    }
+  }
+
+  function setPrRepos(repos: string[]) {
+    const clean = [...new Set(repos.map((r) => r.trim().toLowerCase()).filter(Boolean))];
+    const allowed = new Set(clean);
+    const cur = untracked(prs);
+    const nextUpdatedAt: Record<string, string> = {};
+    for (const [k, v] of Object.entries(cur.repoUpdatedAt ?? {})) {
+      if (allowed.has(k)) nextUpdatedAt[k] = v;
+    }
+    applyPrs({
+      ...cur,
+      repos: clean,
+      items: cur.items.filter((x) => allowed.has(x.repo.toLowerCase())),
+      repoUpdatedAt: nextUpdatedAt,
+    }, false);
   }
 
   const canReconnect = () => {
@@ -171,7 +326,7 @@ export function createHub(cfg: Config) {
       try {
         const d = JSON.parse(String(m.data)) as HubEvent & { $status?: Status; $prs?: PrSnapshot };
         if (d.$status) status.set(d.$status);
-        else if (d.$prs) { prsEpoch++; prs.set(d.$prs); }
+        else if (d.$prs) { prsEpoch++; applyPrs(d.$prs); }
         else events.update((evs) => merge(evs, [d]));
       } catch {
         /* not JSON */
@@ -198,13 +353,13 @@ export function createHub(cfg: Config) {
     return ((await r.json()) as { url: string }).url;
   }
 
-  async function send(text: string, replyTo: string | null, files: Attachment[] = [], thread = false, clientId?: string, channel?: string) {
+  async function send(text: string, replyTo: string | null, files: Attachment[] = [], thread = false, clientId?: string, channel?: string, act = false) {
     const attachments: string[] = [];
     for (const f of files) attachments.push(await upload(f));
     const r = await hubFetch(`${cfg.url}/api/messages`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ text, ...(clientId ? { client_id: clientId } : {}), ...(replyTo ? { reply_to: replyTo } : {}), ...(attachments.length ? { attachments } : {}), ...(thread ? { thread } : {}), ...(channel ? { channel } : {}) }),
+      body: JSON.stringify({ text, ...(clientId ? { client_id: clientId } : {}), ...(replyTo ? { reply_to: replyTo } : {}), ...(attachments.length ? { attachments } : {}), ...(thread ? { thread } : {}), ...(act ? { act } : {}), ...(channel ? { channel } : {}) }),
     });
     if (r.status === 401) conn.set("unauthorized");
     if (!r.ok) throw new Error(L(`Send failed (${r.status})`, `发送失败（${r.status}）`));
@@ -301,8 +456,9 @@ export function createHub(cfg: Config) {
     clearInterval(pinger);
     clearTimeout(retry);
     clearTimeout(foregroundTimer);
+    if (prsTimer) clearTimeout(prsTimer);
     socket?.close();
   };
-  return { events, status, stars: createStars(status, api), prs, loadPrs, refreshPrs, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
+  return { events, status, stars: createStars(status, api), prs, pendingPrOps, prOpSettled, loadPrs, refreshPrs, loadPrDetail, setPrRepos, markPrOpPending, clearPrOpPending, patchPrOptimistic, conn, blockedIp, loaded, send, settings, api, logout, dispose, cfg };
 }
 export type Hub = ReturnType<typeof createHub>;
