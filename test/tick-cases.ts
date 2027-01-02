@@ -26,8 +26,12 @@ const setup = `
   const prompts = [], refused = [];
   mock.module("./src/runner", () => ({ ...runner, runAgent: async (_cli, prompt, _cwd, _cfg, _log, gate) => {
     prompts.push(prompt); refused.push(claudeDisallowed({}, gate).includes("Bash(cargo publish:*)"));
+    if (reply === "") return "\\n[exit 66] "; // the agent broke before it said anything
     return "\`\`\`json\\n" + JSON.stringify(reply) + "\\n\`\`\`";
   } }));
+  const notes = [];
+  const notify = { ...await import("./src/notify") };
+  mock.module("./src/notify", () => ({ ...notify, notify: async (text) => { notes.push(text); } }));
   const { tick } = await import("./src/cli");
   const cfg = { fleet: { primary: "primary" }, clis: { bun: {} } };
   const file = (dir, id) => P("tasks", dir, id + ".md");

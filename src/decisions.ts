@@ -111,7 +111,8 @@ export function parseDirectAction(input: unknown): DirectAction | null {
 }
 
 const SLOWER = /变慢|性能代价|剩余代价|slowdown|performance regression|perf regression|\bslower\b/i;
-const NOISE = /A\/A|噪声|波动|noise|main (?:against|vs\.?) main|main (?:自身|自己|对 ?main)/i;
+// "main 自比", "main 两次相差" and "误差" are how agents write it
+const NOISE = /A\/A|噪声|波动|(?<!各)自比|(?<!像素)误差[^。；\n]{0,6}\d|noise|main (?:against|vs\.?) main|main ?(?:再跑 ?\d|[测跑]两[次遍]|两[次遍](?:是|[测跑]|相?差))|两次 ?main ?相?差|main (?:自身|自己|对 ?main)/i;
 const MEMORY = /内存|\bmemory\b|\bRSS\b/i;
 const PICTURE = /\.(?:png|jpe?g|webp|gif|mp4|mov|webm)$/i;
 
@@ -443,6 +444,14 @@ export function closeDecision(id: string, answer: string, by: string, note = "")
   }
   }
   return true;
+}
+
+/** This run carries out the owner's own answer to a card: when it fails for good, they must hear that nothing happened. */
+export function ownerAnswered(task: { resumes?: string }): boolean {
+  const f = task.resumes ? P("decisions", "closed", `${task.resumes}.md`) : "";
+  if (!f || !existsSync(f)) return false;
+  const d = readDoc(f).meta;
+  return /^owner/.test(d.answered_by ?? "") && d.ignored !== "yes";
 }
 
 /** A menu task resumed by the owner's own pick: its followups are the items the owner chose, not new proposals.
