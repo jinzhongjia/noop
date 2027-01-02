@@ -80,10 +80,45 @@ test("a run answers the owner's message until one run has reported back", () => 
   expect(answersFollowUp('The body ends with "## Owner follow-up <time>".')).toBe(false);
 });
 
-test("wait_reason keeps only the five reasons and leaves wake-ups to wait_kind", () => {
+test("wait_reason keeps only the five reasons, and only time decides when the task wakes", () => {
   for (const r of WAIT_REASONS) expect(waitReason({ wait_reason: r })).toBe(r);
   expect(waitReason({ wait_reason: " Person " })).toBe("person");
   for (const bad of [undefined, "", "host", "person | ci", 3, {}]) expect(waitReason({ wait_reason: bad })).toBeUndefined();
   const wait = { wait_kind: "ci", waiting_on: "CI", wait_minutes: 20 };
-  for (const r of WAIT_REASONS) expect(waitMeta({ ...wait, wait_reason: r } as typeof wait, 0)).toEqual(waitMeta(wait, 0));
+  for (const r of WAIT_REASONS) if (r !== "time") expect(waitMeta({ ...wait, wait_reason: r }, 0)).toEqual(waitMeta(wait, 0));
+});
+
+// On 2026-12-31 six tasks that had only run out of their own time stood still for 73 hours together.
+describe("a task that only ran out of its own time", () => {
+  const now = Date.parse("2026-12-30T17:42:42Z");
+  const inMinutes = (res: Record<string, unknown>, base?: string) =>
+    (Date.parse(waitMeta({ wait_reason: "time", ...res }, now, base).wake_at ?? "") - now) / 60_000;
+  test("resumes within minutes, whatever wait_kind or wait_minutes says", () => {
+    for (const wait_kind of ["event", "human", "ci", undefined])
+      expect(inMinutes({ wait_kind, wait_minutes: 120, waiting_on: "本次运行时间用完，没有外部条件，醒来后核对老板的回答" })).toBe(5);
+  });
+  test("resumes when its check was already true at parking, and that check is dropped", () => {
+    for (const [code, wait_check] of [["0", "test $(date -u +%s) -ge 1798649400"], ["0", "true"], ["0", `test "$(gh pr view 8592 --json state -q .state)" = OPEN`], ["1", "pgrep -f T-1/size.sh"], ["1", "/usr/bin/pgrep -f T-1/size.sh"], ["1", "ps -p 123 >/dev/null"], ["1", "/bin/ps -p 123 >/dev/null"], ["1", "test ! -f /tmp/T-1/progress.md"], ["0", "! pgrep -f build.sh"]]) {
+      const res = { wait_reason: "time", wait_kind: "event", wait_check };
+      expect(waitMeta(res, now, `${code} ${wait_check}`)).toEqual({ kind: "ci", wake_at: new Date(now + 5 * 60_000).toISOString(), minutes: 5, resumes: true });
+    }
+  });
+  test("is not woken early while something it started still runs", () => {
+    for (const [code, wait_check] of [["1", "test -f /tmp/T-1/a.wasm"], ["8", "gh pr checks 322 -R o/r"], ["1", "! pgrep -f build.sh"], ["1", "grep -q END /tmp/log || ! pgrep -f build.sh"],
+      ["0", "pgrep -f 'cargo test -p a|cargo test -p b' >/dev/null 2>&1"], ["0", "/usr/bin/pgrep -f build.sh"], ["0", "systemctl --user is-active T-1-build"], ["0", "ps -p 123 &>/dev/null"], ["0", "/bin/ps -p 123 >/dev/null"], ["0", "test ! -f /tmp/a.done"], ["0", "/usr/bin/test ! -f /tmp/a.done"], ["0", "! test -e /tmp/a.done"], ["0", "[ ! -e /tmp/a.done ]"],
+      ["0", "bash -c 'ps -p 123 >/dev/null'"], ["0", "/bin/sh -c 'pgrep -f build.sh'"], ["0", "env ps -p 123"],
+      ["0", "pgrep -x rustc >/dev/null || pgrep -x cargo >/dev/null"], ["0", "test ! -f a.done && pgrep -f count.sh"], ["0", "ps aux | grep -q '[b]uild.sh'"], ["1", "test -f /tmp/up-to-date/date.done"], [undefined, "sleep 99"]])
+      for (const wait_kind of ["event", "human", "ci"]) {
+        expect(inMinutes({ wait_kind, wait_check }, code && `${code} ${wait_check}`)).toBe(120);
+        expect(waitMeta({ wait_reason: "time", wait_kind, wait_check }, now, code && `${code} ${wait_check}`)).not.toHaveProperty("resumes");
+      }
+  });
+  test("waits for a set time: wait_until, or a check on a later date", () => {
+    for (const wait_until of ["2026-12-30T18:00:00Z", "2027-01-03T00:00:00Z"]) for (const wait_kind of ["event", "human", "ci"])
+      expect(waitMeta({ wait_reason: "time", wait_kind, wait_until, wait_check: "true" }, now, "0 true")).toMatchObject({ kind: "event", wake_at: new Date(wait_until).toISOString() });
+    expect(inMinutes({ wait_kind: "event", wait_until: "2026-12-30T17:00:00Z" })).toBe(5); // already past
+    expect(inMinutes({ wait_kind: "event", wait_until: "2027-03-01" })).toBe(30 * 24 * 60); // no further than a month
+    const dated = "test $(date +%s) -ge 1799000000";
+    expect(inMinutes({ wait_kind: "event", wait_check: dated }, `1 ${dated}`)).toBe(EVENT_FALLBACK_MIN);
+  });
 });

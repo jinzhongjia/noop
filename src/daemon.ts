@@ -289,7 +289,8 @@ export function wakeParents(host: string, ready = new Set<string>()) {
       if (meta.wake_at && Date.parse(meta.wake_at) > Date.now() && !ready.has(meta.id)) continue;
       // A CI wait with a wait_check is watched by the daemon for free; waking an agent only to see "still pending" burns a
       // slot and a wake. Until its check changes, the timer is just a fallback (CHECKED_FALLBACK_MIN after parking).
-      if (!ready.has(meta.id) && meta.wait_check && meta.wait_kind !== "human") {
+      const setTime = meta.wait_reason === "time" && meta.wait_kind === "event"; // it named the time to go on (waitMeta)
+      if (!ready.has(meta.id) && meta.wait_check && meta.wait_kind !== "human" && !setTime) {
         const fallback = (Date.parse(meta.parked_at || meta.waiting_since || "") || 0) + CHECKED_FALLBACK_MIN * 60_000;
         if (fallback > Date.now()) { writeDoc(p, { ...meta, wake_at: new Date(fallback).toISOString() }, body); continue; }
       }
@@ -302,8 +303,8 @@ export function wakeParents(host: string, ready = new Set<string>()) {
         journal(host, L(`⏰ ${meta.id} retired: ${newer} waits on the same ${meta.waiting_on}`, `⏰ ${meta.id} 已退役：${newer} 在等同一件事 ${meta.waiting_on}`));
         continue;
       }
-      // Only wakes in a row without progress count toward parking it as blocked; a changed wait_check is progress and starts over.
-      const wakes = ready.has(meta.id) ? 0 : Number(meta.wakes ?? 0) + 1;
+      // Only wakes in a row without progress count toward parking it as blocked; a changed wait_check or a set time that came is progress and starts over.
+      const wakes = ready.has(meta.id) || setTime ? 0 : Number(meta.wakes ?? 0) + 1;
       if (tooManyWakes(wakes)) { // cycling without progress: stop waking it, tell the owner once what blocks it
         writeDoc(P("tasks", "blocked", `${meta.id}.md`), { ...meta, wake_at: undefined, wakes: String(wakes), status: "blocked", stuck_notified: "yes" },
           `${body}\nBlocked after ${wakes} wake-ups, still waiting on: ${meta.waiting_on ?? "?"}\n`);

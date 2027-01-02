@@ -249,6 +249,18 @@ test("routine dedupe: parked (waiting/blocked) copies never block the next run",
   expect(A.routineQueued("parked")).toBe("");
 });
 
+test("routine dedupe: a copy that goes on in a few minutes blocks the next run, one watching its own build does not", () => {
+  const park = (extra: Record<string, string>, folder = "waiting") =>
+    writeDoc(P("tasks", folder, "T-0110.md"), { id: "T-0110", source: "routine:long", wait_kind: "ci", wait_reason: "time", ...extra }, "");
+  park({});
+  expect(A.routineQueued("long")).toBe("T-0110");
+  park({ wait_check: "test -f /tmp/build.done" });
+  expect(A.routineQueued("long")).toBe("");
+  unlinkSync(P("tasks", "waiting", "T-0110.md"));
+  park({}, "blocked"); // gave up: it does not go on by itself
+  expect(A.routineQueued("long")).toBe("");
+});
+
 test("routine dedupe: a checkpointed copy that will resume still blocks the next run", () => {
   // the work-limit checkpoint parks the copy in tasks/waiting, but its pass is not finished: the daemon resumes it,
   // so a copy minted in the meantime runs the same routine twice (T-2270 + T-2274, 2026-11-21)

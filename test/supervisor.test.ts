@@ -535,6 +535,16 @@ test("CI held for approval turns a machine wait into a visible owner wait", () =
   } finally { rmSync(waiting, { force: true }); }
 });
 
+test("CI held for approval does not stop a task that only ran out of its own time (T-J1030)", () => {
+  const id = "T-9811-test", waiting = P("tasks", "waiting", `${id}.md`);
+  try {
+    const wake_at = new Date(NOW + 5 * 60_000).toISOString();
+    writeDoc(waiting, { id, title: "NSH #2126 review", waiting_on: "this run's time is over", wait_kind: "ci", wait_reason: "time", wake_at, created: new Date(NOW).toISOString() }, "PR: https://github.com/longbridge/nsh/pull/2126");
+    supervise({}, "test", NOW, () => "OPEN", () => true);
+    expect(readDoc(waiting).meta).toMatchObject({ wait_kind: "ci", wait_reason: "time", wake_at, waiting_on: "this run's time is over" });
+  } finally { rmSync(waiting, { force: true }); }
+});
+
 test("a blocked task closes quietly once its PRs are merged or closed, even with children", () => {
   const id = "T-10394-test";
   const blocked = P("tasks", "blocked", `${id}.md`);

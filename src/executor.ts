@@ -385,13 +385,14 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
   } else if (res.status === "waiting") { // parked: the slot is free until the wait is over
     // a refused move waits on nothing outside: it wakes on the short timer to try another way, whatever kind it named
     if (move) res = { ...res, wait_check: undefined };
-    const w = waitMeta(move ? { wait_kind: "ci" } : res);
-    const wakes = Number(meta.wakes ?? 0);
-    const waitBase = preWaitBase;
+    const waitBase = move ? undefined : preWaitBase;
+    const w = waitMeta(move ? { wait_kind: "ci" } : res, undefined, waitBase);
+    const check = w.resumes ? undefined : res.wait_check || undefined;
+    const wakes = wakesAfterRun(meta, res);
     const savedBody = body + runNote + `\n**Waiting on:** ${res.waiting_on ?? "?"} (${w.kind === "human" ? "wakes on the owner's answer or an event" : `check again ${w.wake_at}`})\n` + (move && "refused" in move ? `**Not moved:** ${move.refused}\n` : "");
     // the owner's approval covers the whole task: a wait for CI before the approved merge must not revoke it
     writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, gate_override: meta.gate_override, waiting_since: meta.waiting_since || now(), parked_at: now(), wake_at: w.wake_at, wait_kind: w.kind, wait_reason: waitReason(res), wakes: wakes ? String(wakes) : undefined,
-      waiting_on: res.waiting_on ?? "", wait_check: res.wait_check || undefined, wait_check_base: waitBase, wait_note: res.summary?.trim() || meta.wait_note,
+      waiting_on: res.waiting_on ?? "", wait_check: check, wait_check_base: check && waitBase, wait_note: res.summary?.trim() || meta.wait_note,
       session_body_len: done.session_id ? String(savedBody.length) : undefined }, savedBody);
     // a stage finished before the wait: bring it to the main chat like a result, once per new summary (a recheck with nothing new stays quiet)
     if (waitProgressIsNew(answers ? { ...meta, wait_note: undefined } : meta, res)) {
@@ -484,6 +485,15 @@ export function waitProgressIsNew(meta: Record<string, string | undefined>, res:
   const s = res.summary?.trim();
   if (!s || /^checkpoint saved/.test(res.waiting_on ?? "")) return false;
   return s !== (meta.wait_note ?? "").trim();
+}
+
+/** A run this long did real work; one that only looked and parked again is over in a few minutes. */
+const WORKED_MIN = 20;
+/** The wake-ups without progress a task parks with. A task that goes on because its time was over wakes by the clock every
+ *  time, so a run that worked and has something new to report starts the count over; otherwise long work would end as blocked. */
+export function wakesAfterRun(meta: Record<string, string | undefined>, res: Result, now = Date.now()): number {
+  const worked = waitReason(res) === "time" && now - Date.parse(meta.started ?? "") >= WORKED_MIN * 60_000 && waitProgressIsNew(meta, res);
+  return worked ? 0 : Number(meta.wakes ?? 0);
 }
 
 export function checkpointFallback(id: string, log: string, resumeAt = Date.now() + 5 * 60_000): Result {
