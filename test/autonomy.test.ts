@@ -1,6 +1,6 @@
 // Approval batches, routine dedupe, read-only routines, id minting: run against a throwaway data dir.
 import { afterAll, beforeEach, expect, mock, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const sent: string[] = [];
@@ -8,12 +8,12 @@ const realNotify = await import("../src/notify");
 mock.module("../src/notify", () => ({ ...realNotify, openDecisionIds: () => new Set<string>(), pollReplies: async () => [], notify: async (t: string) => { sent.push(t); return []; } }));
 const core = await import("../src/core");
 const A = await import("../src/autonomy");
-const { P, readDoc, writeDoc, nextId, setIdTag, idTagFor } = core;
+const { P, readDoc, writeDoc, nextId, resetIdCache, setIdTag, idTagFor } = core;
 // test/preload.ts points DATA at a temp dir; refuse to run against anything else (e.g. a live ~/.agent-hub)
 if (!core.DATA.startsWith(tmpdir())) throw new Error(`refusing to run: DATA=${core.DATA} is not a temp dir`);
 
 afterAll(() => rmSync(core.DATA, { recursive: true, force: true }));
-beforeEach(() => { rmSync(core.DATA, { recursive: true, force: true }); mkdirSync(P("journal"), { recursive: true }); sent.length = 0; setIdTag(""); });
+beforeEach(() => { rmSync(core.DATA, { recursive: true, force: true }); resetIdCache(); mkdirSync(P("journal"), { recursive: true }); sent.length = 0; setIdTag(""); });
 
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
 const task = (state: string, id: string, source: string, created = ago(60)) =>
@@ -383,6 +383,14 @@ test("ids: non-primary hosts are tagged, primary skips ids taken in any state", 
   task("done", "T-M0003", "owner");
   expect(nextId("T", P("tasks"))).toBe("T-M0004");
   expect(nextId("D", P("decisions"))).toBe("D-M0001");
+});
+
+test("nextId sees a higher id written directly to disk after the cache is warm", () => {
+  task("inbox", "T-0005", "owner");
+  expect(nextId("T", P("tasks"))).toBe("T-0006");
+  mkdirSync(P("tasks", "inbox"), { recursive: true });
+  writeFileSync(P("tasks", "inbox", "T-0099.md"), "---\nid: T-0099\ntitle: synced\n---\nbody\n");
+  expect(nextId("T", P("tasks"))).toBe("T-0100");
 });
 
 test("primary: named in the config, else only while no other host has a heartbeat", () => {

@@ -1,5 +1,5 @@
 // Markdown documents with front-matter and task id minting (split out of core.ts).
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { writeFileAtomic } from "./integrity";
 import { type Cfg, P, hostName } from "./config";
@@ -29,6 +29,15 @@ export function writeDoc(path: string, meta: Record<string, string | undefined>,
   const head = Object.entries(meta).filter(([, v]) => v !== undefined)
     .map(([k, v]) => `${k}: ${String(v).replace(/\n/g, " ")}`).join("\n");
   writeFileAtomic(path, `---\n${head}\n---\n${asText(body).trimEnd()}\n`);
+  // Keep cached high-water marks fresh even for same-millisecond writes within the same directory.
+  const m = basename(path).match(/^([A-Z])-([A-Z]*)(\d+)\.md$/);
+  if (m) {
+    const n = +m[3];
+    for (const d of [dirname(path), dirname(dirname(path))]) {
+      const entry = idHighWater.get(`${d}|${m[1]}|${m[2]}`);
+      if (entry && n > entry.max) entry.max = n;
+    }
+  }
 }
 
 export const list = (dir: string, re = /\.md$/) =>
@@ -42,13 +51,29 @@ export const fileId = (path: string) => (path.split(/[\\/]/).pop() ?? path).repl
 let idTag = "";
 export const setIdTag = (tag: string) => { idTag = tag; };
 
-const idHighWater = new Map<string, number>();
+const idHighWater = new Map<string, { max: number; stamp: string }>();
+function dirStamp(dir: string): string {
+  if (!existsSync(dir)) return "";
+  try {
+    const st = statSync(dir);
+    const parts = [`${st.ino}:${st.mtimeMs}`];
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      if (!e.isDirectory()) continue;
+      try {
+        const s = statSync(join(dir, e.name));
+        parts.push(`${e.name}:${s.ino}:${s.mtimeMs}`);
+      } catch {}
+    }
+    return parts.sort().join("|");
+  } catch { return ""; }
+}
 export function nextId(prefix: string, dir: string): string {
   const ck = `${dir}|${prefix}|${idTag}`;
-  let max = idHighWater.get(ck);
-  const exists = existsSync(dir);
-  if (max === undefined || !exists) {
-    let hi = max !== undefined && exists ? max : 0;
+  const stamp = dirStamp(dir);
+  const cached = idHighWater.get(ck);
+  let max: number;
+  if (!cached || !stamp || cached.stamp !== stamp) {
+    let hi = 0;
     const walk = (d: string) => {
       for (const e of readdirSync(d, { withFileTypes: true })) {
         if (e.isDirectory()) walk(join(d, e.name));
@@ -58,14 +83,15 @@ export function nextId(prefix: string, dir: string): string {
     };
     if (existsSync(dir)) walk(dir);
     max = hi;
-    idHighWater.set(ck, max);
+  } else {
+    max = cached.max;
   }
   // the local mirror can lag other hosts: never hand out an id whose file already exists in any state folder
   const taken = (id: string) => existsSync(dir) && readdirSync(dir, { withFileTypes: true })
     .some((e) => e.isDirectory() ? existsSync(join(dir, e.name, `${id}.md`)) : e.name === `${id}.md`);
   let n = max + 1;
   while (taken(`${prefix}-${idTag}${String(n).padStart(4, "0")}`)) n++;
-  idHighWater.set(ck, n);
+  idHighWater.set(ck, { max: n, stamp: dirStamp(dir) });
   return `${prefix}-${idTag}${String(n).padStart(4, "0")}`;
 }
 /** Forget the nextId high-water marks (tests clearing a data folder in place). */
