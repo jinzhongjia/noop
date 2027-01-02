@@ -189,10 +189,10 @@ export function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; p
                 </Section>
                 <If when={(e().hosts ?? []).length > 0}>
                   <Section title={L("Machine tags", "机器标签")} hint={TAGS_HINT()}>
-                    <HostTagRows hosts={e().hosts ?? []} save={save} draft={props.settings.drafts.hostTags} />
+                    <HostTagRows hosts={e().hosts ?? []} settings={props.settings} />
                   </Section>
                   <Section title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
-                    <HostPriorityRows hosts={e().hosts ?? []} save={save} draft={props.settings.drafts.hostPriority} row={(host, i, input, primary) => <SetRow first={i === 0} label={host} badge={primary ? <PrimaryBadge host={host} /> : undefined} trailing={input} />} />
+                    <HostPriorityRows hosts={e().hosts ?? []} settings={props.settings} row={(host, i, input, primary) => <SetRow first={i === 0} label={host} badge={primary ? <PrimaryBadge host={host} /> : undefined} trailing={input} />} />
                   </Section>
                 </If>
               </If>

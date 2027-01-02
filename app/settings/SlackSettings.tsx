@@ -6,8 +6,8 @@ import { patches, slackChannels, slackCreateUrl, slackSignature, type SlackCheck
 import type { Hub } from "../net/hub-client";
 import { Field, FormDialog } from "../ui/form-dialog";
 
-import type { Settings } from "./settings-store";
-import { Dropdown, SetRow, WatchAgentRow } from "./Controls";
+import { saveDraft, type Settings } from "./settings-store";
+import { DraftActions, Dropdown, SetRow, WatchAgentRow } from "./Controls";
 import { SLACK_KEYS, SecretEditor, SetSecretMark } from "./SecretsSettings";
 
 const MONO = "monospace";
@@ -33,17 +33,20 @@ export const SLACK_LIMITS = [0, 5, 10, 20];
 export const slackLimitLabel = (n: number) => n === 0 ? L("Never, ask me", "不代答，全部问我") : L(`${n} replies`, `${n} 条`);
 
 /** The channels Noop may answer in: DMs first (always), one row per channel with Remove, then Add. Each change saves. */
-export function SlackChannelRows(props: { channels: string[]; names?: Record<string, string>; save: (list: string[]) => Promise<void> | void }) {
-  const adding = signal(false), entry = signal(""), note = signal("");
+export function SlackChannelRows(props: { channels: string[]; names?: Record<string, string>; save: (list: string[]) => Promise<boolean> }) {
+  const adding = signal(false), entry = signal(""), note = signal(""), busy = signal(false);
   const parsed = () => slackChannels(entry());
   const openAdd = () => { entry.set(""); note.set(""); adding.set(true); };
-  const add = () => {
+  const add = async () => {
+    if (busy()) return;
     const ids = parsed();
     if (!ids.length) return note.set(L("Paste a channel link or ID (it starts with C, e.g. C0123ABCD)", "请粘贴频道链接或 ID（以 C 开头，如 C0123ABCD）"));
     const fresh = ids.filter((c) => !props.channels.includes(c));
     if (!fresh.length) return note.set(L("Already on the list", "已经在列表里"));
-    adding.set(false);
-    void props.save([...props.channels, ...fresh]);
+    busy.set(true);
+    if (await props.save([...props.channels, ...fresh])) adding.set(false);
+    else note.set(L("Not saved. Try again.", "没有保存成功，请重试。"));
+    busy.set(false);
   };
   return (
     <>
@@ -79,7 +82,7 @@ export function SlackChannelRows(props: { channels: string[]; names?: Record<str
           <>
             <View style={{ flex: 1 }} />
             <Button label={L("Cancel", "取消")} variant="ghost" onPress={() => adding.set(false)} testID="slack-channel-cancel" />
-            <Button label={L("Add", "添加")} variant="primary" disabled={!entry().trim()} onPress={add} testID="slack-channel-confirm" />
+            <Button label={L("Add", "添加")} variant="primary" disabled={!entry().trim() || busy()} onPress={() => void add()} testID="slack-channel-confirm" />
           </>
         }
       >
@@ -91,7 +94,7 @@ export function SlackChannelRows(props: { channels: string[]; names?: Record<str
           testID="slack-channel-entry"
           autoFocus
           hint={parsed().length > 1 ? L(`Adds ${parsed().length} channels`, `将添加 ${parsed().length} 个频道`) : L("Several at once: separate with commas", "一次添加多个：用逗号分隔")}
-          onSubmit={add}
+          onSubmit={() => void add()}
         />
         <If when={note()}>
           <Text testID="slack-channel-note" style={{ fontSize: 13, color: colors.danger }}>{note()}</Text>
@@ -210,7 +213,7 @@ export function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: {
   const d = st.secretDraft;
   const openKey = (name: string) => { d.name.set(name); d.value.set(""); d.note.set(""); d.editing.set(name); };
   const signature = st.drafts.slackSignature;
-  const saveSignature = () => { if (signature() === undefined) return; void save(patches.slack({ signature: signature()! })); signature.set(undefined); };
+  const saveSignature = () => void saveDraft(signature, (v) => save(patches.slack({ signature: v })));
   const create = () => { const m = sv()?.manifest; if (m) void openUrl(slackCreateUrl(m)).catch(() => st.error.set(L("Could not open the browser", "无法打开浏览器"))); };
   return (
     <If when={sv()} else={<W title="Slack"><Text style={{ padding: 14, fontSize: 14, color: colors.faint }}>{view() ? L("The primary machine runs an older Noop: update it to use Slack.", "主控机的 Noop 版本较旧，更新后才能使用 Slack。") : L("Loading…", "读取中…")}</Text></W>}>
@@ -313,9 +316,7 @@ export function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: {
                 <Text style={{ fontSize: 11.5, color: colors.faint }}>{(signature() ?? v().rules.signature).trim() || slackSignature(v().user)}</Text>
               </View>
               <If when={signature() !== undefined}>
-                <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-                  <Button label={L("Save", "保存")} size="sm" variant="primary" onPress={saveSignature} testID="slack-save" />
-                </View>
+                <DraftActions testID="slack-signature" saveID="slack-save" busy={st.saving() > 0} onSave={saveSignature} onDiscard={() => signature.set(undefined)} />
               </If>
             </View>
           </W>

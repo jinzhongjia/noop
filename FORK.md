@@ -64,11 +64,11 @@ still open, and `merge-queue` and `form-sheet` do not exist here): `7d42b4a`, `9
 From `7d42b4a..a44a769`, taken: `8b7e812` (#792), `f562463` (#794, without `medic.ts`), `c49d9c8` (#793), `28c123b` (#798),
 `3a901c3` (#799), `3de6153` (#790, `noop pr review` with its record and label; new `review.ts`), `9c4bd82` (#796, `noop pr carry`),
 `69f6970` (#795) and `a44a769` (#806) (PR-description parsing that `review.ts` shares with the PR list), `1607a88` (#791, scheduler
-wait reasons and stray notes), `9603dfd` (#797, keyboard-only focus ring and reading-dialog `autoFocus={false}`). In `prs.ts` the fork's own ledger parser got upstream's fixed-line reading, `apiSectionOf` /
+wait reasons and stray notes), `9603dfd` (#797, keyboard-only focus ring and reading-dialog `autoFocus={false}`), `3bd8b60` (#804,
+Settings keeps edits until saved, adapted to split `app/settings/*` with read-only IP allow-list). In `prs.ts` the fork's own ledger parser got upstream's fixed-line reading, `apiSectionOf` /
 `changesNothing`, `runBounded` and `compareCheckout`; `headChange` lives in `head-change.ts` (upstream keeps it in the merge queue).
 Already here: `32d778d` (#802, the 120 s timeout). Skipped: `de47d6e` (#801, `install.sh` removed). **Not ported:**
-`01ea2e3` (#803, gateway 403 failover; needs `classifyFor`, which the fork's multi-CLI support does not have), `3bd8b60` (#804,
-Settings keeps edits until saved; rewrites `App.tsx` settings).
+`01ea2e3` (#803, gateway 403 failover; needs `classifyFor`, which the fork's multi-CLI support does not have).
 
 From `a44a769..b73356a`, taken: `84679f1` (#805), `7fc07d6` (#811), `7d24d89` (#812), `9c8ce08` (#813), `efaf573` (#814), `b73356a` (#815),
 and `7afd669` (#810) in part: `app/ui/glass.ts` (the composer, pills and Merge use tinted glass with no fill over it), the Button label ink and the
