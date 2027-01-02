@@ -189,6 +189,7 @@ test("judgeScratch keeps open-task, busy, recent and unpushed dirs and removes t
   const base = { open: new Set(["T-10866"]), busy: new Set<string>(), minIdleDays: 7, closedIdleDays: 1, hasWork: async () => false };
   expect(await judgeScratch("/w/noop-T-10866", { ...base, idleDays: 30 })).toBe("keep-open-task");
   expect(await judgeScratch("/w/nsh", { ...base, busy: new Set(["/w/nsh/sub"]), idleDays: 30 })).toBe("keep-busy");
+  expect(await judgeScratch(join("/w", "nsh"), { ...base, busy: new Set(["/w/nsh/sub"]), idleDays: 30 })).toBe("keep-busy"); // native separators
   expect(await judgeScratch("/w/t10500-x", { ...base, idleDays: 0.5 })).toBe("keep-recent");
   expect(await judgeScratch("/w/t10500-x", { ...base, idleDays: 2 })).toBe("remove");
   expect(await judgeScratch("/w/nsh", { ...base, idleDays: 2 })).toBe("keep-recent"); // shared checkout idles longer
