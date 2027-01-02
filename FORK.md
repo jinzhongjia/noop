@@ -23,8 +23,8 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 
 ## Upstream sync
 
-Upstream commits are reviewed up to **`b73356a`** (huacnlee/noop `main`, 2026-12-31), except the Pull Requests page rewrite
-listed below. The next review starts from `git log b73356a..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
+Upstream commits are reviewed up to **`fa8a4a9`** (huacnlee/noop `main`, 2027-01-01), except the Pull Requests page rewrite
+listed below. The next review starts from `git log fa8a4a9..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
 (`Ported from upstream huacnlee/noop@<hash>`).
 
 From `5783df7..51b1a1b`, taken: `385e100`, `7c12221`, `c8cc933`, `b2eea3d`, `c63fbb8`, `975c646`, `cf0dfbb`,
@@ -76,6 +76,8 @@ and `7afd669` (#810) in part: `app/ui/glass.ts` (the composer, pills and Merge u
 fixture-based `app/glass.test.tsx`. Left out of #810: the rest of the Pull Requests page edits (the rewrite is not ported; only the Merge label ink is taken), the `App.tsx` test ids
 and the two App-level glass tests (the fork's `App.tsx` has no `id:composer-box`, `id:to-end` or `id:msg-pr-merge-*` hooks; its composer glass comes from `composerGlass` in `app/ui/tokens.ts`, which calls `clearComposerGlass`). Skipped: `fdd4332` (#808, store notes).
 `8a3edf4` (#807, NSH 0.11.1 → 0.12.0) is taken: `nsh.json` (`minRuntime` 0.12.0, `nsh-extra` ^0.12), `nsh.lock`, `mise.toml` (nsh 0.12.0) and the two tests that typed into a covered composer. The fork's CI reads the NSH version from `mise.toml`, so upstream's workflow/action edits do not apply.
+
+From `b73356a..fa8a4a9`, taken: `0c0b0c2` (#830), `fa8a4a9` (#832), `04fc7ec` (#828), `f02edd0` (#827, with `f5911bc` #823 inside it), `de32104` (#824, without the `e2e.sh` check: the fork has no such script), `1c917f8` (#819, with the fork's `session_body_len` kept). Skipped: `0be0202` (#809; the fork's `classify` already counts "at capacity" as a transient overload, so `failureKind` must not call it a gateway error), `d6a7b00` (#821; rewrites `resources.ts` scratch reaping, which collides with the fork's own `judgeScratch` / stale-slot steps; needs a hand merge), store notes (`64c66cf`, `7763620`), `a184e12`. **Not ported, UI:** `110e507` (#825 Sponsor page + General settings), `082a8a5` (#822), `60d79f4` (#818), `5d66dad` (#817) (collide with the fork's `app/ui` restyle and fixtures), and the Pull Requests page changes `8fb84ca` (#829), `29c6e4b` (#820).
 
 Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
 `backend/test/*.spec.ts` → `test/*.test.ts`, `App.tsx` and `src/state/` → `app/`, `src/ui/` → `app/ui/`;
