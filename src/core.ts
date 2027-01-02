@@ -6,7 +6,7 @@ import * as sync from "./sync";
 import { isDamaged, writeFileAtomic } from "./integrity";
 import { type Cfg, DATA, ROOT, HOME_DIR, P, L, hostName, loadConfig, locked, now, stripHubEnv, today, localTimeZone } from "./config";
 import { list, readDoc, writeDoc, fileId, idTagFor, isPrimary } from "./docs";
-import { hostCaps, hostAllowsCli, type HostBeat, reqList, matches, onlineHosts } from "./fleet";
+import { hostCaps, hostAllowsCli, type HostBeat, reqList, matches, onlineHosts, onlineWorkers } from "./fleet";
 import { allowedClis, chooseCli, executionClis, executionModel } from "./fallbacks";
 import { journal } from "./memory";
 
@@ -116,6 +116,16 @@ function yieldToPreferred(meta: Record<string, string>, caps: string[], cfg: Cfg
   return hosts.some((h) => h.host !== hostName(cfg) && prefer.every((r) => h.caps.includes(r)));
 }
 
+const FAILED_HERE_MINUTES = 30;
+/** Leave a task whose last run broke on this machine (no result at all) to another online machine that can run it: on
+ *  2027-01-01 huacnlee-pc took T-18444 back within a minute, broke again, and that was its last attempt. Lapses, so a
+ *  task never waits for good on machines that are busy. */
+export function yieldAfterFailure(meta: Record<string, string>, cfg: Cfg): boolean {
+  const me = hostName(cfg), at = Date.parse(meta.failed_at ?? "");
+  if (meta.failed_on !== me || !(Date.now() - at < FAILED_HERE_MINUTES * 60_000)) return false;
+  return onlineWorkers(cfg).some((h) => h.host !== me && matches(meta, h.caps));
+}
+
 /** The owner's machine priority (`fleet.host_priority`, e.g. { "omarchy-lb": 10, "macbook": -5 }; settable from settings.json).
  *  Higher goes first; unlisted machines are 0. It only orders machines that can all run a task: `requires` / `host:` pins
  *  and the task's own `prefer` still win. */
@@ -203,7 +213,7 @@ export function pickTask(cfg: Cfg, myLoad = 0, heavyOk = true, running = 0, canS
   const cands = list(P("tasks", "inbox"), /^T-.*\.md$/)
     .map((p) => ({ p, m: readDoc(p).meta }))
     // the planner decides where a task runs first; unplanned tasks wait for it (at most plan_wait_minutes)
-    .filter(({ m }) => m.id && (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg, hosts) && !yieldToPriority(m, cfg, hosts) && !yieldHeavy(m, cfg, myLoad, heavyOk, hosts) && !(benchBusy && isBench(m)) && canStart(m))
+    .filter(({ m }) => m.id && (m.planned || Date.now() - Date.parse(m.created ?? "") > (cfg.fleet?.plan_wait_minutes ?? 3) * 60_000) && matches(m, caps) && chooseCli(m, cfg) && !yieldToPreferred(m, caps, cfg, hosts) && !yieldAfterFailure(m, cfg) && !yieldToPriority(m, cfg, hosts) && !yieldHeavy(m, cfg, myLoad, heavyOk, hosts) && !(benchBusy && isBench(m)) && canStart(m))
     .sort((a, b) => (rank[a.m.priority] ?? 2) - (rank[b.m.priority] ?? 2) || a.p.localeCompare(b.p));
   const top = cands[0];
   if (!top) return null;
