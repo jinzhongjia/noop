@@ -784,6 +784,18 @@ test("checkWaits: a missing command (exit 127) ends a wait only on the host that
   } finally { rmSync(P("tasks", "waiting", "T-9106.md")); }
 });
 
+test("checkWaits: a script in another host's work folder is not run, so its absence never ends the wait (T-18154)", async () => {
+  const { writeDoc, P } = await import("../src/core");
+  const { checkWaits } = await import("../src/cli");
+  // A primary that ran this would find no such file, exit 2 instead of 1, and wake the task.
+  const cmd = "grep -q DONE ~/.noop/work/T-9107-no-such-folder/run.log";
+  writeDoc(P("tasks", "waiting", "T-9107.md"), { id: "T-9107", title: "w", wait_kind: "event", wait_check: cmd, wait_check_base: `1 ${cmd}`, host_caps: "host:worker" }, "");
+  try {
+    expect([...(await checkWaits(Date.now(), 0, "primary"))]).not.toContain("T-9107");
+    expect([...(await checkWaits(Date.now() + 1, 0, "worker"))]).toContain("T-9107"); // its own host still answers
+  } finally { rmSync(P("tasks", "waiting", "T-9107.md"), { force: true }); }
+});
+
 test("checkWaits: a re-park of the same check uses its new baseline, not the daemon's old one", async () => {
   const { writeDoc, readDoc, P } = await import("../src/core");
   const { checkWaits } = await import("../src/cli");
@@ -1043,6 +1055,14 @@ test("runsCheckHere: the host that parked a wait runs its check; the primary run
   expect(runsCheckHere(mac, "lb", true, "linux")).toBe(false); // macOS path: the primary can't answer it
   expect(runsCheckHere({ host_caps: "host:mbp", wait_check: "gh pr checks 1 -R o/r" }, "lb", true, "linux")).toBe(true);
   expect(runsCheckHere({ host_caps: "host:mbp", wait_check: "gh pr checks 1 -R o/r" }, "win", false, "linux")).toBe(false);
+  for (const wait_check of ["python ~/.noop/work/T-1-logs/idle.py", "python $TMPDIR/idle.py", 'test -f "${TMPDIR}/done"', "grep -q DONE /tmp/T-1.log"]) {
+    expect([wait_check, runsCheckHere({ host_caps: "host:mbp", wait_check }, "mbp", false, "linux")]).toEqual([wait_check, true]);
+    expect([wait_check, runsCheckHere({ host_caps: "host:mbp", wait_check }, "lb", true, "linux")]).toEqual([wait_check, false]);
+  }
+  const drive = { host_caps: "os:windows,host:win", wait_check: "python C:/Users/me/idlecheck.py" };
+  expect(runsCheckHere(drive, "win", false, "windows")).toBe(true);
+  expect(runsCheckHere(drive, "lb", true, "linux")).toBe(false);
+  expect(runsCheckHere({ host_caps: "os:windows,host:win", wait_check: "curl -sf https://example.com/a" }, "lb", true, "linux")).toBe(true);
 });
 
 test("a prompt says when it cuts the start of a file", async () => {
