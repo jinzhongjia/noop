@@ -9,10 +9,12 @@ const waitChecks = new Map<string, { cmd: string; next: number; n: number }>();
 /** The host that parked a wait (it ran there), from the host_caps it recorded. */
 export const waitHost = (meta: Record<string, string | undefined>) => (meta.host_caps ?? "").split(",").find((c) => c.startsWith("host:"))?.slice(5);
 /** Which host runs a wait's check: the host that parked it always does (its local paths, Xcode, files only exist there);
- * the primary runs every other check it can run itself. A non-primary host marks its finished waits wait_ready for the primary. */
+ * the primary runs every other check it can run itself, except one that names another host's work or temp folder: those
+ * are never synced, and a missing script or log exits like a changed check (`python gone.py` is 2, T-18154). A non-primary host marks its finished waits wait_ready for the primary. */
 export function runsCheckHere(meta: Record<string, string | undefined>, host?: string, primary = true, primaryOs = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux"): boolean {
   const owner = waitHost(meta);
   if (host && owner === host) return true;
+  if (host && owner && /\.(?:noop|agent-hub)\/work\/|\$\{?TMPDIR\b|\/tmp\//.test(meta.wait_check ?? "")) return false;
   return primary && !checkUnrunnable(meta.wait_check, primaryOs);
 }
 /** Non-primary hosts hand a finished wait to the primary through the synced task file. */

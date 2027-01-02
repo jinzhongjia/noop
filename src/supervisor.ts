@@ -33,6 +33,8 @@ export function checkUnrunnable(check: string | undefined, primaryOs: string): b
   // "/Users/" only means a macOS home when it starts a path: "/c/Users/me" (Git Bash), "C:/Users/me" and "/mnt/c/Users/me" are local Windows paths.
   if (primaryOs !== "macos" && /(?<![A-Za-z0-9_:.~$-])\/Users\/|\bswift\b|\bxcrun\b|\bosascript\b/.test(check)) return true;
   if (primaryOs !== "windows" && /[A-Z]:\\|powershell|\.exe\b/i.test(check)) return true;
+  // "C:/Users/me" and Git Bash's "/c/Users/me" name a Windows drive too. Not one: "https://", "$H:/x", a PATH list, sed's "s:/a:b:", WSL's "/mnt/c".
+  if (primaryOs !== "windows" && /(?<![\w$/.-])(?:[A-Z]|[cd]):\/(?!\/)|(?<![\w:.~$-])\/[a-z]\/Users\//.test(check)) return true;
   return false;
 }
 
