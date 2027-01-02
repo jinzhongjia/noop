@@ -10,7 +10,14 @@ import { HOME_DIR } from "./core";
 const BASE = join(HOME_DIR, "visual");
 type Sess = { name: string; backend: "sway" | "xvfb" | "macos"; env: Record<string, string>; pids: number[]; rec?: number; size: string };
 
-const dir = (n: string) => join(BASE, n);
+const NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const SIZE_RE = /^\d{2,5}x\d{2,5}$/;
+/** Session names become folder names under ~/.noop/visual: never traversal or absolute paths. */
+export function validSessionName(n: string): boolean {
+  return NAME_RE.test(n) && n !== "." && n !== "..";
+}
+export function validSize(s: string): boolean { return SIZE_RE.test(s); }
+const dir = (n: string) => { if (!validSessionName(n)) throw new Error(`invalid visual session name: ${n}`); return join(BASE, n); };
 const load = (n: string): Sess => JSON.parse(readFileSync(join(dir(n), "session.json"), "utf8"));
 const save = (s: Sess) => { mkdirSync(dir(s.name), { recursive: true }); writeFileSync(join(dir(s.name), "session.json"), JSON.stringify(s, null, 2)); };
 const spawnBg = (cmd: string[], env: Record<string, string>, log: string) => {
@@ -25,6 +32,8 @@ export function backendFor(): Sess["backend"] {
 }
 
 async function start(name: string, size = "1600x1000") {
+  if (!validSessionName(name)) throw new Error(`invalid visual session name: ${name}`);
+  if (!validSize(size)) throw new Error(`invalid visual size: ${size} (WxH)`);
   if (existsSync(join(dir(name), "session.json"))) await stop(name);
   mkdirSync(dir(name), { recursive: true });
   const backend = backendFor();
@@ -46,7 +55,7 @@ async function start(name: string, size = "1600x1000") {
     s.env = { DISPLAY: disp, WAYLAND_DISPLAY: "", XDG_SESSION_TYPE: "x11" };
   }
   save(s);
-  console.log(JSON.stringify({ session: name, backend, env: s.env, hint: `hub visual run ${name} -- <cmd>` }));
+  console.log(JSON.stringify({ session: name, backend, env: s.env, hint: `noop visual run ${name} -- <cmd>` }));
 }
 
 async function run(name: string, cmd: string[]) {
@@ -99,16 +108,16 @@ async function input(name: string, args: string[]) {
   const env = { ...process.env, ...s.env };
   const [kind, ...rest] = args;
   if (s.backend === "sway") {
-    if (kind === "type") await $`wtype ${rest.join(" ")}`.env(env);
+    if (kind === "type") await $`wtype -- ${rest.join(" ")}`.env(env);
     else if (kind === "key") await $`wtype -k ${rest[0]}`.env(env);
     else if (kind === "click") await $`swaymsg seat - cursor set ${rest[0]} ${rest[1]}; swaymsg seat - cursor press button1; swaymsg seat - cursor release button1`.env(env).nothrow();
   } else if (s.backend === "xvfb") {
     if (!Bun.which("xdotool")) throw new Error("xdotool not installed (pacman -S xdotool)");
-    if (kind === "type") await $`xdotool type --delay 30 ${rest.join(" ")}`.env(env);
+    if (kind === "type") await $`xdotool type --delay 30 -- ${rest.join(" ")}`.env(env);
     else if (kind === "key") await $`xdotool key ${rest[0]}`.env(env);
     else if (kind === "click") await $`xdotool mousemove ${rest[0]} ${rest[1]} click 1`.env(env);
   } else {
-    if (kind === "type") await $`osascript -e ${`tell application "System Events" to keystroke "${rest.join(" ")}"`}`;
+    if (kind === "type") await $`osascript -e 'on run argv' -e 'tell application "System Events" to keystroke (item 1 of argv)' -e 'end run' -- ${rest.join(" ")}`;
   }
 }
 
@@ -122,6 +131,9 @@ export async function stop(name: string) {
 
 export async function visual(args: string[]) {
   const [sub, name = "default", ...rest] = args;
+  if (["start", "run", "shot", "record", "stop-record", "input", "stop"].includes(sub ?? "") && !validSessionName(name))
+    throw new Error(`invalid visual session name: ${name}`);
+  if (sub === "start" && rest[0] !== undefined && !validSize(rest[0])) throw new Error(`invalid visual size: ${rest[0]} (WxH)`);
   const dd = rest.indexOf("--");
   switch (sub) {
     case "start": return start(name, rest[0]);
@@ -132,12 +144,12 @@ export async function visual(args: string[]) {
     case "input": return input(name, rest);
     case "stop": return stop(name);
     default:
-      console.log(`hub visual start <name> [WxH]        headless display (${backendFor()})
-hub visual run <name> -- <cmd...>     launch an app inside it
-hub visual shot <name> [out.png]      screenshot
-hub visual record <name> [out.mp4]    start recording;  hub visual stop-record <name>
-hub visual input <name> type <text> | key <Return> | click <x> <y>
-hub visual stop <name>`);
+      console.log(`noop visual start <name> [WxH]        headless display (${backendFor()})
+noop visual run <name> -- <cmd...>     launch an app inside it
+noop visual shot <name> [out.png]      screenshot
+noop visual record <name> [out.mp4]    start recording;  noop visual stop-record <name>
+noop visual input <name> type <text> | key <Return> | click <x> <y>
+noop visual stop <name>`);
   }
 }
 

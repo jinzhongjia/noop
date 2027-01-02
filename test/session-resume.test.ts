@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { P, now, readDoc, readMemory, writeDoc } from "../src/core";
+import { delimiter, join } from "node:path";
+import { HOME_DIR, P, now, readDoc, which, writeDoc } from "../src/core";
 import { buildResumePrompt, canResumeSession, processTask } from "../src/cli";
 import { cliCommand, runAgent, supportsResume } from "../src/runner";
 
@@ -115,7 +115,8 @@ test("a resumed run that fails with 0 steps falls back once to a cold-start prom
     });
   `);
   const prevPath = process.env.PATH;
-  process.env.PATH = `${bin}:${prevPath ?? ""}`;
+  process.env.PATH = `${bin}${delimiter}${prevPath ?? ""}`;
+  rmSync(join(HOME_DIR, "accounts", "state.json"), { force: true });
   const host = "primary", id = "T-8501", body = "original request";
   for (const d of ["tasks/active", "tasks/inbox", "tasks/done", "tasks/failed", "logs/runs", "journal", "agents/lead"]) mkdirSync(P(d), { recursive: true });
   const path = P("tasks", "active", `${id}.md`);
@@ -171,7 +172,8 @@ test("a resumed run receives only text appended after the previous run and inclu
     });
   `);
   const prevPath = process.env.PATH;
-  process.env.PATH = `${bin}:${prevPath ?? ""}`;
+  process.env.PATH = `${bin}${delimiter}${prevPath ?? ""}`;
+  rmSync(join(HOME_DIR, "accounts", "state.json"), { force: true });
   const host = "primary", id = "T-8502";
   for (const d of ["tasks/active", "tasks/inbox", "tasks/waiting", "tasks/done", "tasks/failed", "logs/runs", "journal", "agents/lead"]) mkdirSync(P(d), { recursive: true });
   const cfg = { fleet: { primary: host }, clis: { claude: { command: [process.execPath, script, "stream-json"] } } } as any;
@@ -213,6 +215,25 @@ test("a resumed run receives only text appended after the previous run and inclu
   } finally {
     process.env.PATH = prevPath;
     for (const f of ["active", "inbox", "waiting", "done", "failed"].map((d) => P("tasks", d, `${id}.md`))) rmSync(f, { force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("which() honors runtime changes to process.env.PATH", () => {
+  const dir = tmp("noop-which-path-");
+  const name = `noop-fake-cli-${process.pid}-${Date.now()}`;
+  const bin = join(dir, name);
+  writeFileSync(bin, "#!/bin/sh\nexit 0\n");
+  chmodSync(bin, 0o755);
+  const prevPath = process.env.PATH;
+  try {
+    expect(which(name)).toBe(false);
+    process.env.PATH = `${dir}${delimiter}${prevPath ?? ""}`;
+    expect(which(name)).toBe(true);
+    process.env.PATH = prevPath;
+    expect(which(name)).toBe(false);
+  } finally {
+    process.env.PATH = prevPath;
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -204,7 +204,7 @@ test("opencodeCredentials reads OpenCode v2's credential rows: newest write and 
 
 test("when OpenCode's agents cannot be listed, the run is pinned to build with no hand-off, the rules still on every built-in", async () => {
   const { opencodeAgents, opencodePermissionDoc } = await import("../src/opencode-output");
-  expect(opencodeAgents(tmpdir(), { PATH: "/nonexistent" })).toBeNull();
+  expect(await opencodeAgents(tmpdir(), { PATH: "/nonexistent" })).toBeNull();
   const doc = opencodePermissionDoc({ shell: { "git push*": "deny" } }, null) as any;
   expect(doc.default_agent).toBe("build");
   expect(doc.permission).toEqual({ shell: { "git push*": "deny" }, subagent: "deny" });

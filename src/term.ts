@@ -33,7 +33,7 @@ export const MAX_SESSIONS = 4;
 export const IDLE_MS = 30 * 60_000;
 export const MAX_MS = 12 * 3600_000;
 /** Output is batched this long before it is sent: a frame costs the Worker 1/20 of a request (AGENTS.md budget). */
-export const BATCH_MS = 8;
+export const BATCH_MS = 25;
 export const FRAME = 48 * 1024;
 const MAX_BUFFERED = 8 * 1024 * 1024;
 
@@ -46,7 +46,7 @@ export const termBase = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/
 /** The shell's environment: ours without Noop's own credentials (a pasted `env` should not show the machine key). */
 export function shellEnv(env: Record<string, string | undefined> = process.env): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(env)) if (v != null && !/^(NOOP_|HUB_)/.test(k)) out[k] = v;
+  for (const [k, v] of Object.entries(env)) if (v != null && !/^(NOOP_|HUB_|SECRETS_KEK)/.test(k)) out[k] = v;
   out.TERM = "xterm-256color";
   out.COLORTERM = "truecolor";
   return out;

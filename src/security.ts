@@ -3,22 +3,13 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { okRedirect } from "../cloud/src/mcp";
-import { parseAllowList } from "../cloud/src/ipallow";
 import { type Cfg, HOME_DIR, L, P } from "./core";
-import { FileKeyStore, keyStore } from "./dpop";
+import { FileKeyStore, type KeyStore, OsKeyStore, keyStore } from "./dpop";
 import { dpopRefusal, hubFetch, tokenState } from "./hub";
-
-/** [cloud] allow_ips (a string or a list of IPs / CIDRs), normalised to a comma-separated list.
- *  undefined when config.toml has no allow_ips at all. */
-function allowIps(cfg: Cfg): string | undefined {
-  if (!cfg.cloud || !("allow_ips" in cfg.cloud)) return undefined;
-  const v = cfg.cloud?.allow_ips;
-  return (Array.isArray(v) ? v.map(String) : String(v ?? "").split(/[\s,]+/)).map((x) => x.trim()).filter(Boolean).join(",");
-}
 
 export type Finding = { level: "ok" | "warn" | "bad"; area: "Worker" | "本机"; text: string };
 
-export async function securityReport(cfg: Cfg, host: string, primary: boolean): Promise<Finding[]> {
+export async function securityReport(cfg: Cfg, host: string, primary: boolean, getKeyStore: () => KeyStore = keyStore): Promise<Finding[]> {
   const out: Finding[] = [];
   const add = (level: Finding["level"], area: Finding["area"], text: string) => out.push({ level, area, text });
   const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -85,29 +76,32 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
     // configuration that belongs on the Worker
     add(owners(cfg).length ? "ok" : "bad", "Worker", owners(cfg).length ? L(`Owner email allow-list: ${owners(cfg).join(", ")}`, `owner 邮箱白名单：${owners(cfg).join(", ")}`) : L("[email] to is not configured: no owner allow-list, and login notices cannot be sent", "没有配置 [email] to：没有 owner 白名单，登录通知也发不出去"));
     add(cfg.email?.host || cfg.email?.from ? "ok" : "warn", "Worker", cfg.email?.host || cfg.email?.from ? L("Email sending is configured (codes, login notices)", "发信已配置（验证码、登录通知）") : L("Email sending is not configured: no new-login notices", "没有配置发信：收不到新登录通知"));
-    // what the Worker enforces (live) against what config.toml says
-    const allow = allowIps(cfg);
-    const { nets, bad } = parseAllowList(allow ?? "");
-    if (bad.length) add("bad", "Worker", L(`[cloud] allow_ips has entries that cannot be parsed: ${bad.join(" ")}`, `[cloud] allow_ips 有无法识别的项：${bad.join(" ")}`));
-    if (live === null) add("warn", "Worker", allow ? L(`The IP allow-list is not active (empty on the Worker), but [cloud] allow_ips has ${nets.length} entries`, `IP 白名单没有生效（Worker 上为空），但 [cloud] allow_ips 有 ${nets.length} 项`) : L("No IP allow-list: any network can reach the login page", "没有开启 IP 白名单：任何网络都能访问登录页"));
-    else if (typeof live === "number") add(allow !== undefined && nets.length !== live ? "warn" : "ok", "Worker",
-      L(`IP allow-list active: ${live} entries${allow === undefined ? " (no allow_ips in config.toml)" : nets.length !== live ? `, but [cloud] allow_ips has ${nets.length}` : ` (${allow})`}`, `IP 白名单生效中：${live} 项${allow === undefined ? "（config.toml 里没有 allow_ips）" : nets.length !== live ? `，但 [cloud] allow_ips 有 ${nets.length} 项` : `（${allow}）`}`));
-    else if (allow) add("ok", "Worker", L(`IP allow-list (config): ${allow}`, `IP 白名单（配置）：${allow}`));
+    // what the Worker enforces (live): HUB_ALLOW_IPS is a Worker secret, set with `wrangler secret put` and a redeploy
+    if (live === null) add("warn", "Worker", L("No IP allow-list: any network can reach the login page", "没有开启 IP 白名单：任何网络都能访问登录页"));
+    else if (typeof live === "number") add("ok", "Worker", L(`IP allow-list active: ${live} entries`, `IP 白名单生效中：${live} 项`));
   }
 
   // ---- this machine's Noop setup
-  const ts = tokenState(cfg);
+  let ks: KeyStore | null = null;
+  let ksErr: string | null = null;
+  try { ks = getKeyStore(); } catch (e) { ksErr = (e as Error).message; }
+  const ts = ks ? tokenState(cfg) : (!token ? "none" : token.startsWith("m_") || cfg.server?.jkt ? "unbound" : "root");
   if (ts === "bound") add("ok", "本机", L(`This machine's token is bound to a device key (jkt ${String(cfg.server?.jkt).slice(0, 12)}…)`, `本机令牌已绑定设备密钥（jkt ${String(cfg.server?.jkt).slice(0, 12)}…）`));
   else if (ts === "unbound") add("warn", "本机", L("This machine's token is not bound to a device key (made before DPoP, or the key file is missing): run noop init to log in again", "本机令牌没有绑定设备密钥（DPoP 之前签发的，或密钥文件丢了）：运行 noop init 重新登录"));
   else if (ts === "root") add("bad", "本机", L("A root-style key (HUB_TOKEN) is saved on this machine in plain text and is not bound to a device key: log in with noop init (it removes the saved key), keep the root key only in the Worker secret and your password manager", "本机明文保存着根密钥（HUB_TOKEN），且没有绑定设备密钥：运行 noop init 登录（会删除已保存的密钥），根密钥只放在 Worker secret 和密码管理器里"));
-  const ks = keyStore();
-  let keyHere = false, m: number | null = null;
-  try { keyHere = ks instanceof FileKeyStore && ks.exists(); if (keyHere) m = (ks as FileKeyStore).mode(); }
-  catch (e) { add("warn", "本机", L(`The device key location could not be checked: ${(e as Error).message}`, `无法检查设备密钥的位置：${(e as Error).message}`)); }
-  if (keyHere) {
-    if (m === null) add("ok", "本机", L(`The device key file ${ks.describe()} exists; its permissions are not checked on this platform`, `设备密钥文件 ${ks.describe()} 存在；本平台不检查其权限`));
-    else if (m & 0o077) add("bad", "本机", L(`The device key file ${ks.describe()} has mode ${m.toString(8)}, readable by other users: chmod 600`, `设备密钥文件 ${ks.describe()} 权限是 ${m.toString(8)}，其他用户可读：chmod 600`));
-    else add("ok", "本机", L("The device key is a 0600 file (a file only protects against a leaked token string, not a copied disk or a process running as you; Keychain/TPM storage is not available yet)", "设备密钥是 0600 文件（只能防 token 字符串泄露，防不了整盘被拷或同用户进程；Keychain/TPM 存储暂未支持）"));
+  if (ksErr || !ks) {
+    add("bad", "本机", L(`No OS secret store is available for the device key: ${ksErr ?? "unavailable"}`, `本机没有可用的系统密钥库来保存设备密钥：${ksErr ?? "不可用"}`));
+  } else if (ks instanceof OsKeyStore) {
+    if (ks.plainLeft()) add("bad", "本机", L(`A plain-text device key file is still on disk next to noop.toml (it could not be moved into ${ks.describe()}): run noop init, or delete dpop-key.json`, `磁盘上仍有明文设备密钥文件 dpop-key.json（没能迁入 ${ks.describe()}）：运行 noop init，或手动删除该文件`));
+    else add("ok", "本机", L(`The device key lives in the ${ks.describe()}; no plain-text copy on disk`, `设备密钥存在 ${ks.describe()} 中，磁盘上没有明文副本`));
+  } else {
+    let keyHere = false, m: number | null = null;
+    try { keyHere = ks instanceof FileKeyStore && ks.exists(); if (keyHere) m = (ks as FileKeyStore).mode(); }
+    catch (e) { add("warn", "本机", L(`The device key location could not be checked: ${(e as Error).message}`, `无法检查设备密钥的位置：${(e as Error).message}`)); }
+    if (keyHere) {
+      const note = L("the key is a PLAIN-TEXT file: anyone who copies this disk has it. This host has no OS secret store (macOS Keychain, Windows DPAPI, or secret-tool on Linux); install one", "密钥是明文文件：整盘被拷走就泄露。本机没有可用的系统密钥库（macOS Keychain、Windows DPAPI 或 Linux 的 secret-tool），请安装");
+      add("bad", "本机", L(`The device key file ${ks.describe()}${m !== null ? ` (mode ${m.toString(8)})` : ""}: `, `设备密钥文件 ${ks.describe()}${m !== null ? `（权限 ${m.toString(8)}）` : ""}：`) + note);
+    }
   }
   if (token.length < 32) add("bad", "本机", L("The machine key is too short (< 32 characters)", "机器密钥太短（< 32 个字符）"));
   for (const f of [join(HOME_DIR, "noop.toml"), P("config.local.toml")]) {
@@ -119,15 +113,29 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean): 
   if (shared.length) add("warn", "本机", L(`The shared config.toml (synced to every host and the cloud) holds secrets: ${shared.join(", ")}. Move them to config.local.toml (never synced) and rotate them`, `共享的 config.toml（会同步到每台主机和云端）里有密钥：${shared.join("、")}。移到 config.local.toml（不同步）并更换`));
   const srv = cfg.server ?? {};
   if (primary && srv.enabled !== false) {
-    const h = String(srv.host ?? "0.0.0.0");
+    const h = String(srv.host ?? "127.0.0.1");
     if (h === "0.0.0.0" || h === "::") add("warn", "本机", L(`The local chat server listens on ${h}:${srv.port ?? 8787} (plain HTTP, machine key): anyone on the LAN can connect. With the cloud in use, change it to 127.0.0.1 or bind only the Tailscale IP`, `本机聊天服务监听 ${h}:${srv.port ?? 8787}（明文 HTTP、机器密钥）：局域网里的人都能连。用了云端就改成 127.0.0.1，或只绑 Tailscale IP`));
     else add("ok", "本机", L(`The local chat server listens only on ${h}`, `本机聊天服务只监听 ${h}`));
   }
+  const stateFile = P("accounts", "state.json");
+  if (existsSync(stateFile) && process.platform !== "win32") {
+    try {
+      const mode = statSync(stateFile).mode & 0o777;
+      if (mode & 0o077) add("bad", "本机", L(`accounts/state.json has mode ${mode.toString(8)}, readable by other users: chmod 600 ${stateFile}`, `accounts/state.json 权限是 ${mode.toString(8)}，其他用户可读：chmod 600 ${stateFile}`));
+    } catch {}
+  }
+  const ntf = cfg.notify ?? {};
+  if (ntf.slack_bot_token && ntf.slack_channel && !String(ntf.slack_owner_user_id ?? "").trim())
+    add("warn", "本机", L("Slack reply polling is off: notify.slack_owner_user_id is not set, so decision cards cannot be answered from Slack (fail-closed)", "Slack 回复轮询未启用：没有设置 notify.slack_owner_user_id，因此无法从 Slack 回答决策卡（安全默认拒绝）"));
+  if (ntf.discord_bot_token && ntf.discord_channel && !String(ntf.discord_owner_user_id ?? "").trim())
+    add("warn", "本机", L("Discord reply polling is off: notify.discord_owner_user_id is not set, so decision cards cannot be answered from Discord (fail-closed)", "Discord 回复轮询未启用：没有设置 notify.discord_owner_user_id，因此无法从 Discord 回答决策卡（安全默认拒绝）"));
   return out;
 }
 
 // Secret values that belong in config.local.toml, not in the shared config.toml that sync uploads.
-const SECRET_KEYS = [["email", "pass"], ["server", "token"], ["notify", "slack_bot_token"], ["notify", "discord_bot_token"]] as const;
+const SECRET_KEYS = [["email", "pass"], ["server", "token"], ["notify", "slack_bot_token"], ["notify", "slack_webhook"],
+  ["notify", "discord_bot_token"], ["notify", "discord_webhook"], ["notify", "ntfy_token"],
+  ["slack", "app_token"], ["slack", "user_token"], ["discord", "bot_token"]] as const;
 export const sharedSecrets = (shared: Cfg): string[] =>
   SECRET_KEYS.filter(([s, k]) => String(shared?.[s]?.[k] ?? "").trim() !== "").map(([s, k]) => `[${s}] ${k}`);
 

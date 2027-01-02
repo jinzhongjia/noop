@@ -27,7 +27,7 @@ test("the bot asks for the minimum: Guilds, Guild Messages, Message Content; Vie
 test("settings keep only valid rules, never a token", () => {
   expect(discordRules({ enabled: true, token: "x", guilds: [{ id: G, channels: [CH, "bad", CH] }, { id: "nope" }], daily_limit: 500 }))
     .toEqual({ enabled: true, guilds: [{ id: G, channels: [CH] }], daily_limit: 100 });
-  expect(discordRules({}, true)).toEqual({ enabled: false, guilds: [], daily_limit: 20, signature: "", cli: [], keywords: ["@NSH", "@huacnlee"] });
+  expect(discordRules({}, true)).toEqual({ enabled: false, guilds: [], daily_limit: 20, signature: "", cli: [], keywords: [] });
 });
 
 test("a reply passes only for a watched, spooled, human message, with a cited source", () => {
@@ -85,22 +85,24 @@ test("only messages in watched channels, their threads and forum posts are kept;
   expect(classify(m({ type: 7 }), cfg, s)).toBeNull(); // member join
 });
 
-test("only messages containing a configured keyword (default @NSH, @huacnlee) or pinging the bot reach the spool", () => {
+test("only messages containing a configured keyword or pinging the bot reach the spool; no keywords keeps everything", () => {
   const s = st({ self: BOT, roles: { "77": "NSH", "78": "Mods" } });
   const m = (o: Record<string, unknown>) => ({ id: "1", guild_id: G, channel_id: CH, type: 0, author: { id: "u1", username: "ann" }, content: "q", ...o });
-  expect(classify(m({}), cfg, s)).toBeNull();
-  expect(classify(m({ content: "<@2> hi", mentions: [{ id: "2", username: "bob" }] }), cfg, s)).toBeNull();
-  expect(classify(m({ content: "<@&78> hi" }), cfg, s)).toBeNull();
-  expect(classify(m({ content: "NSH is nice" }), cfg, s)).toBeNull(); // no @
-  expect(classify(m({ content: "<@9> hi", mentions: [{ id: "9", username: "HuaCnLee" }] }), cfg, s)).not.toBeNull();
-  expect(classify(m({ content: "<@!9> hi", mentions: [{ id: "9", username: "x", global_name: "Jason", member: { nick: "j" } }] }), cfg, s)).toBeNull();
-  expect(classify(m({ content: "<@&77> help" }), cfg, s)).not.toBeNull();
-  expect(classify(m({ content: "typed @nsh by hand" }), cfg, s)).not.toBeNull();
-  expect(classify(m({ content: `<@${BOT}> ?`, mentions: [{ id: BOT, username: "bot" }] }), cfg, s)).not.toBeNull();
-  const custom = (keywords: string[]) => ({ ...cfg, discord: { ...cfg.discord, keywords } });
-  expect(classify(m({ content: "how do I use DataTable" }), custom(["datatable"]), s)).not.toBeNull();
-  expect(classify(m({ content: "<@9> hi", mentions: [{ id: "9", username: "huacnlee" }] }), custom(["datatable"]), s)).toBeNull();
-  expect(classify(m({}), custom([]), s)).not.toBeNull(); // empty list keeps everything
+  const kw = (keywords: string[]) => ({ ...cfg, discord: { ...cfg.discord, keywords } });
+  expect(classify(m({}), cfg, s)).not.toBeNull(); // default keyword list is empty: every watched message is kept
+  const cfgK = kw(["@NSH", "@huacnlee"]);
+  expect(classify(m({}), cfgK, s)).toBeNull();
+  expect(classify(m({ content: "<@2> hi", mentions: [{ id: "2", username: "bob" }] }), cfgK, s)).toBeNull();
+  expect(classify(m({ content: "<@&78> hi" }), cfgK, s)).toBeNull();
+  expect(classify(m({ content: "NSH is nice" }), cfgK, s)).toBeNull(); // no @
+  expect(classify(m({ content: "<@9> hi", mentions: [{ id: "9", username: "HuaCnLee" }] }), cfgK, s)).not.toBeNull();
+  expect(classify(m({ content: "<@!9> hi", mentions: [{ id: "9", username: "x", global_name: "Jason", member: { nick: "j" } }] }), cfgK, s)).toBeNull();
+  expect(classify(m({ content: "<@&77> help" }), cfgK, s)).not.toBeNull();
+  expect(classify(m({ content: "typed @nsh by hand" }), cfgK, s)).not.toBeNull();
+  expect(classify(m({ content: `<@${BOT}> ?`, mentions: [{ id: BOT, username: "bot" }] }), cfgK, s)).not.toBeNull();
+  expect(classify(m({ content: "how do I use DataTable" }), kw(["datatable"]), s)).not.toBeNull();
+  expect(classify(m({ content: "<@9> hi", mentions: [{ id: "9", username: "huacnlee" }] }), kw(["datatable"]), s)).toBeNull();
+  expect(classify(m({}), kw([]), s)).not.toBeNull(); // empty list keeps everything
 });
 
 test("the digest routine runs daily on the primary, only while Discord is on, and only when the spool grew", () => {

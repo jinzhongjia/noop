@@ -38,7 +38,7 @@ describe("text fields declare their autofill kind", () => {
   }
 
   test("Field falls back to off", () => {
-    const src = readFileSync(join(APP, "App.tsx"), "utf8");
+    const src = readFileSync(join(APP, "ui/form-dialog.tsx"), "utf8");
     expect(src.includes('autoComplete={props.autoComplete ?? "off"}')).toBe(true);
   });
 });

@@ -4,12 +4,14 @@
 export interface PushSub { endpoint: string; keys: { p256dh: string; auth: string } }
 export interface Vapid { publicKey: string /* b64url raw P-256 point */; privateJwk: Jwk; subject: string /* mailto: */ }
 
+import { b64url, unb64url } from "./util";
+
 // Local aliases so this file typechecks under both workers-types and plain Bun (no DOM lib).
 export type Jwk = { kty?: string; crv?: string; x?: string; y?: string; d?: string; ext?: boolean };
 type BS = any;
 const te = new TextEncoder();
-export const b64u = (b: Uint8Array) => { let s = ""; for (const x of b) s += String.fromCharCode(x); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
-export const unb64u = (s: string) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+export const b64u = (b: Uint8Array) => b64url(b);
+export const unb64u = (s: string) => unb64url(s);
 const cat = (...a: Uint8Array[]) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
 const u8 = (b: ArrayBuffer) => new Uint8Array(b);
 
@@ -70,7 +72,7 @@ export async function sendPush(sub: PushSub, payload: unknown, v: Vapid, o: { tt
   return r.status;
 }
 
-/** New VAPID keypair: { publicKey (b64url raw), privateJwk }. Used by `hub cloud deploy` once. */
+/** New VAPID keypair: { publicKey (b64url raw), privateJwk }. Generated and stored by the Worker when secrets are unset. */
 export async function newVapidKeys() {
   const kp = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
   const raw = u8((await crypto.subtle.exportKey("raw", kp.publicKey)) as ArrayBuffer);

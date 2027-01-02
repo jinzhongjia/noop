@@ -33,7 +33,7 @@ export const clampSize = (cols: unknown, rows: unknown) => ({
 });
 
 /** What the relay needs from a Durable Object socket (the real WebSocket, or a fake in tests). */
-export interface Sock { send(data: string | ArrayBuffer | ArrayBufferView): void; close(code?: number, reason?: string): void; readyState?: number }
+export interface Sock { send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void; close(code?: number, reason?: string): void; readyState?: number }
 export interface Sockets { byTag(tag: string): Sock[]; tagsOf(ws: Sock): string[] }
 
 /** Where the owner wants the shell to start. Optional; the machine decides what it means and falls back to Home (src/term.ts).
@@ -76,7 +76,6 @@ export const unlockedFor = (unlock: { session?: unknown; until?: unknown } | nul
   !!unlock && unlock.session === session && Number(unlock.until) > now;
 
 export const hostSockets = (s: Sockets, host: string) => s.byTag(`th:${host}`).filter((w) => w.readyState === undefined || w.readyState === 1);
-export const connectedHosts = (s: Sockets, known: string[]) => known.filter((h) => HOST_NAME.test(h) && hostSockets(s, h).length > 0);
 export const sessionTag = (id: string) => `ts:${id}`;
 export const openSessions = (s: Sockets) => s.byTag("to").filter((w) => w.readyState === undefined || w.readyState === 1).length;
 

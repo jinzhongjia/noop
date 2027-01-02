@@ -10,9 +10,13 @@ import { cancelled, checkSteerRunning, processTask, runningBodyLen, steerRunning
 const tmp = (prefix: string) => mkdtempSync(join(tmpdir(), prefix));
 // Keep the test offline and isolated: processTask's GitHub quota check reads this fresh cache instead of calling gh.
 const GH_CACHE = join(HOME_DIR, "github-rate.json");
+const ACCOUNT_STATE = join(HOME_DIR, "accounts", "state.json");
 const seedGhCache = () => {
   mkdirSync(HOME_DIR, { recursive: true });
   writeFileSync(GH_CACHE, JSON.stringify({ core: 5000, graphql: 5000, reset: Date.now() + 3_600_000, checked: Date.now() }));
+};
+const resetAccountState = () => {
+  rmSync(ACCOUNT_STATE, { force: true });
 };
 const waitFor = async (cond: () => boolean, timeoutMs = 10_000) => {
   const start = Date.now();
@@ -40,6 +44,7 @@ function setupBin(dir: string, names: string[], script: string) {
 }
 
 function makeTask(id: string, title: string, body: string, extra: Record<string, string> = {}) {
+  resetAccountState();
   const host = "primary";
   for (const d of ["tasks/active", "tasks/inbox", "tasks/waiting", "tasks/done", "tasks/failed", "logs/runs", "journal", "agents/lead"]) mkdirSync(P(d), { recursive: true });
   const path = P("tasks", "active", `${id}.md`);
@@ -112,9 +117,12 @@ test("a mid-run follow-up steers a resumable CLI and resumes with only the new d
     expect(resumedInput).not.toContain("original request alpha-0123456789");
     expect(resumedInput).not.toContain("# Task ");
 
-    const journal = existsSync(P("journal")) ? readFileSync(join(P("journal"), `${new Date().toLocaleDateString("sv-SE")}.md`), "utf8") : "";
+    const journal = existsSync(P("journal"))
+      ? readFileSync(join(P("journal"), `${new Date().toLocaleDateString("sv-SE")}.md`), "utf8")
+          .split("\n").filter((line) => line.includes(id)).join("\n")
+      : "";
     expect(journal).toMatch(/steered mid-run|运行中收到老板纠偏/);
-    expect(journal).not.toMatch(/stalled|failed before a result/);
+    expect(journal).not.toMatch(/\bstalled\b|failed before a result|没有动静/);
     const stateFile = join(HOME_DIR, "accounts", "state.json");
     if (existsSync(stateFile)) {
       const state = JSON.parse(readFileSync(stateFile, "utf8"));

@@ -1,4 +1,4 @@
-import { describe, expect, open, test } from "nsh/test";
+import { describe, expect, open, test, type App } from "nsh/test";
 import { URL as ParsedURL } from "url";
 
 const URL = "http://hub.test:8787";
@@ -77,6 +77,11 @@ function auth(log: Auth, opts: { start?: number; code?: string } = {}) {
 const newLog = (): Auth => ({ starts: [], verifies: [], logouts: 0 });
 
 const here = (f: string) => decodeURIComponent(new (globalThis as any).URL(`./${f}`, import.meta.url).pathname);
+/** Headless runs stub HTTP, not the hub's WebSocket: foregrounding runs the app's feed catch-up for a pushed event. */
+async function sync(app: App) {
+  await app.setLifecycle("background");
+  await app.setLifecycle("active");
+}
 
 describe("login", () => {
   test("email and authenticator codes log in and keep the session", async () => {
@@ -496,11 +501,14 @@ describe("channel", () => {
   for (const platform of ["ios", "macos", "android"] as const) test(`a new message leaves a timeline scrolled up where it is; at the end it follows (${platform})`, async () => {
     const many = Array.from({ length: 250 }, (_, i) => ({ id: `tail-${i}`, ts: ts(10 + i / 100), from: "agent", kind: "notice", text: `Tail message ${i}` }));
     const later: unknown[] = [];
-    const arrive = (text: string) => later.push({ id: text, ts: new Date().toISOString(), from: "agent", kind: "notice", text });
     const app = await open("./App.tsx", {
       storage: STORAGE, width: 390, height: 800, platform,
       network: { ...hub([], many), [`GET ${URL}/api/feed?*`]: () => ({ body: { events: later.splice(0) } }) },
     });
+    const arrive = async (text: string) => {
+      later.push({ id: text, ts: new Date().toISOString(), from: "agent", kind: "notice", text });
+      await sync(app);
+    };
     await app.waitUntil(() => app.texts().some((text) => text.startsWith("Tail message")));
     if (app.shows("label:Back to bottom")) await app.press("label:Back to bottom");
     await app.waitFor("Tail message 249");
@@ -510,7 +518,7 @@ describe("channel", () => {
     // Just off the end, closer than a message: it stays put and counts what came below.
     await app.scroll("id:timeline", platform === "ios" ? -40 : -240);
     await app.waitFor("Back to bottom");
-    arrive("Below the fold");
+    await arrive("Below the fold");
     await app.waitFor("1 new messages", { timeout: 10000 });
     await app.wait(300); // following would reach the end, and the end clears the count
     expect(app.shows("1 new messages")).toBe(true);
@@ -520,7 +528,7 @@ describe("channel", () => {
     const onScreen = () => app.texts().filter((t) => t.startsWith("Tail message"));
     const before = onScreen();
     expect(before.length).toBeGreaterThan(0);
-    arrive("Further below");
+    await arrive("Further below");
     await app.waitFor("2 new messages", { timeout: 10000 });
     await app.wait(300);
     // Rows mounted around the viewport come and go; none from nearer the end may appear.
@@ -530,7 +538,7 @@ describe("channel", () => {
     await app.press("label:Back to bottom");
     await app.waitFor("Further below");
     await app.waitUntil(() => !app.shows("label:Back to bottom"));
-    arrive("Followed");
+    await arrive("Followed");
     await app.waitFor("Followed", { timeout: 10000 });
     expect(app.shows("label:Back to bottom")).toBe(false);
   });
@@ -551,6 +559,7 @@ describe("channel", () => {
     });
     await app.waitFor(old.text);
     arrival = true;
+    await sync(app);
     await app.waitFor(next.text, { timeout: 10000 });
     await app.wait(300);
     expect(app.shows(old.text)).toBe(true);
@@ -1154,7 +1163,10 @@ describe("channel", () => {
     await app.waitFor("旧任务 0");
     await app.waitFor("Load more (20 left)");
     await app.press("id:task-more");
+    await app.waitUntil(() => !app.shows("id:task-more"));
+    await app.scroll("id:task-history", 100000);
     await app.waitFor("旧任务 69");
+    await app.scroll("id:task-history", -100000);
     await app.press("label:T-1001 旧任务 1");
     await app.waitFor("很久以前的请求");
     await app.waitFor("早就做完了");
@@ -1346,8 +1358,8 @@ describe("channel", () => {
     const app = await open("./App.tsx", { storage: STORAGE, network: hub([]) });
     await app.waitFor("id:composer");
     expect(app.shows("text:/Lost connection/")).toBe(false);
-    await app.waitUntil(() => app.shows("text:/Lost connection/"), { timeout: 30_000 });
-  });
+    await app.waitUntil(() => app.shows("text:/Lost connection/"), { timeout: 70_000 });
+  }, 80_000);
 
   test("a task no online machine can run says which machine it waits for", async () => {
     const nohost = { id: "T-0097", title: "在 Windows 上实测拖入文件", agent: "reviewer", state: "nohost", needs: "os:windows", created: ts(40), updated: ts(40) };
@@ -1372,41 +1384,6 @@ describe("channel", () => {
     await app.waitFor("Waiting");
     await app.press("label:T-0236 · Waiting on external result");
     await app.waitFor("id:cancel-task");
-  });
-
-  test("a downloaded OTA keeps its restart while settings offers the newer shell in NSH's update window", async () => {
-    const calls: string[] = [];
-    const prompts: unknown[] = [];
-    let downloads = 0;
-    const app = await open("./App.tsx", {
-      storage: STORAGE, width: 1200, height: 800, platform: "macos",
-      network: { ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 } },
-      modules: { "nsh/updater": {
-        shellInfo: { version: "0.3.18", build: 18, nshVersion: "0.5.0", packages: true },
-        runningPackage: null,
-        checkForPackage: () => { calls.push("package-check"); return { version: "0.3.19", build: 19 }; },
-        downloadPackage: () => { calls.push("package-download"); },
-        checkForUpdate: () => { calls.push("shell-check"); return { version: "0.3.19", url: "https://example.com/noop.zip", canInstall: true, shell: false }; },
-        downloadUpdate: () => { downloads++; },
-        installAndRestart: () => { calls.push("install"); },
-        promptForUpdate: (options: unknown) => { prompts.push(options); },
-      } },
-    });
-    await app.press("id:user-menu");
-    await app.press("id:settings");
-    await app.press("id:settings-tab-version");
-    await app.waitFor("Update shell to 0.3.19", { timeout: 15000 });
-    expect(calls).toEqual(["package-check", "package-download", "shell-check"]);
-    expect(downloads).toBe(0);
-    expect(app.shows("id:shell-update-dot")).toBe(true);
-    // The OTA is not hidden behind the shell: the sidebar still restarts into it.
-    expect(app.shows("id:app-update")).toBe(true);
-    await app.press("label:Update shell to 0.3.19");
-    // NSH's window shows the notes, then downloads and installs; the button itself downloads nothing.
-    await app.waitUntil(() => prompts.some((o) => (o as { quiet?: boolean }).quiet === false));
-    expect(prompts.at(-1)).toEqual({ quiet: false, locale: "en" });
-    expect(downloads).toBe(0);
-    expect(calls).not.toContain("install");
   });
 
   test("machines show the code they run, with no fleet update button", async () => {
@@ -1522,29 +1499,6 @@ describe("channel", () => {
   });
 
 
-
-  test("while an update runs, each machine shows its progress", async () => {
-    const at = new Date(Date.now() - 60_000).toISOString();
-    const mk = (state: string, detail?: string) => ({ at, ts: new Date().toISOString(), state, detail });
-    const hosts = [
-      { ...status.hosts[0], update: mk("waiting", "等 1 个任务跑完后重启") },
-      { ...status.hosts[0], host: "mac-mini", update: mk("done", "abc1234") },
-      { ...status.hosts[0], host: "old-box", update: undefined },
-      { ...status.hosts[0], host: "win-box", update: mk("failed", "有本地改动或测试没通过，仍在运行旧代码") },
-    ];
-    const app = await open("./App.tsx", {
-      storage: STORAGE, width: 1200, height: 800, platform: "macos",
-      network: { ...hub([]), [`GET ${URL}/api/settings`]: { status: 500 }, [`GET ${URL}/api/status`]: { body: { ...status, hosts, update: { at } } } },
-    });
-    await app.press("id:user-menu");
-    await app.press("id:settings");
-    await app.press("id:settings-tab-version");
-    await app.waitFor("等 1 个任务跑完后重启…");
-    expect(app.shows("Updated to abc1234")).toBe(true);
-    expect(app.shows("Waiting for a reply…")).toBe(true);
-    expect(app.shows("Update failed: 有本地改动或测试没通过，仍在运行旧代码")).toBe(true);
-    expect(app.shows("id:update-fleet")).toBe(false);
-  });
 
   test("sends a task with the button, and the drawer opens on phones", async () => {
     const posts: { text: string; reply_to?: string }[] = [];
@@ -2024,6 +1978,7 @@ describe("images", () => {
     });
     await app.waitFor("id:composer");
     later.push({ id: "r2", ts: new Date().toISOString(), from: "lead@mac", kind: "notice", text: "新报告", attachments: ["/media/1762650000001-fresh.md"] });
+    await sync(app);
     await app.waitFor("id:doc-attachment", { timeout: 10000 });
     await app.wait(300);
     expect(app.shows("id:doc-reader")).toBe(false);
@@ -2039,6 +1994,7 @@ describe("images", () => {
     await app.waitFor("id:doc-attachment");
     // neither entering the chat nor a new report opens it on a phone
     later.push({ id: "r2", ts: new Date().toISOString(), from: "lead@mac", kind: "notice", text: "新报告", attachments: ["/media/1762650000001-new.md"] });
+    await sync(app);
     await app.waitFor("新报告", { timeout: 10000 });
     await app.wait(300);
     expect(app.shows("id:doc-sheet")).toBe(false);
@@ -2266,7 +2222,10 @@ describe("keyboard", () => {
     await app.type("id:composer", "receipt regression");
     await app.submit("id:composer");
     await app.waitUntil(() => receipt !== null, { timeout: 8000 });
-    await app.wait(7500); // covers feed replay both before and after the POST failure
+    await sync(app);
+    await app.wait(4500);
+    await sync(app); // covers feed replay both before and after the POST failure
+    await app.wait(3000);
     expect(app.shows("Couldn’t send")).toBe(false);
     expect(app.count("text:receipt regression")).toBe(1);
     expect(app.requests().filter((r) => r.method === "POST" && r.url.endsWith("/api/messages")).length).toBe(1);
@@ -4083,6 +4042,7 @@ test("channels share per-message read state with main chat, and Menu can mark al
   await app.press("label:Load 42% · Disk 120 GB free · 1 running");
   await app.waitFor("Machine linux-box");
   later.push(older);
+  await sync(app);
   await app.waitFor("id:side-channel-unread-omamail", { timeout: 10000 });
   await app.waitFor("id:side-channel-unread-mail-perf");
   await app.press("id:side-channel-omamail");
@@ -4097,6 +4057,7 @@ test("channels share per-message read state with main chat, and Menu can mark al
   expect(app.shows("id:side-channel-unread-mail-perf")).toBe(false);
   // a main-chat result arriving while the channel is open stays unread, for Mark all as read to clear
   later.push({ id: "main-new", ts: ts(59.5), from: "agent", kind: "notice", text: "Main chat result" });
+  await sync(app);
   await app.press("id:user-menu");
   await app.waitUntil(() => app.enabled("id:mark-all-read"), { timeout: 10000 });
   await app.press("id:mark-all-read");
@@ -4250,11 +4211,13 @@ describe("decision notification", () => {
       expect(app.shows("id:decision-notification")).toBe(false);
       next = [{ ...prDecision, id: "toast-1", ref: "D-0203", ts: new Date().toISOString(),
         text: "https://github.com/longbridge/gpui-kit/pull/3848 需要你点合并：按需给窗口加圆角，所有检查已通过" }];
+      await sync(app);
       await app.waitFor("id:decision-notification", { timeout: 10000 });
       expect(app.shows("text:gpui-kit#3848 需要你点合并：按需给窗口加圆角，所有检查已通过")).toBe(true);
       await app.press("id:dismiss-decision-notification");
       expect(app.shows("id:decision-notification")).toBe(false);
       next = [{ ...prDecision, id: "toast-2", ref: "D-0204", ts: new Date().toISOString() }];
+      await sync(app);
       await app.waitFor("id:decision-notification", { timeout: 10000 });
       await app.press("id:toast");
       expect(app.shows("id:decision-notification")).toBe(false);

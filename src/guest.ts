@@ -15,6 +15,8 @@ import { agyEvent, agyInput, agyMessages } from "./agy-output";
 import { AGENT_CONFIG_ENTRIES, devinRunConfig } from "./devin-config";
 import { selfCommand } from "./self";
 import { hubFetch } from "./hub";
+import { spawnBounded } from "./spawn";
+import { stripHubEnv } from "./core";
 
 /** The CLIs a guest can run tasks with. */
 export const GUEST_CLIS = ["claude", "codex", "opencode", "devin", "agy"];
@@ -73,8 +75,9 @@ export function holdAgentConfig(cwd: string, held: string): { restore: () => voi
   const moved: string[] = [];
   let names: string[] = [];
   try { names = readdirSync(cwd); } catch {}
+  const blocked = new Set(AGENT_CONFIG_ENTRIES.map((n) => n.toLowerCase()));
   for (const name of names) {
-    if (name === ".git" || !AGENT_CONFIG_ENTRIES.includes(name)) continue;
+    if (name.toLowerCase() === ".git" || !blocked.has(name.toLowerCase())) continue;
     mkdirSync(held, { recursive: true, mode: 0o700 });
     renameSync(join(cwd, name), join(held, name));
     moved.push(name);
@@ -103,6 +106,22 @@ export function agyGuestAgent(cwd: string, bun = process.execPath, gate?: string
     "hooks: [hooks.json]", "---", "# System", `You are a coding agent working in the folder ${cwd}. Your tools need absolute paths inside it.`, ""].join("\n"));
 }
 
+/** A minimal environment for an untrusted guest agent: its CLI login locations and OS basics only; never Noop
+ *  credentials, Git plumbing or the host's secrets. */
+export const GUEST_ENV_KEYS = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LANGUAGE", "TERM", "COLORTERM", "NO_COLOR",
+  "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "SYSTEMROOT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT",
+  "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_CONFIG_DIR"];
+export function guestAgentEnv(cli: string, agents?: string[] | null, env: Record<string, string | undefined> = process.env): Record<string, string> {
+  const safe = stripHubEnv(env);
+  const out: Record<string, string> = {};
+  for (const k of GUEST_ENV_KEYS) if (safe[k] != null) out[k] = String(safe[k]);
+  for (const [k, v] of Object.entries(guestEnv(cli, agents))) out[k] = v;
+  return out;
+}
+
+const GIT_SAFE_FLAGS = ["-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+  "-c", "diff.external=", "-c", "core.pager=cat", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process="];
+
 class Revoked extends Error {}
 
 async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
@@ -114,12 +133,14 @@ async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
   const dir = mkdtempSync(join(tmpdir(), "noop-guest-"));
   let ok = false, text = "", patch = "";
   try {
-    let cwd = dir;
+    let cwd = dir, gitdir = "";
     if (t.repo) {
       if (!/^https:\/\/[^\s]+$/.test(String(t.repo))) throw new Error("only https:// repositories are allowed");
-      // `--` keeps a hostile URL from being read as a git option; no hooks/templates from outside the clone
-      const clone = Bun.spawnSync(["git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "clone", "--depth", "50", "--no-recurse-submodules", "--", t.repo, "repo"], { cwd: dir, stdout: "pipe", stderr: "pipe" });
-      if (clone.exitCode !== 0) throw new Error(`git clone failed: ${clone.stderr.toString().slice(-500)}`);
+      gitdir = join(dir, "gitdir");
+      // `--` keeps a hostile URL from being read as a git option; no hooks/templates from outside the clone; the git dir
+      // lives outside the folder the agent can see/edit
+      const clone = await spawnBounded(["git", ...GIT_SAFE_FLAGS, "clone", "--depth", "50", "--no-recurse-submodules", "--separate-git-dir", gitdir, "--", String(t.repo), "repo"], { cwd: dir, timeoutMs: 30 * 60_000 });
+      if (clone.code !== 0) throw new Error(`git clone failed: ${clone.err.slice(-500)}`);
       cwd = join(dir, "repo");
     }
     let devinConfig: string[] = [], held: { restore: () => void } | null = null, devinDir = "";
@@ -129,14 +150,15 @@ async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
       if (cli === "devin") devinConfig = devinRunConfig({ kind: "guest", root: cwd }, devinDir = mkdtempSync(join(tmpdir(), "noop-guest-devin-")));
       if (cli === "agy") agyGuestAgent(cwd);
       const cmd = guestCommand(cli, devinConfig);
-      const p = Bun.spawn(cmd, { cwd, stdin: new Blob([cli === "agy" ? agyInput(guestPrompt(t)) : guestPrompt(t)]), stdout: "pipe", stderr: "pipe", env: { ...process.env, ...guestEnv(cli, cli === "opencode" ? opencodeAgents(cwd, { ...process.env, OPENCODE_DISABLE_PROJECT_CONFIG: "1" }) : undefined) } });
-      const [raw, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+      const agentEnv = guestAgentEnv(cli, cli === "opencode" ? await opencodeAgents(cwd, guestAgentEnv("opencode")) : undefined);
+      const p = await spawnBounded(cmd, { cwd, env: agentEnv, stdin: cli === "agy" ? agyInput(guestPrompt(t)) : guestPrompt(t), timeoutMs: 30 * 60_000 });
+      const raw = p.out, err = p.err;
       const out = cli === "opencode" ? opencodeMessages(raw) : cli === "devin" ? acpMessages(raw) : cli === "agy" ? agyMessages(raw) : raw;
       // OpenCode still exits 0 on a provider/auth error: detect the error event too
       const failed = (cli === "opencode" || cli === "agy") && raw.split("\n").some((line) => {
         try { const e = JSON.parse(line); return cli === "agy" ? !!agyEvent(e).error : !!opencodeTurnError(e); } catch { return false; }
       });
-      ok = (await p.exited) === 0 && !failed;
+      ok = p.code === 0 && !p.timedOut && !failed;
       // a failed run keeps stderr's diagnostic even after partial output
       text = (ok ? out || err : [out, err.trim()].filter(Boolean).join("\n\n")).slice(-200_000);
     } finally {
@@ -144,7 +166,11 @@ async function runOne(c: GuestCfg, cli: string): Promise<boolean> {
       held?.restore();
       if (devinDir) rmSync(devinDir, { recursive: true, force: true });
     }
-    if (t.repo) patch = Bun.spawnSync(["git", "diff"], { cwd }).stdout.toString().slice(0, 50_000);
+    if (t.repo) {
+      // GIT_DIR belongs to Noop's own git command only, never to the agent's environment
+      const hostGit = { ...stripHubEnv(), GIT_DIR: gitdir, GIT_WORK_TREE: cwd };
+      patch = (await spawnBounded(["git", ...GIT_SAFE_FLAGS, "--no-pager", "diff", "--no-ext-diff", "--no-textconv"], { cwd, env: hostGit, timeoutMs: 60_000 })).out.slice(0, 50_000);
+    }
   } catch (e) { text = String((e as Error).message ?? e); }
   finally { rmSync(dir, { recursive: true, force: true }); }
   const res = await call(c, "/api/guest/result", { method: "POST", body: JSON.stringify({ id: t.id, ok, text, ...(patch ? { patch } : {}) }) });
@@ -185,12 +211,19 @@ export async function guestCmd(rest: string[], loadCfg: () => any) {
       const code = a[1] ?? (process.stdin.isTTY ? prompt("join code:") : (await Bun.stdin.text()).trim());
       if (!url || !code) { process.exitCode = 1; return void console.log("usage: noop guest join <url> [code]   (code from stdin when omitted)"); }
       const base = url.replace(/\/$/, "");
+      let parsed: URL;
+      try { parsed = new URL(base); } catch { process.exitCode = 1; return void console.log("join failed: invalid URL"); }
+      const local = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]" || parsed.hostname === "::1";
+      if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && local)) {
+        process.exitCode = 1; return void console.log("join failed: the Worker address must be https:// (plain http only for localhost)");
+      }
       const r = await fetch(`${base}/api/guest/join`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) });
       const b = (await r.json().catch(() => ({}))) as any;
       if (!r.ok) { process.exitCode = 1; return void console.log(`join failed: ${b.error ?? r.status}`); }
-      mkdirSync(HOME(), { recursive: true });
+      mkdirSync(HOME(), { recursive: true, mode: 0o700 });
+      try { chmodSync(HOME(), 0o700); } catch { /* Windows */ }
       const f = join(HOME(), "guest.json");
-      writeFileSync(f, JSON.stringify({ url: base, id: b.id, token: b.token }, null, 2));
+      writeFileSync(f, JSON.stringify({ url: base, id: b.id, token: b.token }, null, 2), { mode: 0o600 });
       try { chmodSync(f, 0o600); } catch { /* Windows */ }
       return void console.log(`joined as guest ${b.id}; run \`noop guest run\` to start taking tasks`);
     }
@@ -243,7 +276,7 @@ export async function guestCmd(rest: string[], loadCfg: () => any) {
       await admin(loadCfg(), "/api/guests/revoke", { method: "POST", body: JSON.stringify({ id: a[0] }) });
       return void console.log(`revoked ${a[0]}`);
     }
-    default: console.log("usage: noop guest join|run|install|uninstall|invite|list|assign|results|revoke");
+    default: console.log("usage: noop guest join|run|invite|list|assign|results|revoke");
   }
 }
 

@@ -14,7 +14,7 @@
        routines, triage, judge, agents      claim tasks when online
 ```
 
-- Three independent parts, each deployed on its own ([deploy.md](deploy.md)): the standalone Worker on Cloudflare with its web client (built and deployed with `mise run deploy:worker`; no machine ever deploys the Worker), the daemon on machines (one self-contained binary built by `mise run build:daemon`, updated by replacing the binary and running `noop restart`, never auto-updated), and the native clients (`nsh package app`).
+- Three independent parts, each deployed on its own ([deploy.md](deploy.md)): the standalone Worker on Cloudflare with its web client (built and deployed with `mise run deploy:worker`; no machine ever deploys the Worker), the daemon on machines (one self-contained binary built by `mise run build:daemon`, updated by replacing the binary and restarting it, e.g. `brew services restart noop`, never auto-updated), and the native clients (`nsh package app`).
 - Machines never need inbound connections; they call the Worker. The primary's local API (`src/server.ts`, `:8787`) listens on `127.0.0.1` unless `[server] host` opens it, and serves no web client.
 - Shared state is a set of files. Each machine keeps a local mirror (`DATA`) so agents read and write plain Markdown; `src/sync.ts` syncs it with the Worker (`cloud/src/files.ts`).
 - Commits are compare-and-swap per path (`base_version`). A 409 means another host won; task claims rely on this, so exactly one host claims a task.
@@ -43,7 +43,7 @@
 | `src/priority.ts` | macOS: agents on all cores where `[host] unattended = true` in `config.local.toml`, else Background like the daemon |
 | `src/notify.ts`, `src/server.ts`, `src/cloud.ts` | events, local API (127.0.0.1 by default), Worker bridge |
 | `src/sessions.ts` | learning the owner from local Claude/Codex/OpenCode/Devin/Antigravity history (redacted, never uploaded raw) |
-| `src/setup.ts` | init, join, install as a service |
+| `src/setup.ts` | init, join (service management is left to the package that installed the binary, e.g. Homebrew) |
 | `src/self.ts`, `src/version.ts`, `mise.toml` `build:daemon` | single-binary dispatch, version/build identity, daemon build task (`dist/daemon/noop-<os>-<arch>`) |
 | `cloud/` | the Worker: `index.ts` (routes, auth, feed), `files.ts`, `smtp.ts`, `push.ts` |
 | `app/` | the NSH client: `nsh package app` builds the native apps, `mise run build:web` the web package the Worker serves (`app/dist/web/noop`) |
@@ -56,7 +56,7 @@ On each tick a machine writes a heartbeat to `data/fleet/hosts/<host>.json` with
 
 ## Worker API
 
-Auth: the machine token (hosts) or an owner session from email login (clients). A joined machine's token lives as long as the login session that minted it; it cannot export or import tables, revoke sessions or bind 2FA (root key `HUB_TOKEN` only), but still reads shared secret values for the daemon. `?token=` is accepted only for WebSocket and media URLs.
+Auth: the machine token (hosts) or an owner session from email login (clients). A joined machine's token lives as long as the login session that minted it; it cannot export or import tables, revoke sessions or bind 2FA (root key `HUB_TOKEN` only), but still reads shared secret values for the daemon. `?token=` is accepted only for WebSocket upgrade URLs (`/api/stream`, `/api/host/stream`, `/api/term*`) and `GET /media/*`.
 
 | Route | Who | Purpose |
 |---|---|---|

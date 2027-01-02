@@ -4,7 +4,7 @@ import { signal, View } from "nsh";
 import { ContextMenu } from "nsh/base";
 import { selectedGlass } from "./glass";
 import { MenuPanel, menuBox, menuEnter, seeThroughFill } from "./menu";
-import { alpha, colors } from "./theme";
+import { alpha, colors, focusRing } from "./theme";
 import { corner, duration, fill, press, size } from "./tokens";
 import { Tooltip } from "./tooltip";
 
@@ -22,6 +22,7 @@ export function SidebarRow(props: { onPress?: () => void; selected?: boolean; ti
       tooltip={props.title && !props.onPress ? <Tooltip label={props.title} placement="right" /> : undefined}
       hoverStyle={props.onPress && !props.selected ? { backgroundColor: colors.glassHover } : undefined}
       activeStyle={props.onPress ? { transform: [{ scale: press.row }] } : undefined}
+      focusVisibleStyle={props.onPress ? focusRing() : undefined}
       style={{
         minHeight: size.row,
         minWidth: 0,

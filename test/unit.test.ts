@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { checkpointFallback, checkpointRecoveryBody, due, recordRunLimit, validEvery, waitProgressIsNew } from "../src/cli";
-import { matches, signature, type Cfg } from "../src/core";
+import { HOME_DIR, matches, signature, type Cfg } from "../src/core";
 import { RUN_LIMIT, cliCommand, deadlinePrompt, parseResult, runAgent, runLimits, stripImages, planOf } from "../src/runner";
 import { shellBash } from "../src/shell";
 import { tooManyWakes } from "../src/waits";
@@ -232,6 +232,7 @@ test("repo language → host requirements (only when the repo is on disk)", asyn
 });
 
 test("quota/auth failover: one account per CLI, then the next CLI in order, else nothing", async () => {
+  rmSync(join(HOME_DIR, "accounts", "state.json"), { force: true });
   const { failoverAccount } = await import("../src/accounts");
   const all = () => true;
   const a = { cli: "claude", name: "default", dir: "" };
@@ -246,6 +247,7 @@ test("quota/auth failover: one account per CLI, then the next CLI in order, else
 });
 
 test("host_clis and the host_allows rule keep a disabled CLI out of every pick and failover", async () => {
+  rmSync(join(HOME_DIR, "accounts", "state.json"), { force: true });
   const { accounts, failoverAccount, pickAccount } = await import("../src/accounts");
   const { hostAllowsCli, hostName } = await import("../src/core");
   const all = () => true;

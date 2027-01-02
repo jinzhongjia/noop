@@ -1,3 +1,5 @@
+import { OWNER_REPO_RE, validRepo } from "./util";
+export { OWNER_REPO_RE, validRepo };
 // noop's tools, defined and implemented ONCE. Used by:
 //   - the cloud MCP server (cloud/src/mcp.ts) over the Worker's mirror of the data repo (files table), and
 //   - the chat brain on the primary daemon (src/brain.ts) over the local data repo (~/.agent-hub/data).
@@ -502,9 +504,9 @@ export function writeOp(name: string, a: any, st: ToolStore): WriteOp | string {
 /** `https://github.com/o/r/pull/1`, `o/r#1`, or `#1`/`1` with `repo` → {repo, number}. */
 export function parseGithubRef(ref: string, repo = ""): { repo: string; number: number } | null {
   const m = ref.match(/github\.com\/([\w.-]+\/[\w.-]+)\/(?:pull|issues)\/(\d+)/) ?? ref.match(/^([\w.-]+\/[\w.-]+)#(\d+)$/);
-  if (m) return { repo: m[1], number: Number(m[2]) };
+  if (m) return validRepo(m[1]) ? { repo: m[1], number: Number(m[2]) } : null;
   const n = ref.match(/^#?(\d+)$/);
-  return n && /^[\w.-]+\/[\w.-]+$/.test(repo) ? { repo, number: Number(n[1]) } : null;
+  return n && validRepo(repo) ? { repo, number: Number(n[1]) } : null;
 }
 
 /** Runs one tool (everything but the transport-bound wait_for_events). `base`: the hub's public URL, for links. */

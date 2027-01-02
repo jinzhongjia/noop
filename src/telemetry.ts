@@ -20,7 +20,9 @@ const ID = () => join(HOME_DIR, "telemetry-id");
 
 export function telemetryEnabled(cfg: Cfg, env = process.env): boolean {
   if (env.DO_NOT_TRACK === "1" || /^(0|false|off|no)$/i.test(env.NOOP_TELEMETRY ?? "")) return false;
-  return cfg.telemetry?.enabled !== false;
+  // OFF by default: only explicit opt-in (config [telemetry] enabled = true or NOOP_TELEMETRY=1/true/on/yes)
+  if (/^(1|true|on|yes)$/i.test(env.NOOP_TELEMETRY ?? "")) return true;
+  return cfg.telemetry?.enabled === true;
 }
 
 const osName = () => ({ darwin: "macOS", win32: "Windows NT 10.0", linux: "Linux" } as Record<string, string>)[process.platform] ?? "Other";

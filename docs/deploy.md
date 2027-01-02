@@ -18,7 +18,7 @@ Worker 负责 API、Durable Object（SQLite）存储、邮件登录和 Web Push�
 
 ### 准备
 
-构建工具全部由 mise 安装，版本锁定在 `mise.toml` 里：Bun、NSH v0.12.0、带 `wasm32-unknown-unknown` 目标的 Rust，以及和 NSH v0.12.0 匹配的 `wasm-bindgen-cli` 0.2.130。这个 App 用了 NSH 的额外模块，网页版的运行时要从源码编译，所以需要 Rust 和 wasm-bindgen。在仓库根目录运行：
+构建工具全部由 mise 安装，版本锁定在 `mise.toml` 里：Bun、NSH v0.12.0、带 `wasm32-unknown-unknown` 目标的 Rust，以及和 NSH v0.12.0 匹配的 `wasm-bindgen-cli` 0.2.131。这个 App 用了 NSH 的额外模块，网页版的运行时要从源码编译，所以需要 Rust 和 wasm-bindgen。在仓库根目录运行：
 
 ```bash
 mise trust          # 第一次使用这个仓库时信任 mise.toml
@@ -80,7 +80,7 @@ bunx wrangler secret put HUB_OWNER_EMAIL     # 允许登录的邮箱，多个用
   bunx wrangler secret put HUB_ALLOW_IPS       # 例如 203.0.113.7, 2001:db8::/32
   bunx wrangler deploy
   ```
-- `HUB_DPOP`：机器令牌的 DPoP 模式，`off` / `warn`（默认）/ `require`，用 `[vars]` 或 `--var HUB_DPOP:require` 设置。`noop init` 加入时会把设备公钥交给 Worker，令牌绑定该密钥（`machine_tokens.jkt`），之后每个请求（含 WebSocket 握手）都要带 `DPoP:` 头（ES256 JWT：`htm`、`htu`=origin+path、`iat` ±60 秒、`jti` 一次性、`ath`=令牌的 sha256）。绑定的令牌在 `warn` / `require` 下必须带有效证明，`off` 下不检查；没有绑定的旧令牌在 `off` / `warn` 下放行（`warn` 会记日志并计数），`require` 下拒绝。`HUB_TOKEN` 和主人会话不受影响。`GET /api/host/2fa` 返回 `dpop: {mode, bound, unbound, warnings}`，可看还剩多少没绑定的令牌。**这是只改 Worker 的版本**：当前发布的 `noop init` 客户端加入时不带设备公钥，之后的请求也不带 DPoP 证明，所以重新运行它不会得到绑定的令牌，在 `require` 下会被拒绝。请保持 `warn`，等每台机器都换成能生成设备密钥并发送证明的客户端版本、`GET /api/host/2fa` 的 `unbound` 降到 0 之后，再改 `require`。
+- `HUB_DPOP`：机器令牌的 DPoP 模式，`off` / `warn`（默认）/ `require`，用 `[vars]` 或 `--var HUB_DPOP:require` 设置。`noop init` 加入时会把设备公钥交给 Worker，令牌绑定该密钥（`machine_tokens.jkt`），之后每个请求（含 WebSocket 握手）都要带 `DPoP:` 头（ES256 JWT：`htm`、`htu`=origin+path、`iat` ±60 秒、`jti` 一次性、`ath`=令牌的 sha256）。客户端把设备私钥保存在系统的密钥存储（macOS Keychain / Linux Secret Service）里。绑定的令牌在 `warn` / `require` 下必须带有效证明，`off` 下不检查；没有绑定的旧令牌在 `off` / `warn` 下放行（`warn` 会记日志并计数），`require` 下拒绝。`HUB_TOKEN` 和主人会话不受影响。`GET /api/host/2fa` 返回 `dpop: {mode, bound, unbound, warnings}`，可看还剩多少没绑定的令牌；确认 `unbound` 降到 0 之后即可改 `require`。
 - `SECRETS_KEK`：**可选**的密钥加密密钥。设置后，共享密钥和 MCP OAuth 状态用它加密（新格式 `k2.<iv>.<ct>`），不再依赖 `HUB_TOKEN`，这样 `HUB_TOKEN` 才能安全轮换；没设置时仍是旧格式（用 `HUB_TOKEN` 派生密钥）。旧值读取时会顺手重新加密。
   ```bash
   openssl rand -hex 32 | bunx wrangler secret put SECRETS_KEK
@@ -278,8 +278,6 @@ bun src/cli.ts init --primary https://noop.nvimer.org --token <HUB_TOKEN>
 bun src/cli.ts run
 ```
 
-`noop install` 在源码模式下注册的服务会调用 Bun 运行当前源码目录，不适用于只想部署二进制的机器。
-
 ## 3. 原生 GUI 客户端
 
 [GitHub Releases](https://github.com/jinzhongjia/noop/releases) 里每个版本都有 `noop-desktop-<版本>-macos-arm64.dmg`（Apple 芯片）、`noop-desktop-<版本>-windows-x64.zip`（解压后运行 `Noop.exe`）、`noop-desktop-<版本>-linux-x64.tar.gz`（GTK 4，解压后运行 `Noop`）和 `Noop-<版本>-android.apk`（Android 8 及以上，arm64 和 armv7），可以直接下载安装；macOS 也可以 `brew install --cask jinzhongjia/tap/noop-app`。Android 上安装 APK 要先允许浏览器或文件管理器「安装未知应用」。也可以自己构建：
@@ -295,7 +293,7 @@ mise run build:macos      # nsh package 打包，本机临时（ad-hoc）签名�
 - Windows、Linux：NSH 不能在 Mac 上交叉打包这两个平台，要在对应系统上运行 `mise run build:windows` / `mise run build:linux`（输出 `dist/Noop-windows-x64.zip` / `dist/Noop-linux-x64.tar.gz`）。Linux 需要 GTK 4、GStreamer 的开发包和 clang（Debian/Ubuntu：`libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev clang libclang-dev pkg-config`）；Windows 需要 LLVM（设置 `LIBCLANG_PATH`）。
 - iOS：用 `nsh package app --target ios` 打包，iOS 包装到设备前，用 `mise run check:ios-sdk <App 里的可执行文件>` 确认它链接的是 iOS SDK 27 或更新版本。
 - 构建出来的 App **不会自动更新**（`nsh.json` 里没有 `updater`），客户端也没有自动更新器，要更新就重新构建并覆盖安装。
-- 网页版（`mise run build:web`）构建时会自动把 `git describe` 写进客户端版本（只改构建，不改工作区里的 `app/version.ts`）；原生 App 正式发版前，仍要先把版本号写进 `app/version.ts`，否则设置里会显示 "dev"。
+- 网页版（`mise run build:web`）构建时会自动把 `git describe` 写进客户端版本（只改构建，不改工作区里的 `app/version.ts`）；原生 App 的 `mise` 任务（`build:macos` / `build:linux` / `build:windows` / `build:android` / `release:macos`）在传入 `--version` 时会自动临时改写 `app/version.ts`，构建完成后恢复，直接运行 `nsh package app` 时则仍会显示 "dev"。
 
 **首次登录**：打开 App 后依次填写：
 

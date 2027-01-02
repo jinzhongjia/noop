@@ -3,6 +3,9 @@
 // owner (T-17829: load 9 → 240 within a minute of `simctl boot`). The resource governor holds back while the owner is there.
 import type { Cfg } from "./core";
 
+import { spawnBounded } from "./spawn";
+import { writeFileAtomic } from "./integrity";
+
 const PRESENT_MS = 10 * 60_000, CACHE_MS = 30_000;
 
 /** Milliseconds since the last keyboard, mouse or trackpad input, from `ioreg` output; null when it is not there. */
@@ -11,10 +14,18 @@ export function idleMsFrom(out: string): number | null {
   return ns ? Math.floor(Number(ns) / 1e6) : null;
 }
 
+let ioregRaw = "", ioregRefreshing = false, ioregAt = 0;
+function refreshIoreg() {
+  if (ioregRefreshing) return;
+  ioregRefreshing = true;
+  void spawnBounded(["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4", "-r", "-k", "HIDIdleTime"], { timeoutMs: 5_000 }).then((p) => {
+    if (p.code === 0 && !p.timedOut) { ioregRaw = p.out; ioregAt = Date.now(); }
+  }).catch(() => {}).finally(() => { ioregRefreshing = false; });
+}
 const ioreg = (): string => {
-  try {
-    return Bun.spawnSync(["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4", "-r", "-k", "HIDIdleTime"], { timeout: 5_000 }).stdout.toString();
-  } catch { return ""; }
+  // async bounded refresh; return the last answer while it runs (never spawnSync in the daemon tick)
+  if (Date.now() - ioregAt > CACHE_MS) refreshIoreg();
+  return ioregAt ? ioregRaw : "";
 };
 
 let asked = -Infinity, inputAt: number | null = null;

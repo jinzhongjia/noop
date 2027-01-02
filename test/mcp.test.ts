@@ -44,7 +44,7 @@ function hub() {
     startCode: async (email) => (email === "owner@example.com" ? { status: 200, body: { ok: true } } : { status: 400, body: { error: "invalid email" } }),
     checkCode: async (email, code) => (code === "123456" ? { email } : { error: "验证码不对" }),
     newSession: async (email) => { const s = crypto.randomUUID().replace(/-/g, ""); sql.exec("INSERT INTO sessions (id, email) VALUES (?, ?)", s, email); return s; },
-    dropSession: async () => {},
+    ownerOk: () => true,
   };
   mcp = new Mcp(host);
   file("tasks/active/T-0184.md", "---\nid: T-0184\ntitle: noop: MCP server\nagent: lead\nrepo: huacnlee/noop\nclaimed_by: h1\n---\nBuild the MCP server.\n");
@@ -100,7 +100,7 @@ test("OAuth: register → sign in with email code → PKCE token → refresh rot
   // wrong redirect_uri is refused on the page itself (never redirected)
   const bad = new URLSearchParams(q); bad.set("redirect_uri", "https://evil.example.com/cb");
   expect((await mcp.fetch(new Request(`${B}/oauth/authorize?${bad}`), null)).status).toBe(400);
-  const form = (o: Record<string, string>) => new Request(`${B}/oauth/authorize?${q}`, { method: "POST", body: new URLSearchParams(o) });
+  const form = (o: Record<string, string>) => new Request(`${B}/oauth/authorize?${q}`, { method: "POST", headers: { origin: B }, body: new URLSearchParams(o) });
   expect(await (await mcp.fetch(form({ step: "send", email: "owner@example.com" }), null)).text()).toContain('name="code"');
   expect(await (await mcp.fetch(form({ step: "verify", email: "owner@example.com", code: "000000" }), null)).text()).toContain("验证码不对");
   const ok = await mcp.fetch(form({ step: "verify", email: "owner@example.com", code: "123456" }), null);

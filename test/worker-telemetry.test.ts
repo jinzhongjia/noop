@@ -32,11 +32,14 @@ test("platforms come from the login's User-Agent", () => {
   expect(platformOf("")).toBe("other");
 });
 
-test("HUB_TELEMETRY=off turns the report off; unset is on", () => {
-  expect(telemetryOn(undefined)).toBe(true);
-  expect(telemetryOn("on")).toBe(true);
+test("HUB_TELEMETRY is off unless explicitly opted in", () => {
+  expect(telemetryOn(undefined)).toBe(false);
   expect(telemetryOn("off")).toBe(false);
   expect(telemetryOn("0")).toBe(false);
+  expect(telemetryOn("false")).toBe(false);
+  expect(telemetryOn("on")).toBe(true);
+  expect(telemetryOn("1")).toBe(true);
+  expect(telemetryOn("true")).toBe(true);
 });
 
 function harness(statuses: number[], enabled = true) {

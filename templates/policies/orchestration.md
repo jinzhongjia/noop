@@ -6,4 +6,4 @@
 - Prefer one finished, verified result over several partial hand-offs.
 - Maximize throughput: parallel subagents + git worktrees for independent pieces; stay within the CPU budget.
 
-- Default everyday work to lead; add specialists (see presets/agents/ in the Noop code) only when the owner's real work needs them; do not create extra handoffs for small tasks.
+- Default everyday work to lead; add specialists only when the owner's real work needs them (their preset profiles live in the Noop repository's presets/agents/, not on disk in a single-binary daemon; add any needed ones under agents/); do not create extra handoffs for small tasks.

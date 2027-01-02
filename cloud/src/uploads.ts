@@ -35,6 +35,9 @@ export function uploadProblem(type: string, size: number): { error: string; stat
 /** A stored upload's id: unique, and safe as a file name and a URL segment. */
 export const uploadId = (name: string) =>
   `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${(name || "image").replace(/[^\w.\-]/g, "_").slice(-80)}`;
+/** Machine media id: timestamp prefix (for pruneMedia), truncated safe name and a random suffix. */
+export const mediaId = (name: string) =>
+  `${Date.now()}-${(name || "file").replace(/[^\w.\-]/g, "_").slice(0, 80)}-${crypto.randomUUID().slice(0, 8)}`;
 
 /** A message's attachments: up to 10 paths of the hub's own media ("/media/<id>"); null when malformed. */
 export function ownerAttachments(v: unknown): string[] | null {
@@ -53,6 +56,7 @@ export function mediaHeaders(type: string, name: string): Record<string, string>
     "content-disposition": `${inline ? "inline" : "attachment"}; filename="${name.replace(/[^\w.\-]/g, "_")}"`,
     "x-content-type-options": "nosniff",
     "content-security-policy": "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'",
+    "referrer-policy": "no-referrer",
     "cache-control": "private, max-age=31536000",
   };
 }

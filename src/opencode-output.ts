@@ -68,12 +68,25 @@ export function opencodePermissionDoc(permission: Record<string, unknown>, agent
   };
 }
 
+import { spawnBounded } from "./spawn";
+
+const agentsCache = new Map<string, { at: number; value: string[] | null }>();
+const AGENTS_TTL_MS = 60_000;
 /** Every agent OpenCode would offer in `cwd` (the built-ins plus the user's and the project's own), so none of them
- *  escapes the rules above. About a second; null when it fails or OpenCode is missing. */
-export function opencodeAgents(cwd: string, env: Record<string, string | undefined> = process.env): string[] | null {
+ *  escapes the rules above. Spawned asynchronously (no blocking spawnSync) with a short TTL cache; null when it fails
+ *  or OpenCode is missing. */
+export async function opencodeAgents(cwd: string, env: Record<string, string | undefined> = process.env): Promise<string[] | null> {
+  const key = `${cwd}\0${env.PATH ?? ""}`;
+  const hit = agentsCache.get(key);
+  if (hit && Date.now() - hit.at < AGENTS_TTL_MS) return hit.value;
+  let value: string[] | null = null;
   try {
-    const p = Bun.spawnSync(["opencode", "debug", "agents", "--standalone"], { cwd, env: env as Record<string, string>, stdout: "pipe", stderr: "ignore", timeout: 15_000 });
-    const ids = (JSON.parse(p.stdout.toString()) as { id?: unknown }[]).map((a) => a?.id).filter((id): id is string => typeof id === "string" && !!id);
-    return [...new Set([...OPENCODE_AGENTS, ...ids])];
-  } catch { return null; }
+    const p = await spawnBounded(["opencode", "debug", "agents", "--standalone"], { cwd, env, timeoutMs: 15_000 });
+    if (p.code === 0 && !p.timedOut) {
+      const ids = (JSON.parse(p.out) as { id?: unknown }[]).map((a) => a?.id).filter((id): id is string => typeof id === "string" && !!id);
+      value = [...new Set([...OPENCODE_AGENTS, ...ids])];
+    }
+  } catch { value = null; }
+  agentsCache.set(key, { at: Date.now(), value });
+  return value;
 }

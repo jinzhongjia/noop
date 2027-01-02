@@ -45,7 +45,7 @@ export function guestRefusal(tool: string, input: any, root: string): string | n
   const target = real(isAbsolute(raw) ? raw : resolve(base, raw));
   const rel = relative(base, target);
   if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return `${raw} is outside the task folder`;
-  if (write && AGENT_CONFIG_ENTRIES.includes(rel.split(sep)[0]!)) return `${raw} is an agent config file, which a guest may not write`;
+  if (write && AGENT_CONFIG_ENTRIES.some((e) => e.toLowerCase() === rel.split(sep)[0]!.toLowerCase())) return `${raw} is an agent config file, which a guest may not write`;
   return null;
 }
 

@@ -1,6 +1,6 @@
 // Worker hardening: IP allow-list, login code format, OAuth redirect hosts, media served from the app origin.
 import { expect, test } from "bun:test";
-import { checkAllowEdit, ipAllowed, normalizeAllowList, parseAllowList } from "../cloud/src/ipallow";
+import { ipAllowed, normalizeAllowList, parseAllowList } from "../cloud/src/ipallow";
 import { sharedSecrets } from "../src/security";
 import { CODE_ALPHABET, CODE_LEN, CODE_RE, newCode, normCode } from "../cloud/src/authcode";
 import { okRedirect } from "../cloud/src/mcp";
@@ -102,15 +102,9 @@ test("security check bounds every Worker call with a timeout signal", async () =
   }
 });
 
-test("IP allow-list edits from the app: parse, never lock out the editor, ask before shutting out a machine", () => {
+test("IP allow-list normalization keeps canonical entries", () => {
   expect(normalizeAllowList(" 1.2.3.4, 1.2.3.4\n5.6.7.0/24 ")).toBe("1.2.3.4,5.6.7.0/24");
-  const ctx = { requester: "203.0.113.7", machines: ["198.51.100.9"] };
-  expect(checkAllowEdit(["203.0.113.7", "198.51.100.0/24"], ctx)).toEqual({ ok: true, value: "203.0.113.7,198.51.100.0/24" });
-  expect(checkAllowEdit(["203.0.113.7", "bogus"], ctx)).toMatchObject({ ok: false, code: "bad", ips: ["bogus"] });
-  expect(checkAllowEdit(["198.51.100.0/24"], ctx)).toMatchObject({ ok: false, code: "self" });
-  expect(checkAllowEdit(["203.0.113.0/24"], ctx)).toMatchObject({ ok: false, code: "machines", ips: ["198.51.100.9"] });
-  expect(checkAllowEdit(["203.0.113.0/24"], { ...ctx, force: true })).toEqual({ ok: true, value: "203.0.113.0/24" });
-  expect(checkAllowEdit([], ctx)).toEqual({ ok: true, value: "" }); // empty: the allow-list is off
+  expect(normalizeAllowList("")).toBe("");
 });
 
 test("shared config.toml: secrets that sync would upload are flagged", () => {
@@ -118,4 +112,15 @@ test("shared config.toml: secrets that sync would upload are flagged", () => {
   expect(sharedSecrets({ server: { token: "x".repeat(40) }, notify: { slack_bot_token: "xoxb-1", discord_bot_token: " " } })).toEqual(["[server] token", "[notify] slack_bot_token"]);
   expect(sharedSecrets({ email: { to: "a@b.c", from: "Noop <hub@x.y>" } })).toEqual([]);
   expect(sharedSecrets({})).toEqual([]);
+});
+
+test("security check reports a bad local finding instead of throwing when no OS secret store exists", async () => {
+  const { securityReport } = await import("../src/security");
+  const out = await securityReport(
+    { server: { token: "m_" + "x".repeat(48), jkt: "abc123def456" } } as any,
+    "linux-host",
+    false,
+    () => { throw new Error("no secret store on this Linux host"); },
+  );
+  expect(out.some((f) => f.level === "bad" && f.area === "本机" && /secret store|系统密钥库/.test(f.text))).toBe(true);
 });

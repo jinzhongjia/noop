@@ -17,7 +17,9 @@ import {
   recordObservedQuota,
   setQuotaBackoff,
 } from "./accounts";
-import { AGENT_CLIS, type Cfg, L } from "./core";
+import { Database } from "bun:sqlite";
+import { AGENT_CLIS, type Cfg, L, stripHubEnv, which as hasBin } from "./core";
+import { spawnBounded } from "./spawn";
 
 export { parseAgyTurnError } from "./acp-run";
 
@@ -439,8 +441,16 @@ export async function fetchAgyQuota(
   opts?: { spawn?: typeof Bun.spawn; now?: () => number },
 ): Promise<{ ok: boolean; quota?: AccountQuota; error?: string }> {
   if (accountGateway(a)) return { ok: false, error: "API key account has no subscription quota" };
-  const spawn = opts?.spawn ?? Bun.spawn;
   const nowMs = (opts?.now ?? Date.now)();
+  if (!opts?.spawn) {
+    try {
+      const p = await spawnBounded(["agy", "-p", "/usage", "--output-format", "json"], { env: { ...stripHubEnv(), ...accountEnv(a) }, timeoutMs: 20_000 });
+      if (p.code !== 0 || p.timedOut) return { ok: false, error: p.err.trim().slice(-200) || `exit ${p.code}` };
+      const quota = parseAgyUsage(p.out, new Date(nowMs));
+      return quota ? { ok: true, quota } : { ok: false, error: "unparseable /usage output" };
+    } catch (e) { return { ok: false, error: String((e as Error)?.message ?? e) }; }
+  }
+  const spawn = opts.spawn;
   try {
     const proc = spawn(["agy", "-p", "/usage", "--output-format", "json"], {
       stdin: "ignore",
@@ -593,15 +603,32 @@ export function parseOpenCodeZenGo(body: unknown, now = new Date()): AccountQuot
 
 export function readLocalOpenCodeGoKey(a: Account): string | null {
   const dataHome = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share");
+  void a;
   const authFile = join(dataHome, "opencode", "auth.json");
-  if (!existsSync(authFile)) return null;
-  try {
+  if (existsSync(authFile)) try {
     const parsed = JSON.parse(readFileSync(authFile, "utf8")) as { "opencode-go"?: { type?: unknown; key?: unknown } };
     const key = parsed?.["opencode-go"]?.key;
-    return typeof key === "string" && key ? key : null;
-  } catch {
-    return null;
+    if (typeof key === "string" && key) return key;
+  } catch {}
+  // OpenCode v2 keeps logins in SQLite (credential rows), not auth.json
+  const dbFile = join(dataHome, "opencode", "opencode.db");
+  if (existsSync(dbFile)) {
+    let d: Database | undefined;
+    try {
+      d = new Database(dbFile, { readonly: true });
+      const row = d.query("SELECT value FROM credential WHERE integration_id = 'opencode-go' AND (active IS NULL OR active = 1) ORDER BY time_updated DESC LIMIT 1").get() as { value?: unknown } | null;
+      const raw = row?.value;
+      if (typeof raw === "string" && raw) {
+        try {
+          const j = JSON.parse(raw);
+          const k = j?.key ?? j?.apiKey ?? j?.api_key ?? j?.token;
+          if (typeof k === "string" && k) return k;
+          return null;
+        } catch { return raw; }
+      }
+    } catch {} finally { try { d?.close(); } catch {} }
   }
+  return null;
 }
 
 /** On-demand OpenCode Go quota check: native `opencode api --standalone experimental.usage.limits` first, then Console/Zen API fallback. */
@@ -609,12 +636,26 @@ export async function fetchOpenCodeQuota(
   a: Account,
   opts?: { spawn?: typeof Bun.spawn; fetch?: FetchLike; key?: string; now?: () => number },
 ): Promise<{ ok: boolean; quota?: AccountQuota; error?: string; skipped?: string }> {
-  const spawn = opts?.spawn ?? Bun.spawn;
   const doFetch = opts?.fetch ?? fetch;
   const nowMs = (opts?.now ?? Date.now)();
   const fallbackKey = opts?.key ?? readLocalOpenCodeGoKey(a);
 
   try {
+    if (!opts?.spawn) {
+      const p = await spawnBounded(["opencode", "api", "--standalone", "experimental.usage.limits"], {
+        env: { ...stripHubEnv(), ...accountEnv(a), NO_COLOR: "1" }, timeoutMs: 15_000,
+      });
+      if (p.code === 0 && !p.timedOut) {
+        let doc: any = undefined;
+        try { doc = JSON.parse(p.out); } catch {}
+        if (doc !== undefined) {
+          const quota = parseOpenCodeUsageLimits(doc, new Date(nowMs));
+          if (quota) return { ok: true, quota };
+          if (doc?.data !== undefined && !fallbackKey) return { ok: false, skipped: "no OpenCode Go subscription" };
+        }
+      }
+    } else {
+    const spawn = opts.spawn;
     const proc = spawn(["opencode", "api", "--standalone", "experimental.usage.limits"], {
       stdin: "ignore",
       stdout: "pipe",
@@ -638,6 +679,7 @@ export async function fetchOpenCodeQuota(
           return { ok: false, skipped: "no OpenCode Go subscription" };
         }
       }
+    }
     }
   } catch {}
 
@@ -670,7 +712,7 @@ export async function fetchOpenCodeQuota(
 }
 
 /** On-demand refresh across all installed, enabled Claude, Codex, Antigravity, and OpenCode accounts. */
-export async function refreshAllQuotas(cfg: Cfg, which: (cli: string) => boolean = (c) => !!Bun.which(c)): Promise<QuotaRefreshResult[]> {
+export async function refreshAllQuotas(cfg: Cfg, which: (cli: string) => boolean = hasBin): Promise<QuotaRefreshResult[]> {
   const targets = ["claude", "codex", "agy", "opencode"]
     .filter((c) => AGENT_CLIS.includes(c) && which(c))
     .flatMap((cli) => accounts(cfg, cli));

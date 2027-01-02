@@ -69,7 +69,7 @@ test("worker sockets register as workers, stay invisible as hosts, and reconnect
   const { hub, socks } = makeHub({ HUB_OWNER_EMAIL: "owner@example.com" });
   expect(hub.hostOnline()).toBe(false);
   const first = await connectWorker(hub, socks, "arch");
-  expect(first.tags).toEqual(["worker", "w:arch"]);
+  expect(first.tags).toEqual(["worker", "w:arch", expect.stringMatching(/^k:[0-9a-f]{32}$/)]);
   expect(first.tags).not.toContain("host");
   expect(hub.hostOnline()).toBe(false);
 
@@ -79,7 +79,7 @@ test("worker sockets register as workers, stay invisible as hosts, and reconnect
 
   const replacement = await connectWorker(hub, socks, "arch");
   expect(first.ws.closed).toEqual({ code: 1000, reason: "replaced" });
-  expect(replacement.tags).toEqual(["worker", "w:arch"]);
+  expect(replacement.tags).toEqual(["worker", "w:arch", expect.stringMatching(/^k:[0-9a-f]{32}$/)]);
   expect(replacement.ws.closed).toBeNull();
 
   const bad = await hub.handle(req("/api/host/stream?role=worker&host=..%2Fx", { token: "machine-key", ws: true }));

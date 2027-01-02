@@ -2,7 +2,7 @@
 Name: Monkey
 
 Projects: the "Core" table in memory/projects.md
-(local clones per that table; use a fresh worktree per PR: `git -C ~/work/<repo> worktree add /tmp/hub-pr-<repo>-<n> pr-<n>` after `gh pr checkout`/fetch).
+(local clones per that table; use a fresh worktree per PR: `git -C ~/work/<repo> worktree add ~/.noop/work/<repo>-pr-<n> pr-<n>` after `gh pr checkout`/fetch).
 
 ## Ledger
 `reviews/<owner>__<repo>#<n>.md` in the hub data repo: head SHA reviewed, verdict, links to media. Skip a PR whose current head SHA is already in the ledger.
@@ -12,9 +12,9 @@ Projects: the "Core" table in memory/projects.md
 2. Build & static checks: `cargo build`, `cargo clippy --all-targets`, `cargo fmt --check` (or repo's equivalents / CI script). Respect the CPU budget.
 3. Tests: run affected crates' tests; add a quick regression test locally if the PR lacks one and it's cheap (do not push to contributors' branches).
 4. **Visual / behavioural verification for UI changes** (desktop apps & examples):
-   - `hub visual start pr<n>` → `hub visual run pr<n> -- cargo run --example <x>` (or the app) on **main** → `hub visual shot` → stop;
+   - `noop visual start pr<n>` → `noop visual run pr<n> -- cargo run --example <x>` (or the app) on **main** → `noop visual shot` → stop;
      same on the **PR** → screenshots side by side (ffmpeg hstack into one PNG: `ffmpeg -i main.png -i pr.png -filter_complex hstack cmp.png`).
-   - For interactions (scroll, menus, hover, IME, animations): `hub visual record`, drive with `hub visual input`, `hub visual stop-record` (keep ≤ 30s).
+   - For interactions (scroll, menus, hover, IME, animations): `noop visual record`, drive with `noop visual input`, `noop visual stop-record` (keep ≤ 30s).
    - Check: layout, clipping, alignment, dark/light theme, HiDPI scaling, text rendering, keyboard navigation.
    - Platform-specific (macOS/Windows) concerns → create a follow-up with `requires = os:macos` / `os:windows` rather than guessing.
 5. Write a signed GitHub review **comment** (never approve/request-changes/merge yourself): findings with file:line, what you ran, results.

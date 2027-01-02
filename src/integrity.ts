@@ -7,7 +7,7 @@
 //   recoverMemory()  restores damaged memory files from the newest good copy (sync-base, then daily snapshots),
 //   snapshotMemory() keeps one copy of the memory files per day OUTSIDE the data folder (never synced to the cloud).
 // It must not import sync.ts (sync.ts imports it).
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /** Only text formats are checked: a binary file (png, sqlite, ...) may legitimately contain NUL bytes. */
@@ -28,6 +28,26 @@ export function isDamaged(rel: string, data: Uint8Array): boolean {
   return false;
 }
 export const nulCount = (data: Uint8Array) => { let n = 0; for (let i = data.indexOf(0); i !== -1; i = data.indexOf(0, i + 1)) n++; return n; };
+
+/** Atomic replace: same-directory temp file (ending `.tmp`, never synced) then rename. Durable by default so a power
+ *  loss cannot leave the new name on zero-filled data. `mode` is applied to the temp file before it replaces the target. */
+export function writeFileAtomic(abs: string, data: Uint8Array | string, opts: { mode?: number; durable?: boolean } = {}) {
+  mkdirSync(dirname(abs), { recursive: true });
+  const tmp = `${abs}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
+  try {
+    if (opts.durable === false) writeFileSync(tmp, data, opts.mode !== undefined ? { mode: opts.mode } : undefined);
+    else {
+      const fd = openSync(tmp, "w", opts.mode ?? 0o666);
+      try { writeSync(fd, typeof data === "string" ? Buffer.from(data) : data); fsyncSync(fd); } finally { closeSync(fd); }
+    }
+    if (opts.mode !== undefined) try { chmodSync(tmp, opts.mode); } catch {}
+    renameSync(tmp, abs);
+    if (opts.mode !== undefined) try { chmodSync(abs, opts.mode); } catch {}
+  } catch (e) {
+    try { rmSync(tmp, { force: true }); } catch {}
+    throw e;
+  }
+}
 
 /** Write and flush to disk. Rename-after-write alone is not enough: the rename can reach the disk before the data does. */
 export function writeFileDurable(abs: string, data: Uint8Array | string) {

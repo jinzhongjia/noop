@@ -33,12 +33,11 @@ export type MenuApp = {
   toggleAppearance: () => void;
   lang: "en" | "zh";
   setLang: (id: "en" | "zh") => void;
-  checkForUpdates: () => void;
   open: (url: string) => void;
 };
 
-export const HOMEPAGE = "https://huacnlee.github.io/noop/";
-export const ISSUES = "https://github.com/huacnlee/noop/issues";
+export const HOMEPAGE = "https://github.com/jinzhongjia/noop";
+export const ISSUES = "https://github.com/jinzhongjia/noop/issues";
 
 /** The application menu for `chat` (null while signed out). Shortcuts the chat page binds with `keymap` are listed with
  * the same keystroke and `when`, so the menu shows them and the page's binding, which comes first, keeps running them. */
@@ -53,7 +52,6 @@ export function appMenu(chat: MenuChat | null, app: MenuApp): MenuItem[] {
         { role: "about", label: L("About Noop", "关于 Noop") },
         sep,
         { label: L("Settings…", "设置…"), shortcut: "mod+,", disabled: off, onSelect: () => chat?.settings() },
-        { label: L("Check for Updates…", "检查更新…"), onSelect: app.checkForUpdates },
         sep,
         { role: "hide", label: L("Hide Noop", "隐藏 Noop") },
         { role: "hideOthers", label: L("Hide Others", "隐藏其他") },

@@ -1,6 +1,7 @@
 import { cleanup, Overlay, platform, reduceMotion, safeArea, signal, Text, View } from "nsh";
 import { Toast, ToastManager, ToastStack, type ToastEntry } from "nsh/base";
 import { colors, Icon, IconButton, toastGlassSurface } from "./ui";
+import { L } from "./i18n";
 
 /** A phone shows it as a banner under the status bar; a desktop or the web at the bottom right, as Nex's notices do. */
 const mobile = platform.os === "ios" || platform.os === "android";
@@ -90,7 +91,7 @@ export function SettingsToast(props: { state: ReturnType<typeof createSettingsTo
                 {String(entry().value)}
               </Text>
               <If when={!mobile}>
-                <IconButton icon="close" size="sm" tooltip={false} label="Dismiss" onPress={props.state.dismiss} />
+                <IconButton icon="close" size="sm" tooltip={false} label={L("Dismiss", "关闭")} onPress={props.state.dismiss} />
               </If>
             </Toast>
           )}

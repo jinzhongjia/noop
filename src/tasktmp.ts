@@ -15,9 +15,11 @@ export const taskTmpRoot = (home = homeDir(), data = DATA): string =>
 
 export const usesTaskTmp = (platform: string = process.platform): boolean => platform === "linux";
 
+/** Task ids become folder names under the temp root: no separators or traversal. */
+export const validTaskTmpId = (id: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id) && !id.includes("..");
 /** The variables that send a run's temp files to its task's folder; none where the system's own temp folder is fine. */
 export function taskTmpEnv(id: string, platform?: string, root = taskTmpRoot()): Record<string, string> {
-  if (!usesTaskTmp(platform)) return {};
+  if (!usesTaskTmp(platform) || !validTaskTmpId(id)) return {};
   const dir = join(root, id);
   try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { return {}; } // a full disk must not stop the run
   // Claude Code keeps its commands' output in /tmp/claude-<uid> whatever TMPDIR says
@@ -32,7 +34,7 @@ const closedAt = new Map<string, number>();
 /** rm -rf that also gets through read-only folders (Go's module cache). */
 async function remove(dir: string): Promise<void> {
   try { await rm(dir, { recursive: true, force: true }); return; } catch {}
-  await Bun.spawn(["chmod", "-R", "u+rwX", dir], { stdout: "ignore", stderr: "ignore" }).exited.catch(() => {});
+  await Bun.spawn(["chmod", "-R", "u+rwX", "--", dir], { stdout: "ignore", stderr: "ignore" }).exited.catch(() => {});
   await rm(dir, { recursive: true, force: true }).catch(() => {});
 }
 

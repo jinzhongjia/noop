@@ -8,7 +8,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { $ } from "bun";
-import { type Cfg, workDirsFor } from "./core";
+import { type Cfg, validOwnerRepo, which, workDirsFor } from "./core";
 
 const expand = (p: string, home = homedir()) => resolve(p.replace(/^~(?=$|\/)/, home));
 // path.sep, not "/": on Windows resolved paths use backslashes
@@ -51,7 +51,7 @@ export const repoCacheRoot = (cfg: Cfg, home = homedir()): string =>
   expand(cfg.resources?.repo_cache_dir ?? "~/.noop/repos", home);
 
 /** `owner/name` on GitHub (as opposed to a local path or a bare repo name). */
-export const isOwnerRepo = (repo: string): boolean => /^[\w.-]+\/[\w.-]+$/.test(repo);
+export const isOwnerRepo = (repo: string): boolean => validOwnerRepo(repo);
 
 export type CachedBareOpts = {
   home?: string;
@@ -120,9 +120,9 @@ export async function prewarmWorktree(dir: string, cfg: Cfg, opts?: { prewarm?: 
     await opts.prewarm(dir).catch(() => {});
     return;
   }
-  if (!Bun.which("bun")) return;
+  if (!which("bun")) return;
   try {
-    const proc = Bun.spawn(["bun", "install", "--frozen-lockfile", "--offline"], { cwd: dir, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    const proc = Bun.spawn(["bun", "install", "--frozen-lockfile", "--offline", "--ignore-scripts"], { cwd: dir, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     const timeoutMs = opts?.prewarmTimeoutMs ?? 15_000;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
@@ -141,11 +141,12 @@ export async function prewarmWorktree(dir: string, cfg: Cfg, opts?: { prewarm?: 
 }
 
 async function defaultBareClone(ownerRepo: string, dest: string): Promise<boolean> {
+  if (!isOwnerRepo(ownerRepo)) return false;
   try {
     const gh = await $`gh repo clone ${ownerRepo} ${dest} -- --bare --quiet`.quiet().nothrow();
     if (gh.exitCode === 0) return true;
   } catch {}
-  const git = await $`git clone --bare --quiet ${`https://github.com/${ownerRepo}.git`} ${dest}`.quiet().nothrow();
+  const git = await $`git clone --bare --quiet -- ${`https://github.com/${ownerRepo}.git`} ${dest}`.quiet().nothrow();
   return git.exitCode === 0;
 }
 
@@ -154,6 +155,7 @@ async function defaultBareClone(ownerRepo: string, dest: string): Promise<boolea
 export async function cachedBareRepo(ownerRepo: string, cfg: Cfg, opts: CachedBareOpts = {}): Promise<string | null> {
   if (!isOwnerRepo(ownerRepo)) return null;
   const [owner, name] = ownerRepo.split("/") as [string, string];
+  if (name === "." || name === ".." || name.startsWith("-")) return null;
   const bareDir = join(repoCacheRoot(cfg, opts.home), owner.toLowerCase(), `${name.toLowerCase()}.git`);
   const part = `${bareDir}.part`;
   const lock = `${bareDir}.lock`;

@@ -18,16 +18,18 @@
 // MCP (Claude / ChatGPT connectors): /mcp + OAuth 2.1 at /oauth/* and /.well-known/oauth-* — see mcp.ts and docs/mcp.md.
 // Every other /api/* and /media/* needs Bearer <HUB_TOKEN|session> (or ?token= for WebSocket / <img>).
 import { DurableObject } from "cloudflare:workers";
-import { b64dec, b64enc, handleFiles, handleReadFiles, initFilesSchema } from "./files";
+import { handleFiles, handleReadFiles, initFilesSchema } from "./files";
 import { FREE, LEAN, SHED, TARGET, latestOnly } from "./budget";
 import { CHANNEL_SLUG, channelDigest, channelsView, taskHistory, taskInfo } from "./tools";
 import { CODE_RE, newCode, normCode } from "./authcode";
 import { newSecret, otpauthUri, totpMatch } from "./totp";
 import { deviceOf } from "./device";
-import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "./uploads";
+import { mediaId, mediaHeaders, ownerAttachments, sniffImage, uploadId, uploadProblem, MAX_UPLOAD } from "./uploads";
 import { sendMail, type SmtpCfg } from "./smtp";
 import { loginCodeMail, mimeBody } from "./codemail";
 import { EmailMessage } from "cloudflare:email";
+import { b64dec, b64enc, esc, hex, sameStr, sha256, validRepo } from "./util";
+export { OWNER_REPO_RE, validRepo } from "./util";
 
 import { MACHINE_TOKEN, initMachineSchema, machineCounts, machineJkt, machineWho, mintMachine, revokeMachinesOf, sweepMachines } from "./machines";
 import { DpopError, JTI_TTL_MS, JtiCache, checkRequest, dpopMode, thumbprint, cleanJwk } from "./dpop";
@@ -36,7 +38,7 @@ import { isLegacySealed, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, freshTokens, oauthVar, pkceChallenge, randomToken, register, tokenRequest } from "./mcp-oauth";
 import { mcpServers } from "../../app/mcp-servers";
 
-const b64 = (t: string) => btoa(String.fromCharCode(...new TextEncoder().encode(t)));
+const b64 = (t: string) => b64enc(new TextEncoder().encode(t));
 async function cfMail(binding: SendEmail, from: string, to: string, subject: string, text: string, html?: string) {
   const raw = [`From: Noop <${from}>`, `To: ${to}`, `Subject: =?UTF-8?B?${b64(subject)}?=`,
     `Message-ID: <${crypto.randomUUID()}@${from.split("@")[1]}>`, `Date: ${new Date().toUTCString()}`,
@@ -44,10 +46,10 @@ async function cfMail(binding: SendEmail, from: string, to: string, subject: str
   await binding.send(new EmailMessage(from, to, raw));
 }
 import { sendPush, newVapidKeys, type Jwk, type PushSub, type Vapid } from "./push";
-import { CORS, Mcp } from "./mcp";
-import { L, setLang } from "./i18n";
+import { CORS, Mcp, readFile } from "./mcp";
+import { L, htmlLang, setLang } from "./i18n";
 import { DailyReport, NSMETRY_URL, telemetryOn } from "./telemetry";
-import { cleanTarget, targetNote, HOST_NAME, MAX_SESSIONS, SESSION_ID, TERM_GRACE_MS, Tickets, unlockedFor, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets } from "./term";
+import { cleanTarget, targetNote, HOST_NAME, MAX_SESSIONS, SESSION_ID, TERM_GRACE_MS, Tickets, unlockedFor, clampSize, randomHex, closePeers, forward, hostSockets, openSessions, sessionTag, type Sockets, type Sock } from "./term";
 import { MAX_SCREEN_SESSIONS, SCREEN_GRACE_MS, ScreenTickets, buildIceServers, clampScreenParams, closeScreenPeers, forwardScreen, openScreenSessions, screenHostSockets, screenSessionTag } from "./screen";
 import { ipAllowed, normalizeAllowList, parseAllowList } from "./ipallow";
 import { notificationFor, type NotifyRules } from "../../app/notify";
@@ -65,7 +67,7 @@ interface Env {
   HUB_ALLOW_IPS?: string;   // optional source-IP allow-list (IPs / CIDRs, comma or space separated); set → everyone else gets 403
   HUB_DPOP?: string;        // "off" | "warn" (default) | "require": DPoP proofs for machine tokens (cloud/src/dpop.ts)
   SECRETS_KEK?: string;     // optional key-encryption secret: new shared secrets / MCP OAuth state are sealed under it, not HUB_TOKEN
-  HUB_TELEMETRY?: string;   // "off": no daily usage report (telemetry.ts); from [telemetry] enabled
+  HUB_TELEMETRY?: string;   // "on" opts in to the daily usage report (telemetry.ts), off by default in this fork
   HUB_DAILY_WRITE_BUDGET?: string; // optional deployment-specific SQLite row allowance for throttling
   HUB_STUN_URLS?: string;   // optional STUN server URLs (comma/space separated)
   HUB_TURN_URLS?: string;   // optional TURN server URLs (comma/space separated)
@@ -97,18 +99,18 @@ const FAILS_PER_DAY = 20, STEP_FAILS_PER_HOUR = 10;
 const SESSION_IDLE_MS = 30 * 86_400_000;
 const TOTP_MISSING = () => L("2FA (authenticator app) is not bound yet, nobody can log in: run noop 2fa setup on your host first", "还没有绑定两步验证（验证器 App），任何人都无法登录：先在你的主机上运行 noop 2fa setup");
 
-const hex = (b: ArrayBuffer | Uint8Array) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
 /** How long a terminal socket gets to answer "are you there?" before a new registration replaces it quietly. */
 const PROBE_MS = 4000;
-const sha256 = async (s: string) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
-function sameStr(a: string, b: string) { // constant-time for equal lengths
-  if (a.length !== b.length) return false;
-  let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return d === 0;
-}
 const normEmail = (e: unknown) => typeof e === "string" ? e.trim().toLowerCase() : "";
 const alertTime = () => L(`Time: ${new Date().toISOString()}`, `时间：${new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}（北京时间）`);
 const validEmail = (e: string) => e.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
+
+// Memoized HUB_ALLOW_IPS parse: the secret never changes within an isolate, and parsing CIDRs on every request adds up.
+let allowRaw: string | undefined, allowParsed: ReturnType<typeof parseAllowList> | undefined;
+const parsedAllow = (raw: string | undefined) => {
+  if (raw !== allowRaw || !allowParsed) { allowRaw = raw; allowParsed = parseAllowList(raw); }
+  return allowParsed;
+};
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
@@ -116,7 +118,7 @@ export default {
     const url = new URL(req.url);
     // IP allow-list (HUB_ALLOW_IPS): every request, static assets included
     if (env.HUB_ALLOW_IPS?.trim()) {
-      const { nets, bad } = parseAllowList(env.HUB_ALLOW_IPS);
+      const { nets, bad } = parsedAllow(env.HUB_ALLOW_IPS);
       if (bad.length) console.error(`HUB_ALLOW_IPS: ignored ${bad.join(" ")}`);
       const ip = req.headers.get("cf-connecting-ip") ?? "";
       if (!ipAllowed(ip, nets)) return ipBlocked(req, ip);
@@ -151,7 +153,7 @@ async function hashedAsset(req: Request, env: Env, url: URL): Promise<Response> 
   const variants = ([["br", "br"], ["gz", "gzip"]] as const).toSorted((a, b) => quality(b[1]) - quality(a[1]));
   for (const [ext, enc] of variants) {
     if (!(quality(enc) > 0)) continue;
-    const res = await env.ASSETS.fetch(new Request(new URL(url.pathname + "." + ext, url), { headers: { "accept-encoding": "identity" } }));
+    const res = await env.ASSETS.fetch(new Request(new URL(url.pathname + "." + ext, url).toString(), { headers: { "accept-encoding": "identity" } }));
     if (!res.ok || res.headers.get("content-type")?.toLowerCase().startsWith("text/html")) continue;
     const headers = new Headers({ "content-type": type, "content-encoding": enc, "cache-control": IMMUTABLE, vary: "accept-encoding" });
     const etag = res.headers.get("etag");
@@ -174,8 +176,7 @@ function ipBlocked(req: Request, ip: string): Response {
   const msg = L(`This network's public IP ${ip || "unknown"} is not on the allow-list (HUB_ALLOW_IPS)`, `这个网络的出口 IP ${ip || "未知"} 不在允许名单（HUB_ALLOW_IPS）里`);
   if (!(req.headers.get("accept") ?? "").includes("text/html"))
     return Response.json({ error: "ip_blocked", ip, message: msg }, { status: 403, headers });
-  const esc = (t: string) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-  return new Response(`<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  return new Response(`<!doctype html><html lang="${htmlLang()}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${L("Noop: IP not allowed", "Noop：IP 未放行")}</title><style>:root{color-scheme:light dark}body{margin:0;font:16px/1.6 -apple-system,system-ui,sans-serif;background:Canvas;color:CanvasText}
 main{max-width:420px;margin:18vh auto;padding:0 16px}h1{font-size:20px;margin:0 0 12px}.ip{font:600 24px/1.3 ui-monospace,Menlo,monospace;user-select:all;padding:12px 14px;border:1px solid #8884;border-radius:8px;word-break:break-all}
 p{color:GrayText;font-size:14px}</style></head><body><main><h1>${L("This network is not allowed yet", "这个网络还没放行")}</h1><div class="ip">${esc(ip || L("unknown", "未知"))}</div>
@@ -198,6 +199,16 @@ type Ev = { id: string; ts: string; from: string; kind: string; text: string; re
 type Fact = [label: string, value: string];
 /** A security alert as the client draws it (the event's `security`); the event's text says the same for mail and older clients. */
 type Security = { level: "info" | "warn" | "danger"; title: string; lead?: string; facts: Fact[]; ua?: string; advice: string[] };
+
+type AuthedWho = "machine" | { session: string; scope: "owner" | "mcp" };
+type Access = "public" | "owner" | "machine" | "any" | "root_or_stepup";
+type Match = string | ((p: string) => boolean);
+type PublicCtx = { req: Request; url: URL; p: string; m: string };
+type AuthedCtx = PublicCtx & { who: AuthedWho };
+type PublicRoute = { path: Match; methods?: readonly string[]; access: "public"; handle: (c: PublicCtx) => Response | Promise<Response> };
+type AuthedRoute = { path: Match; methods?: readonly string[]; access: Exclude<Access, "public">; step?: string; handle: (c: AuthedCtx) => Response | Promise<Response> };
+const matches = (r: { path: Match; methods?: readonly string[] }, m: string, p: string) =>
+  (!r.methods || r.methods.includes(m)) && (typeof r.path === "string" ? r.path === p : r.path(p));
 
 export class Hub extends DurableObject<Env> {
   sql: SqlStorage;
@@ -222,22 +233,31 @@ export class Hub extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS media (id TEXT, n INTEGER, type TEXT, data BLOB, PRIMARY KEY (id, n));
       CREATE TABLE IF NOT EXISTS auth_codes (email TEXT PRIMARY KEY, hash TEXT, expires INTEGER, attempts INTEGER);
       CREATE TABLE IF NOT EXISTS auth_sends (email TEXT, ts INTEGER, sent INTEGER);
+      CREATE INDEX IF NOT EXISTS auth_sends_email_ts ON auth_sends (email, ts);
       CREATE TABLE IF NOT EXISTS dpop_jti (id TEXT PRIMARY KEY, at INTEGER);
-      CREATE INDEX IF NOT EXISTS dpop_jti_at ON dpop_jti (at);
       CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, email TEXT, created INTEGER, last_seen INTEGER, ua TEXT);
       CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, session TEXT, p256dh TEXT, auth TEXT, label TEXT, created INTEGER);
+      CREATE INDEX IF NOT EXISTS push_subs_session ON push_subs (session);
       CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, sealed TEXT, updated TEXT);
       CREATE TABLE IF NOT EXISTS mcp_oauth (name TEXT PRIMARY KEY, sealed TEXT, updated TEXT);
       CREATE TABLE IF NOT EXISTS mcp_oauth_pending (state TEXT PRIMARY KEY, name TEXT, verifier TEXT, created INTEGER);`);
+    // dpop_jti holds only ~2 minutes of rows and is purged by time; a secondary index on `at` only doubled its writes.
+    this.sql.exec("DROP INDEX IF EXISTS dpop_jti_at");
     initFilesSchema(this.sql);
     initGuestSchema(this.sql);
     initMachineSchema(this.sql);
     // scope: "owner" (app / browser) or "mcp" (an OAuth access token for a Claude / ChatGPT connector: /mcp only)
     try { this.sql.exec("ALTER TABLE sessions ADD COLUMN scope TEXT"); } catch { /* exists */ }
     try { Object.assign(this.usage, JSON.parse(String(raw.exec("SELECT v FROM kv WHERE k = 'usage'").toArray()[0]?.v ?? "{}"))); } catch { /* fresh */ }
+    // Cold-start flush fix: a freshly created object must not think its counters are five minutes stale.
+    this.usageSaved = Date.now();
     // events.ref, indexed: a task's conversation is read by ref, never by scanning every event's JSON (rows_read is billed per row)
     try { this.sql.exec("ALTER TABLE events ADD COLUMN ref TEXT"); } catch { /* exists */ }
-    this.sql.exec("CREATE INDEX IF NOT EXISTS events_ref ON events (ref)");
+    const refIndex = this.sql.exec("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'events_ref'").toArray()[0]?.sql as string | undefined;
+    if (!refIndex || !/WHERE\s+ref\s+IS\s+NOT\s+NULL/i.test(refIndex)) {
+      this.sql.exec("DROP INDEX IF EXISTS events_ref");
+      this.sql.exec("CREATE INDEX IF NOT EXISTS events_ref ON events (ref) WHERE ref IS NOT NULL");
+    }
     // Channel feeds use indexed room/ref lookups; opening a room never scans unrelated history.
     this.sql.exec("CREATE INDEX IF NOT EXISTS events_channel ON events (json_extract(json, '$.channel')) WHERE json_extract(json, '$.channel') IS NOT NULL");
     // Indexed receipt lookup: one row per retry, no event scan or polling.
@@ -260,7 +280,7 @@ export class Hub extends DurableObject<Env> {
       startCode: async (email) => { const r = await this.auth("/api/auth/start", new Request("https://hub/api/auth/start", { method: "POST", body: JSON.stringify({ email }) })); return { status: r.status, body: await r.json() }; },
       checkCode: (email, code, totp, ctx) => this.checkCode(email, code, totp, ctx),
       newSession: (email, ua) => this.newSession(email, ua),
-      dropSession: async (raw) => { this.sql.exec("DELETE FROM sessions WHERE id = ?", await sha256(raw)); },
+      ownerOk: (email) => this.ownerOk(email),
     });
   }
 
@@ -287,10 +307,12 @@ export class Hub extends DurableObject<Env> {
     const day = new Date().toISOString().slice(0, 10), fails = this.get("auth_fails");
     const failed = fails?.day === day ? Number(fails.n) || 0 : 0;
     if (failed >= FAILS_PER_DAY) return { error: L("Too many failed verifications today, locked until 00:00 UTC", "今天验证失败次数太多，已锁定到 UTC 0 点"), status: 429 };
+    // Reserve the attempt before the awaits (like askTotp): parallel guesses all count, and a success gives it back.
+    const reserved = failed + 1;
+    this.set("auth_fails", { day, n: reserved });
     this.sql.exec("UPDATE auth_codes SET attempts = attempts + 1 WHERE email = ?", email);
     const fail = (error: string) => {
-      this.set("auth_fails", { day, n: failed + 1 });
-      if (failed + 1 >= FAILS_PER_DAY) {
+      if (reserved >= FAILS_PER_DAY) {
         this.sql.exec("DELETE FROM auth_codes");
         const o = ctx ? this.origin(ctx.req) : { facts: [], ua: "" };
         this.alert({ level: "danger", title: L("Login locked", "登录已锁定"), lead: L(`${FAILS_PER_DAY} failed verifications today, nobody can log in until 00:00 UTC.`, `今天验证已经错了 ${FAILS_PER_DAY} 次，到 UTC 0 点前任何人都无法登录。`),
@@ -298,16 +320,25 @@ export class Hub extends DurableObject<Env> {
       }
       return { error, status: 401 };
     };
+    const succeed = (): { email: string } => {
+      const cur = this.get("auth_fails");
+      if (cur?.day === day) this.set("auth_fails", { day, n: Math.max(0, (Number(cur.n) || 0) - 1) });
+      return { email };
+    };
     if (!sameStr(await sha256(`${email}:${code}`), r.hash as string)) return fail(L("The email code is wrong", "邮箱验证码不对"));
     // the email code was right: a wrong TOTP keeps it (within its CODE_TRIES), so the owner can retype just the TOTP
     const step = await totpMatch(tf.secret, totp, tf.last ?? -1);
-    if (step === null) {
+    if (step === null || (this.totp()?.last ?? -1) >= step) {
       if (ctx) this.alert({ level: "warn", title: L("Wrong 2FA code", "两步验证码错误"), lead: L(`Someone entered the correct email code for ${email}, but the wrong 2FA code.`, `有人输对了 ${email} 的邮箱验证码，但两步验证码不对。`),
         ...this.origin(ctx.req), advice: [L("If this was not you, your mailbox may be compromised: change its password now.", "如果不是你本人：你的邮箱可能已经被盗，请立即修改邮箱密码。")] });
       return fail(L("The 2FA code is wrong (or already used), check the latest number in your authenticator app", "两步验证码不对（或已用过），请看验证器 App 上的最新数字"));
     }
-    this.set("totp", { ...tf, last: step }); // each code works once
+    // Consume the email code atomically with the TOTP step: another concurrent verification may have deleted or
+    // replaced the row while we awaited; only the exact code we checked may be consumed.
+    const live = this.sql.exec("SELECT hash FROM auth_codes WHERE email = ?", email).toArray()[0];
+    if (!live || !sameStr(String(live.hash), String(r.hash))) return fail(L("The code is invalid or expired, request a new one", "验证码无效或已过期，请重新获取"));
     this.sql.exec("DELETE FROM auth_codes WHERE email = ?", email);
+    this.set("totp", { ...(this.totp() ?? tf), last: step }); // each code works once
     this.sql.exec("DELETE FROM kv WHERE k = 'cli_code'");
     if (ctx) {
       const o = this.origin(ctx.req);
@@ -315,7 +346,7 @@ export class Hub extends DurableObject<Env> {
         L("If this was you, nothing to do.", "如果是你本人，无需处理。"),
         L("If this was not you: run `noop revoke-sessions` on your host to sign out everything at once (phones, browsers, MCP connectors), then check whether this mailbox is compromised.", "如果不是你：在你的主机上运行 `noop revoke-sessions`，立即踢掉所有登录（手机、浏览器、MCP 连接器），再检查这个邮箱是否被盗。")] });
     }
-    return { email };
+    return succeed();
   }
   /** Machines the owner switched the terminal on for (the machine reads it back from settings.json; see src/term.ts). */
   termEnabled(): string[] { const t = this.get("term_enabled"); return Array.isArray(t?.hosts) ? t.hosts.filter((h: unknown) => typeof h === "string") : []; }
@@ -378,14 +409,12 @@ export class Hub extends DurableObject<Env> {
   /** One-time tickets for WebRTC remote screen signaling (cloud/src/screen.ts): memory only. */
   screenTickets = new ScreenTickets();
   /** Probes in flight: nonce → called with each socket that answered. Memory only; a probe lives for seconds. */
-  termProbes = new Map<string, (ws: WebSocket) => void>();
-  screenProbes = new Map<string, (ws: WebSocket) => void>();
+  termProbes = new Map<string, (ws: Sock) => void>();
+  screenProbes = new Map<string, (ws: Sock) => void>();
   /** When each terminal-name alert last went out (memory only): a second copy or an impostor reconnects every few seconds, one chat notice per quarter hour is enough. */
   termAlertAt = new Map<string, number>();
   termAlertDue(key: string): boolean { const now = Date.now(); if (now - (this.termAlertAt.get(key) ?? 0) < 900_000) return false; this.termAlertAt.set(key, now); if (this.termAlertAt.size > 200) this.termAlertAt.clear(); return true; }
-  get termSockets(): Sockets { return { byTag: (t) => this.ctx.getWebSockets(t), tagsOf: (w) => this.ctx.getTags(w as WebSocket) }; }
-  /** Public IPs machines called from lately (memory only, never billed): an allow-list edit that would shut one out asks twice. */
-  machineIps = new Map<string, number>();
+  get termSockets(): Sockets { return { byTag: (t) => this.ctx.getWebSockets(t) as unknown as Sock[], tagsOf: (w) => this.ctx.getTags(w as unknown as WebSocket) }; }
   flushed = new Map<string, number>();
   today() {
     const day = new Date().toISOString().slice(0, 10);
@@ -405,7 +434,9 @@ export class Hub extends DurableObject<Env> {
     const k = u.routes[route] ??= [0, 0, 0];
     k[0] += requests; k[1] += r; k[2] += w;
     const since = Date.now() - this.usageSaved;
-    if (since > 5 * 60_000 || (since > 60_000 && this.unsaved > 50) || this.unsaved > 300) {
+    // Cold read-only requests and idle socket closes have nothing unsaved: never write kv('usage') for them.
+    const touched = requests > 0 || r > 0 || w > 0;
+    if (touched && this.unsaved > 0 && (since > 5 * 60_000 || (since > 60_000 && this.unsaved > 50) || this.unsaved > 300)) {
       this.usageSaved = Date.now(); this.unsaved = 0;
       u.rowsWritten += 2; // this save: the kv row and its primary key (unmetered cursor, counted by hand)
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES ('usage', ?)", JSON.stringify(u));
@@ -445,21 +476,16 @@ export class Hub extends DurableObject<Env> {
     this.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", k, s);
   }
   touchHost() { this.set("host_seen", Date.now()); }
-  recentMachineIps(): string[] {
-    const since = Date.now() - 24 * 3600_000;
-    for (const [ip, at] of this.machineIps) if (at < since) this.machineIps.delete(ip);
-    return [...this.machineIps.keys()];
-  }
   /** The live allow-list (this deployment's HUB_ALLOW_IPS) and the caller's IP. */
   allowView(req: Request) {
     const live = normalizeAllowList(this.env.HUB_ALLOW_IPS);
-    const { nets } = parseAllowList(live);
+    const { nets } = parsedAllow(this.env.HUB_ALLOW_IPS);
     const ip = req.headers.get("cf-connecting-ip") ?? "";
     const entries = live ? live.split(",") : [];
     return {
       entries: entries.map((e) => ({ value: e, mine: ipAllowed(ip, parseAllowList(e).nets) })),
       on: entries.length > 0, ip, allowed: !entries.length || ipAllowed(ip, nets),
-      machines: this.recentMachineIps(),
+      machines: [],
     };
   }
 
@@ -484,15 +510,15 @@ export class Hub extends DurableObject<Env> {
     const s = this.get("settings");
     const want = Number(s?.current?.media_days ?? s?.effective?.media_days);
     const days = [7, 14, 30, 90].includes(want) ? want : 7;
-    this.sql.exec("DELETE FROM media WHERE instr(id, '-') = 14 AND CAST(substr(id, 1, 13) AS INTEGER) < ?", now - days * 86_400_000);
+    // PK range scan on (id, n): all media ids start with a 13-digit timestamp, so ids before the cutoff form a prefix range.
+    const cutoff = String(now - days * 86_400_000).padStart(13, "0") + "-";
+    this.sql.exec("DELETE FROM media WHERE id >= '1000000000000-' AND id < ?", cutoff);
   }
 
-  /** Owner→fleet inbox. A waiting long-poll from the primary daemon is answered at once (no polling delay). */
-  inboxWaiters = new Set<() => void>();
+  /** Owner→fleet inbox. */
   acked = 0;
   toInbox(item: Record<string, unknown>) {
     this.sql.exec("INSERT INTO inbox (json) VALUES (?)", JSON.stringify(item));
-    for (const w of [...this.inboxWaiters]) w();
     for (const ws of this.ctx.getWebSockets("host")) try { ws.send('{"type":"inbox"}'); } catch {}
   }
 
@@ -567,31 +593,32 @@ export class Hub extends DurableObject<Env> {
     return { sent, removed, total: rows.length };
   }
 
-  async push(p: string, req: Request, who: "machine" | { session: string; scope: string }): Promise<Response> {
+  async push(p: string, req: Request, who: AuthedWho): Promise<Response> {
     if (p === "/api/push/vapid") { const v = await this.vapid(); return v ? json({ publicKey: v.publicKey }) : json({ error: "push not configured" }, 503); }
     if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
     const b = (await req.json().catch(() => ({}))) as any;
+    const owner = who === "machine" ? null : who;
+    if (!owner) return json({ error: "owner session required" }, 403);
     if (p === "/api/push/answer") {
       const ref = typeof b?.ref === "string" ? b.ref.trim() : "", answer = typeof b?.answer === "string" ? b.answer.trim() : "";
       if (!ref || !answer) return json({ error: "ref and answer required" }, 400);
       return json(this.ownerMessage(`${ref} ${answer}`, ref));
     }
-    if (who === "machine") return json({ error: "owner session required" }, 403);
     if (p === "/api/push/subscribe") {
       const s = b?.subscription;
       if (typeof s?.endpoint !== "string" || !/^https:\/\/|^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(s.endpoint) || typeof s?.keys?.p256dh !== "string" || typeof s?.keys?.auth !== "string")
         return json({ error: "invalid subscription" }, 400);
       this.sql.exec(`INSERT INTO push_subs (endpoint, session, p256dh, auth, label, created) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(endpoint) DO UPDATE SET session = excluded.session, p256dh = excluded.p256dh, auth = excluded.auth, label = excluded.label`,
-        s.endpoint, who.session, s.keys.p256dh, s.keys.auth, String(b.device_label ?? "").slice(0, 80), Date.now());
+        s.endpoint, owner.session, s.keys.p256dh, s.keys.auth, String(b.device_label ?? "").slice(0, 80), Date.now());
       return json({ ok: true });
     }
     if (p === "/api/push/unsubscribe") {
-      this.sql.exec("DELETE FROM push_subs WHERE endpoint = ? AND session = ?", String(b?.endpoint ?? ""), who.session);
+      this.sql.exec("DELETE FROM push_subs WHERE endpoint = ? AND session = ?", String(b?.endpoint ?? ""), owner.session);
       return json({ ok: true });
     }
     if (p === "/api/push/test") {
-      const r = await this.pushAll({ title: "Noop", body: L("Test notification: phone push is working.", "测试通知：手机推送已开通。"), kind: "notice", url: "/", tag: "test", options: [], badge: 0 }, "normal", who.session);
+      const r = await this.pushAll({ title: "Noop", body: L("Test notification: phone push is working.", "测试通知：手机推送已开通。"), kind: "notice", url: "/", tag: "test", options: [], badge: 0 }, "normal", owner.session);
       return json({ ok: true, ...r });
     }
     return json({ error: "not found" }, 404);
@@ -627,9 +654,19 @@ export class Hub extends DurableObject<Env> {
   }
 
   // ---- auth
+  /** Bearer header, or `?token=` only on WebSocket paths and GET /media/* (an <img> cannot send headers). */
   credential(req: Request, url: URL) {
     const h = req.headers.get("authorization") ?? "";
-    return h.startsWith("Bearer ") ? h.slice(7).trim() : url.searchParams.get("token") ?? ""; // WebSocket / <img> can't send headers
+    if (h.startsWith("Bearer ")) return h.slice(7).trim();
+    const q = url.searchParams.get("token") ?? "";
+    if (!q) return "";
+    const p = url.pathname;
+    const wsPath = p === "/api/stream" || p === "/api/host/stream" || p === "/api/term" || p === "/api/term/pipe" || p === "/api/term/host" || p === "/api/screen" || p === "/api/screen/pipe" || p === "/api/screen/host";
+    const mediaGet = req.method === "GET" && p.startsWith("/media/");
+    return wsPath || mediaGet ? q : "";
+  }
+  async credentialTag(req: Request, url: URL): Promise<string> {
+    return "k:" + (await sha256(this.credential(req, url) ?? "")).slice(0, 32);
   }
   /** The owner allow-list (HUB_OWNER_EMAIL). Empty only before email is set up, when codes are shown by `noop login`. */
   owners() { return (this.env.HUB_OWNER_EMAIL ?? "").split(",").map(normEmail).filter(Boolean); }
@@ -644,7 +681,7 @@ export class Hub extends DurableObject<Env> {
     if (sameStr(t, this.env.HUB_TOKEN)) return { who: "machine" };
     if (MACHINE_TOKEN.test(t)) {
       const mw = await machineWho(this.sql, t, (o) => this.originAlive(o), (jkt) => this.dpopGate(req, url, t, jkt));
-      if (!mw) return { who: null };
+      if (!mw) { this.closeSockets([await sha256(t)], "token revoked"); return { who: null }; }
       return "deny" in mw ? { who: null, deny: mw.deny } : { who: "machine" };
     }
     return { who: await this.sessionWho(t) };
@@ -652,11 +689,14 @@ export class Hub extends DurableObject<Env> {
   mode() { return dpopMode(this.env.HUB_DPOP); }
   /** Unbound-token uses seen since this isolate started (HUB_DPOP=warn), for the 2fa status. */
   dpopWarnings = 0;
+  /** Persisted replay cache for mutating / WebSocket / step-up requests. */
   jtis = new JtiCache(JTI_TTL_MS, 5000, {
     has: (id, since) => this.sql.exec("SELECT 1 FROM dpop_jti WHERE id = ? AND at > ?", id, since).toArray().length > 0,
     put: (id, at) => { this.sql.exec("INSERT OR REPLACE INTO dpop_jti (id, at) VALUES (?, ?)", id, at); },
     purge: (before) => { this.sql.exec("DELETE FROM dpop_jti WHERE at <= ?", before); },
   });
+  /** Memory-only replay cache for read-only GETs (no SQLite writes on dashboard polling). */
+  jtisMem = new JtiCache(JTI_TTL_MS, 5000);
   /** Refuses a machine token whose DPoP proof is missing or wrong. Bound tokens need a proof unless HUB_DPOP=off; plain
    *  tokens pass under off/warn (warn counts and logs them) and are refused under require. WebSocket upgrades are checked
    *  here too: machine clients send the header on the handshake (htm is GET). */
@@ -670,7 +710,8 @@ export class Hub extends DurableObject<Env> {
       console.warn(`dpop: unbound machine token used (${req.method} ${url.pathname}, host ${(req.headers.get("x-noop-host") ?? "?").slice(0, 60)})`);
       return null;
     }
-    try { await checkRequest(this.jtis, req.headers.get("dpop"), { method: req.method, url, token }, jkt); return null; }
+    const persistent = req.method !== "GET" || req.headers.get("upgrade") === "websocket" || url.pathname === "/api/host/export";
+    try { await checkRequest(persistent ? this.jtis : this.jtisMem, req.headers.get("dpop"), { method: req.method, url, token }, jkt); return null; }
     catch (e) { if (e instanceof DpopError) return refuse(e.code, e.message); throw e; }
   }
   async sessionWho(t: string): Promise<{ session: string; scope: "owner" | "mcp" } | null> {
@@ -680,13 +721,32 @@ export class Hub extends DurableObject<Env> {
     if (!r) return null;
     const now = Date.now();
     if (!this.ownerOk(r.email) || now - (r.last_seen as number) > SESSION_IDLE_MS) {
-      this.sql.exec("DELETE FROM sessions WHERE id = ?", id);
-      this.sql.exec("DELETE FROM push_subs WHERE session = ?", id);
+      this.revokeSession(id, "session expired");
       return null;
     }
     if (now - (r.last_seen as number) > SEEN_EVERY) this.sql.exec("UPDATE sessions SET last_seen = ? WHERE id = ?", now, id);
     const scope = r.scope === "mcp" || (r.scope == null && String(r.ua ?? "").startsWith("mcp:")) ? "mcp" : "owner";
     return { session: id, scope };
+  }
+
+  /** Close every socket tagged `k:<hash prefix>` for these session/machine-token ids (and terminal peers). */
+  closeSockets(ids: string[], reason: string) {
+    for (const id of new Set(ids)) {
+      for (const ws of this.ctx.getWebSockets("k:" + id.slice(0, 32))) {
+        const tags = this.ctx.getTags(ws);
+        if (tags.some((t) => t.startsWith("ts:"))) closePeers(this.termSockets, ws, reason);
+        try { ws.close(1008, reason); } catch {}
+      }
+    }
+  }
+  /** Drop a login, its push subscriptions, connector refresh tokens and every machine token it minted. */
+  revokeSession(session: string, reason: string) {
+    const tokens = this.sql.exec("SELECT id FROM machine_tokens WHERE origin = ?", session).toArray().map((r) => String(r.id));
+    this.closeSockets([session, ...tokens], reason);
+    this.sql.exec("DELETE FROM sessions WHERE id = ?", session);
+    this.sql.exec("DELETE FROM push_subs WHERE session = ?", session);
+    this.sql.exec("DELETE FROM oauth_refresh WHERE session = ?", session);
+    revokeMachinesOf(this.sql, session);
   }
 
   /** Is the session that minted a machine token still there, within the idle limit and on the allow-list? */
@@ -738,8 +798,9 @@ export class Hub extends DurableObject<Env> {
     const step = await totpMatch(tf.secret, hdr, tf.last ?? -1);
     const host = req.headers.get("x-noop-host") ?? L("a host holding a machine token", "持有机器令牌的主机");
     if (step == null || (this.totp()?.last ?? -1) >= step) {
+      const origin = this.origin(req);
       this.alert({ level: "warn", title: L("Wrong 2FA code for a step-up", "提权的两步验证码错误"), lead: L(`A machine token asked for a root operation (${op}) with a wrong or reused 2FA code.`, `有机器令牌用错误或已用过的两步验证码申请根操作（${op}）。`),
-        facts: [[L("By", "操作方"), host]], ...this.origin(req), advice: [L("If this was not you, a machine token is in someone else's hands: revoke sessions from a host with the root key.", "如果不是你本人：机器令牌可能被别人拿到，请在持有根密钥的主机上撤销所有登录。")] });
+        facts: [[L("By", "操作方"), host], ...origin.facts], ua: origin.ua, advice: [L("If this was not you, a machine token is in someone else's hands: revoke sessions from a host with the root key.", "如果不是你本人：机器令牌可能被别人拿到，请在持有根密钥的主机上撤销所有登录。")] });
       return deny(L("The 2FA code is wrong (or already used)", "两步验证码不对（或已用过）"), "totp");
     }
     this.stepFailed(id, now, -1); // right code: give the reserved attempt back
@@ -757,19 +818,18 @@ export class Hub extends DurableObject<Env> {
       const email = normEmail(body?.email);
       if (!validEmail(email)) return json({ error: "invalid email" }, 400);
       const owners = this.owners();
-      // Only the allow-list may sign in: anyone else is told so at once, with no code, no mail and no row written.
-      if (owners.length && !owners.includes(email)) return json({ error: L("This email is not allowed to log in", "这个邮箱不允许登录") }, 403);
-      if (!this.totp()) return json({ error: "totp_not_setup", message: TOTP_MISSING() }, 403); // no mail for a sign-in that can't finish
       // No email set up yet: the code is shown on the owner's own machine instead (`noop login`, needs the machine key).
       const send = this.mailer(), cli = !send;
-      this.sql.exec("DELETE FROM auth_sends WHERE ts < ?", now - 3600_000);
-            const recent = this.sql.exec("SELECT COUNT(*) AS n FROM auth_sends WHERE email = ? AND ts > ?", email, now - RESEND_MS).one().n as number;
-      if (recent) return json({ error: L("Wait a minute before requesting another code", "请稍等一分钟再重新获取验证码") }, 429);
-      const sent = this.sql.exec("SELECT COUNT(*) AS n FROM auth_sends WHERE sent = 1").one().n as number;
-      if (sent >= SENDS_PER_HOUR) return json({ error: L("Too many codes sent, try again in an hour", "验证码发送太频繁，请一小时后再试") }, 429);
       const isOwner = owners.includes(email) || (cli && !owners.length);
+      // Only the allow-list may sign in: anyone else is told so at once, with no code, no mail and no row written.
+      if (!isOwner) return json({ error: L("This email is not allowed to log in", "这个邮箱不允许登录") }, 403);
+      if (!this.totp()) return json({ error: "totp_not_setup", message: TOTP_MISSING() }, 403); // no mail for a sign-in that can't finish
+      this.sql.exec("DELETE FROM auth_sends WHERE ts < ?", now - 3600_000);
+      const recent = this.sql.exec("SELECT COUNT(*) AS n FROM auth_sends WHERE email = ? AND ts > ?", email, now - RESEND_MS).toArray()[0]?.n as number;
+      if (recent) return json({ error: L("Wait a minute before requesting another code", "请稍等一分钟再重新获取验证码") }, 429);
+      const sent = this.sql.exec("SELECT COUNT(*) AS n FROM auth_sends WHERE sent = 1").toArray()[0]?.n as number;
+      if (sent >= SENDS_PER_HOUR) return json({ error: L("Too many codes sent, try again in an hour", "验证码发送太频繁，请一小时后再试") }, 429);
       this.sql.exec("INSERT INTO auth_sends (email, ts, sent) VALUES (?, ?, ?)", email, now, isOwner ? 1 : 0);
-      if (!isOwner) return json({ error: L("This email is not allowed to log in", "这个邮箱不允许登录") }, 403); // no allow-list and email set up: nobody is the owner
       const code = newCode();
       this.sql.exec("INSERT OR REPLACE INTO auth_codes (email, hash, expires, attempts) VALUES (?, ?, ?, 0)", email, await sha256(`${email}:${code}`), now + CODE_TTL);
       if (cli) { this.set("cli_code", { email, code, expires: now + CODE_TTL }); return json({ ok: true, delivery: "cli" }); }
@@ -790,14 +850,7 @@ export class Hub extends DurableObject<Env> {
     }
     if (p === "/api/auth/logout") {
       const w = await this.who(req, new URL(req.url));
-      if (w && w !== "machine") {
-        // live /api/stream sockets are tagged "k:<credential hash>": close this login's and its machine tokens' sockets
-        const ids = [w.session, ...this.sql.exec("SELECT id FROM machine_tokens WHERE origin = ?", w.session).toArray().map((r) => r.id as string)];
-        for (const id of ids) for (const ws of this.ctx.getWebSockets("k:" + id.slice(0, 32))) try { ws.close(1008, "logged out"); } catch {}
-        this.sql.exec("DELETE FROM sessions WHERE id = ?", w.session);
-        this.sql.exec("DELETE FROM push_subs WHERE session = ?", w.session);
-        revokeMachinesOf(this.sql, w.session); // the machine credentials this login minted go with it
-      }
+      if (w && w !== "machine") this.revokeSession(w.session, "logged out");
       return json({ ok: true });
     }
     return json({ error: "not found" }, 404);
@@ -912,7 +965,7 @@ export class Hub extends DurableObject<Env> {
     return callbackPage(true, L(`Signed in to ${name}`, `已登录 ${name}`), L("Every machine can use it now. You can close this page.", "所有机器都可以使用了，可以关闭这个页面。"));
   }
 
-  /** Once a day, the usage counts to NsMetry (telemetry.ts). */
+  /** Once a day, the usage counts to NsMetry (telemetry.ts), only when explicitly opted in. */
   report = new DailyReport({
     enabled: () => telemetryOn(this.env.HUB_TELEMETRY),
     build: () => this.env.NOOP_BUILD || "unknown",
@@ -942,50 +995,146 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
+  /** Public routes: no credential yet (login, OAuth callback). */
+  private publicRoutes(): PublicRoute[] {
+    return [
+      { path: (p) => p.startsWith("/api/auth/"), access: "public", handle: (c) => this.auth(c.p, c.req) },
+      { methods: ["POST"], path: "/api/guest/join", access: "public", handle: (c) => guestJoin(this.sql, c.req, (text) => { this.append({ from: "hub", kind: "notice", text }); }) },
+      { methods: ["GET"], path: "/api/mcp-oauth/callback", access: "public", handle: (c) => this.mcpOAuthCallback(c.url) },
+    ];
+  }
+
+  /** Declarative route table: every protected route carries its explicit auth policy. */
+  private routes(): AuthedRoute[] {
+    return [
+      // push: vapid key is readable by any authenticated client; every mutating route is owner-only
+      { methods: ["GET"], path: "/api/push/vapid", access: "any", handle: (c) => this.push(c.p, c.req, c.who) },
+      { methods: ["POST"], path: "/api/push/answer", access: "owner", handle: (c) => this.push(c.p, c.req, c.who) },
+      { methods: ["POST"], path: "/api/push/subscribe", access: "owner", handle: (c) => this.push(c.p, c.req, c.who) },
+      { methods: ["POST"], path: "/api/push/unsubscribe", access: "owner", handle: (c) => this.push(c.p, c.req, c.who) },
+      { methods: ["POST"], path: "/api/push/test", access: "owner", handle: (c) => this.push(c.p, c.req, c.who) },
+      { path: (p) => p.startsWith("/api/push/"), access: "any", handle: (c) => this.push(c.p, c.req, c.who) },
+      // guest administration (role rules inside guestsAdmin)
+      { path: (p) => p === "/api/guests" || p.startsWith("/api/guests/"), access: "any", handle: async (c) => (await guestsAdmin(this.sql, c.req, c.url, c.who === "machine" ? "machine" : "owner")) ?? json({ error: "not found" }, 404) },
+      // files: read-only owner/machine views, machine sync endpoints, owner history/revert
+      { methods: ["GET"], path: "/api/files/list", access: "any", handle: (c) => handleReadFiles(this.sql, c.url) ?? json({ error: "not found" }, 404) },
+      { methods: ["GET"], path: "/api/files/read", access: "any", handle: (c) => handleReadFiles(this.sql, c.url) ?? json({ error: "not found" }, 404) },
+      { methods: ["POST"], path: "/api/files/commit", access: "machine", handle: (c) => this.filesRoute(c) },
+      { methods: ["GET"], path: "/api/files/changes", access: "machine", handle: (c) => this.filesRoute(c) },
+      { methods: ["GET"], path: "/api/files/history", access: "owner", handle: (c) => this.filesRoute(c) },
+      { methods: ["POST"], path: "/api/files/revert", access: "owner", handle: (c) => this.filesRoute(c) },
+      { path: (p) => p.startsWith("/api/files/"), access: "machine", handle: (c) => this.filesRoute(c) },
+      // host: 2FA, join, root operations, state, sockets, inbox
+      { methods: ["GET"], path: "/api/host/2fa", access: "machine", handle: (c) => this.host2fa(c) },
+      { methods: ["POST"], path: "/api/host/2fa/setup", access: "root_or_stepup", step: "2fa", handle: (c) => this.host2fa(c) },
+      { methods: ["POST"], path: "/api/host/2fa/confirm", access: "root_or_stepup", step: "2fa", handle: (c) => this.host2fa(c) },
+      { path: (p) => p.startsWith("/api/host/2fa/"), access: "root_or_stepup", step: "2fa", handle: (c) => this.host2fa(c) },
+      { path: "/api/host/login-code", access: "machine", handle: (c) => { const code = this.get("cli_code"); return code && code.expires > Date.now() ? json(code) : json({ error: "no pending code" }, 404); } },
+      { methods: ["POST"], path: "/api/host/join", access: "owner", handle: (c) => this.hostJoin(c) },
+      { methods: ["POST"], path: "/api/host/revoke-sessions", access: "root_or_stepup", step: "revoke-sessions", handle: (c) => this.revokeAll(c) },
+      { methods: ["GET"], path: "/api/host/export", access: "root_or_stepup", step: "export", handle: (c) => this.hostExport(c) },
+      { methods: ["POST"], path: "/api/host/import", access: "root_or_stepup", step: "import", handle: (c) => this.hostImport(c) },
+      { methods: ["POST"], path: "/api/host/rekey", access: "root_or_stepup", step: "rekey", handle: (c) => this.hostRekey(c) },
+      { methods: ["PUT"], path: "/api/host/state", access: "machine", handle: (c) => this.hostState(c) },
+      { methods: ["PUT"], path: "/api/host/prs", access: "machine", handle: (c) => this.hostPrs(c) },
+      { methods: ["GET"], path: "/api/host/stream", access: "machine", handle: (c) => this.hostStream(c) },
+      { path: "/api/host/inbox", access: "machine", handle: (c) => this.hostInbox(c) },
+      // terminals (term() enforces machine/owner roles per sub-route)
+      { path: (p) => p === "/api/term" || p.startsWith("/api/term/"), access: "any", handle: (c) => this.term(c.p, c.m, c.req, c.url, c.who) },
+      { path: (p) => p === "/api/screen" || p.startsWith("/api/screen/"), access: "any", handle: (c) => this.screen(c.p, c.m, c.req, c.url, c.who) },
+      // owner stream and owner/machine content
+      { methods: ["GET"], path: "/api/stream", access: "owner", handle: (c) => this.openOwnerStream(c) },
+      { methods: ["GET"], path: "/api/usage", access: "any", handle: () => json(this.usageView()) },
+      { path: "/api/feed", access: "any", handle: (c) => this.feed(c) },
+      { methods: ["POST"], path: "/api/messages", access: "owner", handle: (c) => this.messages(c) },
+      { methods: ["POST"], path: "/api/uploads", access: "owner", handle: (c) => this.uploads(c) },
+      { methods: ["POST"], path: "/api/media", access: "machine", handle: (c) => this.mediaUpload(c) },
+      { path: (p) => p.startsWith("/media/"), access: "any", handle: (c) => this.mediaGet(c) },
+      { path: "/api/status", access: "any", handle: () => json(this.statusView()) },
+      { methods: ["GET"], path: "/api/prs", access: "any", handle: () => json(this.get("prs") ?? { items: [], repos: [], updatedAt: "", ops: [] }) },
+      { methods: ["POST"], path: (p) => p === "/api/prs/refresh" || p === "/api/prs/merge" || p === "/api/prs/title" || p === "/api/prs/override" || p === "/api/prs/action", access: "owner", handle: (c) => this.prsPost(c) },
+      // allow-list (read-only on the Worker)
+      { methods: ["GET"], path: "/api/allow-ips", access: "any", handle: (c) => json(this.allowView(c.req)) },
+      { methods: ["PUT"], path: "/api/allow-ips", access: "any", handle: async (c) => { await c.req.text().catch(() => ""); return json({ error: L("The IP allow-list is set on the Worker deployment, not in the app: run `wrangler secret put HUB_ALLOW_IPS`, then redeploy.", "IP 白名单不能在客户端修改：在部署 Worker 的机器上运行 `wrangler secret put HUB_ALLOW_IPS`，然后重新部署（redeploy）。") }, 409); } },
+      // shared secrets
+      { methods: ["GET"], path: "/api/secrets", access: "any", handle: () => json({ secrets: this.sql.exec("SELECT name, updated FROM secrets ORDER BY name").toArray() }) },
+      { methods: ["PUT"], path: "/api/secrets", access: "owner", handle: (c) => this.putSecret(c) },
+      { methods: ["GET"], path: "/api/secrets/values", access: "machine", handle: (c) => this.secretValues(c) },
+      // MCP OAuth (remote servers)
+      { methods: ["GET"], path: "/api/mcp-oauth", access: "any", handle: async () => json({ servers: await this.mcpOAuthList() }) },
+      { methods: ["POST"], path: "/api/mcp-oauth/start", access: "owner", handle: async (c) => { const b = (await c.req.json().catch(() => ({}))) as { name?: unknown }; return this.mcpOAuthStart(String(b?.name ?? ""), c.url.origin); } },
+      { methods: ["DELETE"], path: "/api/mcp-oauth", access: "owner", handle: async (c) => { this.sql.exec("DELETE FROM mcp_oauth WHERE name = ?", c.url.searchParams.get("name") ?? ""); return json({ servers: await this.mcpOAuthList() }); } },
+      // settings, tasks, channels, owner actions
+      { methods: ["GET"], path: "/api/settings", access: "any", handle: () => json(this.get("settings") ?? { current: {}, effective: {}, options: {} }) },
+      { methods: ["PUT"], path: "/api/settings", access: "owner", handle: (c) => this.putSettings(c) },
+      { methods: ["GET"], path: "/api/tasks", access: "any", handle: (c) => json(taskHistory(this.mcp.store(), { query: c.url.searchParams.get("q") ?? "", offset: Number(c.url.searchParams.get("offset")), limit: Number(c.url.searchParams.get("limit")), state: c.url.searchParams.get("state") ?? "", sort: c.url.searchParams.get("sort") ?? "" })) },
+      { methods: ["GET"], path: "/api/tasks/get", access: "any", handle: (c) => this.taskGet(c) },
+      { methods: ["POST"], path: "/api/tasks/cancel", access: "owner", handle: (c) => this.taskCancel(c) },
+      { methods: ["GET"], path: "/api/channels", access: "any", handle: () => json(channelsView(this.mcp.store())) },
+      { methods: ["GET"], path: "/api/channels/feed", access: "any", handle: (c) => this.channelFeed(c) },
+      { methods: ["POST"], path: "/api/channels", access: "owner", handle: (c) => this.channelEdit(c) },
+      { methods: ["POST"], path: "/api/briefing/feedback", access: "owner", handle: (c) => this.briefingFeedback(c) },
+      { methods: ["POST"], path: "/api/slack/check", access: "owner", handle: async (c) => { this.toInbox({ type: "slack_check" }); return json({ ok: true }); } },
+      { methods: ["POST"], path: "/api/fleet/login", access: "owner", handle: (c) => this.fleetLogin(c) },
+      { methods: ["POST"], path: "/api/fleet/quota", access: "owner", handle: async () => { this.toInbox({ type: "quota" }); return json({ ok: true }); } },
+      // fleet machine writers
+      { methods: ["POST"], path: "/api/events", access: "machine", handle: (c) => this.postEvent(c) },
+    ];
+  }
+
+  private async checkAccess(r: AuthedRoute, c: AuthedCtx): Promise<Response | null> {
+    if (r.access === "any") return null;
+    if (r.access === "owner") return c.who === "machine" ? json({ error: "owner session required" }, 403) : null;
+    if (r.access === "machine") return c.who !== "machine" ? json({ error: "forbidden" }, 403) : null;
+    if (r.access === "root_or_stepup") {
+      if (c.who !== "machine") return json({ error: "forbidden" }, 403);
+      return this.isRootOrStepUp(c.req, c.url, r.step ?? "");
+    }
+    return null;
+  }
+
   async handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const p = url.pathname, m = req.method;
-
-    if (p.startsWith("/api/auth/")) return this.auth(p, req);
+    for (const r of this.publicRoutes()) if (matches(r, m, p)) return r.handle({ req, url, p, m });
     // guest workers (guests.ts): a one-time code joins; a guest token reaches /api/guest/* and nothing else
-    if (p === "/api/guest/join" && m === "POST") return guestJoin(this.sql, req, (text) => this.append({ from: "hub", kind: "notice", text }));
     const gt = this.credential(req, url);
     if (GUEST_TOKEN.test(gt)) {
       const g = await guestWho(this.sql, gt);
       if (!g) return json({ error: "unauthorized" }, 401);
       return guestApi(this.sql, req, url, g, (id, guest) => this.append({ from: "hub", kind: "notice", ref: id, text: L(`Guest machine ${guest} returned the result of ${id} (not reviewed).`, `访客机器 ${guest} 交回了 ${id} 的结果（未经审查）。`) }));
     }
-    // the browser lands here after signing in to an MCP server: no session, the one-time state is the credential
-    if (p === "/api/mcp-oauth/callback" && m === "GET") return this.mcpOAuthCallback(url);
     const { who, deny } = await this.whoEx(req, url);
     if (deny) return deny;
     if (isMcpPath(p)) return this.mcp.fetch(req, who);
     if (!who) return json({ error: "unauthorized" }, 401);
-    if (who === "machine") { const ip = req.headers.get("cf-connecting-ip"); if (ip) this.machineIps.set(ip, Date.now()); }
     // a connector's OAuth token is for /mcp only: never the owner API (settings, machine key via /api/host/join, …)
     if (who !== "machine" && who.scope === "mcp") return json({ error: "forbidden" }, 403);
-    if (p.startsWith("/api/push/")) return this.push(p, req, who);
-    const ga = await guestsAdmin(this.sql, req, url, who === "machine" ? "machine" : "owner");
-    if (ga) return ga;
-    if ((p === "/api/files/list" || p === "/api/files/read") && m === "GET") { // owner (and machine) read of READABLE prefixes
-      const r = handleReadFiles(this.sql, url);
-      if (r) return r;
+    const c: AuthedCtx = { req, url, p, m, who };
+    for (const r of this.routes()) {
+      if (!matches(r, m, p)) continue;
+      const no = await this.checkAccess(r, c);
+      if (no) return no;
+      return r.handle(c);
     }
-    if (p === "/api/files/commit" && m === "POST" && this.level() === "shed") { // over budget: heartbeats and journals wait
+    return json({ error: "not found" }, 404);
+  }
+
+  // ------------------------------------------------------------ route handlers
+  private async filesRoute(c: AuthedCtx): Promise<Response> {
+    const { req, url, m, who } = c;
+    if (url.pathname === "/api/files/commit" && m === "POST" && this.level() === "shed") { // over budget: heartbeats and journals wait
       const b = (await req.clone().json().catch(() => null)) as { changes?: { path?: string }[] } | null;
-      if (b?.changes?.length && b.changes.every((c) => latestOnly(String(c.path ?? ""))))
+      if (b?.changes?.length && b.changes.every((x) => latestOnly(String(x.path ?? ""))))
         return Response.json({ error: "over the daily budget", retry_after: 600 }, { status: 429, headers: { "retry-after": "600" } });
     }
-    if (p.startsWith("/api/files/")) {
-      const ownerOnly = p === "/api/files/history" || p === "/api/files/revert";
-      if (ownerOnly ? who === "machine" : who !== "machine") return json({ error: "forbidden" }, 403);
-      const actor = who === "machine" ? (req.headers.get("x-noop-host") ?? "machine") : "owner";
-      const rev0 = Number(this.sql.exec("SELECT COALESCE(MAX(rev), 0) AS n FROM files").one().n);
-      const r = await handleFiles(this.sql, req, url, actor);
-      if (r && m === "POST") { // tasks / decisions changed → MCP resources/updated
-        const rows = this.sql.exec("SELECT path, rev FROM files WHERE rev > ?", rev0).toArray();
-        const paths = rows.map((x) => String(x.path));
-        const rev1 = rows.reduce((max: number, x) => Math.max(max, Number(x.rev)), rev0);
+    const actor = who === "machine" ? (req.headers.get("x-noop-host") ?? "machine") : "owner";
+    const r = await handleFiles(this.sql, req, url, actor);
+    if (r && m === "POST" && r.status === 200) { // tasks / decisions changed → MCP resources/updated and worker wakeups
+      try {
+        const j = await r.clone().json() as { rev?: number; files?: { path?: string }[] };
+        const paths = (j.files ?? []).map((x) => String(x.path ?? "")).filter(Boolean);
+        const rev = Number(j.rev ?? 0);
         const uris = new Set<string>();
         for (const f of paths) {
           const t = f.match(/^tasks\/[^/]+\/(T-[^/]+)\.md$/)?.[1];
@@ -993,444 +1142,426 @@ export class Hub extends DurableObject<Env> {
           if (f.startsWith("decisions/")) uris.add("noop://decisions");
         }
         if (uris.size) this.mcp.onChanged([...uris]);
-        if (paths.length) this.wakeWorkers(rev1, paths, actor);
+        if (paths.length) this.wakeWorkers(rev, paths, actor);
+      } catch {}
+    }
+    return r ?? json({ error: "not found" }, 404);
+  }
+
+  private async host2fa(c: AuthedCtx): Promise<Response> {
+    const { req, url, p, m } = c;
+    const host = req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机");
+    if (p === "/api/host/2fa" && m === "GET") { // also what `noop security` can't see from config.toml: the live allow-list
+      const t = this.totp(), allow = parsedAllow(this.env.HUB_ALLOW_IPS);
+      return json({ bound: !!t, since: t?.bound ?? null, allow_ips: this.env.HUB_ALLOW_IPS?.trim() ? allow.nets.length : null,
+        dpop: { mode: this.mode(), ...machineCounts(this.sql), warnings: this.dpopWarnings }, kek: !!this.env.SECRETS_KEK });
+    }
+    if (p === "/api/host/2fa/setup" && m === "POST") {
+      const secret = newSecret();
+      this.set("totp_pending", { secret, expires: Date.now() + 10 * 60_000 });
+      return json({ secret, uri: otpauthUri(secret, this.owners()[0] ?? "owner") });
+    }
+    if (p === "/api/host/2fa/confirm" && m === "POST") {
+      const { totp } = (await req.json().catch(() => ({}))) as { totp?: unknown };
+      const pend = this.get("totp_pending");
+      if (!pend?.secret || pend.expires < Date.now()) return json({ error: L("No binding waiting for confirmation (valid for 10 minutes), run noop 2fa setup again", "没有待确认的绑定（10 分钟内有效），重新运行 noop 2fa setup") }, 400);
+      const step = await totpMatch(pend.secret, totp);
+      if (step === null) return json({ error: L("The 2FA code is wrong: check your phone's clock and enter the latest number in the authenticator app", "两步验证码不对：确认手机时间准确，输入验证器 App 上的最新数字") }, 400);
+      const was = !!this.totp();
+      this.set("totp", { secret: pend.secret, last: step, bound: Date.now() });
+      this.sql.exec("DELETE FROM kv WHERE k = 'totp_pending'"); this.mem.delete("totp_pending");
+      this.alert({ level: was ? "warn" : "info", title: L(was ? "2FA re-bound" : "2FA turned on", was ? "两步验证已换绑" : "两步验证已开启"), facts: [[L("By", "操作方"), host]],
+        advice: [L(was ? "The old authenticator no longer works. If this was not you, someone has your machine key: check your host now." : "From now on, logging in needs the email code and the 2FA code from your authenticator app.", was ? "旧的验证器从现在起失效。如果不是你本人操作：有人拿到了你的机器密钥，立即检查你的主机。" : "从现在起，登录需要邮箱验证码 + 验证器 App 上的两步验证码。")] });
+      return json({ ok: true, replaced: was });
+    }
+    return json({ error: "not found" }, 404);
+  }
+
+  private async hostJoin(c: AuthedCtx): Promise<Response> {
+    const session = c.who === "machine" ? "" : c.who.session;
+    const b = (await c.req.json().catch(() => null)) as { host?: unknown; jwk?: unknown } | null;
+    if (!b || typeof b !== "object") return json({ error: "bad json" }, 400);
+    const { host, jwk } = b;
+    // With a device public key the token is bound to it (dpop.ts): every later request needs a proof signed by that key.
+    let jkt: string | null = null;
+    if (jwk !== undefined && jwk !== null) {
+      jkt = await thumbprint(cleanJwk(jwk));
+      if (!jkt) return json({ error: L("jwk must be a P-256 public key {kty:\"EC\", crv:\"P-256\", x, y}", "jwk 必须是 P-256 公钥 {kty:\"EC\", crv:\"P-256\", x, y}"), code: "dpop_key" }, 400);
+    }
+    // Its own revocable credential, tied to this login: signing the login out (or revoking all) kills it. Never HUB_TOKEN.
+    const token = await mintMachine(this.sql, session, String(host ?? "?"), jkt);
+    this.append({ from: "hub", kind: "notice", text: L(`New machine ${String(host ?? "?").slice(0, 60)} joined the team.`, `新机器 ${String(host ?? "?").slice(0, 60)} 已加入团队。`) });
+    return json({ token, bound: !!jkt });
+  }
+
+  private async revokeAll(c: AuthedCtx): Promise<Response> {
+    await c.req.text().catch(() => ""); // drain body
+    const n = Number(this.sql.exec("SELECT COUNT(*) AS n FROM sessions").toArray()[0]?.n ?? 0);
+    const sessionIds = this.sql.exec("SELECT id FROM sessions").toArray().map((r) => String(r.id));
+    const tokenIds = this.sql.exec("SELECT id FROM machine_tokens").toArray().map((r) => String(r.id));
+    this.closeSockets([...sessionIds, ...tokenIds], "session revoked");
+    this.sql.exec("DELETE FROM sessions");
+    this.sql.exec("DELETE FROM push_subs");
+    sweepMachines(this.sql); // every machine token's login is gone now, so they all go
+    // connectors too: a refresh token would otherwise mint a fresh session right back
+    this.sql.exec("DELETE FROM oauth_refresh");
+    this.sql.exec("DELETE FROM oauth_codes");
+    this.sql.exec("DELETE FROM auth_codes");
+    for (const w of this.ctx.getWebSockets("owner")) try { w.close(1008, "session revoked"); } catch {} // live event streams too
+    for (const w of this.ctx.getWebSockets("to")) { closePeers(this.termSockets, w, "session revoked"); try { w.close(1008, "session revoked"); } catch {} } // live shells go with the logins
+    for (const w of this.ctx.getWebSockets("so")) { closeScreenPeers(this.termSockets, w, "session revoked"); try { w.close(1008, "session revoked"); } catch {} } // live remote screen sessions go too
+    this.alert({ level: "warn", title: L("All logins revoked", "所有登录已撤销"), lead: L(`${n} login(s) (phones, browsers, MCP connectors) were signed out and need to log in again with an email code.`, `${n} 个登录（手机、浏览器、MCP 连接器）已被踢下线，需要重新用邮箱验证码登录。`),
+      facts: [[L("By", "操作方"), c.req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机")]], advice: [] });
+    return json({ ok: true, revoked: n });
+  }
+
+  private async hostExport(c: AuthedCtx): Promise<Response> {
+    const { req, url } = c;
+    const stepped = !this.isRoot(req, url);
+    const t = url.searchParams.get("table");
+    const names = this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string);
+    if (!t) return json({ tables: Object.fromEntries(names.filter((n) => !stepped || !this.stepUpDenied(n)).map((n) => [n, this.sql.exec(`SELECT COUNT(*) AS n FROM "${n}"`).one().n])) });
+    if (!names.includes(t)) return json({ error: "no such table" }, 404);
+    if (stepped && this.stepUpDenied(t)) return json({ error: L(`Table ${t} holds credentials or sign-in state: only the root machine key (HUB_TOKEN) can export it`, `表 ${t} 里是凭据或登录状态：只有根机器密钥（HUB_TOKEN）能导出`), code: "root_only_table" }, 403);
+    // ?after=<rowid of the last row> walks the table by key; ?offset= (old copiers) re-reads every skipped row
+    const limit = Math.min(Number(url.searchParams.get("limit") ?? 100), 1000), after = url.searchParams.get("after");
+    const rows = (after != null
+      ? this.sql.exec(`SELECT rowid AS _rowid, * FROM "${t}" WHERE rowid > ? ORDER BY rowid LIMIT ?`, Number(after), limit)
+      : this.sql.exec(`SELECT rowid AS _rowid, * FROM "${t}" ORDER BY rowid LIMIT ? OFFSET ?`, limit, Number(url.searchParams.get("offset") ?? 0))).toArray().map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) =>
+      [k, v instanceof ArrayBuffer ? { $b64: b64enc(new Uint8Array(v)) } : v])));
+    return json({ rows });
+  }
+
+  private async hostImport(c: AuthedCtx): Promise<Response> {
+    const { req, url } = c;
+    const b = (await req.json().catch(() => null)) as { table?: unknown; rows?: unknown; reset?: unknown } | null;
+    if (!b || typeof b.table !== "string" || !Array.isArray(b.rows)) return json({ error: "table and rows[] required" }, 400);
+    const t = b.table, rows = b.rows as Record<string, unknown>[], reset = b.reset === true;
+    for (const r of rows) if (!r || typeof r !== "object" || Array.isArray(r)) return json({ error: "rows must be objects" }, 400);
+    const known = new Set(this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string));
+    if (!known.has(t)) return json({ error: "no such table" }, 404);
+    if (!this.isRoot(req, url) && this.stepUpDenied(t)) return json({ error: L(`Table ${t} holds credentials or sign-in state: only the root machine key (HUB_TOKEN) can import into it`, `表 ${t} 里是凭据或登录状态：只有根机器密钥（HUB_TOKEN）能导入`), code: "root_only_table" }, 403);
+    const real = new Set(this.sql.exec(`PRAGMA table_info("${t}")`).toArray().map((col) => col.name as string)); // column names go into SQL: only the table's own
+    for (const r of rows) for (const col of Object.keys(r)) if (col !== "_rowid" && !(/^[A-Za-z_][A-Za-z0-9_]*$/.test(col) && real.has(col))) return json({ error: `no such column: ${col.slice(0, 40)}`, code: "bad_column" }, 400);
+    this.ctx.storage.transactionSync(() => {
+      if (reset) this.sql.exec(`DELETE FROM "${t}"`);
+      for (const r of rows) {
+        const cols = Object.keys(r).filter((col) => col !== "_rowid"); // the export's paging key
+        const vals = cols.map((col) => { const v = r[col] as any; return v && typeof v === "object" && "$b64" in v ? b64dec(v.$b64) : v; });
+        this.sql.exec(`INSERT OR REPLACE INTO "${t}" (${cols.map((col) => `"${col}"`).join(",")}) VALUES (${cols.map(() => "?").join(",")})`, ...vals);
       }
-      if (r) return r;
-    }
-    // Two-factor binding, from a machine only (the machine key is the root of trust; a stolen mailbox can't bind):
-    //   GET /api/host/2fa → {bound, since} · POST /api/host/2fa/setup → {secret, uri} (pending)
-    //   POST /api/host/2fa/confirm {totp} → binds the pending secret once a code from the app matches it
-    if (p.startsWith("/api/host/2fa")) {
-      if (who !== "machine") return json({ error: "forbidden" }, 403);
-      // Re-binding 2FA replaces the owner's second factor: only the root key may do it, not a per-machine token.
-      if (p !== "/api/host/2fa") { const no = await this.isRootOrStepUp(req, url, "2fa"); if (no) return no; } // re-binding replaces the owner's second factor: root key, or a step-up once 2FA is bound
-      const host = req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机");
-      if (p === "/api/host/2fa" && m === "GET") { // also what `noop security` can't see from config.toml: the live allow-list
-        const t = this.totp(), allow = parseAllowList(this.env.HUB_ALLOW_IPS);
-        return json({ bound: !!t, since: t?.bound ?? null, allow_ips: this.env.HUB_ALLOW_IPS?.trim() ? allow.nets.length : null,
-          dpop: { mode: this.mode(), ...machineCounts(this.sql), warnings: this.dpopWarnings }, kek: !!this.env.SECRETS_KEK });
-      }
-      if (p === "/api/host/2fa/setup" && m === "POST") {
-        const secret = newSecret();
-        this.set("totp_pending", { secret, expires: Date.now() + 10 * 60_000 });
-        return json({ secret, uri: otpauthUri(secret, this.owners()[0] ?? "owner") });
-      }
-      if (p === "/api/host/2fa/confirm" && m === "POST") {
-        const { totp } = (await req.json().catch(() => ({}))) as { totp?: unknown };
-        const pend = this.get("totp_pending");
-        if (!pend?.secret || pend.expires < Date.now()) return json({ error: L("No binding waiting for confirmation (valid for 10 minutes), run noop 2fa setup again", "没有待确认的绑定（10 分钟内有效），重新运行 noop 2fa setup") }, 400);
-        const step = await totpMatch(pend.secret, totp);
-        if (step === null) return json({ error: L("The 2FA code is wrong: check your phone's clock and enter the latest number in the authenticator app", "两步验证码不对：确认手机时间准确，输入验证器 App 上的最新数字") }, 400);
-        const was = !!this.totp();
-        this.set("totp", { secret: pend.secret, last: step, bound: Date.now() });
-        this.sql.exec("DELETE FROM kv WHERE k = 'totp_pending'"); this.mem.delete("totp_pending");
-        this.alert({ level: was ? "warn" : "info", title: L(was ? "2FA re-bound" : "2FA turned on", was ? "两步验证已换绑" : "两步验证已开启"), facts: [[L("By", "操作方"), host]],
-          advice: [L(was ? "The old authenticator no longer works. If this was not you, someone has your machine key: check your host now." : "From now on, logging in needs the email code and the 2FA code from your authenticator app.", was ? "旧的验证器从现在起失效。如果不是你本人操作：有人拿到了你的机器密钥，立即检查你的主机。" : "从现在起，登录需要邮箱验证码 + 验证器 App 上的两步验证码。")] });
-        return json({ ok: true, replaced: was });
-      }
-      return json({ error: "not found" }, 404);
-    }
-    if (p === "/api/host/login-code") { // `noop login` on the owner's machine, when email isn't configured
-      if (who !== "machine") return json({ error: "forbidden" }, 403);
-      const c = this.get("cli_code");
-      return c && c.expires > Date.now() ? json(c) : json({ error: "no pending code" }, 404);
-    }
-    if (p === "/api/host/join" && m === "POST") { // a new machine, approved by the owner's login, gets the machine key
-      if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { host, jwk } = (await req.json().catch(() => ({}))) as { host?: string; jwk?: unknown };
-      // With a device public key the token is bound to it (dpop.ts): every later request needs a proof signed by that key.
-      let jkt: string | null = null;
-      if (jwk !== undefined && jwk !== null) {
-        jkt = await thumbprint(cleanJwk(jwk));
-        if (!jkt) return json({ error: L("jwk must be a P-256 public key {kty:\"EC\", crv:\"P-256\", x, y}", "jwk 必须是 P-256 公钥 {kty:\"EC\", crv:\"P-256\", x, y}"), code: "dpop_key" }, 400);
-      }
-      // Its own revocable credential, tied to this login: signing the login out (or revoking all) kills it. Never HUB_TOKEN.
-      const token = await mintMachine(this.sql, who.session, String(host ?? "?"), jkt);
-      this.append({ from: "hub", kind: "notice", text: L(`New machine ${String(host ?? "?").slice(0, 60)} joined the team.`, `新机器 ${String(host ?? "?").slice(0, 60)} 已加入团队。`) });
-      return json({ token, bound: !!jkt });
-    }
-    if (p === "/api/host/revoke-sessions" && m === "POST") {
-      await req.text().catch(() => ""); // drain body
-      if (who !== "machine") return json({ error: "forbidden" }, 403);
-      // Root key only: a joined machine's token comes from a login, so a stolen login could join and then sign everyone out.
-      { const no = await this.isRootOrStepUp(req, url, "revoke-sessions"); if (no) return no; }
-      const n = this.sql.exec("SELECT COUNT(*) AS n FROM sessions").one().n;
-      this.sql.exec("DELETE FROM sessions");
-      this.sql.exec("DELETE FROM push_subs");
-      sweepMachines(this.sql); // every machine token's login is gone now, so they all go
-      // connectors too: a refresh token would otherwise mint a fresh session right back
-      this.sql.exec("DELETE FROM oauth_refresh");
-      this.sql.exec("DELETE FROM oauth_codes");
-      this.sql.exec("DELETE FROM auth_codes");
-      for (const w of this.ctx.getWebSockets("owner")) try { w.close(1008, "session revoked"); } catch {} // live event streams too
-      for (const w of this.ctx.getWebSockets("to")) { closePeers(this.termSockets, w, "session revoked"); try { w.close(1008, "session revoked"); } catch {} } // live shells go with the logins
-      for (const w of this.ctx.getWebSockets("so")) { closeScreenPeers(this.termSockets, w, "session revoked"); try { w.close(1008, "session revoked"); } catch {} } // live remote screen sessions go too
-      this.alert({ level: "warn", title: L("All logins revoked", "所有登录已撤销"), lead: L(`${n} login(s) (phones, browsers, MCP connectors) were signed out and need to log in again with an email code.`, `${n} 个登录（手机、浏览器、MCP 连接器）已被踢下线，需要重新用邮箱验证码登录。`),
-        facts: [[L("By", "操作方"), req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机")]], advice: [] });
-      return json({ ok: true, revoked: n });
-    }
-    // Moving the hub to another Cloudflare account, one page at a time (media blobs are large):
-    //   GET /api/host/export → {tables: {name: rows}} · GET /api/host/export?table=t&offset=0&limit=50 → {rows}
-    //   POST /api/host/import {table, rows, reset} (reset empties the table first)
-    if (p === "/api/host/export" && m === "GET") {
-      if (who !== "machine") return json({ error: "forbidden" }, 403);
-      { const no = await this.isRootOrStepUp(req, url, "export"); if (no) return no; }
-      const stepped = !this.isRoot(req, url);
-      const t = url.searchParams.get("table");
-      const names = this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string);
-      if (!t) return json({ tables: Object.fromEntries(names.filter((n) => !stepped || !this.stepUpDenied(n)).map((n) => [n, this.sql.exec(`SELECT COUNT(*) AS n FROM "${n}"`).one().n])) });
-      if (!names.includes(t)) return json({ error: "no such table" }, 404);
-      if (stepped && this.stepUpDenied(t)) return json({ error: L(`Table ${t} holds credentials or sign-in state: only the root machine key (HUB_TOKEN) can export it`, `表 ${t} 里是凭据或登录状态：只有根机器密钥（HUB_TOKEN）能导出`), code: "root_only_table" }, 403);
-      // ?after=<rowid of the last row> walks the table by key; ?offset= (old copiers) re-reads every skipped row
-      const limit = Math.min(Number(url.searchParams.get("limit") ?? 100), 1000), after = url.searchParams.get("after");
-      const rows = (after != null
-        ? this.sql.exec(`SELECT rowid AS _rowid, * FROM "${t}" WHERE rowid > ? ORDER BY rowid LIMIT ?`, Number(after), limit)
-        : this.sql.exec(`SELECT rowid AS _rowid, * FROM "${t}" ORDER BY rowid LIMIT ? OFFSET ?`, limit, Number(url.searchParams.get("offset") ?? 0))).toArray().map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) =>
-        [k, v instanceof ArrayBuffer ? { $b64: b64enc(new Uint8Array(v)) } : v])));
-      return json({ rows });
-    }
-    if (p === "/api/host/import" && m === "POST") {
-      if (who !== "machine") return json({ error: "forbidden" }, 403);
-      { const no = await this.isRootOrStepUp(req, url, "import"); if (no) return no; }
-      const { table: t, rows, reset } = (await req.json()) as { table: string; rows: Record<string, unknown>[]; reset?: boolean };
-      const known = new Set(this.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'").toArray().map((r) => r.name as string));
-      if (!known.has(t)) return json({ error: "no such table" }, 404);
-      if (!this.isRoot(req, url) && this.stepUpDenied(t)) return json({ error: L(`Table ${t} holds credentials or sign-in state: only the root machine key (HUB_TOKEN) can import into it`, `表 ${t} 里是凭据或登录状态：只有根机器密钥（HUB_TOKEN）能导入`), code: "root_only_table" }, 403);
-      const real = new Set(this.sql.exec(`PRAGMA table_info("${t}")`).toArray().map((c) => c.name as string)); // column names go into SQL: only the table's own
-      for (const r of rows) for (const c of Object.keys(r)) if (c !== "_rowid" && !(/^[A-Za-z_][A-Za-z0-9_]*$/.test(c) && real.has(c))) return json({ error: `no such column: ${c.slice(0, 40)}`, code: "bad_column" }, 400);
-      this.ctx.storage.transactionSync(() => {
-        if (reset) this.sql.exec(`DELETE FROM "${t}"`);
-        for (const r of rows) {
-          const cols = Object.keys(r).filter((c) => c !== "_rowid"); // the export's paging key
-          const vals = cols.map((c) => { const v = r[c] as any; return v && typeof v === "object" && "$b64" in v ? b64dec(v.$b64) : v; });
-          this.sql.exec(`INSERT OR REPLACE INTO "${t}" (${cols.map((c) => `"${c}"`).join(",")}) VALUES (${cols.map(() => "?").join(",")})`, ...vals);
-        }
-      });
-      return json({ ok: true, n: rows.length });
-    }
-    if (p.startsWith("/api/term")) return this.term(p, m, req, url, who);
-    if (p.startsWith("/api/screen")) return this.screen(p, m, req, url, who);
-    if (p === "/api/stream") {
-      if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
+    });
+    return json({ ok: true, n: rows.length });
+  }
+
+  private async hostRekey(c: AuthedCtx): Promise<Response> {
+    await c.req.text().catch(() => "");
+    if (!this.env.SECRETS_KEK) return json({ error: L("SECRETS_KEK is not set: run `wrangler secret put SECRETS_KEK` and redeploy first", "还没有设置 SECRETS_KEK：先运行 `wrangler secret put SECRETS_KEK` 并重新部署"), code: "kek_missing" }, 409);
+    return json(await this.rekey());
+  }
+
+  private async hostState(c: AuthedCtx): Promise<Response> {
+    const b = (await c.req.json().catch(() => null)) as { status?: unknown; settings?: unknown } | null;
+    if (!b || typeof b !== "object") return json({ error: "bad json" }, 400);
+    const { status, settings } = b;
+    // over budget the dashboard refreshes at most every 10 minutes
+    const shed = this.level() === "shed" && Date.now() - (this.flushed.get("status_at") ?? 0) < 10 * 60_000;
+    if (status && !shed) { this.flushed.set("status_at", Date.now()); this.set("status", status); this.mcp.onChanged(["noop://status"]); this.pushStatus(); }
+    if (settings) this.set("settings", settings);
+    this.touchHost();
+    // watchers: owner clients connected right now. With none, the primary skips live-activity-only refreshes.
+    return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });
+  }
+
+  private async hostPrs(c: AuthedCtx): Promise<Response> {
+    const prs = await c.req.json().catch(() => null);
+    if (!prs || typeof prs !== "object") return json({ error: "bad json" }, 400);
+    const shed = this.level() === "shed" && Date.now() - (this.flushed.get("prs_at") ?? 0) < 10 * 60_000;
+    if (!shed) { this.flushed.set("prs_at", Date.now()); this.set("prs", prs); this.pushPrs(); }
+    this.touchHost();
+    return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });
+  }
+
+  private async hostStream(c: AuthedCtx): Promise<Response> {
+    const { req, url } = c;
+    if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
+    const kt = await this.credentialTag(req, url);
+    if (url.searchParams.get("role") === "worker") {
+      const hostName = (url.searchParams.get("host") || req.headers.get("x-noop-host") || "").trim();
+      if (!HOST_NAME.test(hostName)) return json({ error: "bad host name" }, 400);
+      for (const old of this.ctx.getWebSockets(`w:${hostName}`)) try { old.close(1000, "replaced"); } catch {}
       const [client, server] = Object.values(new WebSocketPair());
-      // ?v=2 clients take {"$status": …} frames, so they need not poll /api/status
-      const kt = "k:" + (await sha256(this.credential(req, url) ?? "")).slice(0, 32); // lets logout close this login's sockets
-      this.ctx.acceptWebSocket(server, url.searchParams.get("v") === "2" ? ["owner", "v2", kt] : ["owner", kt]);
-      this.tellWatchers();
+      this.ctx.acceptWebSocket(server, ["worker", `w:${hostName}`, kt]);
       return new Response(null, { status: 101, webSocket: client });
     }
-    if (p === "/api/usage" && m === "GET") return json(this.usageView());
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server, ["host", kt]);
+    this.touchHost();
+    this.pushStatus();
+    this.tellWatchers();
+    return new Response(null, { status: 101, webSocket: client });
+  }
 
-    if (p === "/api/feed") {
-      const since = url.searchParams.get("since") ?? "";
-      const rows = this.sql.exec("SELECT json FROM (SELECT seq, json FROM events WHERE ts > ? ORDER BY ts DESC LIMIT 300) ORDER BY seq", since).toArray();
-      return json({ events: rows.map((r) => JSON.parse(r.json as string)) });
-    }
+  private async hostInbox(c: AuthedCtx): Promise<Response> {
+    const after = Number(c.url.searchParams.get("after") ?? 0);
+    if (after > this.acked) { this.sql.exec("DELETE FROM inbox WHERE seq <= ?", after); this.acked = after; } // acked
+    this.touchHost();
+    const items = this.sql.exec("SELECT seq, json FROM inbox ORDER BY seq LIMIT 50").toArray()
+      .map((r) => ({ seq: r.seq as number, ...JSON.parse(r.json as string) }));
+    return json({ items });
+  }
 
-    if (p === "/api/messages" && m === "POST") {
-      const { text = "", reply_to, attachments, thread, client_id, channel } = (await req.json()) as { text?: string; reply_to?: string; attachments?: unknown; thread?: unknown; client_id?: unknown; channel?: unknown };
-      const room = typeof channel === "string" && channel ? channelsView(this.mcp.store()).channels.find((c) => c.slug === channel)?.slug : undefined;
-      if (channel !== undefined && channel !== "" && !room) return json({ error: "channel not found" }, 400);
-      if (client_id !== undefined && (typeof client_id !== "string" || !/^[\w:-]{1,100}$/.test(client_id)))
-        return json({ error: "bad client_id" }, 400);
-      const files = ownerAttachments(attachments);
-      if (files === null) return json({ error: "bad attachments" }, 400);
-      if (files.some((f) => !this.sql.exec("SELECT 1 FROM media WHERE id = ? LIMIT 1", f.slice(7)).toArray().length))
-        return json({ error: "attachment not found" }, 400);
-      if (!text.trim() && !files.length) return json({ error: "text required" }, 400);
-      return json(this.ownerMessage(text, reply_to, files, thread === true && /^T-/.test(reply_to ?? ""), client_id as string | undefined, room));
-    }
+  private async openOwnerStream(c: AuthedCtx): Promise<Response> {
+    const { req, url } = c;
+    if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
+    const [client, server] = Object.values(new WebSocketPair());
+    // ?v=2 clients take {"$status": …} frames, so they need not poll /api/status
+    const kt = await this.credentialTag(req, url);
+    this.ctx.acceptWebSocket(server, url.searchParams.get("v") === "2" ? ["owner", "v2", kt] : ["owner", kt]);
+    this.tellWatchers();
+    return new Response(null, { status: 101, webSocket: client });
+  }
 
-    // The owner's images for a message (paste / drop / pick in the app): images only, ≤ 10 MB, kept with the media.
-    if (p === "/api/uploads" && m === "POST") {
-      const f = (await req.formData().catch(() => null))?.get("file") as File | null;
-      if (!f || typeof f === "string") return json({ error: "file required" }, 400);
-      const bytes = new Uint8Array(await f.arrayBuffer());
-      const type = sniffImage(bytes.subarray(0, 16), f.type);
-      const bad = uploadProblem(type, f.size);
-      if (bad) return json({ error: bad.error }, bad.status);
-      const id = uploadId(f.name);
-      for (let i = 0, n = 0; i < bytes.length; i += CHUNK, n++)
-        this.sql.exec("INSERT INTO media (id, n, type, data) VALUES (?, ?, ?, ?)", id, n, type, bytes.slice(i, i + CHUNK));
-      return json({ url: `/media/${id}` });
-    }
+  private feed(c: AuthedCtx): Response {
+    const since = c.url.searchParams.get("since") ?? "";
+    const rows = this.sql.exec("SELECT json FROM (SELECT seq, json FROM events WHERE ts > ? ORDER BY ts DESC LIMIT 300) ORDER BY seq", since).toArray();
+    return json({ events: rows.map((r) => JSON.parse(r.json as string)) });
+  }
 
-    if (p === "/api/status") return json(this.statusView());
-    if (p === "/api/prs" && m === "GET") return json(this.get("prs") ?? { items: [], repos: [], updatedAt: "", ops: [] });
-    if (p === "/api/prs/refresh" && m === "POST") {
-      if (who === "machine") return json({ error: "forbidden" }, 403);
+  private async messages(c: AuthedCtx): Promise<Response> {
+    const body = (await c.req.json().catch(() => null)) as { text?: string; reply_to?: string; attachments?: unknown; thread?: unknown; client_id?: unknown; channel?: unknown } | null;
+    if (!body || typeof body !== "object") return json({ error: "bad json" }, 400);
+    const { text = "", reply_to, attachments, thread, client_id, channel } = body;
+    // One primary-key lookup instead of listing and parsing every channel file on each message.
+    const room = typeof channel === "string" && channel ? (CHANNEL_SLUG.test(channel) && !!readFile(this.sql, `channels/${channel}.md`) ? channel : undefined) : undefined;
+    if (channel !== undefined && channel !== "" && !room) return json({ error: "channel not found" }, 400);
+    if (client_id !== undefined && (typeof client_id !== "string" || !/^[\w:-]{1,100}$/.test(client_id)))
+      return json({ error: "bad client_id" }, 400);
+    const files = ownerAttachments(attachments);
+    if (files === null) return json({ error: "bad attachments" }, 400);
+    if (files.some((f) => !this.sql.exec("SELECT 1 FROM media WHERE id = ? LIMIT 1", f.slice(7)).toArray().length))
+      return json({ error: "attachment not found" }, 400);
+    if (!text.trim() && !files.length) return json({ error: "text required" }, 400);
+    return json(this.ownerMessage(text, reply_to, files, thread === true && /^T-/.test(reply_to ?? ""), client_id as string | undefined, room));
+  }
+
+  private async uploads(c: AuthedCtx): Promise<Response> {
+    const req = c.req;
+    const cl = req.headers.get("content-length");
+    if (cl !== null && Number.isFinite(Number(cl)) && Number(cl) > MAX_UPLOAD + 64 * 1024) return json({ error: "file too large (10 MB max)" }, 413);
+    const f = (await req.formData().catch(() => null))?.get("file");
+    if (!f || typeof f === "string") return json({ error: "file required" }, 400);
+    // Check the size before reading the body into memory: a huge upload must not become an ArrayBuffer first.
+    if (f.size <= 0) return json({ error: "empty file" }, 400);
+    if (f.size > MAX_UPLOAD) return json({ error: "file too large (10 MB max)" }, 413);
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    const type = sniffImage(bytes.subarray(0, 16), f.type);
+    const bad = uploadProblem(type, f.size);
+    if (bad) return json({ error: bad.error }, bad.status);
+    const id = uploadId(f.name);
+    for (let i = 0, n = 0; i < bytes.length; i += CHUNK, n++)
+      this.sql.exec("INSERT INTO media (id, n, type, data) VALUES (?, ?, ?, ?)", id, n, type, bytes.slice(i, i + CHUNK));
+    return json({ url: `/media/${id}` });
+  }
+
+  private async prsPost(c: AuthedCtx): Promise<Response> {
+    const { p, req } = c;
+    if (p === "/api/prs/refresh") {
       const { force } = (await req.json().catch(() => ({}))) as { force?: unknown };
       this.toInbox({ type: "pr_refresh", force: force === true });
       return json({ ok: true, queued: true });
     }
-    if (p === "/api/prs/merge" && m === "POST") {
-      if (who === "machine") return json({ error: "forbidden" }, 403);
+    if (p === "/api/prs/merge") {
       const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; headSha?: unknown; method?: unknown; subject?: unknown; body?: unknown; title?: unknown; deleteBranch?: unknown };
       const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number), headSha = String(b.headSha ?? "").trim();
       const method = typeof b.method === "string" && ["squash", "merge", "rebase"].includes(b.method) ? b.method : undefined;
       const subject = typeof b.subject === "string" ? b.subject.trim().slice(0, 256) : "";
       const body = typeof b.body === "string" ? b.body.slice(0, 8000) : undefined;
       const title = typeof b.title === "string" ? b.title.trim().slice(0, 256) : "";
-      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !/^[0-9a-f]{7,40}$/i.test(headSha))
+      if (!validRepo(repo) || !Number.isInteger(number) || number <= 0 || !/^[0-9a-f]{7,40}$/i.test(headSha))
         return json({ error: "repo, number and headSha required" }, 400);
       const opId = `merge:${repo}#${number}:${Date.now()}`;
       this.toInbox({ type: "pr_merge", repo, number, headSha, ...(method ? { method } : {}), ...(subject ? { subject } : {}), ...(body !== undefined ? { body } : {}), ...(title ? { title } : {}), deleteBranch: b.deleteBranch === true, opId });
       return json({ ok: true, queued: true, opId });
     }
-    if (p === "/api/prs/title" && m === "POST") {
-      if (who === "machine") return json({ error: "forbidden" }, 403);
+    if (p === "/api/prs/title") {
       const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; title?: unknown };
       const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
       const title = typeof b.title === "string" ? b.title.trim().slice(0, 256) : "";
-      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !title)
+      if (!validRepo(repo) || !Number.isInteger(number) || number <= 0 || !title)
         return json({ error: "repo, number and title required" }, 400);
       const opId = `title:${repo}#${number}:${Date.now()}`;
       this.toInbox({ type: "pr_title", repo, number, title, opId });
       return json({ ok: true, queued: true, opId });
     }
-    if (p === "/api/prs/override" && m === "POST") {
-      if (who === "machine") return json({ error: "forbidden" }, 403);
+    if (p === "/api/prs/override") {
       const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; status?: unknown; reason?: unknown; dispatchFix?: unknown };
       const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
       const status = b.status === "approved" || b.status === "changes_requested" ? b.status : "";
-      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !status)
+      if (!validRepo(repo) || !Number.isInteger(number) || number <= 0 || !status)
         return json({ error: "repo, number and status required" }, 400);
       const opId = `override:${repo}#${number}:${Date.now()}`;
       this.toInbox({ type: "pr_override", repo, number, status, reason: typeof b.reason === "string" ? b.reason.slice(0, 800) : "", dispatchFix: b.dispatchFix === true, opId });
       return json({ ok: true, queued: true, opId });
     }
-    if (p === "/api/prs/action" && m === "POST") {
-      if (who === "machine") return json({ error: "forbidden" }, 403);
+    if (p === "/api/prs/action") {
       const b = (await req.json().catch(() => ({}))) as { repo?: unknown; number?: unknown; action?: unknown; note?: unknown };
       const repo = String(b.repo ?? "").trim().toLowerCase(), number = Number(b.number);
       const allowed = new Set(["resolve_conflict", "resolve_conflict_and_merge", "followup_stale", "review", "fix_ci", "custom"]);
       const action = typeof b.action === "string" && allowed.has(b.action) ? b.action : "";
-      if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(number) || number <= 0 || !action)
+      if (!validRepo(repo) || !Number.isInteger(number) || number <= 0 || !action)
         return json({ error: "repo, number and action required" }, 400);
       const opId = `action:${action}:${repo}#${number}:${Date.now()}`;
       this.toInbox({ type: "pr_action", repo, number, action, note: typeof b.note === "string" ? b.note.slice(0, 1200) : "", opId });
       return json({ ok: true, queued: true, opId });
     }
-
-    // IP allow-list (HUB_ALLOW_IPS): read-only here; set the secret and redeploy the Worker to change it
-    if (p === "/api/allow-ips" && m === "GET") return json(this.allowView(req));
-    if (p === "/api/allow-ips" && m === "PUT") {
-      await req.text().catch(() => "");
-      return json({ error: L("The IP allow-list is set on the Worker deployment, not in the app: run `wrangler secret put HUB_ALLOW_IPS`, then redeploy.", "IP 白名单不能在客户端修改：在部署 Worker 的机器上运行 `wrangler secret put HUB_ALLOW_IPS`，然后重新部署（redeploy）。") }, 409);
-    }
-
-    // shared secrets (cloud/src/secrets.ts): the owner writes, only machines read values back
-    if (p === "/api/secrets" && m === "GET") {
-      return json({ secrets: this.sql.exec("SELECT name, updated FROM secrets ORDER BY name").toArray() });
-    }
-    if (p === "/api/secrets" && m === "PUT") {
-      if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { name, value } = (await req.json().catch(() => ({}))) as { name?: unknown; value?: unknown };
-      const bad = secretProblem(name, value);
-      if (bad) return json({ error: bad }, 400);
-      if (value === null || value === "") this.sql.exec("DELETE FROM secrets WHERE name = ?", name as string);
-      else this.sql.exec("INSERT OR REPLACE INTO secrets (name, sealed, updated) VALUES (?, ?, ?)", name as string, await seal(this.keys(), name as string, value as string), new Date().toISOString());
-      return json({ secrets: this.sql.exec("SELECT name, updated FROM secrets ORDER BY name").toArray() });
-    }
-    if (p === "/api/secrets/values" && m === "GET") {
-      if (who !== "machine") return json({ error: "forbidden" }, 403);
-      const out: Record<string, string> = {};
-      for (const r of this.sql.exec("SELECT name, sealed FROM secrets").toArray()) {
-        const v = await this.openSealed("secrets", r.name as string, r.name as string, r.sealed as string);
-        if (v !== null) out[r.name as string] = v;
-      }
-      for (const name of this.mcpOAuthNames()) {
-        const t = await this.mcpOAuthToken(name);
-        if (t) out[oauthVar(name)] = t;
-      }
-      return Response.json({ values: out }, { headers: { "Cache-Control": "no-store" } });
-    }
-    // Move every value from HUB_TOKEN-keyed to SECRETS_KEK-keyed sealing: run it after setting SECRETS_KEK, and rotate HUB_TOKEN only when `remaining` is 0
-    if (p === "/api/host/rekey" && m === "POST") {
-      await req.text().catch(() => "");
-      if (who !== "machine") return json({ error: "forbidden" }, 403);
-      { const no = await this.isRootOrStepUp(req, url, "rekey"); if (no) return no; }
-      if (!this.env.SECRETS_KEK) return json({ error: L("SECRETS_KEK is not set: run `wrangler secret put SECRETS_KEK` and redeploy first", "还没有设置 SECRETS_KEK：先运行 `wrangler secret put SECRETS_KEK` 并重新部署"), code: "kek_missing" }, 409);
-      return json(await this.rekey());
-    }
-    // signing in to remote MCP servers (mcp-oauth.ts): the owner starts and signs out, machines get tokens above
-    if (p === "/api/mcp-oauth" && m === "GET") return json({ servers: await this.mcpOAuthList() });
-    if (p === "/api/mcp-oauth/start" && m === "POST") {
-      if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { name } = (await req.json().catch(() => ({}))) as { name?: unknown };
-      return this.mcpOAuthStart(String(name ?? ""), url.origin);
-    }
-    if (p === "/api/mcp-oauth" && m === "DELETE") {
-      if (who === "machine") return json({ error: "forbidden" }, 403);
-      this.sql.exec("DELETE FROM mcp_oauth WHERE name = ?", url.searchParams.get("name") ?? "");
-      return json({ servers: await this.mcpOAuthList() });
-    }
-    if (p === "/api/settings" && m === "GET") return json(this.get("settings") ?? { current: {}, effective: {}, options: {} });
-    if (p === "/api/tasks" && m === "GET") {
-      return json(taskHistory(this.mcp.store(), { query: url.searchParams.get("q") ?? "", offset: Number(url.searchParams.get("offset")), limit: Number(url.searchParams.get("limit")), state: url.searchParams.get("state") ?? "", sort: url.searchParams.get("sort") ?? "" }));
-    }
-    if (p === "/api/tasks/get" && m === "GET") {
-      const t = taskInfo(this.mcp.store(), url.searchParams.get("id") ?? "");
-      if (!t) return json({ error: "not found" }, 404);
-      // its whole conversation, however far back: the feed the app holds only has the newest events
-      const refs = [t.id, ...t.decisions];
-      const rows = this.sql.exec(`SELECT json FROM events WHERE ref IN (${refs.map(() => "?").join(",")}) ORDER BY seq`, ...refs).toArray();
-      return json({ ...t, events: rows.map((r) => JSON.parse(r.json as string)) });
-    }
-    if (p === "/api/tasks/cancel" && m === "POST") { // owner: cancel a task; the primary host acts on it
-      if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { id, done } = (await req.json().catch(() => ({}))) as { id?: string; done?: boolean };
-      if (!id || !/^T-[\w]*\d{4}$/.test(id)) return json({ error: "id required" }, 400);
-      this.toInbox({ type: "cancel", id, done: done === true });
-      return json({ ok: true });
-    }
-    if (p === "/api/channels" && m === "GET") return json(channelsView(this.mcp.store()));
-    if (p === "/api/channels/feed" && m === "GET") { // the channel's digest, however far back the app's feed doesn't reach
-      const c = channelsView(this.mcp.store()).channels.find((c) => c.slug === url.searchParams.get("slug"));
-      if (!c) return json({ error: "not found" }, 404);
-      const rows = this.sql.exec("SELECT json FROM events WHERE ref IN (SELECT value FROM json_each(?)) OR json_extract(json, '$.channel') = ? ORDER BY seq DESC LIMIT 5000", JSON.stringify(c.refs ?? []), c.slug).toArray().reverse();
-      return json({ events: channelDigest(rows.map((r) => JSON.parse(r.json as string)), c.refs ?? [], c.slug) });
-    }
-    if (p === "/api/channels" && m === "POST") { // owner: edit a channel's goal / archive it; the primary writes the file
-      if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { slug, goal, archived } = (await req.json().catch(() => ({}))) as { slug?: string; goal?: unknown; archived?: unknown };
-      if (!slug || !CHANNEL_SLUG.test(slug)) return json({ error: "slug required" }, 400);
-      this.toInbox({ type: "channel", slug, ...(typeof goal === "string" ? { goal: goal.slice(0, 500) } : {}), ...(typeof archived === "boolean" ? { archived } : {}) });
-      return json({ ok: true });
-    }
-    if (p === "/api/briefing/feedback" && m === "POST") { // owner: "useful" / "not important" on an agent's flag
-      if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { agent, useful } = (await req.json().catch(() => ({}))) as { agent?: unknown; useful?: unknown };
-      if (typeof agent !== "string" || !/^[\w-]{1,40}$/.test(agent) || typeof useful !== "boolean") return json({ error: "agent and useful required" }, 400);
-      this.toInbox({ type: "brief", agent, useful });
-      return json({ ok: true });
-    }
-    if (p === "/api/slack/check" && m === "POST") { // owner: Settings → Slack → Check; the primary asks Slack and pushes the result
-      if (who === "machine") return json({ error: "forbidden" }, 403);
-      this.toInbox({ type: "slack_check" });
-      return json({ ok: true });
-    }
-    if (p === "/api/fleet/login" && m === "POST") { // owner: sign a machine's CLI in from the app; the primary routes it to that machine
-      if (who === "machine") return json({ error: "forbidden" }, 403);
-      const { host, cli, action, id, code } = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; action?: unknown; id?: unknown; code?: unknown };
-      if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host) || typeof cli !== "string" || !["claude", "codex", "agy", "opencode", "devin"].includes(cli)) return json({ error: "host and cli required" }, 400);
-      if (action !== "start" && action !== "code" && action !== "cancel") return json({ error: "action must be start, code or cancel" }, 400);
-      if (id !== undefined && (typeof id !== "string" || !/^L-\d{4,}$/.test(id))) return json({ error: "bad login id" }, 400);
-      if (code !== undefined && (typeof code !== "string" || code.length > 512)) return json({ error: "code must be at most 512 characters" }, 400);
-      if (action === "code" && (typeof id !== "string" || !id || typeof code !== "string" || !code)) return json({ error: "code action needs id and code" }, 400);
-      this.toInbox({ type: "login", host, cli, action, ...(typeof id === "string" && id ? { id } : {}), ...(typeof code === "string" && code ? { code } : {}) });
-      return json({ ok: true });
-    }
-    if (p === "/api/fleet/quota" && m === "POST") { // owner: manual remaining-quota refresh (zero background polling)
-      if (who === "machine") return json({ error: "forbidden" }, 403);
-      this.toInbox({ type: "quota" });
-      return json({ ok: true });
-    }
-    if (p === "/api/settings" && m === "PUT") {
-      const patch = await req.json();
-      if (patch && typeof patch === "object") {
-        delete (patch as Record<string, unknown>).terminal; // only /api/term/enable (with 2FA) switches a shell on
-        delete (patch as Record<string, unknown>).screen;   // only /api/screen/enable (with 2FA) switches remote screen on
-      }
-      this.toInbox({ type: "settings", patch });
-      const view = this.get("settings") ?? { current: {} };
-      const deep = (a: any, b: any): any => { const o = { ...a }; for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v; return o; };
-      view.current = deep(view.current ?? {}, patch);
-      this.set("settings", view);
-      if (patch && typeof patch === "object" && "media_days" in patch) this.pruneMedia(true);
-      return json(view);
-    }
-
-    if (p === "/api/media" && m === "POST") {
-      const f = (await req.formData()).get("file") as File | null;
-      if (!f) return json({ error: "file required" }, 400);
-      if (f.size > MAX_MEDIA) return json({ error: "file too large" }, 413);
-      const id = `${Date.now()}-${f.name.replace(/[^\w.\-]/g, "_")}`;
-      const buf = new Uint8Array(await f.arrayBuffer());
-      for (let i = 0, n = 0; i < buf.length; i += CHUNK, n++)
-        this.sql.exec("INSERT INTO media (id, n, type, data) VALUES (?, ?, ?, ?)", id, n, f.type || "application/octet-stream", buf.slice(i, i + CHUNK));
-      return json({ url: `/media/${id}` });
-    }
-    if (p.startsWith("/media/")) {
-      const id = decodeURIComponent(p.slice(7));
-      const rows = this.sql.exec("SELECT type, data FROM media WHERE id = ? ORDER BY n", id).toArray();
-      if (!rows.length) return json({ error: "not found" }, 404);
-      const parts = rows.map((r) => new Uint8Array(r.data as ArrayBuffer));
-      return mediaResponse(req, new Blob(parts), rows[0].type as string, id);
-    }
-
-    // ---- fleet side
-    if (p === "/api/events" && m === "POST") {
-      const e = (await req.json()) as Partial<Ev>;
-      // over budget, routine fleet chatter is dropped (still in the local journal); what the owner must see still goes through
-      if (this.level() === "shed" && SHEDDABLE.has(String(e.kind ?? ""))) return json({ dropped: "write budget" });
-      // the event id is the idempotency key: a host that never saw the reply (timeout, Worker restart, a retry after a
-      // dropped response) posts the same event again, and storing it twice shows the same message twice in the chat.
-      // Same rule ownerMessage already applies to client_id. The check and the insert below run without an await in
-      // between, so two requests carrying one id cannot both get past it.
-      if (typeof e.id === "string" && this.sql.exec("SELECT 1 FROM events WHERE json_extract(json, '$.id') = ? LIMIT 1", e.id).toArray().length)
-        return json({ duplicate: true });
-      return json(this.append(e));
-    }
-    if (p === "/api/host/state" && m === "PUT") {
-      const { status, settings } = (await req.json()) as { status?: unknown; settings?: unknown };
-      // over budget the dashboard refreshes at most every 10 minutes
-      const shed = this.level() === "shed" && Date.now() - (this.flushed.get("status_at") ?? 0) < 10 * 60_000;
-      if (status && !shed) { this.flushed.set("status_at", Date.now()); this.set("status", status); this.mcp.onChanged(["noop://status"]); this.pushStatus(); }
-      if (settings) this.set("settings", settings);
-      this.touchHost();
-      // watchers: owner clients connected right now. With none, the primary skips live-activity-only refreshes.
-      return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });
-    }
-    if (p === "/api/host/prs" && m === "PUT") {
-      if (who !== "machine") return json({ error: "forbidden" }, 403);
-      const prs = await req.json();
-      const shed = this.level() === "shed" && Date.now() - (this.flushed.get("prs_at") ?? 0) < 10 * 60_000;
-      if (!shed) { this.flushed.set("prs_at", Date.now()); this.set("prs", prs); this.pushPrs(); }
-      this.touchHost();
-      return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });
-    }
-    if (p === "/api/host/stream") { // the daemon's hibernating socket: a nudge per inbox item instead of a long-poll
-      if (who !== "machine") return json({ error: "forbidden" }, 403);
-      if (req.headers.get("upgrade") !== "websocket") return json({ error: "websocket expected" }, 426);
-      if (url.searchParams.get("role") === "worker") {
-        const hostName = (url.searchParams.get("host") || req.headers.get("x-noop-host") || "").trim();
-        if (!HOST_NAME.test(hostName)) return json({ error: "bad host name" }, 400);
-        for (const old of this.ctx.getWebSockets(`w:${hostName}`)) try { old.close(1000, "replaced"); } catch {}
-        const [client, server] = Object.values(new WebSocketPair());
-        this.ctx.acceptWebSocket(server, ["worker", `w:${hostName}`]);
-        return new Response(null, { status: 101, webSocket: client });
-      }
-      const [client, server] = Object.values(new WebSocketPair());
-      this.ctx.acceptWebSocket(server, ["host"]);
-      this.touchHost();
-      this.pushStatus();
-      this.tellWatchers();
-      return new Response(null, { status: 101, webSocket: client });
-    }
-    if (p === "/api/host/inbox") {
-      const after = Number(url.searchParams.get("after") ?? 0);
-      if (after > this.acked) { this.sql.exec("DELETE FROM inbox WHERE seq <= ?", after); this.acked = after; } // acked
-      this.touchHost();
-      const read = () => this.sql.exec("SELECT seq, json FROM inbox ORDER BY seq LIMIT 50").toArray()
-        .map((r) => ({ seq: r.seq as number, ...JSON.parse(r.json as string) }));
-      let items = read();
-      // long-poll (?wait=<s>, ≤ 25): hold the request until something arrives, so an owner message reaches the
-      // daemon in milliseconds instead of on its next poll
-      const wait = Math.max(0, Math.min(Number(url.searchParams.get("wait")) || 0, 25)) * 1000;
-      if (!items.length && wait) {
-        await new Promise<void>((res) => {
-          const done = () => { clearTimeout(t); this.inboxWaiters.delete(done); res(); };
-          const t = setTimeout(done, wait);
-          this.inboxWaiters.add(done);
-          req.signal?.addEventListener?.("abort", done);
-        });
-        this.touchHost();
-        items = read();
-      }
-      return json({ items });
-    }
     return json({ error: "not found" }, 404);
+  }
+
+  private async putSecret(c: AuthedCtx): Promise<Response> {
+    const { name, value } = (await c.req.json().catch(() => ({}))) as { name?: unknown; value?: unknown };
+    const bad = secretProblem(name, value);
+    if (bad) return json({ error: bad }, 400);
+    if (value === null || value === "") this.sql.exec("DELETE FROM secrets WHERE name = ?", name as string);
+    else this.sql.exec("INSERT OR REPLACE INTO secrets (name, sealed, updated) VALUES (?, ?, ?)", name as string, await seal(this.keys(), name as string, value as string), new Date().toISOString());
+    return json({ secrets: this.sql.exec("SELECT name, updated FROM secrets ORDER BY name").toArray() });
+  }
+
+  private async secretValues(_c: AuthedCtx): Promise<Response> {
+    const out: Record<string, string> = {};
+    for (const r of this.sql.exec("SELECT name, sealed FROM secrets").toArray()) {
+      const v = await this.openSealed("secrets", r.name as string, r.name as string, r.sealed as string);
+      if (v !== null) out[r.name as string] = v;
+    }
+    for (const name of this.mcpOAuthNames()) {
+      const t = await this.mcpOAuthToken(name);
+      if (t) out[oauthVar(name)] = t;
+    }
+    return Response.json({ values: out }, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  private async putSettings(c: AuthedCtx): Promise<Response> {
+    const patch = await c.req.json().catch(() => null);
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) return json({ error: "bad json" }, 400);
+    delete (patch as Record<string, unknown>).terminal; // only /api/term/enable (with 2FA) switches a shell on
+    delete (patch as Record<string, unknown>).screen; // only /api/screen/enable (with 2FA) switches remote screen on
+    this.toInbox({ type: "settings", patch });
+    const view = this.get("settings") ?? { current: {} };
+    const deep = (a: any, b: any): any => { const o = { ...a }; for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v; return o; };
+    view.current = deep(view.current ?? {}, patch);
+    this.set("settings", view);
+    if (patch && typeof patch === "object" && "media_days" in patch) this.pruneMedia(true);
+    return json(view);
+  }
+
+  private taskGet(c: AuthedCtx): Response {
+    const t = taskInfo(this.mcp.store(), c.url.searchParams.get("id") ?? "");
+    if (!t) return json({ error: "not found" }, 404);
+    // its whole conversation, however far back: the feed the app holds only has the newest events
+    const refs = [t.id, ...t.decisions];
+    const rows = this.sql.exec(`SELECT json FROM events WHERE ref IN (${refs.map(() => "?").join(",")}) ORDER BY seq`, ...refs).toArray();
+    return json({ ...t, events: rows.map((r) => JSON.parse(r.json as string)) });
+  }
+
+  private async taskCancel(c: AuthedCtx): Promise<Response> {
+    const { id, done } = (await c.req.json().catch(() => ({}))) as { id?: string; done?: boolean };
+    if (!id || !/^T-[\w]*\d{4}$/.test(id)) return json({ error: "id required" }, 400);
+    this.toInbox({ type: "cancel", id, done: done === true });
+    return json({ ok: true });
+  }
+
+  private channelFeed(c: AuthedCtx): Response {
+    const ch = channelsView(this.mcp.store()).channels.find((x) => x.slug === c.url.searchParams.get("slug"));
+    if (!ch) return json({ error: "not found" }, 404);
+    const rows = this.sql.exec("SELECT json FROM events WHERE ref IN (SELECT value FROM json_each(?)) OR json_extract(json, '$.channel') = ? ORDER BY seq DESC LIMIT 5000", JSON.stringify(ch.refs ?? []), ch.slug).toArray().reverse();
+    return json({ events: channelDigest(rows.map((r) => JSON.parse(r.json as string)), ch.refs ?? [], ch.slug) });
+  }
+
+  private async channelEdit(c: AuthedCtx): Promise<Response> {
+    const { slug, goal, archived } = (await c.req.json().catch(() => ({}))) as { slug?: string; goal?: unknown; archived?: unknown };
+    if (!slug || !CHANNEL_SLUG.test(slug)) return json({ error: "slug required" }, 400);
+    this.toInbox({ type: "channel", slug, ...(typeof goal === "string" ? { goal: goal.slice(0, 500) } : {}), ...(typeof archived === "boolean" ? { archived } : {}) });
+    return json({ ok: true });
+  }
+
+  private async briefingFeedback(c: AuthedCtx): Promise<Response> {
+    const { agent, useful } = (await c.req.json().catch(() => ({}))) as { agent?: unknown; useful?: unknown };
+    if (typeof agent !== "string" || !/^[\w-]{1,40}$/.test(agent) || typeof useful !== "boolean") return json({ error: "agent and useful required" }, 400);
+    this.toInbox({ type: "brief", agent, useful });
+    return json({ ok: true });
+  }
+
+  private async fleetLogin(c: AuthedCtx): Promise<Response> {
+    const { host, cli, action, id, code } = (await c.req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; action?: unknown; id?: unknown; code?: unknown };
+    if (typeof host !== "string" || !/^[\w.-]{1,64}$/.test(host) || typeof cli !== "string" || !["claude", "codex", "agy", "opencode", "devin"].includes(cli)) return json({ error: "host and cli required" }, 400);
+    if (action !== "start" && action !== "code" && action !== "cancel") return json({ error: "action must be start, code or cancel" }, 400);
+    if (id !== undefined && (typeof id !== "string" || !/^L-\d{4,}$/.test(id))) return json({ error: "bad login id" }, 400);
+    if (code !== undefined && (typeof code !== "string" || code.length > 512)) return json({ error: "code must be at most 512 characters" }, 400);
+    if (action === "code" && (typeof id !== "string" || !id || typeof code !== "string" || !code)) return json({ error: "code action needs id and code" }, 400);
+    this.toInbox({ type: "login", host, cli, action, ...(typeof id === "string" && id ? { id } : {}), ...(typeof code === "string" && code ? { code } : {}) });
+    return json({ ok: true });
+  }
+
+  private async postEvent(c: AuthedCtx): Promise<Response> {
+    const e = await c.req.json().catch(() => null) as Partial<Ev> | null;
+    if (!e || typeof e !== "object" || Array.isArray(e)) return json({ error: "bad json" }, 400);
+    // over budget, routine fleet chatter is dropped (still in the local journal); what the owner must see still goes through
+    if (this.level() === "shed" && SHEDDABLE.has(String(e.kind ?? ""))) return json({ dropped: "write budget" });
+    // the event id is the idempotency key: a host that never saw the reply (timeout, Worker restart, a retry after a
+    // dropped response) posts the same event again, and storing it twice shows the same message twice in the chat.
+    // Same rule ownerMessage already applies to client_id. The check and the insert below run without an await in
+    // between, so two requests carrying one id cannot both get past it.
+    if (typeof e.id === "string" && this.sql.exec("SELECT 1 FROM events WHERE json_extract(json, '$.id') = ? LIMIT 1", e.id).toArray().length)
+      return json({ duplicate: true });
+    return json(this.append(e));
+  }
+
+  private async mediaUpload(c: AuthedCtx): Promise<Response> {
+    const f = (await c.req.formData().catch(() => null))?.get("file");
+    if (!f || typeof f === "string") return json({ error: "file required" }, 400);
+    if (f.size > MAX_MEDIA) return json({ error: "file too large" }, 413);
+    const id = mediaId(f.name || "file");
+    const buf = new Uint8Array(await f.arrayBuffer());
+    for (let i = 0, n = 0; i < buf.length; i += CHUNK, n++)
+      this.sql.exec("INSERT INTO media (id, n, type, data) VALUES (?, ?, ?, ?)", id, n, f.type || "application/octet-stream", buf.slice(i, i + CHUNK));
+    return json({ url: `/media/${id}` });
+  }
+
+  private async mediaGet(c: AuthedCtx): Promise<Response> {
+    const { req, p } = c;
+    let id: string;
+    try { id = decodeURIComponent(p.slice(7)); } catch { return json({ error: "bad media id" }, 400); }
+    const meta = this.sql.exec("SELECT type, SUM(LENGTH(data)) AS total FROM media WHERE id = ?", id).toArray()[0];
+    if (!meta || meta.total == null) return json({ error: "not found" }, 404);
+    const type = String(meta.type || "application/octet-stream"), total = Number(meta.total);
+    const headers = mediaHeaders(type, id);
+    headers["accept-ranges"] = "bytes";
+    headers["content-length"] = String(total);
+    if (req.method === "HEAD") return new Response(null, { headers });
+    const range = req.headers.get("range")?.match(/^bytes=(\d*)-(\d*)$/i);
+    if (range && (range[1] || range[2]) && !req.headers.has("if-range")) {
+      const start = range[1] ? Number(range[1]) : Math.max(0, total - Number(range[2]));
+      const end = range[1] && range[2] ? Math.min(Number(range[2]), total - 1) : total - 1;
+      if (start > end || start >= total) {
+        headers["content-range"] = `bytes */${total}`;
+        headers["content-length"] = "0";
+        return new Response(null, { status: 416, headers });
+      }
+      // Only fetch the chunks that cover the requested byte range.
+      const n0 = Math.floor(start / CHUNK), n1 = Math.floor(end / CHUNK);
+      const rows = this.sql.exec("SELECT n, data FROM media WHERE id = ? AND n BETWEEN ? AND ? ORDER BY n", id, n0, n1).toArray();
+      const parts: Uint8Array[] = [];
+      for (const r of rows) {
+        const n = Number(r.n), data = new Uint8Array(r.data as ArrayBuffer), base = n * CHUNK;
+        const from = Math.max(0, start - base), to = Math.min(data.length, end - base + 1);
+        if (to > from) parts.push(data.subarray(from, to));
+      }
+      headers["content-range"] = `bytes ${start}-${end}/${total}`;
+      headers["content-length"] = String(end - start + 1);
+      return new Response(new Blob(parts as any[]), { status: 206, headers });
+    }
+    const rows = this.sql.exec("SELECT data FROM media WHERE id = ? ORDER BY n", id).toArray();
+    return new Response(new Blob(rows.map((r) => new Uint8Array(r.data as ArrayBuffer)) as any[]), { headers });
   }
 
   /** The authenticator's code, asked again for anything that gives a shell (a terminal, or switching terminals on). Null = fine.
@@ -1450,13 +1581,12 @@ export class Hub extends DurableObject<Env> {
       this.alert({ level: "warn", title: L("Wrong 2FA code for a terminal", "终端的两步验证码错误"), lead: L(`Someone signed in as the owner ${what} with a wrong 2FA code.`, `已登录的账号${what}，但两步验证码不对。`),
         ...this.origin(req), advice: [L("If this was not you, a session token may be stolen: run `noop revoke-sessions` on your host.", "如果不是你本人：会话令牌可能被盗，请在主机上运行 `noop revoke-sessions`。")] });
       return json({ error: L("The 2FA code is wrong (or already used)", "两步验证码不对（或已用过）"), code: "totp" }, 403);
-  }
+    }
     const now = this.get("auth_fails"); // right code: give the reserved attempt back
     if (now?.day === day) this.set("auth_fails", { day, n: Math.max(0, (Number(now.n) || 1) - 1) });
     this.set("totp", { ...tf, last: step });
     return null;
   }
-  
 
   /** Remote terminals (cloud/src/term.ts). A machine key may only offer its own shell; opening one needs an owner session. */
   async term(p: string, m: string, req: Request, url: URL, who: "machine" | { session: string; scope: "owner" | "mcp" }): Promise<Response> {
@@ -1478,8 +1608,9 @@ export class Hub extends DurableObject<Env> {
         const was = alive.map((w) => (w as unknown as WebSocket).deserializeAttachment?.() as { ip?: string } | null).map((a) => a?.ip).filter(Boolean).join(", ");
         this.append({ from: "hub", kind: "notice", text: L(`${hostName} registered its terminal again while its earlier connection was still answering (new IP ${ip || "unknown"}${was ? `, earlier IP ${was}` : ""}). If no second copy of Noop is running on it, another holder of its machine key may be posing as it.`, `${hostName} 的终端在旧连接仍然响应时又注册了一次（新连接 IP ${ip || "未知"}${was ? `，旧连接 IP ${was}` : ""}）。如果这台机器上没有第二个 Noop 在运行，可能是持有它机器密钥的另一方在冒充。`) });
       }
+      const kt = await this.credentialTag(req, url);
       const [client, server] = Object.values(new WebSocketPair());
-      this.ctx.acceptWebSocket(server, ["termhost", `th:${hostName}`]);
+      this.ctx.acceptWebSocket(server, ["termhost", `th:${hostName}`, kt]);
       server.serializeAttachment({ ip, at: Date.now() });
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -1492,8 +1623,9 @@ export class Hub extends DurableObject<Env> {
       const owner = peers.find((w) => this.ctx.getTags(w).includes("to"));
       // only the machine the owner picked may answer, and only once
       if (!owner || owner.deserializeAttachment()?.host !== hostName || peers.some((w) => this.ctx.getTags(w).includes("tp"))) return json({ error: "no such session" }, 404);
+      const kt = await this.credentialTag(req, url);
       const [client, server] = Object.values(new WebSocketPair());
-      this.ctx.acceptWebSocket(server, ["tp", sessionTag(id)]);
+      this.ctx.acceptWebSocket(server, ["tp", sessionTag(id), kt]);
       try { owner.send(JSON.stringify({ type: "ready" })); } catch {}
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -1551,7 +1683,7 @@ export class Hub extends DurableObject<Env> {
       if (openSessions(this.termSockets) >= MAX_SESSIONS) return json({ error: "busy" }, 429);
       const id = randomHex(16), size = clampSize(url.searchParams.get("cols"), url.searchParams.get("rows"));
       const [client, server] = Object.values(new WebSocketPair());
-      this.ctx.acceptWebSocket(server, ["to", sessionTag(id)]);
+      this.ctx.acceptWebSocket(server, ["to", sessionTag(id), "k:" + who.session.slice(0, 32)]);
       server.serializeAttachment({ host: t.host });
       try { target.send(JSON.stringify({ type: "open", id, ...size, ...(t.term ? { term: t.term } : {}), ...t.target })); } catch { try { server.close(1011, "host offline"); } catch {} }
       setTimeout(() => { // the machine never answered: free the slot instead of leaving a dead terminal
@@ -1713,9 +1845,9 @@ export class Hub extends DurableObject<Env> {
 
   /** Ask machine terminal sockets whether anyone is there; resolves to the ones that answered within `probeMs`. */
   probeMs = PROBE_MS;
-  probeTermSockets(socks: WebSocket[]): Promise<WebSocket[]> {
+  probeTermSockets(socks: Sock[]): Promise<Sock[]> {
     return new Promise((resolve) => {
-      const nonce = randomHex(8), alive: WebSocket[] = [];
+      const nonce = randomHex(8), alive: Sock[] = [];
       let waiting = 0;
       const done = () => { clearTimeout(timer); this.termProbes.delete(nonce); resolve(alive); };
       const timer = setTimeout(done, this.probeMs);
@@ -1756,4 +1888,3 @@ export class Hub extends DurableObject<Env> {
   }
   webSocketError(ws: WebSocket) { this.webSocketClose(ws); }
 }
-

@@ -49,6 +49,7 @@ export class TermSession {
   async start(host: string, totp = "", target: TermTarget = {}): Promise<boolean> {
     if (this.state === "connecting" || this.state === "live") return false;
     this.closing = false;
+    clearInterval(this.ping); this.ping = undefined;
     const previous = this.ws; // detach the last socket first: its late close event must not touch this attempt
     this.ws = null;
     try { previous?.close(1000, "replaced"); } catch {}
@@ -78,6 +79,7 @@ export class TermSession {
           this.set("live");
           // the page may have been resized while connecting; the machine ignores resizes before its shell exists
           try { ws.send(JSON.stringify({ type: "resize", cols: this.cols, rows: this.rows })); } catch {}
+          clearInterval(this.ping);
           this.ping = setInterval(() => { try { ws.send("ping"); } catch {} }, 60_000);
         }
         else if (d?.type === "cwd") { this.dir = String(d.dir ?? ""); this.fellBack = d.fellBack === true; this.o.changed(); }
@@ -107,7 +109,10 @@ export class TermSession {
 
   private fail(why: string) { try { this.ws?.close(1000, "gave up"); } catch {} this.finish(why); }
   private finish(why: string) {
-    this.timers.forEach(clearTimeout); this.timers = []; clearInterval(this.ping);
+    this.timers.forEach(clearTimeout); this.timers = [];
+    clearInterval(this.ping); this.ping = undefined;
+    if (this.paintTimer) clearTimeout(this.paintTimer);
+    this.paintTimer = null;
     if (this.state !== "closed") this.set("closed", why);
   }
 

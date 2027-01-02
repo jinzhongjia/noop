@@ -1,12 +1,15 @@
 import { expect, test } from "bun:test";
 import { heartbeatBody, telemetryEnabled } from "../src/telemetry";
 
-test("telemetry is on by default and every opt-out turns it off", () => {
-  expect(telemetryEnabled({}, {})).toBe(true);
+test("telemetry is off by default and only explicit opt-in turns it on", () => {
+  expect(telemetryEnabled({}, {})).toBe(false);
+  expect(telemetryEnabled({ telemetry: { enabled: true } }, {})).toBe(true);
   expect(telemetryEnabled({ telemetry: { enabled: false } }, {})).toBe(false);
-  expect(telemetryEnabled({}, { NOOP_TELEMETRY: "0" })).toBe(false);
-  expect(telemetryEnabled({}, { NOOP_TELEMETRY: "off" })).toBe(false);
-  expect(telemetryEnabled({}, { DO_NOT_TRACK: "1" })).toBe(false);
+  expect(telemetryEnabled({}, { NOOP_TELEMETRY: "1" })).toBe(true);
+  expect(telemetryEnabled({}, { NOOP_TELEMETRY: "true" })).toBe(true);
+  expect(telemetryEnabled({ telemetry: { enabled: true } }, { NOOP_TELEMETRY: "0" })).toBe(false);
+  expect(telemetryEnabled({ telemetry: { enabled: true } }, { NOOP_TELEMETRY: "off" })).toBe(false);
+  expect(telemetryEnabled({ telemetry: { enabled: true } }, { DO_NOT_TRACK: "1" })).toBe(false);
 });
 
 test("the heartbeat is one NsMetry event with the build date, the OS family and the install id only", () => {

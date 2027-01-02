@@ -11,16 +11,17 @@
 //   POST /api/media (multipart file)      → { url }   (workers upload screenshots/recordings here)
 //   GET  /media/<file>                    → attachment
 //   GET  /api/files/list?prefix=  · GET /api/files/read?path=   → read-only rules & memory (same shape as the Worker)
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { hubFetch } from "./hub";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { writeFileAtomic } from "./integrity";
 import type { ServerWebSocket } from "bun";
 import { type AccountInfo, type LoginRequest, LOGIN_FILE, accountsInfo, handleLoginAction } from "./accounts";
 import { refreshAllQuotas } from "./quota";
 import { loadModelCatalog, refreshModelCatalogs } from "./models";
 import { cliCommand, startModel } from "./runner";
-import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, HOME_DIR, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, cleanFallbackSteps, configuredWorkDirs, defaultFallbacks, effectiveFallbacks, executionClis, fleetClis, hostName, hostPriority, normalizeWorkDirList, ownerTags, sanitizeWorkDirs, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, watchClis } from "./core";
+import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, HOME_DIR, JOURNAL_DAY, L, P, _commitPush, _pull, hm, isEnglish, allowedClis, cleanFallbackSteps, configuredWorkDirs, defaultFallbacks, effectiveFallbacks, executionClis, fileId, fleetClis, hostName, hostPriority, normalizeWorkDirList, ownerTags, sanitizeWorkDirs, TAG_GLOSSARY, locked, list, loadConfig, onlineHosts, readDoc, watchClis, which } from "./core";
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
@@ -95,7 +96,7 @@ type Inbound = { id: string; answer: string; source: string };
 /** Answers the daemon has yet to handle live on disk (primary-local, next to the feed): kept in memory, an answer
  * that came in just before a restart was lost with no receipt, and its card stayed open. */
 const INBOUND = join(DATA, "..", "inbound.json");
-const queue = (items: Inbound[]) => items.length ? writeFileSync(INBOUND, JSON.stringify(items)) : rmSync(INBOUND, { force: true });
+const queue = (items: Inbound[]) => items.length ? writeFileAtomic(INBOUND, JSON.stringify(items)) : rmSync(INBOUND, { force: true });
 let answerCame: (() => void) | null = null;
 /** Called after every queued answer, so the daemon can handle it now instead of at its next tick. */
 export const onAnswer = (fn: () => void) => { answerCame = fn; };
@@ -118,15 +119,46 @@ export function appendEvent(e: Omit<Event, "id" | "ts"> & Partial<Pick<Event, "i
   // channel's digest picks them up through its task refs (the owner reads conclusions in the main chat, 2026-11-26)
   if (opts.mirror !== false) mirror?.(ev);
   appendFileSync(join(FEED_DIR, `${today()}.jsonl`), JSON.stringify(ev) + "\n");
-  for (const ws of sockets) ws.send(JSON.stringify(ev));
+  if (feedRing) {
+    feedRing.push(ev);
+    if (feedRing.length > FEED_RING_MAX) feedRing.splice(0, feedRing.length - FEED_RING_MAX);
+  }
+  if (ev.kind === "owner" && ev.client_id) ownerClientIds.set(ev.client_id, ev);
+  for (const ws of sockets) try { ws.send(JSON.stringify(ev)); } catch {}
   return ev;
 }
 
+const FEED_RING_MAX = 5000;
+let feedRing: Event[] | null = null;
+/** In-memory rolling window of recent feed events, seeded once from the day files and kept in sync by appendEvent. */
+function ensureFeedRing(): Event[] {
+  if (feedRing) return feedRing;
+  const out: Event[] = [];
+  try {
+    if (existsSync(FEED_DIR)) {
+      const files = readdirSync(FEED_DIR).filter((f) => f.endsWith(".jsonl")).sort().slice(-7);
+      for (const f of files) for (const l of readFileSync(join(FEED_DIR, f), "utf8").split("\n")) {
+        if (!l.trim()) continue;
+        try { out.push(JSON.parse(l) as Event); } catch {}
+      }
+    }
+  } catch {}
+  feedRing = out.slice(-FEED_RING_MAX);
+  return feedRing;
+}
+const ownerClientIds = new Map<string, Event>();
+export function feedEventByClientId(clientId: string): Event | undefined {
+  const ring = ensureFeedRing();
+  const hit = ownerClientIds.get(clientId);
+  if (hit) return hit;
+  for (const e of ring) if (e.kind === "owner" && e.client_id === clientId) { ownerClientIds.set(clientId, e); return e; }
+  return undefined;
+}
+
 export function feed(since?: string, limit = 300): Event[] {
-  if (!existsSync(FEED_DIR)) return [];
-  const files = readdirSync(FEED_DIR).sort().slice(-7);
-  const evs = files.flatMap((f) => readFileSync(join(FEED_DIR, f), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Event));
-  return evs.filter((e) => !since || e.ts > since).slice(-limit);
+  const ring = ensureFeedRing();
+  const evs = since ? ring.filter((e) => e.ts > since) : ring;
+  return evs.slice(-limit);
 }
 
 /** The channel's last few hours as plain lines, oldest first: what a new chat message ("不行", "这个细节记下来") refers to.
@@ -196,7 +228,34 @@ export async function forwardEvent(e: Omit<Event, "id" | "ts">, cfg: Cfg) {
   }
 }
 
-/** The last journal lines, for each task's timeline. */
+/** Journal lines filed under each task id (single pass over the last two day files). */
+function journalIndex(): Map<string, string[]> {
+  const idx = new Map<string, string[]>();
+  const dir = P("journal");
+  if (!existsSync(dir)) return idx;
+  const files = readdirSync(dir).filter((f) => JOURNAL_DAY.test(f)).sort().slice(-2);
+  for (const f of files) for (const l of readFileSync(`${dir}/${f}`, "utf8").split("\n")) {
+    if (!l.startsWith("- ")) continue;
+    const line = `${f.slice(0, 10)} ${l.slice(2)}`;
+    const ids = new Set<string>();
+    for (const m of l.matchAll(/\b[A-Z]-[A-Z]?\d{3,}\b/g)) ids.add(m[0]);
+    for (const id of ids) { const arr = idx.get(id); if (arr) arr.push(line); else idx.set(id, [line]); }
+  }
+  return idx;
+}
+let journalStampCache = { stamp: "", at: 0 };
+function journalStamp(): string {
+  if (Date.now() - journalStampCache.at < 1000 && journalStampCache.stamp) return journalStampCache.stamp;
+  const dir = P("journal"), parts: string[] = [];
+  try {
+    for (const f of readdirSync(dir).filter((n) => JOURNAL_DAY.test(n)).sort().slice(-2)) {
+      try { const st = statSync(`${dir}/${f}`); parts.push(`${f}:${st.mtimeMs}:${st.size}`); } catch {}
+    }
+  } catch {}
+  journalStampCache = { stamp: parts.join("|"), at: Date.now() };
+  return journalStampCache.stamp;
+}
+/** Journal lines (kept for callers that need the raw list). */
 function journalLines(): string[] {
   const dir = P("journal");
   if (!existsSync(dir)) return [];
@@ -234,21 +293,34 @@ export function taskView(path: string, state: string, log: string[]) {
 
 type TaskView = ReturnType<typeof taskView>;
 
+const viewCache = new Map<string, { key: string; view: TaskView }>();
+/** Parsed task view cached by file stamp, state and journal stamp (the daemon polls status every few seconds). */
+function cachedTaskView(path: string, state: string, log: string[], jstamp: string): TaskView {
+  let stamp = "";
+  try { const st = statSync(path); stamp = `${st.mtimeMs}:${st.size}:${st.ctimeMs}`; } catch {}
+  const key = `${stamp}|${state}|${jstamp}`;
+  const hit = viewCache.get(path);
+  if (hit?.key === key) return hit.view;
+  const view = taskView(path, state, log);
+  if (viewCache.size > 4000) viewCache.clear();
+  viewCache.set(path, { key, view });
+  return view;
+}
+
 const taskStore = () => localStore({ acts: {}, status: () => ({}), feed: () => [] });
 
 /** Per host: what it runs now, what it finished lately, and (for this machine) its AI accounts. */
 /** The fleet's primary: the one [fleet] primary names, else this machine (only the primary serves the API). */
 const primaryHost = (cfg: Cfg | null) => String(cfg?.fleet?.primary ?? "") || (cfg ? hostName(cfg) : "");
 
-function hostViews(active: TaskView[], finished: TaskView[]) {
-  let cfg: Cfg | null = null;
-  try { cfg = loadConfig(); } catch {}
+function hostViews(active: TaskView[], finished: TaskView[], cfg: Cfg | null = null, knownHosts: ReturnType<typeof onlineHosts> | null = null) {
+  if (cfg === null) { try { cfg = loadConfig(); } catch {} }
   const me = cfg ? hostName(cfg) : "";
   const primary = primaryHost(cfg);
   const ran = (t: TaskView, h: string) => t.host === h || t.runs.some((r) => r.host === h);
   // every machine reports the models its CLIs expose in its heartbeat; this machine's catalog is read live
   const localModels = (() => { try { const m = loadModelCatalog(join(HOME_DIR, "run", "models.json")); return Object.keys(m).length ? m : undefined; } catch { return undefined; } })();
-  return onlineHosts(cfg ?? {}).map((h) => ({
+  return (knownHosts ?? onlineHosts(cfg ?? {})).map((h) => ({
     ...h,
     primary: h.host === primary,
     os: h.caps.find((c) => c.startsWith("os:"))?.slice(3),
@@ -266,13 +338,23 @@ function hostViews(active: TaskView[], finished: TaskView[]) {
 }
 
 export function status() {
-  const log = journalLines();
+  let cfg: Cfg;
+  try { cfg = loadConfig(); } catch { cfg = {}; }
+  const beats = (() => { try { return onlineHosts(cfg); } catch { return []; } })();
+  const logIndex = journalIndex(), jstamp = journalStamp();
+  const view = (p: string, folder: string) => cachedTaskView(p, folder, idLines(logIndex, p), jstamp);
   const count = (f: string) => list(P("tasks", f), /^T-.*\.md$/).length;
   // a running task carries its agent's latest sign of life (from the heartbeat of the machine running it)
-  const beats = (() => { try { return onlineHosts(loadConfig()); } catch { return []; } })();
-  const active = list(P("tasks", "active"), /^T-.*\.md$/).map((p) => taskView(p, "active", log))
+  const active = list(P("tasks", "active"), /^T-.*\.md$/).map((p) => view(p, "active"))
     .map((t) => ({ ...t, activity: beats.find((h) => h.host === t.host)?.activity?.[t.id] }));
-  const others = ["done", "failed", "blocked", "waiting", "inbox"].flatMap((f) => list(P("tasks", f), /^T-.*\.md$/).map((p) => taskView(p, f, log)))
+  // finished folders grow forever: only the newest few by mtime can reach `recent` (12 + open tasks), so stat first
+  const finishedPaths = (folder: string, keep: number) => list(P("tasks", folder), /^T-.*\.md$/)
+    .map((p) => { let m = 0; try { m = statSync(p).mtimeMs; } catch {} return { p, folder, m }; })
+    .sort((a, b) => b.m - a.m).slice(0, keep);
+  const others = [
+    ...finishedPaths("done", 24), ...finishedPaths("failed", 24),
+    ...["blocked", "waiting", "inbox"].flatMap((f) => list(P("tasks", f), /^T-.*\.md$/).map((p) => ({ p, folder: f }))),
+  ].map(({ p, folder }) => view(p, folder))
     .sort((a, b) => (b.updated ?? "").localeCompare(a.updated ?? ""));
   return {
     tasks: Object.fromEntries(["proposed", "inbox", "active", "waiting", "blocked", "failed", "done"].map((f) => [f, count(f)])),
@@ -284,10 +366,11 @@ export function status() {
       return [...open, ...rest.filter((t) => !open.includes(t)).slice(0, 12)].sort((a, b) => (b.updated ?? "").localeCompare(a.updated ?? ""));
     })(),
     decisions: list(P("decisions", "open")).map((p) => { const m = readDoc(p).meta; return { id: m.id, kind: m.kind ?? "decision", question: m.question, held: !!m.held, task: m.task }; }),
-    channels_revision: JSON.stringify(channels()),
-    hosts: hostViews(active, others.filter((t) => t.state === "done" || t.state === "failed")),
+    channels_revision: Bun.hash(JSON.stringify(channels())).toString(36),
+    hosts: hostViews(active, others.filter((t) => t.state === "done" || t.state === "failed"), cfg, beats),
   };
 }
+const idLines = (idx: Map<string, string[]>, path: string) => idx.get(fileId(path)) ?? [];
 
 // ---------------------------------------------------------------- settings (UI-adjustable, shared via data repo)
 const SETTABLE = ["clis", "autonomy", "routines", "host", "idle", "judge", "resources", "notify_prefs", "commands", "media_days", "mcp_servers", "fleet", "slack", "discord", "fallbacks", "github"]; // fallbacks: { chat, execution, planner, judge }; github: repos & default_merge_method; whitelisted top-level keys
@@ -306,7 +389,7 @@ const ROLE_ZH: Record<string, { title: string; about: string }> = {
   "release-manager": { title: "发布", about: "版本号、CHANGELOG、Homebrew 和软件包发布" },
   reporter: { title: "日报 / 周报", about: "根据日志、提交和 GitHub 动态写日报、周报和 OKR 进展" },
   reviewer: { title: "PR 审查", about: "仔细审查并实际验证你项目上的 PR，尤其是别人提的" },
-  "rust-maintainer": { title: "Rust / GPUI 维护", about: "维护 nsh、gpui-kit、gpui-fast 等 Rust 项目" },
+  "rust-maintainer": { title: "Rust 维护", about: "维护团队的 Rust 项目" },
 };
 const hasHan = (s?: string) => !!s && /\p{Script=Han}/u.test(s);
 
@@ -338,8 +421,8 @@ const ROUTINE_DESC: Record<string, string> = {
   "learn-ceo": "每台机器从本机的 Claude / Codex / OpenCode 会话里学习你的做事方式和判断",
   evolve: "回顾最近 7 天，调整团队的规则、提示词和记忆",
   "evolve-deep": "回顾最近 30 天，重写各成员的设定，提议新角色",
-  "release-monday": "周一发布：按 runbook 发 gpui-fast / gpui-kit，每个关口找你确认",
-  "release-wednesday": "周三发布 NSH：准备好一切，发布前问你一次",
+  "release-monday": "周一发布：按发布清单推进各项目发布，每个关口找你确认",
+  "release-wednesday": "周三发布：准备好发布材料，发布前问你一次",
 };
 const routineDesc = (r: any) =>
   String((isEnglish() ? (r.builtin ? undefined : r.desc) : r.desc ?? ROUTINE_DESC[r.name]) ?? String(r.prompt ?? "").split(/(?<=[.。])\s/)[0].slice(0, 120)).trim() || undefined;
@@ -378,7 +461,7 @@ export function settingsView() {
       media_days: mediaDays(cfg),
       fallbacks: effectiveFallbacks(cfg),
       fallback_defaults: defaultFallbacks(cfg),
-      installed_clis: [...new Set([...fleetClis(hosts.map(beatCaps)), ...AGENT_CLIS.filter((c) => Bun.which(c))])],
+      installed_clis: [...new Set([...fleetClis(hosts.map(beatCaps)), ...AGENT_CLIS.filter((c) => which(c))])],
       slack: { ...slackStatus(), rules: slackRules(cfg.slack ?? {}, true), manifest: SLACK_MANIFEST },
       discord: { ...discordStatus(), rules: discordRules(cfg.discord ?? {}, true), permissions: DISCORD_PERMISSIONS },
       hosts: hosts.map((host) => {
@@ -487,7 +570,7 @@ export async function saveSettings(patch: Record<string, unknown>) {
     }
     if (!Object.keys(next.fleet).length) delete next.fleet;
   }
-  writeFileSync(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
+  writeFileAtomic(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
   await settingsHook?.(JSON.stringify(clean));
   return settingsView();
 }
@@ -501,7 +584,7 @@ export async function setTerminalHost(host: string, enabled: boolean) {
   if (enabled) hosts[host] = true; else delete hosts[host];
   const next = { ...cur, terminal: { ...(cur.terminal ?? {}), hosts } };
   if (!Object.keys(hosts).length) { delete next.terminal.hosts; if (!Object.keys(next.terminal).length) delete next.terminal; }
-  writeFileSync(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
+  writeFileAtomic(P("settings.json"), JSON.stringify(next, null, 2) + "\n");
   await settingsHook?.(`terminal ${host} ${enabled ? "on" : "off"}`);
 }
 
@@ -575,7 +658,7 @@ export async function requestHostLogin(cfg: Cfg, host: unknown, cli: unknown, ac
     const entry: LoginRequest = { seq, action: act, ...(i ? { id: i } : {}), ...(cd ? { code: cd } : {}), at: new Date().toISOString() };
     all[h] = { ...(all[h] ?? {}), [c]: entry };
     mkdirSync(dirname(LOGIN_FILE()), { recursive: true });
-    writeFileSync(LOGIN_FILE(), JSON.stringify(all, null, 2));
+    writeFileAtomic(LOGIN_FILE(), JSON.stringify(all, null, 2));
     await _commitPush(`fleet: ${h} ${c} login ${act}`, { force: true });
   });
   return "ok";
@@ -709,18 +792,37 @@ export function wordsToAnsweredCard(id: string, text: string): boolean {
 export const setOwnerTask = (fn: OwnerTask) => { ownerTask = fn; };
 
 // ---------------------------------------------------------------- read-only rules & memory (mirrors the Worker's /api/files/list|read)
+/** Real path containment: `rel` resolved under `root` must stay inside root after following symlinks. */
+function containedPath(root: string, rel: string): string | null {
+  try {
+    const rootReal = realpathSync(root);
+    const target = resolve(rootReal, rel);
+    const real = existsSync(target) ? realpathSync(target) : target;
+    return real === rootReal || real.startsWith(rootReal + sep) ? real : null;
+  } catch { return null; }
+}
 export function listDataFiles(prefix: string, root = DATA) {
   if (prefix && !prefix.endsWith("/")) prefix += "/";
   if (!readable(prefix)) return null;
+  const rootReal = (() => { try { return realpathSync(root); } catch { return resolve(root); } })();
+  if (prefix && !containedPath(rootReal, prefix)) return null;
   const out: { path: string; size: number; updated: string; version: number }[] = [];
   const walk = (rel: string) => {
     let names: string[] = [];
     try { names = readdirSync(join(root, rel)).sort(); } catch { return; }
     for (const n of names) {
       if (n.startsWith(".")) continue;
-      const r = rel + n, st = statSync(join(root, r));
+      const r = rel + n, abs = join(root, r);
+      let st: ReturnType<typeof lstatSync>;
+      try { st = lstatSync(abs); } catch { continue; }
+      if (st.isSymbolicLink()) {
+        const real = containedPath(rootReal, r);
+        if (!real) continue;
+        try { const rs = statSync(real); if (rs.isDirectory()) { walk(r + "/"); continue; } if (rs.isFile() && out.length < 2000) out.push({ path: r, size: rs.size, updated: rs.mtime.toISOString(), version: 0 }); } catch {}
+        continue;
+      }
       if (st.isDirectory()) walk(r + "/");
-      else if (out.length < 2000) out.push({ path: r, size: st.size, updated: st.mtime.toISOString(), version: 0 });
+      else if (st.isFile() && out.length < 2000) out.push({ path: r, size: st.size, updated: st.mtime.toISOString(), version: 0 });
     }
   };
   walk(prefix);
@@ -729,9 +831,15 @@ export function listDataFiles(prefix: string, root = DATA) {
 export function readDataFile(path: string, root = DATA) {
   if (!validPath(path) || !readable(path)) return null;
   try {
-    const st = statSync(join(root, path));
-    if (!st.isFile()) return undefined;
-    return { path, content: readFileSync(join(root, path), "utf8"), size: st.size, updated: st.mtime.toISOString(), version: 0 };
+    const rootReal = realpathSync(root);
+    const abs = resolve(rootReal, path);
+    const real = realpathSync(abs);
+    const rel = relative(rootReal, real);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+    const ls = lstatSync(abs);
+    if (!ls.isFile()) return undefined;
+    if (!statSync(real).isFile()) return undefined;
+    return { path, content: readFileSync(real, "utf8"), size: statSync(real).size, updated: statSync(real).mtime.toISOString(), version: 0 };
   } catch { return undefined; }
 }
 
@@ -740,9 +848,13 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
   if (s.enabled === false) return;
   if (!s.token) { console.error("server: set [server].token in config.local.toml to enable the chat API"); return; }
   ownerTask = onOwnerTask;
-  const auth = (req: Request) => {
+  const loopbackBound = ["127.0.0.1", "localhost", "::1"].includes(String(s.host ?? "127.0.0.1"));
+  const isWsRoute = (p: string) => p === "/api/stream" || p.startsWith("/api/term");
+  const auth = (req: Request, url: URL) => {
     const h = req.headers.get("authorization") ?? "";
-    const q = new URL(req.url).searchParams.get("token");
+    // query tokens only on WebSocket routes and GET /media/*; elsewhere the header is required
+    const allowQuery = isWsRoute(url.pathname) || (req.method === "GET" && url.pathname.startsWith("/media/"));
+    const q = allowQuery ? url.searchParams.get("token") : null;
     const t = h.startsWith("Bearer ") ? h.slice(7) : q ?? "";
     const want = new TextEncoder().encode(String(s.token)), got = new TextEncoder().encode(t);
     return got.length === want.length && timingSafeEqual(got, want);
@@ -754,14 +866,41 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
     port: s.port ?? 8787,
     async fetch(req, srv) {
       const url = new URL(req.url);
+      // Bound to loopback: reject a foreign Host header (DNS rebinding) and a cross-origin WebSocket upgrade
+      if (loopbackBound) {
+        const host = String(req.headers.get("host") ?? "").toLowerCase();
+        const hostName = host.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+        if (!["127.0.0.1", "localhost", "::1"].includes(hostName)) return json({ error: "bad host" }, 403);
+      }
+      const isUpgrade = url.pathname === "/api/stream" || url.pathname.startsWith("/api/term");
+      if (isUpgrade) {
+        const origin = req.headers.get("origin");
+        if (origin) {
+          let okOrigin = false;
+          try {
+            const o = new URL(origin);
+            const oHost = o.hostname.toLowerCase();
+            const reqHost = String(req.headers.get("host") ?? "").toLowerCase().replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+            const allowedOrigins = [cfg.cloud?.url, s.public_url, s.url].filter(Boolean).map((v) => { try { return new URL(String(v)).origin; } catch { return ""; } });
+            okOrigin = (["127.0.0.1", "localhost", "::1"].includes(oHost) && (oHost === reqHost || loopbackBound)) || allowedOrigins.includes(o.origin);
+          } catch {}
+          if (!okOrigin) return json({ error: "bad origin" }, 403);
+        }
+      }
       // API only: the web client is served by the Worker, never by a machine
-      if (!auth(req)) return json({ error: "unauthorized" }, 401);
+      if (!auth(req, url)) return json({ error: "unauthorized" }, 401);
       if (url.pathname === "/api/stream" && srv.upgrade(req, { data: { status: url.searchParams.get("v") === "2" } })) return undefined as unknown as Response;
       if (url.pathname.startsWith("/media/")) {
-        const f = join(MEDIA, basename(url.pathname));
-        if (!existsSync(f)) return json({ error: "not found" }, 404);
-        const file = Bun.file(f);
-        return mediaResponse(req, file, file.type, basename(f));
+        let name: string;
+        try { name = basename(decodeURIComponent(url.pathname.slice("/media/".length))); } catch { return json({ error: "not found" }, 404); }
+        if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) return json({ error: "not found" }, 404);
+        const f = join(MEDIA, name);
+        try {
+          const rootReal = realpathSync(MEDIA), real = realpathSync(f);
+          if (!real.startsWith(rootReal + sep) || !lstatSync(f).isFile() || !statSync(real).isFile()) return json({ error: "not found" }, 404);
+          const file = Bun.file(real);
+          return mediaResponse(req, file, file.type, name);
+        } catch { return json({ error: "not found" }, 404); }
       }
       if (url.pathname === "/api/feed") return json({ events: feed(url.searchParams.get("since") ?? undefined) });
       if (url.pathname === "/api/status") return json(status());
@@ -808,7 +947,10 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return "error" in r ? json(r, 400) : json(r);
       }
       if (url.pathname === "/api/settings" && req.method === "GET") return json(settingsView());
-      if (url.pathname === "/api/settings" && req.method === "PUT") return json(await saveSettings((await req.json()) as Record<string, unknown>));
+      if (url.pathname === "/api/settings" && req.method === "PUT") {
+        const patch = (await req.json()) as Record<string, unknown>;
+        return json(await locked(() => saveSettings(patch)));
+      }
       if (url.pathname === "/api/tasks" && req.method === "GET") {
         return json(taskHistory(taskStore(), { query: url.searchParams.get("q") ?? "", offset: Number(url.searchParams.get("offset")), limit: Number(url.searchParams.get("limit")), state: url.searchParams.get("state") ?? "", sort: url.searchParams.get("sort") ?? "" }));
       }
@@ -857,8 +999,12 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return json({ ok: true, results });
       }
       if (url.pathname === "/api/media" && req.method === "POST") {
-        const f = (await req.formData()).get("file") as File | null;
-        if (!f) return json({ error: "file required" }, 400);
+        const MAX_MEDIA = 25 * 1024 * 1024;
+        const declared = Number(req.headers.get("content-length") ?? "");
+        if (Number.isFinite(declared) && declared > MAX_MEDIA + 64 * 1024) return json({ error: "file too large (max 25 MB)" }, 413);
+        const f = (await req.formData().catch(() => null))?.get("file") as File | null;
+        if (!f || typeof f === "string") return json({ error: "file required" }, 400);
+        if (f.size > MAX_MEDIA) return json({ error: "file too large (max 25 MB)" }, 413);
         mkdirSync(MEDIA, { recursive: true });
         const name = `${Date.now()}-${f.name.replace(/[^\w.\-]/g, "_")}`;
         await Bun.write(join(MEDIA, name), f);
@@ -884,7 +1030,7 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         if (client_id !== undefined && (typeof client_id !== "string" || !/^[\w:-]{1,100}$/.test(client_id)))
           return json({ error: "bad client_id" }, 400);
         if (client_id) {
-          const previous = feed("", Infinity).find((e) => e.kind === "owner" && e.client_id === client_id);
+          const previous = feedEventByClientId(client_id);
           if (previous) return json(previous);
         }
         const files = ownerAttachments(attachments);

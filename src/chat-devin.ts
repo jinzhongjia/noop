@@ -6,6 +6,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type Account, accountEnv } from "./accounts";
 import { acpUpdate } from "./acp-run";
+import { acpInitialize, acpNewSession, acpSetMode, createJsonRpcChannel, lineReader } from "./acp-client";
 import type { Model } from "./brain";
 import { HOME_DIR, loadConfig, unshim } from "./core";
 import { prioritized } from "./priority";
@@ -92,53 +93,24 @@ export class DevinProcessModel implements Model {
 
   private async openAcp(spawned: Spawned, system: string) {
     const { proc } = spawned;
-    let id = 0;
     let agentText = "";
-    const waiting = new Map<number, { ok: (r: any) => void; fail: (e: Error) => void }>();
-    const write = (o: unknown) => {
-      const stdin = proc.stdin as import("bun").FileSink;
-      stdin.write(JSON.stringify(o) + "\n");
-      stdin.flush();
-    };
-    const failAll = (err: Error) => {
-      for (const w of waiting.values()) w.fail(err);
-      waiting.clear();
-    };
-    const pump = (async () => {
-      const dec = new TextDecoder();
-      let buf = "";
-      try {
-        for await (const chunk of proc.stdout as ReadableStream<Uint8Array>) {
-          buf += dec.decode(chunk, { stream: true });
-          const lines = buf.split("\n");
-          buf = lines.pop()!;
-          for (const line of lines) {
-            let m: any;
-            try { m = JSON.parse(line); } catch { continue; }
-            if (m.id !== undefined && !m.method) {
-              const w = waiting.get(m.id);
-              waiting.delete(m.id);
-              if (m.error) w?.fail(new Error(String(m.error.message ?? JSON.stringify(m.error))));
-              else w?.ok(m.result);
-            } else if (m.method === "session/update") {
-              const e = acpUpdate(m.params?.update);
-              if (e?.type === "text") agentText += e.text;
-            } else if (m.method === "session/request_permission") {
-              write({ jsonrpc: "2.0", id: m.id, result: { outcome: { outcome: "cancelled" } } });
-            } else if (m.id !== undefined) {
-              write({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: `method not found: ${m.method}` } });
-            }
-          }
-        }
-      } catch {}
-      const tail = spawned.stderr().trim().split("\n").filter(Boolean).at(-1);
-      failAll(new Error(`the agent's ACP server exited${tail ? `: ${tail.slice(-300)}` : ""}`));
-    })();
-    const call = (method: string, params: unknown) => new Promise<any>((ok, fail) => {
-      const i = ++id;
-      waiting.set(i, { ok, fail });
-      try { write({ jsonrpc: "2.0", id: i, method, params }); }
-      catch (err) { waiting.delete(i); fail(err instanceof Error ? err : new Error(String(err))); }
+    const stdin = proc.stdin as import("bun").FileSink;
+    const channel = createJsonRpcChannel({
+      writeRaw: (line) => { stdin.write(line); stdin.flush(); },
+      read: lineReader(proc.stdout as ReadableStream<Uint8Array>),
+      onNotification: (method, params) => {
+        if (method !== "session/update") return;
+        const e = acpUpdate(params?.update);
+        if (e?.type === "text") agentText += e.text;
+      },
+      onRequest: (method) => {
+        if (method === "session/request_permission") return { result: { outcome: { outcome: "cancelled" } } };
+        return undefined;
+      },
+      endError: () => {
+        const tail = spawned.stderr().trim().split("\n").filter(Boolean).at(-1);
+        return `the agent's ACP server exited${tail ? `: ${tail.slice(-300)}` : ""}`;
+      },
     });
     const limited = async <T>(p: Promise<T>): Promise<T> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -147,13 +119,13 @@ export class DevinProcessModel implements Model {
       } finally { clearTimeout(timer); }
     };
     const request = async (method: string, params: unknown) => {
-      try { return await limited(call(method, params)); }
+      try { return await limited(channel.call(method, params)); }
       catch (err) { spawned.close(); throw err; }
     };
 
-    await request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } });
-    const s = await request("session/new", { cwd: BRAIN_DIR, mcpServers: [] });
-    await request("session/set_mode", { sessionId: s.sessionId, modeId: "bypass" });
+    await limited(acpInitialize(channel, { timeoutMs: this.timeoutMs }));
+    const s = await limited(acpNewSession(channel, BRAIN_DIR, [], { timeoutMs: this.timeoutMs }));
+    await limited(acpSetMode(channel, s.sessionId, "bypass", { timeoutMs: this.timeoutMs }));
     let first = true;
     return {
       send: async (text: string) => {
@@ -168,9 +140,9 @@ export class DevinProcessModel implements Model {
         return agentText;
       },
       close: () => {
-        try { (proc.stdin as import("bun").FileSink).end(); } catch {}
+        try { stdin.end(); } catch {}
         spawned.close();
-        void pump.catch(() => {});
+        void channel.pump.catch(() => {});
       },
     };
   }

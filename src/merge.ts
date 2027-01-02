@@ -2,7 +2,7 @@
 // `gh pr merge` stays hard-gated for every repo (gates.ts). The owner lists the repos whose green PRs agents may merge
 // in config.toml `[gates] agent_merge = ["owner/repo", …]`; this command checks the repo and the PR in code, then
 // merges pinned to the head SHA it checked. Repos not listed (e.g. longbridge/nsh) still need an owner decision.
-import type { Cfg } from "./core";
+import { type Cfg, validOwnerRepo } from "./core";
 
 export type PrState = {
   state: string;
@@ -31,10 +31,10 @@ export const agentMergeRepos = (cfg: Cfg): string[] => [...new Set([...repoList(
 /** `https://github.com/o/r/pull/12`, `o/r#12`, or `12` with `-R o/r`. */
 export function parsePrRef(ref: string, repo?: string): { repo: string; number: number } | null {
   const url = ref.match(/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/i);
-  if (url) return { repo: url[1].toLowerCase(), number: Number(url[2]) };
+  if (url && validOwnerRepo(url[1])) return { repo: url[1].toLowerCase(), number: Number(url[2]) };
   const short = ref.match(/^([\w.-]+\/[\w.-]+)#(\d+)$/);
-  if (short) return { repo: short[1].toLowerCase(), number: Number(short[2]) };
-  if (/^\d+$/.test(ref) && repo && /^[\w.-]+\/[\w.-]+$/.test(repo)) return { repo: repo.toLowerCase(), number: Number(ref) };
+  if (short && validOwnerRepo(short[1])) return { repo: short[1].toLowerCase(), number: Number(short[2]) };
+  if (/^\d+$/.test(ref) && repo && validOwnerRepo(repo)) return { repo: repo.toLowerCase(), number: Number(ref) };
   return null;
 }
 

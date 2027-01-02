@@ -23,6 +23,8 @@ export type HubEvent = {
   security?: SecurityAlert;
   /** Why the card `ref` was withdrawn: nothing is left to answer (the hub's decisions.tellWithdrawn). */
   withdrawn?: string;
+  /** A hub housekeeping notice about changed team settings: hidden from the chat and never counted unread. */
+  settings_updated?: boolean;
 };
 
 /** A security alert's parts: its facts as label and value, the raw User-Agent behind the device, what to do. */
@@ -315,15 +317,25 @@ export function rows(events: HubEvent[]): Row[] {
   return out;
 }
 
+/** The most events kept in memory on this device; older ones are dropped from the local feed. */
+export const FEED_MAX = 2000;
+
 /** Merge newly fetched or pushed events into the timeline: no duplicates, ordered by time. */
 export function merge(events: HubEvent[], incoming: HubEvent[]): HubEvent[] {
   if (!incoming.length) return events;
   const seen = new Set(events.map((e) => e.id));
   const add = incoming.filter((e) => !seen.has(e.id));
   if (!add.length) return events;
+  const last = events.length ? events[events.length - 1].ts : "";
+  // The common live case: newly pushed events land at the sorted tail. Avoid copying and sorting the whole feed.
+  if (!last || add.every((e) => e.ts >= last)) {
+    const tail = add.every((e, i) => i === 0 || e.ts >= add[i - 1].ts) ? add : [...add].sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+    const all = [...events, ...tail];
+    return all.length > FEED_MAX ? all.slice(all.length - FEED_MAX) : all;
+  }
   const all = [...events, ...add];
   all.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
-  return all;
+  return all.length > FEED_MAX ? all.slice(all.length - FEED_MAX) : all;
 }
 
 /** The time of a message sent now: the device's clock, but never before the newest message shown. A device a little behind
@@ -798,7 +810,7 @@ export function groupRules(lists: Record<string, DataFile[]>): RuleGroup[] {
   return [
     { key: "policies", title: L("Rules", "规则"), hint: L("Rules the whole team follows, including the ones you set for each project.", "全队遵守的规则，包括你为各项目定的规则。"), items: md("policies/").map((f) => plain(f, f.path.slice("policies/".length).replace(/\.md$/i, ""))), older: [] },
     { key: "memory", title: L("My preferences", "我的偏好"), hint: L("Your preferences, principles and lessons the team has noted. Archives hold superseded entries.", "团队记下的你的偏好、原则和教训。归档里是被替换的旧条目。"), items: memory.filter((it) => !isArchived(it.path)), older: memory.filter((it) => isArchived(it.path)) },
-    { key: "agents", title: "Agents", hint: L("Each member's profile and memory.", "每个成员的档案和记忆。"), items: agents, older: [] },
+    { key: "agents", title: L("Agents", "成员"), hint: L("Each member's profile and memory.", "每个成员的档案和记忆。"), items: agents, older: [] },
     { key: "decisions", title: L("Precedents", "决策先例"), hint: L("Settled decisions, newest first; similar questions follow them.", "已经拍板的决策，最新的在前，之后同类问题照此处理。"), items: decisions.slice(0, RECENT_PRECEDENTS), older: decisions.slice(RECENT_PRECEDENTS) },
   ];
 }
@@ -817,43 +829,3 @@ export function needsLabel(needs = ""): string {
 
 /** Not finished and not running now: queued, waiting on sub-tasks or something slow, or waiting for a machine that can run it. */
 export const isQueued = (state?: string) => state === "inbox" || state === "waiting" || state === "parked" || state === "nohost";
-
-/** A machine's line under 版本 while (and after) an update runs; `busy` while it is still on the way. */
-export type UpdateLine = { text: string; tone: "muted" | "ok" | "bad" | "busy"; busy: boolean };
-
-/** How long a machine may stay silent on an update request before it reads as not responding (old code never reports). */
-const UPDATE_SILENT_MS = 3 * 60_000;
-/** After this long, a finished update is history: the rows go back to showing only the commit. */
-const UPDATE_SHOWN_MS = 30 * 60_000;
-
-export function updateLine(h: HostInfo, request: string | undefined, now = Date.now()): UpdateLine | null {
-  if (!request) return null;
-  const age = now - Date.parse(request);
-  const u = h.update?.at === request ? h.update : undefined;
-  if (!u) {
-    if (age > UPDATE_SHOWN_MS) return null;
-    return age < UPDATE_SILENT_MS
-      ? { text: L("Waiting for a reply…", "等待响应…"), tone: "busy", busy: true }
-      : { text: L("No reply: it may run an old version that doesn't report progress; update it by hand on that machine once", "没有响应：可能还在运行不会汇报进度的旧版本，需要在这台机器上手动更新一次"), tone: "bad", busy: false };
-  }
-  const settled = ["done", "current", "failed"].includes(u.state);
-  if (settled && now - Date.parse(u.ts) > UPDATE_SHOWN_MS) return null;
-  switch (u.state) {
-    case "updating": return { text: L("Pulling and testing the new code…", "正在拉取并测试新代码…"), tone: "busy", busy: true };
-    case "waiting": return { text: `${u.detail ?? L("Restarting once running tasks finish", "等运行中的任务跑完后重启")}…`, tone: "busy", busy: true };
-    case "restarting": return { text: L("Restarting…", "正在重启…"), tone: "busy", busy: true };
-    case "done": return { text: L(`Updated to ${u.detail ?? h.rev?.slice(0, 7) ?? "latest"}`, `已更新到 ${u.detail ?? h.rev?.slice(0, 7) ?? "最新"}`), tone: "ok", busy: false };
-    case "current": return { text: u.detail ? L(`Up to date · ${u.detail}`, `已是最新 · ${u.detail}`) : L("Up to date", "已是最新"), tone: "ok", busy: false };
-    case "failed": return { text: L(`Update failed: ${u.detail ?? "unknown reason"}`, `更新失败：${u.detail ?? "原因未知"}`), tone: "bad", busy: false };
-    default: return { text: u.state, tone: "muted", busy: false };
-  }
-}
-
-/** The fleet's update as one line: "正在更新 · 1/3 完成", or null when nothing is on the way. */
-export function updateSummary(s: Status | null | undefined, now = Date.now()): { text: string; busy: boolean } | null {
-  const lines = (s?.hosts ?? []).map((h) => updateLine(h, s?.update?.at, now)).filter((l): l is UpdateLine => !!l);
-  if (!lines.length) return null;
-  const done = lines.filter((l) => l.tone === "ok").length, bad = lines.filter((l) => l.tone === "bad").length;
-  const busy = lines.some((l) => l.busy);
-  return { text: L(`${busy ? "Updating" : "Update finished"} · ${done}/${lines.length} done${bad ? ` · ${bad} with problems` : ""}`, `${busy ? "正在更新" : "更新结束"} · ${done}/${lines.length} 完成${bad ? ` · ${bad} 台有问题` : ""}`), busy };
-}
