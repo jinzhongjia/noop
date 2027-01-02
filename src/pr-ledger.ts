@@ -41,10 +41,12 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
   currentHeadText?: string;
   /** Raw text of the latest decisive entry, whatever head it covers. */
   latestText?: string;
+  /** Decision cards an approval of the current head names. */
+  approvedOn: string[];
 } {
   const risks: PrRiskFlags = { apiChange: false, perfRegression: false };
   const rawSections = content.split(/^##\s+/m).slice(1);
-  if (!rawSections.length) return { rounds: [], reportPaths: [], risks };
+  if (!rawSections.length) return { rounds: [], reportPaths: [], risks, approvedOn: [] };
 
   const entries: (PrLedgerEntry & { raw: string })[] = [];
   const reportPaths = new Set<string>();
@@ -106,6 +108,7 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
 
   // Latest decisive entry (or latest entry if none decisive)
   const latest = [...entries].reverse().find((e) => e.verdict !== "note") ?? entries.at(-1);
+  const origLatestRaw = latest?.raw ?? "";
   if (latest) {
     // The heading names the task, head and verdict, so it can raise a flag but is never the text shown for it.
     const [heading = "", ...lines] = latest.raw.split("\n");
@@ -131,12 +134,16 @@ export function parseReviewLedger(content: string, currentHeadSha: string): {
   }
 
   const rounds = entries.map(({ raw: _, ...e }) => e).reverse().slice(0, 6);
-  if (!latest) return { rounds, reportPaths: [...reportPaths], risks, unreviewedHead };
+  if (!latest) return { rounds, reportPaths: [...reportPaths], risks, unreviewedHead, approvedOn: [] };
   // An owner override on the current head outranks later ordinary reviews of the same head
   const ownerLatest = [...entries].reverse().find((e) => e.ownerOverride && e.matchesHead && e.verdict !== "note");
   const chosen = ownerLatest ?? latest;
+  const chosenRaw = chosen === latest ? origLatestRaw : chosen.raw;
+  const approvedOn = chosen.verdict === "approve" && chosen.matchesHead
+    ? [...new Set(chosenRaw.match(/\bD-[A-Z]?\d{3,}\b/g) ?? [])]
+    : [];
   const { raw: _, ...entry } = chosen;
-  return { entry, rounds, reportPaths: [...reportPaths], risks, unreviewedHead, latestText: latest.raw, ...(chosen.matchesHead ? { currentHeadText: chosen.raw } : {}) };
+  return { entry, rounds, reportPaths: [...reportPaths], risks, unreviewedHead, latestText: latest.raw, approvedOn, ...(chosen.matchesHead ? { currentHeadText: chosen.raw } : {}) };
 }
 
 /** Text of the `## Public API` section of a PR description, up to the next heading of its level or above, "" without one. */

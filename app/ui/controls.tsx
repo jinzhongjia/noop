@@ -508,6 +508,8 @@ export function Input(props: {
   autoCorrect?: boolean;
   /** Takes the keyboard focus once shown. */
   autoFocus?: boolean;
+  /** Ref to the inner input for programmatic focus. */
+  inputRef?: (r: InputRef) => void;
   testID?: string;
   accessibilityLabel?: string;
   /** Layout only (`flex`, a width): the look is the field's. */
@@ -515,6 +517,7 @@ export function Input(props: {
 }): JSX.Element {
   return (
     <BaseInput
+      ref={props.inputRef}
       testID={props.testID}
       value={props.value}
       placeholder={props.placeholder}

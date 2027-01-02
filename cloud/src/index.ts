@@ -1384,7 +1384,7 @@ export class Hub extends DurableObject<Env> {
       if (!validRepo(repo) || !Number.isInteger(number) || number <= 0 || !status)
         return json({ error: "repo, number and status required" }, 400);
       const opId = `override:${repo}#${number}:${Date.now()}`;
-      this.toInbox({ type: "pr_override", repo, number, status, reason: typeof b.reason === "string" ? b.reason.slice(0, 800) : "", dispatchFix: b.dispatchFix === true, opId });
+      this.toInbox({ type: "pr_override", repo, number, status, reason: typeof b.reason === "string" ? b.reason.slice(0, 4000) : "", dispatchFix: b.dispatchFix === true, opId });
       return json({ ok: true, queued: true, opId });
     }
     if (p === "/api/prs/action") {

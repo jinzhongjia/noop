@@ -1,6 +1,6 @@
-import { Text, View, type Signal } from "nsh";
+import { effect, signal, Text, untracked, View, type InputRef, type Signal } from "nsh";
 import { Input as BaseInput } from "nsh/base";
-import { Button, colors, Input, isDark, Switch } from "../ui";
+import { Button, colors, Icon, Input, isDark, Switch } from "../ui";
 import { FormDialog } from "../ui/form-dialog";
 import { L } from "../i18n";
 import { shortRepoName, type PrItem, type PrMergeMethod } from "../prs";
@@ -26,6 +26,27 @@ export function PrDialogs(props: {
   onCustomSubmit: () => void;
 }) {
   const pr = props.pr;
+  /** Apply was pressed on a Request Changes without a reason: ask for one once, and the next press goes on without. */
+  const overrideAsked = signal(false);
+  let overrideAskedAt = 0;
+  let overrideReasonRef: InputRef | undefined;
+  effect(() => {
+    if (props.overrideOpen()) overrideAsked.set(false);
+  });
+  const reasonMissing = () => overrideAsked() && props.overrideTarget() === "changes_requested" && !props.overrideReason().trim();
+  const handleOverridePress = (p: PrItem) => {
+    const status = untracked(props.overrideTarget);
+    const reason = untracked(props.overrideReason).trim();
+    if (status === "changes_requested" && !reason && !untracked(overrideAsked)) {
+      overrideAsked.set(true);
+      overrideAskedAt = Date.now();
+      overrideReasonRef?.focus();
+      return;
+    }
+    // the second half of a double click is no answer to a question that has just come up
+    if (status === "changes_requested" && !reason && Date.now() - overrideAskedAt < 600) return;
+    props.onOverride(p);
+  };
   return (
     <>
       <FormDialog
@@ -198,8 +219,8 @@ export function PrDialogs(props: {
               testID="pr-override-confirm"
               pill
               variant={props.overrideTarget() === "approved" ? "success" : "primary"}
-              label={L("Apply", "确认改判")}
-              onPress={() => props.onOverride(pr())}
+              label={reasonMissing() ? L("Go on without a reason", "不写原因，继续") : L("Apply", "确认改判")}
+              onPress={() => handleOverridePress(pr())}
             />
           </>
         }
@@ -221,12 +242,28 @@ export function PrDialogs(props: {
               onPress={() => props.overrideTarget.set("approved")}
             />
           </View>
+          <If when={props.overrideTarget() === "changes_requested" && !!pr().ownerAccepted}>
+            <View testID="pr-override-accepted" style={{ flexDirection: "row", gap: 8 }}>
+              <View style={{ paddingTop: 2 }}><Icon name="alert-triangle" size={14} weight={2} tint={colors.warn} /></View>
+              <Text style={{ flex: 1, fontSize: 13, lineHeight: 18, color: colors.text }}>
+                {L(`This commit was approved on your answer to ${pr().ownerAccepted?.id}. Nothing was pushed since.`, `这个提交已按你在 ${pr().ownerAccepted?.id} 的回答通过，之后没有新提交。`)}
+              </Text>
+            </View>
+          </If>
           <Input
+            inputRef={(r) => { overrideReasonRef = r; }}
             testID="pr-override-reason"
             value={props.overrideReason()}
             onChange={props.overrideReason.set}
             placeholder={L("Reason (e.g. perf regression, API needs simplification)…", "原因（如：性能回退、Public API 需简化）…")}
           />
+          <If when={reasonMissing()}>
+            <Text testID="pr-override-no-reason" accessibilityLiveRegion="polite" style={{ fontSize: 13, lineHeight: 18, color: colors.warn }}>
+              {props.overrideDispatch()
+                ? L("No reason yet. One sentence is enough, or the agent has to ask you. Press again to go on without it.", "还没写原因。写一句就行，否则 Agent 还得回来问你。不想写就再点一次。")
+                : L("No reason yet. Press again to go on without it.", "还没写原因。不想写就再点一次。")}
+            </Text>
+          </If>
           <If when={props.overrideTarget() === "changes_requested"}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
               <Text style={{ flex: 1, fontSize: 13, color: colors.muted }}>
