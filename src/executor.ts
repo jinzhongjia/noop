@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";import { type Cfg, P, _commitPush, _pull, agentName, asText, claim, atFollowupLimit, fileId, hostAllowsCli, journal, list, locked, newTask, now, optText, isBench, readDoc, reconcileMoved, remember, which, writeDoc } from "./core";import { openCardIds, openDecision, returnIncomplete, ownerPickedMenu } from "./decisions";import { notify } from "./notify";
-import { type Brief, briefFor } from "./briefing";import { taskTmpEnv } from "./tasktmp";import { KILLED, RUN_LIMIT, STALLED, type Result, type RunAgentOutcome, type RunLimits, agentProcs, buildPrompt, codexSkillNames, deadlinePrompt, hasResultBlock, isCliFailure, parseResult, runAgent, runLimits, supportsResume } from "./runner";import { RULES_FILE, loadedRules, writeRules } from "./rules";import { answersFollowUp, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, moveTarget, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta, waitReason } from "./waits";import { budget, sample } from "./resources";import { basename, join, resolve } from "node:path";import { evolutionMetrics } from "./metrics";
+import { type Brief, briefFor } from "./briefing";import { taskMarkEnv } from "./leftovers";import { taskTmpEnv } from "./tasktmp";import { KILLED, RUN_LIMIT, STALLED, type Result, type RunAgentOutcome, type RunLimits, agentProcs, buildPrompt, codexSkillNames, deadlinePrompt, hasResultBlock, isCliFailure, parseResult, runAgent, runLimits, supportsResume } from "./runner";import { RULES_FILE, loadedRules, writeRules } from "./rules";import { answersFollowUp, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, moveTarget, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta, waitReason } from "./waits";import { budget, sample } from "./resources";import { basename, join, resolve } from "node:path";import { evolutionMetrics } from "./metrics";
 import { githubStarved } from "./github";import { localAttachments } from "./server";import { cloudMedia } from "./cloud";import { L, cliName, allowedClis, executionModel, failoverAllowed, knownWorkers, normalizeRequires } from "./core";import { resultCard } from "./genui";import { withBlock } from "../app/genui";import { accountEnv, classify, classifyFor, cliUnavailable, failoverAccount, networkBlocked, reportFailure, reportNetworkBlock, resolvedModel as resolveModelName, taskAccount } from "./accounts";
 import { approvalPrompt } from "./gates";import { channels, resolveChannels, taskChannels } from "./channels";import { taskWorkspace } from "./workspaces";import { acquireCargoTarget, hasCargoProject, releaseCargoTarget, sccacheEnv } from "./build-cache";import { parkedWaitBase } from "./waits-runner";
 import { getRunning, track } from "./runtime-state";
@@ -130,7 +130,7 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
       meta.session_cwd = cwd;
       meta.session_model = model;
     };
-    const runEnv = { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent, ...cargoEnv };
+    const runEnv = { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), ...taskMarkEnv(meta.id), NOOP_AGENT: agent, ...cargoEnv };
     const rb = claudeRules();
     const resumeAllowed = allowResume && canResumeSession(meta, { cli, host, cwd, model }, cfg);
     steeredResume = false;
@@ -215,7 +215,7 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
           checkpointAt: new Date(hardAt).toISOString(),
           hardAt: new Date(hardAt).toISOString(),
         };
-        const checkpointEnv = { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent, ...cargoEnv };
+        const checkpointEnv = { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), ...taskMarkEnv(meta.id), NOOP_AGENT: agent, ...cargoEnv };
         const checkpointSession = capturedSessionId ?? (canResumeSession(meta, { cli, host, cwd, model }, cfg) ? meta.session_id : undefined);
         let checkpointOut: string;
         if (checkpointSession && supportsResume(cli) && cfg.clis?.session_resume !== false) {
