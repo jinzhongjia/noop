@@ -3,7 +3,7 @@ import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
 import { prioritized } from "./priority";
 import { scoped } from "./scope";
 import { usesTaskTmp } from "./tasktmp";
-import { quietLimitMinutes, stallCheck, suspendedMs } from "./stall";
+import { accountSpent, quietLimitMinutes, stallCheck, suspendedMs } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import type { WaitReason } from "./waits";
 import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
@@ -407,6 +407,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined), plan: undefined as PlanItem[] | undefined };
   const inFlight = new Map<string, string>(); // tool_use id → tool name, until its result comes back
   let background = 0; // commands and sub-agents Claude left running in the background: each event carries the full list
+  let spent = false; // stopped here because the account hit its limit while a background command kept Claude open
   let resultText: string | undefined, assistantText = "", turnErrors = "", seenTurnError = "";
   let promptBlocked = false;
   let capturedSessionId: string | undefined;
@@ -516,6 +517,8 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
       // may be followed by "that notification changes nothing"
       const text = typeof e.result === "string" ? e.result : "";
       resultText = resultText === undefined ? text : `${resultText}\n\n${text}`;
+      // do not sit out the background command: the caller moves the task to the next account
+      if (background > 0 && accountSpent(e)) { spent = true; proc.kill(); }
     }
     return line;
   };
@@ -654,6 +657,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     try { chmodSync(logFile, 0o600); } catch {}
     return again;
   }
+  if (spent) return out; // our own stop: the limit message is the whole story
   try { opts?.onOutcome?.({ steps: act.steps, hadAssistantText: assistantText.trim().length > 0, exitCode: code }); } catch {}
   if (code) return `${out}${code === 137 ? KILLED : ""}\n[exit ${code}] ${err.slice(-2000)}`;
   if (err.trim() && !hasResultBlock(out) && (!out.trim() || classify(err) || networkBlocked(err)))
