@@ -229,13 +229,17 @@ export function ledgerEntry(form: ReviewForm, problems: Problem[], o: { task: st
   return `\n## ${o.date} · ${o.task} (${o.agent}) · head ${form.head} · ${MARK[form.verdict]} ${o.how}${form.round ? ` · round ${form.round}` : ""}\n${lines.map((l) => `- ${l}`).join("\n")}\n`;
 }
 
-/** The last verdict of `role` in the ledger for this head lets it through. An entry that waits for one does not count. */
+/** The last verdict of `role` in the ledger for this head lets it through: the title of its entry, or a line
+ *  `- <role>: 无异议 · head <sha>` (`有异议` objects) in any entry. One that waits for a verdict does not count. */
 export function clearedBy(ledger: string, head: string, role: string): boolean {
-  const last = ledger.split(/^##\s+/m).slice(1).map((s) => s.split("\n")[0]).findLast((title) => {
-    const sha = title.match(/\bhead\s+([0-9a-f]{7,40})\b/)?.[1];
-    return !!sha && head.startsWith(sha) && new RegExp(`(?:[（(]|·\\s*)${role}\\b`, "i").test(title);
-  });
-  return !!last && !/❌|💡|not cleared/i.test(last);
+  const titled = new RegExp(`^##\\s.*(?:[（(]|·\\s*)${role}\\b`, "i");
+  const stated = new RegExp(`^\\s*[-*]\\s+${role}\\s*[:：]\\s*(?:(无异议)\\s*|有异议.*?)·\\s*head\\s+([0-9a-f]{7,40})\\b`, "i");
+  let cleared = false;
+  for (const l of ledger.split("\n")) {
+    const said = l.match(stated), sha = said?.[2] ?? (titled.test(l) ? l.match(/\bhead\s+([0-9a-f]{7,40})\b/)?.[1] : undefined);
+    if (sha && head.startsWith(sha)) cleared = said ? !!said[1] : !/❌|💡|not cleared/i.test(l);
+  }
+  return cleared;
 }
 
 function answeredCard(id: string): Card | null {
