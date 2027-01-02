@@ -88,4 +88,15 @@ describe("demo in the app", () => {
     await app.type("id:code", "DEMO2026");
     await app.waitFor("id:composer");
   });
+
+  test("a press on the conversation ends typing, so the single-key shortcuts act on it", async () => {
+    const storage = { "hub.url": "http://demo", "hub.token": "demo", "hub.email": "demo@noop.dev", "hub.notifyAsked": "1" };
+    const app = await open("./App.tsx", { network: {}, storage, width: 1100, height: 800, platform: "linux" });
+    await app.waitFor("text:/Merge PR #42/");
+    await app.type("id:composer", "Hold on");
+    await app.drag("id:timeline", { x: 1, y: 0 }, { hold: 0 }); // a click: nothing there is pressable
+    await app.keyboard.press("shift+/");
+    await app.waitFor("Keyboard shortcuts");
+    expect(app.value("id:composer")).toBe("Hold on");
+  });
 });

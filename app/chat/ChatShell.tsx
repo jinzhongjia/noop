@@ -848,7 +848,8 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
               onLayout={({ bounds }) => { timelineHeight = Math.max(1, bounds.size.height); }}
               onTouchStartCapture={() => {
                 cancelJump();
-                if ((platform.os === "ios" || platform.os === "macos") && c.focused()) c.blur();
+                // Ends typing, so J / K / R and the digits act on the decision pressed. The web does this by itself.
+                if (platform.os !== "android" && platform.os !== "web" && c.focused()) c.blur();
               }}
               style={{ flex: 1 }}
               scrollEventThrottle={100}
