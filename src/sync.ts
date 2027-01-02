@@ -600,7 +600,10 @@ export async function commitPush(msg: string, opts: { force?: boolean } = {}): P
         // a real race leaves the winner's row after our rev, so the pull brings it; none at all → the Worker was replaced
         if (conflicts.length && !conflicts.some((p) => seen.has(p))) {
           const serverHead = head409 ?? head;
-          const replaced = serverHead !== undefined ? serverHead < beforeRev : true; // older Worker/fake omitted head
+          // A commit never bumps st.rev (only pull does), so a host that pushed without pulling can have beforeRev === 0
+          // while holding files with version >= 1. On any single Worker, file.version <= head always holds.
+          const maxKnown = Math.max(beforeRev, ...conflicts.map((p) => st.files[p]?.v ?? 0));
+          const replaced = serverHead !== undefined ? serverHead < maxKnown : true; // older Worker/fake omitted head
           if (replaced) { if (!(await rebase(st, t))) return false; retry = true; break; }
           return false;
         }

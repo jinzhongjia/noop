@@ -4,8 +4,8 @@ import { Button, colors, Icon, IconButton, Indicator, type IndicatorStatus, Sett
 import { L } from "../i18n";
 import { patches, discordInviteUrl, discordSignature, toggleDiscordChannel, type DiscordView } from "../hub";
 import { Field } from "../ui/form-dialog";
-import type { Settings } from "./settings-store";
-import { Dropdown, WatchAgentRow } from "./Controls";
+import { saveDraft, type Settings } from "./settings-store";
+import { DraftActions, Dropdown, WatchAgentRow } from "./Controls";
 import { DISCORD_KEYS, SecretEditor, SetSecretMark } from "./SecretsSettings";
 
 export const DISCORD_STATE = (v: DiscordView | undefined, saved = false): { status: IndicatorStatus; label: string } => {
@@ -40,9 +40,9 @@ export function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: 
   const d = st.secretDraft;
   const openKey = (name: string) => { d.name.set(name); d.value.set(""); d.note.set(""); d.editing.set(name); };
   const signature = st.drafts.discordSignature;
-  const saveSignature = () => { if (signature() === undefined) return; void save(patches.discord({ signature: signature()! })); signature.set(undefined); };
+  const saveSignature = () => void saveDraft(signature, (v) => save(patches.discord({ signature: v })));
   const keywords = st.drafts.discordKeywords;
-  const saveKeywords = () => { if (keywords() === undefined) return; void save(patches.discord({ keywords: keywords()!.split(/[,，\n]/).map((k) => k.trim()).filter(Boolean) })); keywords.set(undefined); };
+  const saveKeywords = () => void saveDraft(keywords, (v) => save(patches.discord({ keywords: v.split(/[,，\n]/).map((k) => k.trim()).filter(Boolean) })));
   const open = (url: string) => void openUrl(url).catch(() => st.error.set(L("Could not open the browser", "无法打开浏览器")));
   const invite = () => { const v = dv(); if (v?.app) open(discordInviteUrl(v.app, v.permissions)); };
   const watchedIn = (g: string) => dv()?.rules.guilds.find((x) => x.id === g)?.channels ?? [];
@@ -183,9 +183,7 @@ export function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: 
                 testID="discord-signature"
               />
               <If when={signature() !== undefined}>
-                <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-                  <Button label={L("Save", "保存")} size="sm" variant="primary" onPress={saveSignature} testID="discord-save" />
-                </View>
+                <DraftActions testID="discord-signature" saveID="discord-save" busy={st.saving() > 0} onSave={saveSignature} onDiscard={() => signature.set(undefined)} />
               </If>
             </View>
             <View style={{ gap: 12, paddingHorizontal: 14, paddingVertical: 12 }}>
@@ -199,9 +197,7 @@ export function DiscordSettings(props: { settings: Settings; Wrap: (p: { title: 
                 testID="discord-keywords"
               />
               <If when={keywords() !== undefined}>
-                <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-                  <Button label={L("Save", "保存")} size="sm" variant="primary" onPress={saveKeywords} testID="discord-keywords-save" />
-                </View>
+                <DraftActions testID="discord-keywords" saveID="discord-keywords-save" busy={st.saving() > 0} onSave={saveKeywords} onDiscard={() => keywords.set(undefined)} />
               </If>
             </View>
           </W>

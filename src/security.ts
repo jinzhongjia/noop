@@ -15,6 +15,9 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean, g
   const url = String(cfg.cloud?.url ?? "").replace(/\/$/, "");
   const token = String(cfg.server?.token ?? "");
   let live: number | null | undefined; // entries in the Worker's HUB_ALLOW_IPS (null: off; undefined: Worker didn't say)
+  let liveOwners: string[] | undefined; // Worker's live HUB_OWNER_EMAIL allow-list (undefined: unreachable or older Worker)
+  let liveMail: boolean | undefined; // Worker's live mailer readiness (undefined: unreachable or older Worker)
+  let reached = false;
 
   // ---- the Worker (the owner's own Cloudflare deployment)
   if (!url) add("warn", "Worker", L("[cloud] url is not configured: no cloud deployment to check", "没有配置 [cloud] url：没有云端部署可查"));
@@ -34,7 +37,7 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean, g
         if (r?.status === 403 && !noRoot) { noRoot = true; add("warn", "Worker", L("Sessions, OAuth clients and login failures were not audited: a joined machine's token cannot export tables. Run HUB_TOKEN=<root key> noop security (the value is used for that run only)", "未审计登录会话、OAuth 客户端和登录失败：加入的机器的凭据不能导出表。请用 HUB_TOKEN=<根密钥> noop security 运行（只用于这一次）")); }
         return r?.ok ? ((await r.json()) as { rows: Record<string, any>[] }).rows : null;
       };
-      const ownerList = owners(cfg).map((e) => e.toLowerCase());
+      const ownerList = (liveOwners ?? owners(cfg)).map((e) => e.toLowerCase());
       const sessions = await rows("sessions");
       if (sessions) {
         const strangers = sessions.filter((s) => ownerList.length && !ownerList.includes(String(s.email).toLowerCase()));
@@ -67,15 +70,38 @@ export async function securityReport(cfg: Cfg, host: string, primary: boolean, g
     else {
       const skew = Date.parse(tf.headers.get("date") ?? "") - Date.now();
       if (Math.abs(skew) > 45_000) add("warn", "本机", L(`This machine's clock is ${Math.round(Math.abs(skew) / 1000)}s ${skew > 0 ? "behind" : "ahead of"} the Worker's: DPoP proofs are rejected beyond about 60s. Turn on automatic time`, `本机时钟与 Worker 相差 ${Math.round(Math.abs(skew) / 1000)} 秒（${skew > 0 ? "慢了" : "快了"}）：超过约 60 秒 DPoP 证明会被拒绝。请开启自动校时`));
-      const d = (await tf.json()) as { bound: boolean; since: number | null; allow_ips?: number | null };
+      reached = true;
+      const d = (await tf.json()) as { bound: boolean; since: number | null; allow_ips?: number | null; owners?: unknown; mail?: unknown };
       live = d.allow_ips;
+      if (Array.isArray(d.owners)) liveOwners = d.owners.map((e) => String(e).trim()).filter(Boolean);
+      if (typeof d.mail === "boolean") liveMail = d.mail;
       add(d.bound ? "ok" : "bad", "Worker", d.bound ? L(`2FA is bound (${new Date(d.since ?? 0).toISOString().slice(0, 10)})`, `两步验证已绑定（${new Date(d.since ?? 0).toISOString().slice(0, 10)}）`) : L("2FA is not bound: nobody can log in. Run noop 2fa setup", "两步验证还没绑定：任何人都无法登录。运行 noop 2fa setup"));
       await audit(); // the exports below
     }
     if (!audited && envRoot) await audit(); // saved credentials refused: the root key from the environment can still audit
-    // configuration that belongs on the Worker
-    add(owners(cfg).length ? "ok" : "bad", "Worker", owners(cfg).length ? L(`Owner email allow-list: ${owners(cfg).join(", ")}`, `owner 邮箱白名单：${owners(cfg).join(", ")}`) : L("[email] to is not configured: no owner allow-list, and login notices cannot be sent", "没有配置 [email] to：没有 owner 白名单，登录通知也发不出去"));
-    add(cfg.email?.host || cfg.email?.from ? "ok" : "warn", "Worker", cfg.email?.host || cfg.email?.from ? L("Email sending is configured (codes, login notices)", "发信已配置（验证码、登录通知）") : L("Email sending is not configured: no new-login notices", "没有配置发信：收不到新登录通知"));
+    // configuration that belongs on the Worker: prefer the live Worker status, fall back to local config.toml for older Workers
+    if (reached) {
+      const effectiveOwners = liveOwners ?? owners(cfg);
+      add(
+        effectiveOwners.length ? "ok" : "bad",
+        "Worker",
+        effectiveOwners.length
+          ? L(`Owner email allow-list: ${effectiveOwners.join(", ")}`, `owner 邮箱白名单：${effectiveOwners.join(", ")}`)
+          : liveOwners !== undefined
+            ? L("HUB_OWNER_EMAIL is not configured on the Worker: no owner allow-list, and login notices cannot be sent", "Worker 没有配置 HUB_OWNER_EMAIL：没有 owner 白名单，登录通知也发不出去")
+            : L("[email] to is not configured: no owner allow-list, and login notices cannot be sent", "没有配置 [email] to：没有 owner 白名单，登录通知也发不出去"),
+      );
+      const mailOk = liveMail !== undefined ? liveMail : Boolean(cfg.email?.host || cfg.email?.from);
+      add(
+        mailOk ? "ok" : "warn",
+        "Worker",
+        mailOk
+          ? L("Email sending is configured (codes, login notices)", "发信已配置（验证码、登录通知）")
+          : liveMail !== undefined
+            ? L("Email sending is not configured on the Worker (HUB_SMTP / HUB_MAIL_FROM): no new-login notices", "Worker 没有配置发信（HUB_SMTP / HUB_MAIL_FROM）：收不到新登录通知")
+            : L("Email sending is not configured: no new-login notices", "没有配置发信：收不到新登录通知"),
+      );
+    }
     // what the Worker enforces (live): HUB_ALLOW_IPS is a Worker secret, set with `wrangler secret put` and a redeploy
     if (live === null) add("warn", "Worker", L("No IP allow-list: any network can reach the login page", "没有开启 IP 白名单：任何网络都能访问登录页"));
     else if (typeof live === "number") add("ok", "Worker", L(`IP allow-list active: ${live} entries`, `IP 白名单生效中：${live} 项`));

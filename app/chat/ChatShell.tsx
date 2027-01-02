@@ -1156,6 +1156,7 @@ export function Chat(props: { hub: Hub; prefs: Prefs; notify: NotifyState; onSwi
         <Dialog
           testID="doc-dialog"
           open={!!shownDoc()}
+          autoFocus={false}
           animation="fade"
           onOpenChange={({ open }) => { if (!open) docs.reading.set(null); }}
           backdropClass="bg-scrim"

@@ -190,6 +190,19 @@ test("clearedBy counts a verdict for this head, not a wait for one", () => {
     expect({ t, ok: ok(t) }).toEqual({ t, ok: false });
 });
 
+test("clearedBy reads a verdict written as a line of an entry", () => {
+  const title = "## 2026-12-31 · T-1 (whitehat) · 只做安全复核，不是代码审查结论";
+  const yes = `- whitehat: 无异议 · head ${HEAD} · S2 · T-1（2026-12-31）。head 没有变。`, no = `- whitehat: 有异议 · head ${HEAD} · S2 · T-1 · Important：见下`;
+  const old = yes.replace(HEAD, "b".repeat(40)), titled = `## 2026-12-31 · T-2 (whitehat) · head ${HEAD} · ✅ Approve`;
+  const ok = (...lines: string[]) => clearedBy(["# o/r#1", ...lines, ""].join("\n"), HEAD, "whitehat");
+  for (const lines of [[title, yes], [title, old, title, yes], [title, no, title, yes], [title, yes, title, old], [title, no, titled],
+    [`## 2026-12-31 · T-1 (reviewer) · head ${HEAD} · 未下结论，等 whitehat · round 1`, yes]])
+    expect({ lines, ok: ok(...lines) }).toEqual({ lines, ok: true });
+  for (const lines of [[title], [title, old], [title, no], [title, yes, title, no], [titled, no], [title, no.replace("有异议", "有异议（一处：无异议的部分见下）")],
+    [title, `- whitehat: 等待结论 · head ${HEAD}`], [title, `- security: S2 · 未发现问题，等 whitehat 对 head ${HEAD} 的结论`], [title, yes.replace("whitehat", "reviewer")]])
+    expect({ lines, ok: ok(...lines) }).toEqual({ lines, ok: false });
+});
+
 describe("prReviewCmd", () => {
   const dir = P("work"), file = join(dir, "form.json");
   let calls: string[][] = [];

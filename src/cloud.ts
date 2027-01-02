@@ -145,6 +145,14 @@ export function startCloudBridge(cfg: Cfg) {
     statusTimer = setTimeout(() => { statusTimer = undefined; void pushStatus().catch(() => {}); }, delay);
     statusTimer.unref?.();
   };
+  // One at a time, each with the settings as they are when it goes out: an older snapshot must not land after a newer one.
+  // `inbox` is the last item already handled, so the Worker keeps the saves this snapshot does not have yet.
+  let statePush: Promise<unknown> = Promise.resolve();
+  const pushState = (body: { status?: unknown }): Promise<any> => {
+    const r = statePush.then(() => call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ ...body, inbox: after, settings: settingsView() }) }));
+    statePush = r.catch(() => {});
+    return r;
+  };
   const pushStatus = async (force = false) => {
     const s = status();
     const st = JSON.stringify(s);
@@ -155,7 +163,7 @@ export function startCloudBridge(cfg: Cfg) {
     });
     const due = shape !== lastShape || (watchers > 0 && st !== lastStatus && Date.now() - lastPush > 60_000) || force;
     if (!due) return;
-    const r = await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ status: s, settings: settingsView() }) });
+    const r = await pushState({ status: s });
     if (r) { lastStatus = st; lastShape = shape; lastPush = Date.now(); if (typeof r.watchers === "number") watchers = r.watchers; }
   };
   setOnHeartbeat(() => scheduleStatus(1000));
@@ -211,10 +219,12 @@ export function startCloudBridge(cfg: Cfg) {
       await checkSlack(loadConfig()).catch((e) => console.error(`slack check: ${e}`));
     } else if (it.type === "terminal" && typeof it.host === "string") { // Settings → Machines → Terminal, 2FA already checked by the Worker
       await locked(() => setTerminalHost(it.host, it.enabled === true));
-      await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: settingsView() }) });
+      after = it.seq; saveCursor();
+      await pushState({});
     } else if (it.type === "screen" && typeof it.host === "string") { // Settings → Machines → Remote screen, 2FA already checked by the Worker
       await setScreenHost(it.host, it.enabled === true);
-      await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: settingsView() }) });
+      after = it.seq; saveCursor();
+      await pushState({});
     } else if (it.type === "pr_refresh") {
       await refreshPrSnapshot(loadConfig(), { force: it.force === true }).catch((e) => console.error(`pr refresh: ${e}`));
       await pushPrs(true);
@@ -236,7 +246,8 @@ export function startCloudBridge(cfg: Cfg) {
       await pushStatus(true);
     } else if (it.type === "settings") {
       await locked(() => saveSettings(it.patch));
-      await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: settingsView() }) });
+      after = it.seq; saveCursor();
+      await pushState({});
     }
     after = it.seq; saveCursor();
   };

@@ -7,7 +7,7 @@ import { fieldHover, fieldLook } from "../ui/form-dialog";
 import { displayName } from "../identity";
 import { cliKey, cliLabel, MEDIA_DAYS, mediaDaysOf, patches } from "../hub";
 import { type Prefs, pickLang, THEME_PREFS, themeTitle } from "../state/prefs";
-import type { Settings } from "./settings-store";
+import { dropSaved, setDraft, type Settings } from "./settings-store";
 
 export function Chip(props: { label: string; on: boolean; onPress: () => void; testID?: string; accessibilityLabel?: string }) {
   return (
@@ -61,8 +61,18 @@ export function PrimaryBadge(props: { host: string }) {
   );
 }
 
-export function HostPriorityRows(props: { hosts: { host: string; priority: number; primary?: boolean }[]; save: (patch: Record<string, unknown>) => Promise<void>; row: (host: string, index: number, input: JSX.Element, primary: boolean) => JSX.Element; draft: Signal<Record<string, number>> }) {
-  const draft = props.draft;
+/** Discard and Save, beside the edits they act on. */
+export function DraftActions(props: { testID: string; saveID?: string; busy?: boolean; onDiscard: () => void; onSave: () => void }) {
+  return (
+    <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 6 }}>
+      <Button testID={`${props.testID}-discard`} size="sm" pill label={L("Discard", "放弃")} variant="ghost" disabled={props.busy} onPress={props.onDiscard} />
+      <Button testID={props.saveID ?? `${props.testID}-save`} size="sm" pill label={L("Save", "保存")} variant="primary" disabled={props.busy} onPress={props.onSave} />
+    </View>
+  );
+}
+
+export function HostPriorityRows(props: { hosts: { host: string; priority: number; primary?: boolean }[]; settings: Settings; row: (host: string, index: number, input: JSX.Element, primary: boolean) => JSX.Element }) {
+  const draft = props.settings.drafts.hostPriority;
   const busy = signal(false);
   const value = (h: { host: string; priority: number }) => draft()[h.host] ?? h.priority;
   const changed = () => Object.entries(draft()).filter(([host, v]) => props.hosts.find((h) => h.host === host)?.priority !== v);
@@ -70,13 +80,14 @@ export function HostPriorityRows(props: { hosts: { host: string; priority: numbe
     const table = Object.fromEntries(changed());
     if (!Object.keys(table).length || busy()) return;
     busy.set(true);
-    try { await props.save({ fleet: { host_priority: table } }); draft.set({}); } finally { busy.set(false); }
+    if (await props.settings.save({ fleet: { host_priority: table } })) dropSaved(draft, table);
+    busy.set(false);
   };
   return (
     <>
       <Each of={props.hosts}>
         {(h, i) => props.row(h().host, i(), (
-          <PriorityInput host={h().host} value={value(h())} onChange={(v) => draft.update((d) => ({ ...d, [h().host]: v }))} />
+          <PriorityInput host={h().host} value={value(h())} onChange={(v) => setDraft(draft, h().host, v, h().priority)} />
         ), !!h().primary)}
       </Each>
       <If when={changed().length > 0}>
@@ -91,53 +102,56 @@ export function HostPriorityRows(props: { hosts: { host: string; priority: numbe
 
 export type HostRow = { host: string; priority: number; primary?: boolean; tags?: string[]; caps?: string[] };
 /** What a machine can do, as the scheduler sees it: its OS plus every tag it reported (detected or the owner's). */
-export const hostAbilities = (h: HostRow) => (h.caps ?? []).filter((c) => !/^(host|arch|cli):/.test(c)).map((c) => c.replace(/^os:/, ""));
+export const hostAbilities = (h: HostRow) => [...new Set((h.caps ?? []).filter((c) => !/^(host|arch|cli):/.test(c)).map((c) => c.replace(/^os:/, "")))];
 export const tagsText = (tags: string[] | undefined) => (tags ?? []).join(", ");
 export const tagsList = (text: string) => [...new Set(text.split(/[\s,]+/).map((t) => t.trim().toLowerCase()).filter(Boolean))];
 /** Machine tags: what each machine can do (Android emulator, iOS simulator, Windows guest, benchmarks…). Tasks name a tag in
- *  `requires`, so the scheduler only sends Android work to a machine tagged android. Edits stay a draft until Save. */
-export function HostTagRows(props: { hosts: HostRow[]; save: (patch: Record<string, unknown>) => Promise<void>; draft: Signal<Record<string, string>> }) {
-  const draft = props.draft;
-  const busy = signal(false);
-  const changed = () => Object.entries(draft()).filter(([host, v]) => tagsText(tagsList(v)) !== tagsText(props.hosts.find((h) => h.host === host)?.tags));
-  const commit = async () => {
-    const table = Object.fromEntries(changed().map(([h, v]) => [h, tagsList(v)]));
-    if (!Object.keys(table).length || busy()) return;
-    busy.set(true);
-    try { await props.save({ fleet: { host_tags: table } }); draft.set({}); } finally { busy.set(false); }
+ *  `requires`, so the scheduler only sends Android work to a machine tagged android. Edits stay a draft until Save, which
+ *  sits in the row being edited: with several machines the end of the list is out of sight. */
+export function HostTagRows(props: { hosts: HostRow[]; settings: Settings }) {
+  const draft = props.settings.drafts.hostTags;
+  const saving = signal<string[]>([]);
+  const changed = (h: HostRow) => draft()[h.host] !== undefined && tagsText(tagsList(draft()[h.host])) !== tagsText(h.tags);
+  const commit = async (h: HostRow) => {
+    const { host } = h;
+    if (!changed(h) || saving().includes(host)) return;
+    const text = draft()[host];
+    saving.update((s) => [...s, host]);
+    if (await props.settings.save({ fleet: { host_tags: { [host]: tagsList(text) } } })) dropSaved(draft, { [host]: text });
+    saving.update((s) => s.filter((x) => x !== host));
   };
   return (
-    <>
-      <Each of={props.hosts}>
-        {(h, i) => (
-          <View testID={`tags-row-${h().host}`} style={{ gap: 8, paddingHorizontal: 14, paddingVertical: 11, borderTopWidth: i() === 0 ? 0 : 1, borderColor: colors.border }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <Text style={{ fontSize: 14.5, color: colors.text, marginRight: 4 }}>{h().host}</Text>
-              <Each of={hostAbilities(h())}>{(t) => <Badge label={t()} variant="neutral" size="sm" />}</Each>
-            </View>
+    <Each of={props.hosts} key={(h) => h.host}>
+      {(h, i) => (
+        <View testID={`tags-row-${h().host}`} style={{ gap: 8, paddingHorizontal: 14, paddingVertical: 11, borderTopWidth: i() === 0 ? 0 : 1, borderColor: colors.border }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <Text style={{ fontSize: 14.5, color: colors.text, marginRight: 4 }}>{h().host}</Text>
+            <Each of={hostAbilities(h())}>{(t) => <Badge label={t()} variant="neutral" size="sm" />}</Each>
+          </View>
+          <View style={{ flexDirection: touch ? "column" : "row", gap: 8 }}>
             <Input
               autoComplete="off"
               autoCorrect={false}
               testID={`tags-${h().host}`}
               accessibilityLabel={L(`Tags of ${h().host}`, `${h().host} 的标签`)}
               value={draft()[h().host] ?? tagsText(h().tags)}
-              onChange={({ value }) => draft.update((d) => ({ ...d, [h().host]: value }))}
+              onChange={({ value }) => setDraft(draft, h().host, value, tagsText(h().tags))}
+              submitBehavior="submit"
+              onSubmit={() => void commit(h())}
               placeholder={L("e.g. android, bench, windows-vm", "例如：android, bench, windows-vm")}
               class="placeholder:text-faint"
               hoverStyle={fieldHover()}
               focusStyle={fieldFocus()}
-              style={{ ...fieldLook(), height: size.field, fontSize: controlFont }}
+              style={{ ...fieldLook(), ...(touch ? {} : { flex: 1, minWidth: 0 }), height: size.field, fontSize: controlFont }}
             />
+            <If when={changed(h())}>
+              <DraftActions testID={`tags-${h().host}`} busy={saving().includes(h().host)} onSave={() => void commit(h())}
+                onDiscard={() => setDraft(draft, h().host, "", "")} />
+            </If>
           </View>
-        )}
-      </Each>
-      <If when={changed().length > 0}>
-        <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, paddingHorizontal: 16, paddingVertical: 12 }}>
-          <Button testID="tags-reset" label={L("Discard", "放弃")} variant="ghost" disabled={busy()} onPress={() => draft.set({})} />
-          <Button testID="tags-save" label={L("Save", "保存")} variant="primary" disabled={busy()} onPress={commit} />
         </View>
-      </If>
-    </>
+      )}
+    </Each>
   );
 }
 export const TAGS_HINT = () => L(

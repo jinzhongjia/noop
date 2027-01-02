@@ -2,7 +2,7 @@ import { relaxablePins } from "./pins";
 import { usageHeartbeat } from "./telemetry";import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";import { type Cfg, HOME_DIR, P, _commitPush, _pull, claim, guardMemory, heartbeat, hostCaps, hostAllowsCli, hostName, journal, list, loadConfig, locked, lastSeen, matches, newTask, now, onlineHosts, onlineWorkers, pickTask, exclusiveRunning, benchSlots, benchTasks, readDoc, which, workerDisabled, writeDoc } from "./core";
 import { applyApprovedConfig, expireConfigCards, isConfigCard, proposeModelConfig, proposeWorkDirs } from "./model-proposal";import { amendDecision, closeDecision, IGNORE, ignoreDecision, overrideJudge, recentJudgeIds, routeDecision, isWithdrawn, judge, tellWithdrawn, tryDirectAction, type DirectActionResult } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
-import { startScopes } from "./scope";import { reapTaskTmp } from "./tasktmp";import { agentProcs } from "./runner";import { maybeCompactMemory, writeRules } from "./rules";import { CHECKED_FALLBACK_MIN, tooManyWakes } from "./waits";import { leaseHeld, recoverLease, resetAgents } from "./bench";import { allowedParallel, canRunHeavy, ensureDisk, heldForOwner, openTaskIds, pressureOf, sample, settling } from "./resources";
+import { startScopes } from "./scope";import { describeLeftovers, reapLeftovers, taskClosed } from "./leftovers";import { reapTaskTmp } from "./tasktmp";import { agentProcs } from "./runner";import { maybeCompactMemory, writeRules } from "./rules";import { CHECKED_FALLBACK_MIN, tooManyWakes } from "./waits";import { leaseHeld, recoverLease, resetAgents } from "./bench";import { allowedParallel, canRunHeavy, ensureDisk, heldForOwner, openTaskIds, pressureOf, sample, settling } from "./resources";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { bridgeRestart, stayAwake } from "./awake";
@@ -289,7 +289,8 @@ export function wakeParents(host: string, ready = new Set<string>()) {
       if (meta.wake_at && Date.parse(meta.wake_at) > Date.now() && !ready.has(meta.id)) continue;
       // A CI wait with a wait_check is watched by the daemon for free; waking an agent only to see "still pending" burns a
       // slot and a wake. Until its check changes, the timer is just a fallback (CHECKED_FALLBACK_MIN after parking).
-      if (!ready.has(meta.id) && meta.wait_check && meta.wait_kind !== "human") {
+      const setTime = meta.wait_reason === "time" && meta.wait_kind === "event"; // it named the time to go on (waitMeta)
+      if (!ready.has(meta.id) && meta.wait_check && meta.wait_kind !== "human" && !setTime) {
         const fallback = (Date.parse(meta.parked_at || meta.waiting_since || "") || 0) + CHECKED_FALLBACK_MIN * 60_000;
         if (fallback > Date.now()) { writeDoc(p, { ...meta, wake_at: new Date(fallback).toISOString() }, body); continue; }
       }
@@ -302,8 +303,8 @@ export function wakeParents(host: string, ready = new Set<string>()) {
         journal(host, L(`⏰ ${meta.id} retired: ${newer} waits on the same ${meta.waiting_on}`, `⏰ ${meta.id} 已退役：${newer} 在等同一件事 ${meta.waiting_on}`));
         continue;
       }
-      // Only wakes in a row without progress count toward parking it as blocked; a changed wait_check is progress and starts over.
-      const wakes = ready.has(meta.id) ? 0 : Number(meta.wakes ?? 0) + 1;
+      // Only wakes in a row without progress count toward parking it as blocked; a changed wait_check or a set time that came is progress and starts over.
+      const wakes = ready.has(meta.id) || setTime ? 0 : Number(meta.wakes ?? 0) + 1;
       if (tooManyWakes(wakes)) { // cycling without progress: stop waking it, tell the owner once what blocks it
         writeDoc(P("tasks", "blocked", `${meta.id}.md`), { ...meta, wake_at: undefined, wakes: String(wakes), status: "blocked", stuck_notified: "yes" },
           `${body}\nBlocked after ${wakes} wake-ups, still waiting on: ${meta.waiting_on ?? "?"}\n`);
@@ -480,7 +481,11 @@ export async function tick(cfg: Cfg, background = false) {
   const diskLow = sample(cfg).diskFreeGB < (cfg.resources?.disk_min_gb ?? 30);
   if (diskLow || !background) await ensureDisk(cfg, host, busyRepos, (t) => notify(t, cfg));
   const open = openTaskIds();
-  void reapTaskTmp((id) => open.has(id) || runningIds.has(id)); // a run being parked is in no folder for a moment
+  const inUse = (id: string) => open.has(id) || runningIds.has(id); // a run being parked is in no folder for a moment
+  void reapTaskTmp(inUse);
+  void reapLeftovers((id) => !inUse(id) && taskClosed(id)).then((ended) => {
+    if (ended.length) journal(host, `🧹 ended ${ended.length} processes that closed tasks left running (${describeLeftovers(ended)})`);
+  });
   const queuedNow = list(P("tasks", "inbox"), /^T-.*\.md$/).length;
   const jobs: Promise<void>[] = [];
   const tried = new Set<string>(); // ids whose claim failed this tick: the next pick skips them

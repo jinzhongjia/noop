@@ -20,8 +20,8 @@ export function waitKind(res: { wait_kind?: string; waiting_on?: string }): Wait
   return HUMAN.test(on) ? "human" : "ci";
 }
 
-/** What a parked task waits for, picked by the agent; `tools/fleet-metrics.py` in the hub counts hours by it. It never
- *  decides when a task wakes: that stays with `wait_kind`. */
+/** What a parked task waits for, picked by the agent; `tools/fleet-metrics.py` in the hub counts hours by it. When a
+ *  task wakes follows `wait_kind`, except for `time`: nothing outside will ever wake that one (`waitMeta`). */
 export const WAIT_REASONS = ["person", "machine", "ci", "task", "time"] as const;
 export type WaitReason = (typeof WAIT_REASONS)[number];
 /** The reason a result gave, or undefined when it is missing or not one of the five: the metrics count those apart
@@ -44,10 +44,42 @@ export const CHECKED_FALLBACK_MIN = 120;
 export const MAX_WAKES = 6;
 export const tooManyWakes = (wakes: number) => wakes > MAX_WAKES;
 
-/** A human wait has no deadline: it wakes only on an event (its wait_check changes, the owner answers or writes). */
-export function waitMeta(res: { wait_kind?: string; waiting_on?: string; wait_minutes?: number; wait_check?: string; wait_until?: string }, now = Date.now()) {
+/** A task that only ran out of its own time is queued again after this long. */
+export const RESUME_MIN = 5;
+
+/** Checks that exit 0 while the work still runs (its process is there, its file is not); any other exits 0 once its condition holds. */
+const WHILE_RUNNING = /^(?:(?:\S*\/)?(?:pgrep|ps|kill -0|systemctl (?:--user )?is-active)\b|(?:\S*\/)?(?:test|\[) ! -)/;
+const WATCHES_RUN = /\b(?:pgrep|ps|kill -0|is-active)\b|! (?:(?:\S*\/)?(?:test|\[) )?-/;
+const SHELL_WRAP = /\b(?:(?:ba|da|z|k|a)?sh\s+-[\w]*c|eval)\b|^(?:!\s+)?(?:\S*\/)?(?:env|command)\b/;
+/** The check had nothing left to wait for when its task parked, going by its baseline ("<exit code> <command>", cli.ts
+ *  `parkedWaitBase`): it will not change, so it must not hold the task. In doubt it is not over: no baseline (the check
+ *  timed out), wrapped/unknown shell invocations, or several commands of which one watches something that runs. */
+function checkIsOver(base: string | undefined): boolean {
+  const [, code, line] = base?.match(/^(-?\d+) ([\s\S]*)$/) ?? [];
+  if (code === undefined) return false;
+  const cmd = line.replace(/'[^']*'|"[^"]*"/g, "").replace(/\d*&?>+&?\s*\S+/g, "").replace(/\s+/g, " ").trim();
+  if (SHELL_WRAP.test(cmd)) return false;
+  if (/[|&;]/.test(cmd)) return code === "0" && !WATCHES_RUN.test(cmd);
+  const bare = cmd.replace(/^! /, "");
+  const zeroIsOver = WHILE_RUNNING.test(bare) === (bare !== cmd);
+  return (code === "0") === zeroIsOver;
+}
+
+type ParkedWait = { kind: WaitKind; wake_at: string | undefined; minutes: number; /** Goes on by the clock alone: its wait_check has nothing to tell. */ resumes?: true };
+
+/** A human wait has no deadline: it wakes only on an event (its wait_check changes, the owner answers or writes).
+ *  `base`: what wait_check returned when the task parked. */
+export function waitMeta(res: { wait_kind?: string; wait_reason?: unknown; waiting_on?: string; wait_minutes?: number; wait_check?: string; wait_until?: string }, now = Date.now(), base?: string): ParkedWait {
+  if (waitReason(res) === "time") { // nothing outside: agents call it event or human, and it then slept a day or for good (T-18175)
+    const wake = (kind: WaitKind, at: number) => ({ kind, wake_at: new Date(at).toISOString(), minutes: Math.round((at - now) / 60_000) });
+    const until = Date.parse(res.wait_until ?? "");
+    if (until > now) return wake("event", Math.min(until, now + 30 * 86_400_000));
+    if (!res.wait_check || checkIsOver(base)) return { ...wake("ci", now + RESUME_MIN * 60_000), resumes: true };
+    // its own background work: the check wakes it when that ends, the clock only if it never does. A date to come is a set time.
+    if (!/(?:\$\(|`)\s*(?:\/bin\/)?date\b/.test(res.wait_check)) return wake("ci", now + CHECKED_FALLBACK_MIN * 60_000);
+  }
   const kind = waitKind(res);
-  if (kind === "human") return { kind, wake_at: undefined as string | undefined, minutes: 0 };
+  if (kind === "human") return { kind, wake_at: undefined, minutes: 0 };
   if (kind === "event") {
     const until = Date.parse(res.wait_until ?? "");
     const at = until > now + 60 * 60_000 && until < now + 30 * 86_400_000 ? until : now + EVENT_FALLBACK_MIN * 60_000;

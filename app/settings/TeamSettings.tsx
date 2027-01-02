@@ -104,7 +104,7 @@ export function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; 
         </Scroll>
       </View>
     <Scroll style={{ flex: 1 }}>
-      <View style={{ width: "100%", maxWidth: 720, alignSelf: "center", gap: 28, paddingHorizontal: props.wide ? 36 : 16, paddingTop: props.wide ? 28 : 18, paddingBottom: 48 }}>
+      <View style={{ width: "100%", maxWidth: 720, alignSelf: "center", gap: 28, paddingHorizontal: props.wide ? 36 : 16, paddingTop: props.wide ? 28 : 18, paddingBottom: 76 }}>
         <If when={error()}>
           <Text testID="settings-note" style={{ alignSelf: "flex-end", fontSize: 13.5, color: error() ? colors.danger : colors.up }}>{error()}</Text>
         </If>
@@ -203,10 +203,10 @@ export function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; 
               </Group>
               <If when={(e().hosts ?? []).length > 0}>
               <Group title={L("Machine tags", "机器标签")} hint={TAGS_HINT()}>
-                <HostTagRows hosts={e().hosts ?? []} save={save} draft={props.settings.drafts.hostTags} />
+                <HostTagRows hosts={e().hosts ?? []} settings={props.settings} />
               </Group>
               <Group title={L("Machine priority", "机器优先级")} hint={PRIORITY_HINT()}>
-                <HostPriorityRows hosts={e().hosts ?? []} save={save} draft={props.settings.drafts.hostPriority} row={(host, _i, input, primary) => (
+                <HostPriorityRows hosts={e().hosts ?? []} settings={props.settings} row={(host, _i, input, primary) => (
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 11 }}>
                     <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
                       <Text style={{ flexShrink: 1, fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{host}</Text>

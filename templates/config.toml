@@ -22,6 +22,7 @@ caps = []                             # extra capability tags, e.g. ["gpu", "doc
 [resources]
 work_dirs = ["~/work"]                # where repo target/ and node_modules/ live (Codex may write there too)
 # workspace_dir = "~/.noop/work"      # every task's own worktree and scratch; delete it to clear all of Noop's copies
+# scratch_closed_task_days = 1        # idle days before a finished or cancelled task's folders there are removed (unpushed work is saved to ~/.noop/scratch-archive)
 # repo_cache_dir = "~/.noop/repos"    # local bare mirrors for owner/repo tasks; never reaped with scratch worktrees
 # auto_clone = true                   # clone owner/repo into the bare cache and make a worktree when no local checkout exists
 # cargo_cache_dir = "~/.noop/cache/cargo"  # shared per-repo Cargo target slots, kept across tasks

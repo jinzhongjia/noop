@@ -203,6 +203,34 @@ test("2fa status counts bound and unbound tokens", async () => {
   expect((await t.raw("root-token", "/api/host/2fa")).body.dpop).toMatchObject({ mode: "warn", bound: 2, unbound: 1 });
 });
 
+test("2fa status reports live owner allow-list and mail readiness without leaking SMTP secrets", async () => {
+  const none = makeHub({ HUB_OWNER_EMAIL: "" });
+  const rNone = (await none.raw("root-token", "/api/host/2fa")).body;
+  expect(rNone.owners).toEqual([]);
+  expect(rNone.mail).toBe(false);
+
+  const normalized = makeHub({ HUB_OWNER_EMAIL: " Owner@Example.com , second@example.com " });
+  const rNorm = (await normalized.raw("root-token", "/api/host/2fa")).body;
+  expect(rNorm.owners).toEqual(["owner@example.com", "second@example.com"]);
+  expect(rNorm.mail).toBe(false);
+
+  const smtp = makeHub({
+    HUB_SMTP: JSON.stringify({ host: "smtp.secret.example", port: 465, secure: true, user: "u-secret", pass: "p-secret", from: "noop@example.com" }),
+  });
+  const rSmtp = (await smtp.raw("root-token", "/api/host/2fa")).body;
+  expect(rSmtp.owners).toEqual(["owner@example.com"]);
+  expect(rSmtp.mail).toBe(true);
+  const rawSmtp = JSON.stringify(rSmtp);
+  expect(rawSmtp).not.toContain("smtp.secret.example");
+  expect(rawSmtp).not.toContain("u-secret");
+  expect(rawSmtp).not.toContain("p-secret");
+
+  const cf = makeHub({ EMAIL: { send: async () => {} }, HUB_MAIL_FROM: "noop@mail.example.com" });
+  const rCf = (await cf.raw("root-token", "/api/host/2fa")).body;
+  expect(rCf.mail).toBe(true);
+  expect(JSON.stringify(rCf)).not.toContain("noop@mail.example.com");
+});
+
 test("WebSocket upgrades are checked at the handshake with htm GET", async () => {
   const t = makeHub(), k = await newKey(), tok = await t.join(k);
   for (const path of ["/api/host/stream", "/api/term/host"]) {

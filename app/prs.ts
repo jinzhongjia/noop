@@ -129,6 +129,8 @@ export type PrItem = {
   /** Chronological summary of how Noop reviewed, verified or fixed this PR ("经过"). */
   story?: PrStoryItem[];
   decisionId?: string;
+  /** The owner's answer to a decision card that the approval of this very commit rests on. */
+  ownerAccepted?: { id: string; at: string };
   involvesMe: boolean;
 };
 

@@ -1,8 +1,8 @@
 // Resource governor: telemetry, adaptive parallelism, per-agent CPU budgets, automatic disk cleanup.
 // Everything here is deterministic code — agents never decide to delete things on their own.
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { spawnBounded } from "./spawn";
 import { writeFileAtomic } from "./integrity";
 import { $ } from "bun";
@@ -251,10 +251,13 @@ function macSteps(staleDays: number, rm: (p: string) => Promise<number>): Step[]
   ];
 }
 
+/** Whether a repo in use is this dir or inside it. Task files name repos with either slash on Windows. */
+const holdsBusy = (dir: string, busy: Set<string>) => [...busy].some((b) => resolve(b) === resolve(dir) || resolve(b).startsWith(resolve(dir) + sep));
+
 function cleanupSteps(cfg: Cfg, busyRepos: Set<string>): Step[] {
   const staleDays = cfg.resources?.stale_repo_days ?? 7;
   const rm = async (p: string) => { const s = await sizeOf(p); rmSync(p, { recursive: true, force: true }); return s; };
-  const repos = () => workRepos(cfg).filter((r) => ![...busyRepos].some((b) => b === r || b.startsWith(r + "/")));
+  const repos = () => workRepos(cfg).filter((r) => !holdsBusy(r, busyRepos));
   return [
     { name: "scratch checkouts of closed tasks", run: async () => (await reapScratch(cfg, busyRepos, true)).bytes },
     { name: "stale Cargo build cache slots", run: async () => {
@@ -312,15 +315,17 @@ function cleanupSteps(cfg: Cfg, busyRepos: Set<string>): Step[] {
 
 // ------------------------------------------------------------------ agent scratch checkouts / worktrees
 // Agents put one checkout or `git worktree` per task under ~/.noop/work (formerly ~/.agent-hub/work); nothing ever removed them, so a busy
-// host collected 1000+ directories. Reap the ones whose task is closed; loose files and uncommitted edits go after
-// resources.scratch_stale_days (default 3) idle days, unpushed commits never (a branch whose PR is merged or closed is
-// not unpushed: GitHub keeps it).
+// host collected 1000+ directories. Everything named after a closed task goes once it has idled for
+// resources.scratch_closed_task_days (default 1). Commits no remote has and uncommitted edits are first saved as a git
+// bundle in <home>/scratch-archive (`archiveWork`); a dir that cannot be saved stays. Dirs without a task id are kept
+// unless they are clean, pushed checkouts idle for resources.scratch_idle_days (default 7).
 
 /** Task ids a scratch dir name refers to: "t10829-prof", "gf-10648", "nsh-T-H0057" → T-10829, T-10648, T-H0057. */
 export function taskIdsInName(name: string): string[] {
   const out = new Set<string>();
   for (const m of name.matchAll(/(?:^|[^a-z0-9])t-?([a-z]?\d{3,})(?![0-9])/gi)) out.add(`T-${m[1].toUpperCase()}`);
-  for (const m of name.matchAll(/(?:^|[-_])(\d{4,5})(?![0-9])/g)) out.add(`T-${m[1]}`);
+  const undated = name.replace(/(?<![a-z0-9])20\d\d-\d\d-\d\d(?!\d)/gi, ""); // a date is not task 2026
+  for (const m of undated.matchAll(/(?:^|[-_])(\d{4,5})(?![0-9])/g)) out.add(`T-${m[1]}`);
   return [...out];
 }
 
@@ -333,6 +338,10 @@ export function openTaskIds(): Set<string> {
   }
   return ids;
 }
+
+/** Whether the hub has this task as finished, cancelled or failed. Not the same as "not open": a number that is no task,
+ *  or a hub folder that is missing for a moment, must not make a dir look finished. */
+const closedTask = (id: string) => ["done", "failed", "rejected"].some((st) => existsSync(P("tasks", st, `${id}.md`)));
 
 const ageDaysMs = (ms: number) => ms ? (Date.now() - ms) / 864e5 : Infinity;
 
@@ -348,23 +357,28 @@ function scratchIdleDays(dir: string): number {
 export type ScratchWork = false | "files" | "commits";
 async function holdsUnpushedWork(dir: string): Promise<ScratchWork> {
   // any checkout inside (a wrapper's repo/, an untracked clone in a checkout) with commits no remote has keeps it all
-  for (const sub of (await scratchTree(dir)).checkouts) if (await gitWork(sub) === "commits") return "commits";
+  const tree = await scratchTree(dir);
+  if (tree.cut || tree.bare.length) return "commits";
+  for (const sub of tree.checkouts) if (await gitWork(sub) === "commits") return "commits";
   if (!existsSync(join(dir, ".git"))) return "files";
   return gitWork(dir);
 }
 
-const SKIP_TREE = new Set(["node_modules", "target", ".git", "dist", "build"]);
-/** Nested git checkouts and the newest file mtime under a scratch dir (bounded walk; build outputs skipped).
- *  The newest mtime catches edits deep inside a dir whose top level looks idle. */
-export async function scratchTree(dir: string, maxDepth = 6, maxEntries = 50_000): Promise<{ checkouts: string[]; newestMs: number }> {
-  const out = { checkouts: [] as string[], newestMs: 0 };
+const SKIP_TREE = new Set(["node_modules", "target", ".git"]);
+const isBare = (d: string) => ["HEAD", "objects", "refs"].every((f) => existsSync(join(d, f)));
+/** Nested git checkouts, bare repos and the newest file mtime under a scratch dir (bounded walk, `cut` when it hit a
+ *  bound; build outputs skipped). The newest mtime catches edits deep inside a dir whose top level looks idle. */
+export async function scratchTree(dir: string, maxDepth = 20, maxEntries = 300_000): Promise<{ checkouts: string[]; bare: string[]; newestMs: number; cut: boolean }> {
+  const out = { checkouts: [] as string[], bare: [] as string[], newestMs: 0, cut: false };
   let seen = 0;
   const walk = async (d: string, depth: number) => {
+    if (depth > maxDepth) { out.cut = true; return; }
     let names: string[] = [];
-    try { names = readdirSync(d); } catch { return; }
+    try { names = readdirSync(d); } catch { out.cut = true; return; }
+    if (names.includes("HEAD") && isBare(d) && (await spawnBounded(["git", "--git-dir", d, "rev-parse"], { timeoutMs: 5000 })).code === 0) out.bare.push(d);
     let batch = 0;
     for (const name of names) {
-      if (++seen > maxEntries) return;
+      if (++seen > maxEntries) { out.cut = true; return; }
       if (++batch % 500 === 0) await Bun.sleep(0); // yield to the event loop between chunks of a huge tree
       const p = join(d, name);
       let st; try { st = lstatSync(p); } catch { continue; }
@@ -372,7 +386,7 @@ export async function scratchTree(dir: string, maxDepth = 6, maxEntries = 50_000
       out.newestMs = Math.max(out.newestMs, st.mtimeMs);
       if (!st.isDirectory()) continue;
       if (existsSync(join(p, ".git"))) out.checkouts.push(p);
-      if (depth < maxDepth) await walk(p, depth + 1);
+      await walk(p, depth + 1);
     }
   };
   await walk(dir, 1);
@@ -426,10 +440,17 @@ const ghPrHeads: PrHeads = async (dir, branch) => {
 async function onFinishedPr(dir: string, branch: string, prHeads: PrHeads): Promise<boolean> {
   for (const [, oid] of await prHeads(dir, branch).catch(() => [] as [string, string][])) {
     if (!/^[0-9a-f]{40}$/.test(oid)) continue;
-    const r = await $`git -C ${dir} merge-base --is-ancestor ${branch} ${oid}`.quiet().nothrow();
+    const r = await $`git -C ${dir} merge-base --is-ancestor ${`refs/heads/${branch}`} ${oid}`.quiet().nothrow();
     if (r.exitCode === 0) return true;
   }
   return false;
+}
+
+/** A `git worktree`: its branches and stashes live in the main repo. A submodule has a .git file too, but its own repo. */
+async function linkedWorktree(dir: string): Promise<boolean> {
+  if (lstatSync(join(dir, ".git")).isDirectory()) return false;
+  const [own, common] = (await $`git -C ${dir} rev-parse --git-dir --git-common-dir`.quiet()).stdout.toString().trim().split("\n").map((p) => resolve(dir, p));
+  return own !== common;
 }
 
 /** Local branches (or "HEAD" when detached) holding commits no remote has. A worktree only owns its HEAD. */
@@ -438,13 +459,14 @@ async function unpushedBranches(dir: string): Promise<string[] | null> {
     const r = await $`git -C ${dir} log --oneline -1 ${ref} --not --remotes`.quiet().nothrow();
     return r.exitCode !== 0 ? null : !!r.stdout.toString().trim();
   };
-  const cur = (await $`git -C ${dir} symbolic-ref --quiet --short HEAD`.quiet().nothrow()).stdout.toString().trim();
-  const refs = lstatSync(join(dir, ".git")).isDirectory()
-    ? (await $`git -C ${dir} for-each-ref ${"--format=%(refname:short)"} refs/heads`.quiet().nothrow()).stdout.toString().split("\n").filter(Boolean)
+  const cur = (await $`git -C ${dir} symbolic-ref --quiet HEAD`.quiet().nothrow()).stdout.toString().trim().replace(/^refs\/heads\//, "");
+  const born = (await $`git -C ${dir} rev-parse --verify --quiet HEAD`.quiet().nothrow()).exitCode === 0;
+  const refs = !await linkedWorktree(dir).catch(() => true)
+    ? (await $`git -C ${dir} for-each-ref ${"--format=%(refname:lstrip=2)"} refs/heads`.quiet().nothrow()).stdout.toString().split("\n").filter(Boolean)
     : [];
   const out = new Set<string>();
-  for (const ref of ["HEAD", ...refs]) {
-    const has = await ok(ref);
+  for (const ref of [...(born || !cur ? ["HEAD"] : []), ...refs]) { // "git init" alone has a branch name but no commit
+    const has = await ok(ref === "HEAD" ? ref : `refs/heads/${ref}`);
     if (has === null) return null;
     if (has) out.add(ref === "HEAD" ? cur || "HEAD" : ref);
   }
@@ -505,12 +527,24 @@ export async function fetchedOnlyHeads(dir: string): Promise<Set<string> | null>
   return new Set(fetched.filter((m) => remotes.has(fetchUrl(/^(\.|\/)/.test(m[3]) ? resolve(dir, m[3]) : m[3]))).map((m) => m[1]));
 }
 
+/** A submodule standing on the commit its parent repo records (often a tag no remote branch contains): upstream has it,
+ *  unless the parent's own record is an unpushed commit. */
+async function atRecordedSubmodule(dir: string): Promise<boolean> {
+  const top = (await $`git -C ${dir} rev-parse --show-superproject-working-tree HEAD`.quiet().nothrow()).stdout.toString().trim().split("\n");
+  if (top.length !== 2) return false;
+  const rel = relative(realpathSync(top[0]), realpathSync(dir)).replaceAll("\\", "/");
+  const local = await $`git -C ${top[0]} rev-list -1 HEAD --not --remotes -- ${rel}`.quiet().nothrow();
+  if (local.exitCode !== 0 || local.stdout.toString().trim()) return false;
+  return (await $`git -C ${top[0]} rev-parse ${`HEAD:${rel}`}`.quiet().nothrow()).stdout.toString().trim() === top[1];
+}
+
 export async function gitWork(dir: string, prHeads: PrHeads = ghPrHeads): Promise<ScratchWork> {
   if (brokenWorktree(dir)) return "files";
   const branches = await unpushedBranches(dir);
   if (branches === null) return "commits"; // can't tell: treat as commits, keep it
   let moved: Set<string> | null | undefined;
   for (const b of branches) {
+    if (b === "HEAD" && await atRecordedSubmodule(dir)) continue;
     // Squash-merged PRs leave their commits on no remote once the head branch is deleted; they are not lost work.
     if (b !== "HEAD" && await onFinishedPr(dir, b, prHeads)) continue;
     // A checkout that never made a commit holds none of its own: the detached HEAD, or a branch whose tip HEAD stood
@@ -520,10 +554,131 @@ export async function gitWork(dir: string, prHeads: PrHeads = ghPrHeads): Promis
     const tip = (await $`git -C ${dir} rev-parse --verify --quiet ${b === "HEAD" ? "HEAD" : `refs/heads/${b}`}`.quiet().nothrow()).stdout.toString().trim();
     if (!moved.has(tip)) return "commits";
   }
-  const st = await $`git -C ${dir} status --porcelain --untracked-files=normal`.quiet().nothrow();
+  // a plain `git status` rewrites the index, which touches .git: every pass then made a clone look just used, so no clone ever went
+  const st = await $`git --no-optional-locks -C ${dir} status --porcelain --untracked-files=normal`.quiet().nothrow();
   if (st.exitCode !== 0) return "commits"; // can't tell: keep it
   if (st.stdout.toString().split("\n").some((l) => l.trim() && !/^\?\? (target|node_modules|dist|build)\/?$/.test(l.trim()))) return "files";
   return false;
+}
+
+/** Whether a repo here is the main repo of a linked worktree elsewhere, or lends its objects to a clone in or one level under
+ *  another dir of the scratch roots (`git clone --shared`): removing it would break that one, which may belong to an open task. It goes in a later pass. */
+export async function usedElsewhere(dir: string, roots = [dirname(dir)]): Promise<boolean> {
+  const real = realpathSync(dir) + sep, tree = await scratchTree(dir);
+  for (const repo of [join(dir, ".git"), ...tree.checkouts.map((c) => join(c, ".git")), ...tree.bare]) {
+    const wts = join(repo, "worktrees");
+    if (!existsSync(wts)) continue;
+    for (const w of readdirSync(wts)) {
+      try {
+        const at = resolve(join(wts, w), readFileSync(join(wts, w, "gitdir"), "utf8").trim());
+        if (existsSync(at) && !realpathSync(at).startsWith(real)) return true;
+      } catch { /* a half-removed entry points at nothing */ }
+    }
+  }
+  const subdirs = (d: string) => { try { return readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => join(d, e.name)); } catch { return []; } };
+  const others = roots.flatMap(subdirs).filter((d) => d !== dir);
+  return others.flatMap((d) => existsSync(join(d, ".git")) ? [d] : [d, ...subdirs(d)]).some((d) => {
+    const info = join(d, ".git", "objects", "info", "alternates");
+    return existsSync(info) && readFileSync(info, "utf8").split("\n").some((l) => { try { return l.trim() !== "" && realpathSync(l.trim()).startsWith(real); } catch { return false; } });
+  });
+}
+
+export const scratchArchive = () => join(homeDir(), "scratch-archive");
+const ARCHIVE_MAX = 200e6, SNAPSHOT_FILE_MAX = 1e6, SNAPSHOT_MAX = 20e6;
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/** Commits the uncommitted state of a checkout (edits, and new files up to 1 MB each and 20 MB together that are not
+ *  ignored) on top of HEAD, if any, without touching its index, branches or files. Null when nothing differs. */
+async function snapshot(dir: string): Promise<string | null> {
+  const index = resolve(dir, (await $`git -C ${dir} rev-parse --git-path index`.quiet()).stdout.toString().trim());
+  const at = mkdtempSync(join(tmpdir(), "noop-snapshot-")), tmp = join(at, "index"); // not in .git: that would count as use
+  const env = { ...process.env, GIT_INDEX_FILE: tmp, GIT_NO_LAZY_FETCH: "1" };
+  const born = (await $`git -C ${dir} rev-parse --verify --quiet HEAD`.quiet().nothrow()).exitCode === 0;
+  try {
+    if (existsSync(index)) copyFileSync(index, tmp);
+    await $`git -C ${dir} add -u`.env(env).quiet();
+    let total = 0;
+    const added = (await $`git -C ${dir} ls-files -o -z --exclude-standard`.env(env).quiet()).stdout.toString().split("\0").filter((f) => {
+      if (!f || f.endsWith("/") || /(^|\/)node_modules\/|^(target|dist|build)\//.test(f)) return false; // "x/" is a nested checkout
+      const size = lstatSync(join(dir, f)).size;
+      if (size > SNAPSHOT_FILE_MAX || total + size > SNAPSHOT_MAX) return false;
+      total += size;
+      return true;
+    });
+    if (added.length) await $`git -C ${dir} update-index --add -z --stdin < ${Buffer.from(added.join("\0") + "\0")}`.env(env).quiet();
+    const tree = (await $`git -C ${dir} write-tree`.env(env).quiet()).stdout.toString().trim();
+    const before = born ? (await $`git -C ${dir} rev-parse ${"HEAD^{tree}"}`.quiet()).stdout.toString().trim() : EMPTY_TREE;
+    if (tree === before) return null;
+    return (await $`git -C ${dir} -c user.name=Noop -c user.email=noop@localhost commit-tree ${tree} ${born ? ["-p", "HEAD"] : []} -m ${"Uncommitted work"}`.env(env).quiet()).stdout.toString().trim();
+  } finally { rmSync(at, { recursive: true, force: true }); }
+}
+
+/** Commits a bundle may leave out because a fresh clone, or a fetch by hash, gets them from the remote: each remote's
+ *  default branch and where a shallow clone was cut. Not every remote-tracking ref: its branch may be deleted by now. */
+async function upstreamCommits(repo: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const remote of (await $`git -C ${repo} remote`.quiet()).stdout.toString().split("\n").filter(Boolean))
+    for (const b of ["HEAD", "main", "master"]) {
+      const at = await $`git -C ${repo} rev-parse --verify --quiet ${`refs/remotes/${remote}/${b}^{commit}`}`.quiet().nothrow();
+      if (at.exitCode === 0) out.push(at.stdout.toString().trim());
+    }
+  if (!out.length) out.push(...(await $`git -C ${repo} for-each-ref ${"--format=%(objectname)"} refs/remotes`.quiet()).stdout.toString().split("\n").filter(Boolean));
+  const shallow = resolve(repo, (await $`git -C ${repo} rev-parse --git-path shallow`.quiet()).stdout.toString().trim());
+  if (existsSync(shallow)) out.push(...readFileSync(shallow, "utf8").split("\n").filter(Boolean));
+  return [...new Set(out)];
+}
+
+/** Saves what the repos in a scratch dir hold that no remote has, one small bundle per repo, so the dir can go.
+ *  Restore: `git fetch <file>.bundle 'refs/*:refs/restored/*'` (add HEAD for a detached one) in a clone of the repo; if
+ *  it lacks a prerequisite commit, `git fetch origin <commit>` first. Throws, leaving no bundle, when something could
+ *  not be saved; the caller then keeps the dir. Logs and other plain files are not saved. */
+export async function archiveWork(dir: string, to = scratchArchive(), prHeads: PrHeads = ghPrHeads): Promise<string[]> {
+  const files: string[] = [];
+  const tree = await scratchTree(dir);
+  if (tree.cut) throw new Error(`${dir} is too big to look through`);
+  try {
+    for (const c of new Set([dir, ...tree.checkouts, ...tree.bare])) {
+      const bare = tree.bare.includes(c);
+      if (!bare && (!existsSync(join(c, ".git")) || brokenWorktree(c))) continue;
+      const refs: string[] = [], loose: string[] = [];
+      if (bare) refs.push(...(await $`git -C ${c} for-each-ref ${"--format=%(refname)"} refs/heads`.quiet()).stdout.toString().split("\n").filter(Boolean));
+      else {
+        if (await gitWork(c, prHeads) === "commits") {
+          const branches = await unpushedBranches(c);
+          if (!branches) throw new Error(`cannot read ${c}`);
+          refs.push(...branches.map((b) => b === "HEAD" ? b : `refs/heads/${b}`));
+        }
+        const files = (await $`git -C ${c} rev-parse --is-inside-work-tree`.quiet().nothrow()).stdout.toString().trim() === "true"; // not a .git file naming a bare repo
+        const snap = files ? await snapshot(c) : null;
+        if (snap) loose.push(snap);
+      }
+      // a linked worktree shares its stashes with the main repo, which stays or is saved itself
+      if (bare || !await linkedWorktree(c)) loose.push(...(await $`git -C ${c} log -g --format=%H refs/stash --`.quiet().nothrow()).stdout.toString().split("\n").filter(Boolean));
+      const not = (await upstreamCommits(c)).map((h) => `^${h}`);
+      const wanted: string[] = [];
+      for (const ref of refs) if ((await $`git -C ${c} rev-list -1 ${ref} ${not}`.quiet()).stdout.toString().trim()) wanted.push(ref);
+      if (!wanted.length && !loose.length) continue;
+      if (!not.length) { // everything goes in: do not pack gigabytes on every pass only to find that out
+        const kb = (await $`git -C ${c} count-objects -v`.quiet()).stdout.toString().match(/^size-pack: (\d+)/m);
+        if (Number(kb?.[1] ?? 0) * 1024 > ARCHIVE_MAX) throw new Error(`${c} is too big to keep`);
+      }
+      const name = relative(dirname(dir), c).replace(/[^\w.-]+/g, "_").slice(-150);
+      const temp = loose.map((_, i) => `refs/noop/uncommitted-${i}-${Bun.hash(c).toString(36)}`); // a bundle only takes named refs
+      mkdirSync(to, { recursive: true });
+      // time and path hash: two repos never share a file
+      const file = join(to, `${new Date().toISOString().slice(0, 19).replaceAll(":", "")}-${Bun.hash(c).toString(36).slice(0, 6)}-${name}.bundle`);
+      files.push(file);
+      try {
+        for (const [i, ref] of temp.entries()) await $`git -C ${c} update-ref ${ref} ${loose[i]}`.quiet();
+        // a partial clone may have to fetch a missing object; the limit keeps a dead network from holding the daemon tick
+        const p = await spawnBounded(["git", "-C", c, "bundle", "create", file, ...wanted, ...temp, ...not],
+          { timeoutMs: 30_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+        if (p.code !== 0 || p.timedOut) throw new Error(`cannot bundle ${c}: ${(p.err || (p.timedOut ? "timed out" : "")).trim()}`);
+      } finally { for (const ref of temp) await $`git -C ${c} update-ref -d ${ref}`.quiet().nothrow(); }
+      if (statSync(file).size > ARCHIVE_MAX) throw new Error(`${file} is too big to keep`);
+    }
+  } catch (e) { for (const f of files) rmSync(f, { force: true }); throw e; }
+  return files;
 }
 
 /** Removes a scratch dir; a linked worktree is unregistered from its main repo too. Returns bytes freed. */
@@ -545,22 +700,30 @@ async function removeScratch(dir: string): Promise<number> {
 
 export type ScratchVerdict = "keep-open-task" | "keep-busy" | "keep-recent" | "keep-work" | "remove";
 
-/** Decide one scratch dir. Pure over its inputs apart from the git probe, so the rules are testable. */
+/** Decide one scratch dir. Pure over its inputs apart from the git probe, so the rules are testable. A dir named after
+ *  closed tasks goes whatever it holds (the caller archives unpushed work first); it only has to be idle, its files
+ *  included. Any other dir must idle longer and hold nothing. */
 export async function judgeScratch(dir: string, o: { open: Set<string>; busy: Set<string>; idleDays: number; minIdleDays: number;
-  closedIdleDays: number; staleDays?: number; treeIdleDays?: (d: string) => number; hasWork?: (d: string) => Promise<ScratchWork | boolean> }): Promise<ScratchVerdict> {
+  closedIdleDays: number; closed?: (id: string) => boolean; treeIdleDays?: (d: string) => number; hasWork?: (d: string) => Promise<ScratchWork | boolean> }): Promise<ScratchVerdict> {
   const name = basename(dir);
-  if ([...o.busy].some((b) => b === dir || b.startsWith(dir + "/"))) return "keep-busy";
+  if (holdsBusy(dir, o.busy)) return "keep-busy";
   const ids = taskIdsInName(name);
   if (ids.some((id) => o.open.has(id))) return "keep-open-task";
-  // a dir named after a closed task goes after a short grace; an unnamed one (shared per-repo checkout) must idle longer
-  if (o.idleDays < (ids.length ? o.closedIdleDays : o.minIdleDays)) return "keep-recent";
-  const work = await (o.hasWork ?? holdsUnpushedWork)(dir);
-  if (!work) return "remove";
-  // Loose files and uncommitted edits of a task closed long ago are leftovers (logs, screenshots, throwaway apps,
-  // abandoned edits): keeping them forever left 800+ such dirs on one host. Commits no remote has are kept for good.
-  if (work === "files" && ids.length && o.idleDays >= (o.staleDays ?? 3)
-    && (o.treeIdleDays ? o.treeIdleDays(dir) : ageDaysMs((await scratchTree(dir)).newestMs)) >= (o.staleDays ?? 3)) return "remove";
-  return "keep-work";
+  const finished = ids.some(o.closed ?? closedTask);
+  // the medic's own dirs belong to no task, but nobody comes back to them either
+  const ours = finished || name.startsWith("medic-");
+  const idle = finished ? o.closedIdleDays : o.minIdleDays;
+  if (o.idleDays < idle) return "keep-recent";
+  if (!ours) return await (o.hasWork ?? holdsUnpushedWork)(dir) ? "keep-work" : "remove";
+  const treeDays = o.treeIdleDays ? o.treeIdleDays(dir) : ageDaysMs((await scratchTree(dir)).newestMs);
+  return treeDays < idle ? "keep-recent" : "remove";
+}
+
+/** Whether an open task's text names this dir, e.g. a follow-up told to reuse a finished task's build. */
+function namedByOpenTask(name: string, open: Set<string>): boolean {
+  return ["active", "waiting", "blocked", "inbox"].some((st) => [...open].some((id) => {
+    try { return readFileSync(P("tasks", st, `${id}.md`), "utf8").includes(name); } catch { return false; }
+  }));
 }
 
 /** Scratch roots: resources.scratch_dirs, default the workspace root ~/.noop/work plus the old ~/.agent-hub/work.
@@ -602,13 +765,16 @@ export async function reapScratch(cfg: Cfg, busyRepos: Set<string>, force = fals
       const st = lstatSync(dir);
       if (!st.isDirectory()) {
         // loose logs/screenshots/patches agents dropped at the root: kept forever, 760 files (2 GB) on one host
-        if (st.isFile() && ageDays(dir) >= (r.scratch_stale_days ?? 3)) { pass.bytes += st.size; rmSync(dir, { force: true }); pass.removed++; }
+        const ids = taskIdsInName(name);
+        const days = ids.some(closedTask) ? r.scratch_closed_task_days ?? 1 : r.scratch_stale_days ?? 3;
+        if (st.isFile() && !ids.some((id) => open.has(id)) && ageDays(dir) >= days && !namedByOpenTask(name, open)) { pass.bytes += st.size; rmSync(dir, { force: true }); pass.removed++; }
         else pass.kept++;
         continue;
       }
       const v = await judgeScratch(dir, { open, busy: busyRepos, idleDays: scratchIdleDays(dir),
-        minIdleDays: r.scratch_idle_days ?? 7, closedIdleDays: r.scratch_closed_task_days ?? 1, staleDays: r.scratch_stale_days ?? 3 });
-      if (v !== "remove") { pass.kept++; continue; }
+        minIdleDays: r.scratch_idle_days ?? 7, closedIdleDays: r.scratch_closed_task_days ?? 1 });
+      if (v !== "remove" || await usedElsewhere(dir, scratchRoots(cfg)) || namedByOpenTask(name, open)) { pass.kept++; continue; }
+      await archiveWork(dir); // throws when it cannot save something: the dir stays
       pass.bytes += await removeScratch(dir);
       pass.removed++;
     } catch { pass.kept++; }

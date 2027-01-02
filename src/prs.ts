@@ -362,6 +362,15 @@ export type OverridePrInput = {
   opId?: string;
 };
 
+/** Longer than anyone types into the field: what the owner writes reaches the agent whole. */
+const MAX_REASON = 4000;
+
+/** What an agent is told when the owner gave no reason; it must not take a guess for the owner's wish. */
+const noReasonNote = (accepted: PrItem["ownerAccepted"]) => `**No reason was written.**${accepted ? ` The owner accepted this same commit on ${accepted.id}, so the press may be a mistake.` : ""}
+
+- Points that are already written down and still open (the ledger, a review or a comment on the PR) are what to work on; the summary says that you took them from there.
+- With no such point, change nothing and post nothing on the PR. Ask the owner via \`needs_decision\` what to change, in one short card: say that no reason was written, and give "a mistake, restore the approval" as an option${accepted ? ", first" : ""}.`;
+
 export async function ownerOverridePr(
   cfg: Cfg,
   input: OverridePrInput,
@@ -369,7 +378,7 @@ export async function ownerOverridePr(
   const repo = String(input.repo ?? "").trim().toLowerCase();
   const number = Number(input.number);
   const targetStatus = input.status;
-  const reason = String(input.reason ?? "").trim().slice(0, 800);
+  const reason = String(input.reason ?? "").trim().slice(0, MAX_REASON);
   if (!repoOk(repo) || !Number.isInteger(number) || number <= 0 || (targetStatus !== "approved" && targetStatus !== "changes_requested")) {
     return { ok: false, error: L("Invalid override request.", "无效的状态改判参数。") };
   }
@@ -423,11 +432,12 @@ export async function ownerOverridePr(
     mkdirSync(P("reviews"), { recursive: true });
     if (!existsSync(fp)) writeFileSync(fp, `# ${prId}\n`);
     appendFileSync(fp, entryText);
-    journal(hostName(cfg), `🏷️ owner override ${prId} -> ${targetStatus}${reason ? `: ${reason.slice(0, 80)}` : ""}`);
+    journal(hostName(cfg), `🏷️ owner override ${prId} -> ${targetStatus}${reason ? `: ${reason.slice(0, 80)}` : targetStatus === "changes_requested" ? " (no reason written)" : ""}`);
     await _commitPush(`owner override ${prId}`).catch(() => {});
   });
 
   // Update cached item immediately
+  const accepted = snapshot.items.find((x) => x.id === prId && shaMatches(x.headSha, live.headRefOid))?.ownerAccepted;
   let staleCache = false;
   snapshot = {
     ...snapshot,
@@ -437,6 +447,7 @@ export async function ownerOverridePr(
       if (!shaMatches(x.headSha, live.headRefOid)) { staleCache = true; return x; }
       return {
         ...x,
+        ownerAccepted: undefined,
         reviewStatus: targetStatus,
         reviewSource: "owner",
         reviewStale: false,
@@ -447,7 +458,7 @@ export async function ownerOverridePr(
           date: day,
           headSha: shortSha,
           verdict: targetStatus === "approved" ? "approve" : "changes_requested",
-          summary: reason || (targetStatus === "approved" ? "Owner override: Approved" : "Owner override: Request Changes"),
+          summary: reason.slice(0, 500) || (targetStatus === "approved" ? "Owner override: Approved" : "Owner override: Request Changes"),
           ownerOverride: true,
           matchesHead: true,
         },
@@ -462,7 +473,7 @@ export async function ownerOverridePr(
       repo,
       number,
       action: "custom",
-      note: reason ? `Owner requested changes on ${prId}: ${reason}` : `Follow up on owner's Request Changes for ${prId}.`,
+      note: reason ? `Owner requested changes on ${prId}: ${reason}` : noReasonNote(accepted),
     });
     if (act.ok) taskId = act.taskId;
   }
@@ -600,7 +611,7 @@ export async function dispatchPrAction(
   const repo = String(input.repo ?? "").trim().toLowerCase();
   const number = Number(input.number);
   const action = input.action;
-  const note = String(input.note ?? "").trim().slice(0, 1200);
+  const note = String(input.note ?? "").trim().slice(0, MAX_REASON + 200);
   if (!repoOk(repo) || !Number.isInteger(number) || number <= 0) {
     return { ok: false, error: L("Invalid PR reference.", "无效的 PR 信息。") };
   }

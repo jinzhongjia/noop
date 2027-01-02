@@ -18,6 +18,14 @@ export function quietLimitMinutes(clis: { stall_minutes?: number; stall_backgrou
   return backgroundTasks > 0 ? Math.max(quiet, clis?.stall_background_minutes ?? 45) : quiet;
 }
 
+/** Claude ended its turn because the account is used up ("You've hit your ... limit"). It then stays open for as long as a
+ *  background command runs, though every later turn meets the same wall: none of 49 such runs on jason-macmini-sg called a
+ *  tool again. 17 of them idled 20 to 45 minutes, and the quiet limit reruns without setting the account aside (T-18318). */
+export function accountSpent(e: { type?: string; is_error?: boolean; api_error_status?: number; terminal_reason?: string; result?: unknown }): boolean {
+  return e.type === "result" && e.is_error === true && e.api_error_status === 429 && e.terminal_reason === "api_error"
+    && /hit your .*limit/i.test(String(e.result ?? "")); // a throttle that passes ("not your usage limit") is a 429 too
+}
+
 /** How long the host was suspended between two ticks of a `tickMs` timer; 0 when the tick was on time or merely late. */
 export function suspendedMs(lastTick: number, now: number, tickMs: number): number {
   const gap = now - lastTick;

@@ -1,6 +1,8 @@
 import { expect, mock, test } from "bun:test";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 import { taskAccount } from "../src/accounts";
-import { allowedClis, cliHintPatch, cliPolicy, failoverAllowed, watchClis } from "../src/core";
+import { HOME_DIR, allowedClis, cliHintPatch, cliPolicy, failoverAllowed, watchClis } from "../src/core";
 import { DISCORD_SOURCE, discordRules } from "../src/discord";
 
 // app/hub.ts reaches "nsh" only through i18n's language signal; a plain stand-in is enough here
@@ -48,6 +50,7 @@ test("a task pinned by the version that copied the CLI onto it follows the setti
 });
 
 test("a Codex-only task waits when Codex is not there instead of starting on Claude", () => {
+  rmSync(join(HOME_DIR, "accounts", "state.json"), { force: true });
   const onlyClaude = (c: string) => c === "claude";
   expect(taskAccount(cfg(["codex"]), slack, onlyClaude)).toBeNull();
   expect(taskAccount(cfg(both), slack, onlyClaude)?.cli).toBe("claude");

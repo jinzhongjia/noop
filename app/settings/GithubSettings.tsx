@@ -24,19 +24,19 @@ export function GithubSettings(props: { hub: Hub; settings: Settings; Wrap: (p: 
   };
   const syncedRepos = () => props.hub.prs().repos ?? [];
   const addRepo = async () => {
-    const raw = untracked(draft).trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+    const typed = untracked(draft);
+    const raw = typed.trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
     const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/.exec(raw);
     if (!m) return;
     const slug = m[1];
     draft.set("");
     const next = currentRepos().includes(slug) ? currentRepos() : [...currentRepos(), slug];
-    await save({ github: { repos: next } }); // the refresh must reach the daemon after the settings patch
-    void props.hub.refreshPrs(true);
+    if (await save({ github: { repos: next } })) void props.hub.refreshPrs(true);
+    else if (!untracked(draft)) draft.set(typed);
   };
   const removeRepo = async (slug: string) => {
     const next = currentRepos().filter((x) => x !== slug);
-    await save({ github: { repos: next } });
-    void props.hub.refreshPrs(true);
+    if (await save({ github: { repos: next } })) void props.hub.refreshPrs(true);
   };
   const Wrap = props.Wrap;
   return (
@@ -51,11 +51,11 @@ export function GithubSettings(props: { hub: Hub; settings: Settings; Wrap: (p: 
               testID="github-repo-input"
               value={draft()}
               onChange={draft.set}
-              onSubmit={addRepo}
+              onSubmit={() => void addRepo()}
               placeholder="owner/repo"
             />
           </View>
-          <Button testID="github-repo-add" size="sm" variant="secondary" label={L("Add", "添加")} disabled={!draft().trim()} onPress={addRepo} />
+          <Button testID="github-repo-add" size="sm" variant="secondary" label={L("Add", "添加")} disabled={!draft().trim()} onPress={() => void addRepo()} />
         </SettingsItem>
         <Each of={currentRepos()} key={(r) => r}>
           {(r) => (

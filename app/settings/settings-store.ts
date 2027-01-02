@@ -1,4 +1,4 @@
-import { cleanup, host, Notifications, openUrl, platform, signal, Storage, untracked } from "nsh";
+import { cleanup, host, Notifications, openUrl, platform, signal, Storage, untracked, type Signal } from "nsh";
 import { createSettingsToast } from "../settings-toast";
 import { L } from "../i18n";
 import { KEYS, hostCall } from "../state/prefs";
@@ -173,7 +173,8 @@ export function createSettings(hub: Hub) {
         loading = false;
       });
   };
-  async function save(patch: Record<string, unknown>) {
+  /** Whether it was saved. What a control was editing must stay in it until this says so. */
+  async function save(patch: Record<string, unknown>): Promise<boolean> {
     revision++;
     error.set("");
     toast.dismiss();
@@ -185,8 +186,11 @@ export function createSettings(hub: Hub) {
       const request = writes.then(() => hub.settings(patch));
       writes = request.then(() => {}, () => {});
       confirmed = await request;
+      return true;
     } catch (e) {
       error.set(e instanceof Error ? e.message : String(e));
+      toast.show(error(), "danger");
+      return false;
     } finally {
       pending.splice(pending.indexOf(item), 1);
       refresh();
@@ -289,6 +293,20 @@ export function createSettings(hub: Hub) {
   return { view, error, toast, saving, load, save, commandDraft, mcpDraft, tab, secrets, loadSecrets, putSecret, hosts, hostAccounts, hostHasCli, secretDraft, oauth, oauthBusy, loadOAuth, signIn, signOut, quotaBusy, refreshQuota, drafts };
 }
 export type Settings = ReturnType<typeof createSettings>;
+
+/** Send a field's draft. It leaves the field only once it was saved, and only if nothing was typed meanwhile. */
+export async function saveDraft(draft: Signal<string | undefined>, send: (value: string) => Promise<boolean>) {
+  const sent = untracked(draft);
+  if (sent !== undefined && (await send(sent)) && untracked(draft) === sent) draft.set(undefined);
+}
+/** The same for a table of drafts, one per machine. */
+export function dropSaved<T>(draft: Signal<Record<string, T>>, sent: Record<string, T>) {
+  draft.update((d) => Object.fromEntries(Object.entries(d).filter(([k, v]) => !(k in sent) || v !== sent[k])));
+}
+/** One machine's draft changed. Put back to the saved value it is no edit any more, so it must not hide a later change made elsewhere. */
+export function setDraft<T>(draft: Signal<Record<string, T>>, key: string, value: T, saved: T) {
+  draft.update((d) => { const { [key]: _, ...rest } = d; return value === saved ? rest : { ...rest, [key]: value }; });
+}
 
 /** The sections of the wide settings page, in its sidebar's order. */
 export const SETTINGS_TABS = () => [

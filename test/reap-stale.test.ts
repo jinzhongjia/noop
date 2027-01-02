@@ -80,6 +80,7 @@ test("a failed claim does not restore a stale active copy of a task that is queu
     expect(existsSync(inbox)).toBe(true); // the task stays queued
   } finally {
     sync.setTransport(null);
+    sync.resetSyncState();
   }
 });
 

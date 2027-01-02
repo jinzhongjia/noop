@@ -291,6 +291,21 @@ export function scanLocalPrLinks(): LocalPrLinks {
   return { tasks, reports, decisions };
 }
 
+/** The newest of these cards that the owner answered about this PR with its current commit there. An answer from before the
+ *  commit may be what the commit was made for ("only if you change X"), so it accepts nothing about it. */
+function ownerAnswerOn(repo: string, number: number, cards: string[], committedAt: unknown): PrItem["ownerAccepted"] {
+  const names = new RegExp(`${repo.replace(/[.]/g, "\\.")}(?:/pull/|#)${number}(?!\\d)`, "i");
+  return cards.flatMap((id) => {
+    const p = P("decisions", "closed", `${id}.md`);
+    if (!existsSync(p)) return [];
+    const { meta, body } = readDoc(p);
+    return /^owner/.test(meta.answered_by ?? "") && meta.ignored !== "yes"
+      && Date.parse(meta.answered) > Date.parse(String(committedAt ?? ""))
+      && names.test(`${meta.question ?? ""}\n${meta.options ?? ""}\n${body}`)
+      ? [{ id, at: String(meta.answered ?? "") }] : [];
+  }).sort((a, b) => b.at.localeCompare(a.at))[0];
+}
+
 export function normalizePrNode(
   node: any,
   opts: {
@@ -320,7 +335,7 @@ export function normalizePrNode(
       })();
   const parsedLedger = ledgerRaw
     ? parseReviewLedger(ledgerRaw, headSha)
-    : { rounds: [], reportPaths: [], risks: { apiChange: false, perfRegression: false } };
+    : { rounds: [], reportPaths: [], risks: { apiChange: false, perfRegression: false }, approvedOn: [] };
   const risks = detectBodyRisks(body, parsedLedger.risks, parsedLedger.currentHeadText ?? "");
 
   const resolved = resolveReviewStatus({
@@ -334,6 +349,7 @@ export function normalizePrNode(
   });
 
   const commitNode = node.commits?.nodes?.[0]?.commit;
+  const ownerAccepted = ownerAnswerOn(repo, number, parsedLedger.approvedOn, commitNode?.committedDate);
   const ci = normalizeCi(commitNode?.statusCheckRollup);
   const unresolvedThreads = (node.reviewThreads?.nodes ?? []).filter((t: any) => t && t.isResolved === false).length;
 
@@ -434,6 +450,7 @@ export function normalizePrNode(
     staleRcDays,
     risks,
     ledger: parsedLedger.entry,
+    ...(ownerAccepted ? { ownerAccepted } : {}),
     ...(parsedLedger.rounds.length ? { ledgerRounds: parsedLedger.rounds } : {}),
     ...(ledgerRaw ? { ledgerPath: relLedger } : {}),
     latestReview: pickLatestReview(node),

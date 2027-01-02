@@ -23,8 +23,8 @@ it does not merge upstream. An upstream change is taken by hand, one at a time, 
 
 ## Upstream sync
 
-Upstream commits are reviewed up to **`b73356a`** (huacnlee/noop `main`, 2026-12-31), except the Pull Requests page rewrite
-listed below. The next review starts from `git log b73356a..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
+Upstream commits are reviewed up to **`b4b0518`** (huacnlee/noop `main`, 2027-01-02), except the Pull Requests page rewrite
+listed below. The next review starts from `git log b4b0518..upstream/main`. Each taken commit is its own commit here whose body names the upstream hash
 (`Ported from upstream huacnlee/noop@<hash>`).
 
 From `5783df7..51b1a1b`, taken: `385e100`, `7c12221`, `c8cc933`, `b2eea3d`, `c63fbb8`, `975c646`, `cf0dfbb`,
@@ -64,18 +64,21 @@ still open, and `merge-queue` and `form-sheet` do not exist here): `7d42b4a`, `9
 From `7d42b4a..a44a769`, taken: `8b7e812` (#792), `f562463` (#794, without `medic.ts`), `c49d9c8` (#793), `28c123b` (#798),
 `3a901c3` (#799), `3de6153` (#790, `noop pr review` with its record and label; new `review.ts`), `9c4bd82` (#796, `noop pr carry`),
 `69f6970` (#795) and `a44a769` (#806) (PR-description parsing that `review.ts` shares with the PR list), `1607a88` (#791, scheduler
-wait reasons and stray notes). In `prs.ts` the fork's own ledger parser got upstream's fixed-line reading, `apiSectionOf` /
+wait reasons and stray notes), `9603dfd` (#797, keyboard-only focus ring and reading-dialog `autoFocus={false}`), `3bd8b60` (#804,
+Settings keeps edits until saved, adapted to split `app/settings/*` with read-only IP allow-list). In `prs.ts` the fork's own ledger parser got upstream's fixed-line reading, `apiSectionOf` /
 `changesNothing`, `runBounded` and `compareCheckout`; `headChange` lives in `head-change.ts` (upstream keeps it in the merge queue).
 Already here: `32d778d` (#802, the 120 s timeout). Skipped: `de47d6e` (#801, `install.sh` removed). **Not ported:**
-`01ea2e3` (#803, gateway 403 failover; needs `classifyFor`, which the fork's multi-CLI support does not have), `3bd8b60` (#804,
-Settings keeps edits until saved; rewrites `App.tsx` settings) and `9603dfd` (#797, keyboard-only focus ring; collides with the
-fork's restyle of `app/ui`).
+`01ea2e3` (#803, gateway 403 failover; needs `classifyFor`, which the fork's multi-CLI support does not have).
 
 From `a44a769..b73356a`, taken: `84679f1` (#805), `7fc07d6` (#811), `7d24d89` (#812), `9c8ce08` (#813), `efaf573` (#814), `b73356a` (#815),
 and `7afd669` (#810) in part: `app/ui/glass.ts` (the composer, pills and Merge use tinted glass with no fill over it), the Button label ink and the
 fixture-based `app/glass.test.tsx`. Left out of #810: the rest of the Pull Requests page edits (the rewrite is not ported; only the Merge label ink is taken), the `App.tsx` test ids
 and the two App-level glass tests (the fork's `App.tsx` has no `id:composer-box`, `id:to-end` or `id:msg-pr-merge-*` hooks; its composer glass comes from `composerGlass` in `app/ui/tokens.ts`, which calls `clearComposerGlass`). Skipped: `fdd4332` (#808, store notes).
 `8a3edf4` (#807, NSH 0.11.1 → 0.12.0) is taken: `nsh.json` (`minRuntime` 0.12.0, `nsh-extra` ^0.12), `nsh.lock`, `mise.toml` (nsh 0.12.0) and the two tests that typed into a covered composer. The fork's CI reads the NSH version from `mise.toml`, so upstream's workflow/action edits do not apply.
+
+From `b73356a..fa8a4a9`, taken: `0c0b0c2` (#830), `fa8a4a9` (#832), `04fc7ec` (#828), `f02edd0` (#827, with `f5911bc` #823 inside it), `de32104` (#824, without the `e2e.sh` check: the fork has no such script), `1c917f8` (#819, with the fork's `session_body_len` kept), `8fb84ca` (#829, adapted to split `pr-ledger`/`pr-graphql`/`PrDialogs`), `d6a7b00` (#821, hand-merged keeping async `scratchTree`, `holdsBusy` and `tasks/rejected`). Skipped: `0be0202` (#809; the fork's `classify` already counts "at capacity" as a transient overload, so `failureKind` must not call it a gateway error), store notes (`64c66cf`, `7763620`), `a184e12`. **Not ported, UI:** `110e507` (#825 Sponsor page + General settings), `082a8a5` (#822), `60d79f4` (#818), `5d66dad` (#817) (collide with the fork's `app/ui` restyle and fixtures), and `29c6e4b` (#820).
+
+From `fa8a4a9..b4b0518`, taken: `cb15ecd` (#839), `de2e9c6` (#841), `f80f821` (#837, with the sidebar wait of `b4b0518` #843). Skipped: release/installer (`aab5c96` #840, `69e913f` #834). **Not ported yet:** `8f2794d` (#842), `f305bcf` (#838), `1b14a35` (#833), `b7a15ab` (#836), `9859402` (#835).
 
 Upstream paths after `a157e6b` map back as `backend/src/` → `src/`, `backend/cloud/` → `cloud/`,
 `backend/test/*.spec.ts` → `test/*.test.ts`, `App.tsx` and `src/state/` → `app/`, `src/ui/` → `app/ui/`;

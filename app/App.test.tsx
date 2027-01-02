@@ -441,8 +441,10 @@ describe("channel", () => {
     await app.wait(300);
     await app.scroll("id:timeline", -2500);
     await app.waitFor("label:Back to bottom");
-    const onScreen = () => app.texts().filter((t) => t.startsWith("Read message"));
-    const before = onScreen();
+    // one row's place, not the list of rows: it goes on mounting rows above the view for a moment after the scroll
+    const rows = app.texts().filter((t) => t.startsWith("Read message"));
+    const row = `text:${rows[Math.floor(rows.length / 2)]}`;
+    const before = app.layout(row)!.y;
     await app.type("id:composer", "顺带一句");
     await app.keyboard.press("mod+enter");
     // it says so at once, as the bubble does, not after the hold for Undo and the hub's answer
@@ -450,7 +452,7 @@ describe("channel", () => {
     expect(posts.length).toBe(0);
     expect(app.shows("label:Back to bottom")).toBe(true); // still reading where it was
     expect(app.shows("text:/new messages/")).toBe(false); // the owner's own message is not news to them
-    expect(onScreen().filter((t) => !before.includes(t))).toEqual([]);
+    expect(app.layout(row)!.y).toBe(before);
     await app.waitUntil(() => !app.shows("id:send-status"), { timeout: 4000 });
     // a second one, sent while the first one's status still shows, gets its own and that one goes away too
     for (const text of ["再来一句", "还有一句"]) {
@@ -525,14 +527,14 @@ describe("channel", () => {
 
     // Further up, what is on screen does not change.
     await app.scroll("id:timeline", -1500);
-    const onScreen = () => app.texts().filter((t) => t.startsWith("Tail message"));
-    const before = onScreen();
-    expect(before.length).toBeGreaterThan(0);
+    // one row's place, not the list of rows: it goes on mounting rows above the view for a moment after the scroll
+    const rows = app.texts().filter((t) => t.startsWith("Tail message"));
+    const row = `text:${rows[Math.floor(rows.length / 2)]}`;
+    const before = app.layout(row)!.y;
     await arrive("Further below");
     await app.waitFor("2 new messages", { timeout: 10000 });
     await app.wait(300);
-    // Rows mounted around the viewport come and go; none from nearer the end may appear.
-    expect(onScreen().filter((t) => !before.includes(t))).toEqual([]);
+    expect(app.layout(row)!.y).toBe(before);
 
     // Back at the end, new messages show by themselves.
     await app.press("label:Back to bottom");
@@ -1009,7 +1011,7 @@ describe("channel", () => {
     const posts: { text: string; reply_to?: string }[] = [];
     const app = await open("./App.tsx", { storage: STORAGE, network: hub(posts), width: 1200, height: 800, platform: "macos" });
     await app.waitFor("id:opt-D-0001-B");
-    expect(app.shows("text:要不要升级依赖？")).toBe(true);
+    await app.waitFor("text:要不要升级依赖？"); // the sidebar loads on its own, after the conversation at times
     await app.press("id:opt-D-0001-B");
     // the sidebar's 待你决定 drops it the moment the answer is chosen, before it is even posted
     expect(app.shows("text:要不要升级依赖？")).toBe(false);
@@ -1832,6 +1834,36 @@ describe("images", () => {
     expect(app.shows("id:composer")).toBe(true);
   });
 
+  for (const platform of ["macos", "linux"] as const) {
+    test(`a report opened with the mouse shows no focus ring on its toolbar until Tab (${platform})`, async () => {
+      const report = { id: "r1", ts: ts(8), from: "lead@mac", kind: "notice", text: "推送通知梳理完成", attachments: ["/media/1762650000000-push-notifications.md"] };
+      const app = await open("./App.tsx", {
+        ...desk, platform,
+        network: { ...hub([], [report]), [`GET ${URL}/media/*`]: { body: "# T-9170 Push notifications" } },
+      });
+      const ringed = () => ["zoom-out", "zoom-in", "download", "expand", "close"].filter((id) => app.viewStyle(`id:doc-${id}`)?.borderColors?.some((c) => !c.endsWith("00")));
+      await app.waitFor("id:doc-attachment");
+      await app.type("id:composer", "草稿");
+      await app.press("id:doc-attachment");
+      await app.waitUntil(() => app.shows("text:T-9170 Push notifications"));
+      expect(ringed()).toEqual([]);
+      // keys that move no focus light nothing up, and what is typed does not reach the composer behind the dialog
+      await app.keyboard.press("ArrowDown");
+      await app.keyboard.press("a");
+      expect(ringed()).toEqual([]);
+      expect(app.value("id:composer")).toBe("草稿");
+      // a press on a button is the pointer's focus: no ring either
+      await app.press("id:doc-zoom-in");
+      await app.waitUntil(() => app.shows("text:113%"));
+      expect(ringed()).toEqual([]);
+      await app.keyboard.press("Tab");
+      await app.waitUntil(() => ringed().length === 1);
+      await app.keyboard.press("Escape");
+      await app.waitUntil(() => !app.shows("id:doc-reader"));
+      expect(app.value("id:composer")).toBe("草稿");
+    });
+  }
+
   test("the Reports page under the main chat lists every report, shows the newest and switches between them", async () => {
     const old = { id: "r0", ts: new Date(Date.now() - 8 * 86_400_000).toISOString(), from: "lead@mac", kind: "notice", text: "旧报告", attachments: ["/media/1762000000000-stale.md"] };
     const first = { id: "r1", ts: ts(6), from: "lead@mac", kind: "notice", text: "第一份", attachments: ["/media/1762650000000-alpha.md"] };
@@ -2488,9 +2520,169 @@ describe("team settings", () => {
     await app.waitFor("id:tags-row-mini");
     await app.type("id:tags-mini", "Android, windows-vm");
     expect(puts).toEqual([]); // typing stays a draft
-    await app.press("id:tags-save");
+    await app.press("id:tags-mini-save");
     await app.waitUntil(() => puts.length === 1);
     expect(puts).toEqual([{ fleet: { host_tags: { mini: ["android", "windows-vm"] } } }]);
+  });
+
+  /** A hub whose settings saves can be refused or held back, and whose view merges what was saved, as the Worker's does. */
+  function tagHub(gate: { fail?: boolean; hold?: Promise<void> }, puts: any[]) {
+    const deep = (a: any, b: any): any => { const o = { ...a }; for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v; return o; };
+    let view: any = { current: {}, effective: { agents: [], autonomy: "onboarding", routines: [], max_parallel: 2,
+      slack: { state: "off", received: 0, replied: 0, rules: { enabled: false, channels: [], daily_limit: 10, signature: "" } },
+      hosts: [{ host: "mini", priority: 0, primary: true, tags: ["ios"], caps: ["os:macos", "ios"] }, { host: "box", priority: 0, tags: ["bench"], caps: ["os:linux", "bench"] }] }, options: { clis: [], autonomy: [] } };
+    return {
+      ...hub([]),
+      [`GET ${URL}/api/settings`]: () => ({ body: view }),
+      [`PUT ${URL}/api/settings`]: async (r: { body?: string | null }) => {
+        const patch = JSON.parse(r.body!);
+        puts.push(patch);
+        if (gate.hold) await gate.hold;
+        if (gate.fail) return { status: 502, body: {} };
+        view = { ...view, current: deep(view.current, patch) };
+        return { body: view };
+      },
+    };
+  }
+  const openParallel = async (app: any) => {
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-parallel");
+    await app.waitFor("id:tags-row-mini");
+  };
+
+  test("a refused save keeps the machine tags and priority that were typed", async () => {
+    const gate: { fail?: boolean } = { fail: true }, puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub(gate, puts) });
+    await openParallel(app);
+    await app.type("id:tags-mini", ", gpu");
+    await app.press("id:tags-mini-save");
+    await app.waitFor("id:settings-toast-failed");
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.press("label:Dismiss");
+    await app.waitUntil(() => !app.shows("id:settings-toast-failed"));
+    await app.press("id:priority-mini-inc");
+    await app.press("id:priority-save");
+    await app.waitUntil(() => puts.length === 2);
+    await app.waitFor("id:settings-toast-failed");
+    await app.press("label:Dismiss");
+    await app.waitUntil(() => !app.shows("id:settings-toast-failed"));
+    await app.waitFor("id:priority-save");
+    gate.fail = false;
+    await app.press("id:tags-mini-save");
+    await app.waitUntil(() => !app.shows("id:tags-mini-save"));
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.press("id:priority-save");
+    await app.waitUntil(() => !app.shows("id:priority-save"));
+    expect(puts.slice(2)).toEqual([{ fleet: { host_tags: { mini: ["ios", "gpu"] } } }, { fleet: { host_priority: { mini: 1 } } }]);
+  });
+
+  test("tags typed while another machine's save is under way are kept", async () => {
+    let release!: () => void;
+    const gate = { hold: new Promise<void>((r) => (release = r)) }, puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub(gate, puts) });
+    await openParallel(app);
+    await app.type("id:tags-mini", ", gpu");
+    await app.press("id:tags-mini-save");
+    await app.waitUntil(() => puts.length === 1);
+    await app.type("id:tags-box", ", docker");
+    await app.type("id:tags-mini", ", mac");
+    release();
+    await app.waitFor("id:settings-toast-ok");
+    expect(app.value("id:tags-box")).toBe("bench, docker");
+    expect(app.value("id:tags-mini")).toBe("ios, gpu, mac");
+    expect(app.shows("id:tags-box-save")).toBe(true);
+  });
+
+  test("unsaved settings survive another tab and leaving settings", async () => {
+    const puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub({}, puts) });
+    await openParallel(app);
+    await app.type("id:tags-mini", ", gpu");
+    await app.press("id:settings-tab-slack");
+    await app.type("id:slack-signature", "Sent by my assistant");
+    await app.press("id:settings-tab-commands");
+    await app.press("id:command-new");
+    await app.type("id:command-text", "Summarize today");
+    await app.press("id:command-cancel");
+    await app.press("id:settings-tab-parallel");
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.press("id:sidebar-reports");
+    await app.waitUntil(() => !app.shows("id:tags-mini"));
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.waitFor("id:tags-mini");
+    expect(app.value("id:tags-mini")).toBe("ios, gpu");
+    await app.press("id:settings-tab-slack");
+    expect(app.value("id:slack-signature")).toBe("Sent by my assistant");
+    await app.press("id:settings-tab-commands");
+    await app.press("id:command-new");
+    expect(app.value("id:command-text")).toBe("");
+    expect(puts).toEqual([]);
+    await app.press("id:command-cancel");
+    await app.press("id:settings-tab-parallel");
+    await app.press("id:tags-mini-discard");
+    expect(app.value("id:tags-mini")).toBe("ios");
+  });
+
+  test("an edit put back by hand is not saved over a later change", async () => {
+    const puts: any[] = [];
+    const net = tagHub({}, puts) as any;
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: net });
+    await openParallel(app);
+    await app.press("id:priority-mini-inc");
+    await app.press("id:priority-mini-dec");
+    await app.waitUntil(() => !app.shows("id:priority-save"));
+    net[`PUT ${URL}/api/settings`]({ body: JSON.stringify({ fleet: { host_priority: { mini: 5 } } }) });
+    puts.length = 0;
+    await app.press("id:sidebar-reports");
+    await app.waitUntil(() => !app.shows("id:tags-mini"));
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.waitUntil(() => app.value("id:priority-mini") === "5");
+    await app.press("id:priority-box-inc");
+    await app.press("id:priority-save");
+    await app.waitUntil(() => puts.length === 1);
+    expect(puts).toEqual([{ fleet: { host_priority: { box: 1 } } }]);
+  });
+
+  test("a refused save leaves an editor open with what was typed", async () => {
+    const gate: { fail?: boolean } = { fail: true }, puts: any[] = [];
+    const app = await open("./App.tsx", { storage: STORAGE, width: 1200, height: 900, platform: "macos", network: tagHub(gate, puts) });
+    await app.press("id:user-menu");
+    await app.press("id:settings");
+    await app.press("id:settings-tab-commands");
+    await app.press("id:command-new");
+    await app.type("id:command-name", "weekly");
+    await app.type("id:command-text", "Sum up the week");
+    await app.press("id:command-save");
+    await app.waitFor("id:command-note");
+    expect(app.value("id:command-text")).toBe("Sum up the week");
+    await app.press("id:command-cancel");
+    await app.press("id:settings-tab-mcp");
+    await app.press("id:mcp-new");
+    await app.type("id:mcp-name", "github");
+    await app.type("id:mcp-command", "npx server-github");
+    await app.press("id:mcp-save");
+    await app.waitFor("id:mcp-note");
+    expect(app.value("id:mcp-command")).toBe("npx server-github");
+    await app.press("id:mcp-cancel");
+    await app.press("id:settings-tab-slack");
+    await app.press("id:slack-channel-add");
+    await app.type("id:slack-channel-entry", "C0123ABCD");
+    await app.press("id:slack-channel-confirm");
+    await app.waitUntil(() => puts.length === 3);
+    await app.waitFor("id:settings-toast-failed");
+    expect(app.value("id:slack-channel-entry")).toBe("C0123ABCD");
+    gate.fail = false;
+    await app.press("id:slack-channel-confirm");
+    await app.waitUntil(() => !app.shows("id:slack-channel-editor"));
+    await app.type("id:slack-signature", "Mine");
+    gate.fail = true;
+    await app.press("id:slack-save");
+    await app.waitUntil(() => puts.length === 5);
+    await app.waitFor("id:settings-toast-failed");
+    expect(app.value("id:slack-signature")).toBe("Mine");
   });
 
   test("picks how long images are kept", async () => {

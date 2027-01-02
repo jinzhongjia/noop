@@ -120,20 +120,23 @@ export function McpEditor(props: { settings: Settings }) {
     if (p.code === "url") return L("The address starts with https://", "地址以 https:// 开头");
     return L(`${p.field} looks like a key. Add it under Keys and write \${NAME} here`, `${p.field} 看起来是密钥。请在「密钥」里添加，这里写 \${NAME}`);
   };
-  const ok = () => !!d.name().trim() && (d.type() === "http" ? !!d.url().trim() : !!d.command().trim());
+  const ok = () => !!d.name().trim() && (d.type() === "http" ? !!d.url().trim() : !!d.command().trim()) && !props.settings.saving();
   const submit = async () => {
     const s = draft();
     const bad = problem(s);
     if (bad) return d.note.set(bad);
     const cur = list();
     const i = cur.findIndex((o) => o.name === d.editing());
-    close();
-    await save({ mcp_servers: i < 0 ? [...cur, s] : cur.map((o, j) => (j === i ? s : o)) });
+    const was = d.editing(), typed = JSON.stringify([d.name(), d.command(), d.env(), d.url(), d.headers()]);
+    const saved = await save({ mcp_servers: i < 0 ? [...cur, s] : cur.map((o, j) => (j === i ? s : o)) });
+    if (d.editing() !== was || typed !== JSON.stringify([d.name(), d.command(), d.env(), d.url(), d.headers()])) return;
+    if (saved) close(); else d.note.set(props.settings.error());
   };
   const remove = async () => {
     const n = d.editing();
-    close();
-    await save({ mcp_servers: list().filter((s) => s.name !== n) });
+    const saved = await save({ mcp_servers: list().filter((s) => s.name !== n) });
+    if (d.editing() !== n) return;
+    if (saved) close(); else d.note.set(props.settings.error());
   };
   const edit = (f: (v: string) => void) => (v: string) => { f(v); d.note.set(""); };
   return (

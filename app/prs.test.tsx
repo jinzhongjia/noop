@@ -139,3 +139,56 @@ describe("Pull Requests workspace in the app", () => {
     expect(app.shows("text:/Merging|Dispatching/")).toBe(false);
   });
 });
+
+describe("Request Changes without a reason", () => {
+  test("asks for one once, names the card the commit was accepted on, guards double-click, and allows submitting with or without a reason", async () => {
+    const app = await open("./App.tsx", { storage: { "hub.lang": "en" }, network: {}, width: 1280, height: 820, platform: "macos" });
+    await app.waitFor("id:try-demo");
+    await app.press("id:try-demo");
+    await app.waitFor("id:sidebar-prs");
+    await app.press("id:sidebar-prs");
+    await app.waitFor("id:pr-row-longbridge-nsh-8625");
+    await app.press("id:pr-row-longbridge-nsh-8625");
+    await app.waitFor("id:pr-more-btn");
+    await app.press("id:pr-more-btn");
+    await app.waitFor("id:pr-override-btn");
+    await app.press("id:pr-override-btn");
+    await app.waitFor("id:pr-override-accepted");
+    expect(app.shows("id:pr-override-no-reason")).toBe(false);
+
+    // first press asks for a reason; immediate second press (double click) keeps the dialog open
+    await app.press("id:pr-override-confirm");
+    await app.waitFor("id:pr-override-no-reason");
+    await app.press("id:pr-override-confirm");
+    expect(app.shows("id:pr-override-confirm")).toBe(true);
+    expect(app.shows("id:pr-override-no-reason")).toBe(true);
+
+    // blanks still count as no reason; real text clears the warning and submits
+    await app.type("id:pr-override-reason", "  ");
+    expect(app.shows("id:pr-override-no-reason")).toBe(true);
+    await app.type("id:pr-override-reason", "Slower on Android 16");
+    await app.waitUntil(() => !app.shows("id:pr-override-no-reason"));
+    await app.press("id:pr-override-confirm");
+    await app.waitUntil(() => !app.shows("id:pr-override-confirm"));
+  });
+
+  test("a second press after the double-click guard goes on without a reason", async () => {
+    const app = await open("./App.tsx", { storage: { "hub.lang": "en" }, network: {}, width: 1280, height: 820, platform: "macos" });
+    await app.waitFor("id:try-demo");
+    await app.press("id:try-demo");
+    await app.waitFor("id:sidebar-prs");
+    await app.press("id:sidebar-prs");
+    await app.waitFor("id:pr-row-longbridge-nsh-8625");
+    await app.press("id:pr-row-longbridge-nsh-8625");
+    await app.waitFor("id:pr-more-btn");
+    await app.press("id:pr-more-btn");
+    await app.waitFor("id:pr-override-btn");
+    await app.press("id:pr-override-btn");
+    await app.waitFor("id:pr-override-confirm");
+    await app.press("id:pr-override-confirm");
+    await app.waitFor("id:pr-override-no-reason");
+    await app.wait(700);
+    await app.press("id:pr-override-confirm");
+    await app.waitUntil(() => !app.shows("id:pr-override-confirm"));
+  });
+});

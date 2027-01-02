@@ -3,7 +3,7 @@ import { leaseHeld, registerAgent, unregisterAgent } from "./bench";
 import { prioritized } from "./priority";
 import { scoped } from "./scope";
 import { usesTaskTmp } from "./tasktmp";
-import { quietLimitMinutes, stallCheck, suspendedMs } from "./stall";
+import { accountSpent, quietLimitMinutes, stallCheck, suspendedMs } from "./stall";
 import { FLAGS_PER_DAY } from "./briefing";
 import type { WaitReason } from "./waits";
 import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
@@ -407,6 +407,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   const act = { at: Date.now(), step: undefined as string | undefined, steps: 0, model: startModel(cli, cmd, cli === "codex" ? extraEnv.CODEX_HOME : undefined), plan: undefined as PlanItem[] | undefined };
   const inFlight = new Map<string, string>(); // tool_use id → tool name, until its result comes back
   let background = 0; // commands and sub-agents Claude left running in the background: each event carries the full list
+  let spent = false; // stopped here because the account hit its limit while a background command kept Claude open
   let resultText: string | undefined, assistantText = "", turnErrors = "", seenTurnError = "";
   let promptBlocked = false;
   let capturedSessionId: string | undefined;
@@ -420,6 +421,18 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     if (tid) agentActivity.set(tid, { at: new Date(act.at).toISOString(), step: act.step, steps: act.steps, model: act.model, plan: act.plan });
   };
   touch();
+  const readers: { cancel(): Promise<unknown> }[] = [];
+  let stopTimer: ReturnType<typeof setTimeout> | undefined;
+  /** End the run. On Windows a kill reaches one process only, and what it started keeps running and holds the pipes, so
+   *  the run would wait for it: end the whole tree, then stop reading (Git Bash's children are not all in that tree). */
+  const stop = () => {
+    if (process.platform !== "win32") { proc.kill(); return; }
+    stopTimer = setTimeout(() => { proc.kill(); for (const r of readers) void r.cancel().catch(() => {}); }, 2000);
+    stopTimer.unref?.();
+    try {
+      if (proc.exitCode === null) Bun.spawn(["taskkill", "/PID", String(proc.pid), "/T", "/F"], { stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true });
+    } catch { proc.kill(); }
+  };
   const onLine = (line: string) => {
     let e: any;
     try { e = JSON.parse(line); } catch { return line; }
@@ -516,6 +529,8 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
       // may be followed by "that notification changes nothing"
       const text = typeof e.result === "string" ? e.result : "";
       resultText = resultText === undefined ? text : `${resultText}\n\n${text}`;
+      // do not sit out the background command: the caller moves the task to the next account
+      if (background > 0 && accountSpent(e)) { spent = true; stop(); }
     }
     return line;
   };
@@ -532,9 +547,13 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   logPart(header, false);
   const readOut = async (stream: ReadableStream<Uint8Array>): Promise<string> => {
     const dec = new TextDecoder();
+    const reader = stream.getReader();
+    readers.push(reader);
     let all = "", buf = "";
-    for await (const chunk of stream) {
-      const t = dec.decode(chunk, { stream: true });
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const t = dec.decode(value, { stream: true });
       if (json) {
         buf += t;
         const parts = buf.split("\n");
@@ -553,9 +572,13 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
   const readErr = async (stream: ReadableStream<Uint8Array> | null): Promise<string> => {
     if (!stream) return "";
     const dec = new TextDecoder();
+    const reader = stream.getReader();
+    readers.push(reader);
     let tail = "";
-    for await (const chunk of stream) {
-      tail = (tail + dec.decode(chunk, { stream: true })).slice(-64_000);
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      tail = (tail + dec.decode(value, { stream: true })).slice(-64_000);
       touch();
     }
     tail += dec.decode();
@@ -571,7 +594,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     discountSleep(); // on wake this timer can fire before the watch below notices the sleep
     const left = startedAt + timeoutMs + pausedMs - Date.now(), held = leaseHeld()?.paused.includes(proc.pid);
     if (held || left > 1000) { timer = setTimeout(expire, held ? Math.max(left, 30_000) : left); return; }
-    timedOut = true; proc.kill();
+    timedOut = true; stop();
   };
   timer = setTimeout(expire, timeoutMs);
   // a run that has gone quiet: no output at all, and nothing slow in flight (a sub-agent may work quietly for long)
@@ -594,12 +617,13 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     const limit = quietLimitMinutes(cfg.clis, background);
     const quiet = stallCheck(sleepState, Date.now(), 30_000, limit * 60_000);
     act.at = sleepState.lastActivity;
-    if (!slow && quiet) { stalled = limit; proc.kill(); }
+    if (!slow && quiet) { stalled = limit; stop(); }
   }, 30_000);
   const [raw, err] = await Promise.all([readOut(proc.stdout), readErr(proc.stderr)]);
   const code = await proc.exited;
   clearTimeout(timer);
   clearInterval(watch);
+  if (stopTimer) clearTimeout(stopTimer);
   if (tid) agentActivity.delete(tid);
   {
     // final layout: header, exit line, blank line, streamed records, [stderr] tail. Copy the body in chunks (bounded RAM).
@@ -654,6 +678,7 @@ async function runAgentInner(cli: string, prompt: string, cwd: string, cfg: Cfg,
     try { chmodSync(logFile, 0o600); } catch {}
     return again;
   }
+  if (spent) return out; // our own stop: the limit message is the whole story
   try { opts?.onOutcome?.({ steps: act.steps, hadAssistantText: assistantText.trim().length > 0, exitCode: code }); } catch {}
   if (code) return `${out}${code === 137 ? KILLED : ""}\n[exit ${code}] ${err.slice(-2000)}`;
   if (err.trim() && !hasResultBlock(out) && (!out.trim() || classify(err) || networkBlocked(err)))

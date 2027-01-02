@@ -56,6 +56,20 @@ test("a Windows path under Users is a local path on a Windows primary, not a mac
   expect(classify(young, ctx({ primaryOs: "windows", online: [win] }))).toBeNull();
 });
 
+test("a Windows drive path with forward slashes cannot be checked off Windows; URLs and look-alikes can", () => {
+  for (const check of [
+    "python C:/Users/me/T-1-logs/idlecheck.py", "f=C:/logs/idle.py; test -f $f || exit 1; python $f", "test -f 'd:/out/done'", "[ -d /c/Users/me/app ]",
+  ]) {
+    expect([check, checkUnrunnable(check, "linux")]).toEqual([check, true]);
+    expect([check, checkUnrunnable(check, "macos")]).toEqual([check, true]);
+    expect([check, checkUnrunnable(check, "windows")]).toEqual([check, false]);
+  }
+  for (const check of [
+    "curl -sf https://example.com/a", "curl -sf HTTPS://example.com/a", "gh pr view https://github.com/o/r/pull/1", "test -f $H:/x",
+    "PATH=/opt/B:/usr/bin gh pr checks 1", "echo a | sed s:/a:b:", "git show HEAD:/a", "test -f /mnt/c/Users/me/a",
+  ]) expect([check, checkUnrunnable(check, "linux")]).toEqual([check, false]);
+});
+
 test("keep going first: retired host → reroute, answered card → resume, no waiting_on → requeue once", () => {
   const r = classify(task({ id: "T-1", requires: "host:omarchy-jason", claimed_by: "omarchy-jason" }), ctx())!;
   expect([r.action, r.requires]).toEqual(["reroute", ""]);
@@ -518,6 +532,16 @@ test("CI held for approval turns a machine wait into a visible owner wait", () =
     expect(m.wait_kind).toBe("human");
     expect(m.waiting_on).toContain("https://github.com/longbridge/nsh/pull/2126");
     supervise({}, "test", NOW, () => "OPEN", () => { throw new Error("human waits are not rechecked"); });
+  } finally { rmSync(waiting, { force: true }); }
+});
+
+test("CI held for approval does not stop a task that only ran out of its own time (T-J1030)", () => {
+  const id = "T-9811-test", waiting = P("tasks", "waiting", `${id}.md`);
+  try {
+    const wake_at = new Date(NOW + 5 * 60_000).toISOString();
+    writeDoc(waiting, { id, title: "NSH #2126 review", waiting_on: "this run's time is over", wait_kind: "ci", wait_reason: "time", wake_at, created: new Date(NOW).toISOString() }, "PR: https://github.com/longbridge/nsh/pull/2126");
+    supervise({}, "test", NOW, () => "OPEN", () => true);
+    expect(readDoc(waiting).meta).toMatchObject({ wait_kind: "ci", wait_reason: "time", wake_at, waiting_on: "this run's time is over" });
   } finally { rmSync(waiting, { force: true }); }
 });
 

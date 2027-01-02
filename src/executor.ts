@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";import { type Cfg, P, _commitPush, _pull, agentName, asText, claim, atFollowupLimit, fileId, hostAllowsCli, journal, list, locked, newTask, now, optText, isBench, readDoc, reconcileMoved, remember, which, writeDoc } from "./core";import { openCardIds, openDecision, returnIncomplete, ownerPickedMenu } from "./decisions";import { notify } from "./notify";
-import { type Brief, briefFor } from "./briefing";import { taskTmpEnv } from "./tasktmp";import { KILLED, RUN_LIMIT, STALLED, type Result, type RunAgentOutcome, type RunLimits, agentProcs, buildPrompt, codexSkillNames, deadlinePrompt, hasResultBlock, isCliFailure, parseResult, runAgent, runLimits, supportsResume } from "./runner";import { RULES_FILE, loadedRules, writeRules } from "./rules";import { answersFollowUp, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, moveTarget, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta, waitReason } from "./waits";import { budget, sample } from "./resources";import { basename, join, resolve } from "node:path";import { evolutionMetrics } from "./metrics";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";import { type Cfg, P, _commitPush, _pull, agentName, asText, claim, atFollowupLimit, fileId, hostAllowsCli, journal, list, locked, newTask, now, optText, isBench, readDoc, reconcileMoved, remember, which, writeDoc } from "./core";import { openCardIds, openDecision, returnIncomplete, ownerAnswered, ownerPickedMenu } from "./decisions";import { notify } from "./notify";
+import { type Brief, briefFor } from "./briefing";import { taskMarkEnv } from "./leftovers";import { taskTmpEnv } from "./tasktmp";import { KILLED, RUN_LIMIT, STALLED, type Result, type RunAgentOutcome, type RunLimits, agentProcs, buildPrompt, codexSkillNames, deadlinePrompt, hasResultBlock, isCliFailure, parseResult, runAgent, runLimits, supportsResume } from "./runner";import { RULES_FILE, loadedRules, writeRules } from "./rules";import { answersFollowUp, CHECKPOINT_NOTE, isNoChangeRoutine, MAX_WAKES, moveTarget, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta, waitReason } from "./waits";import { budget, sample } from "./resources";import { basename, join, resolve } from "node:path";import { evolutionMetrics } from "./metrics";
 import { githubStarved } from "./github";import { localAttachments } from "./server";import { cloudMedia } from "./cloud";import { L, cliName, allowedClis, executionModel, failoverAllowed, knownWorkers, normalizeRequires } from "./core";import { resultCard } from "./genui";import { withBlock } from "../app/genui";import { accountEnv, classify, classifyFor, cliUnavailable, failoverAccount, networkBlocked, reportFailure, reportNetworkBlock, resolvedModel as resolveModelName, taskAccount } from "./accounts";
 import { approvalPrompt } from "./gates";import { channels, resolveChannels, taskChannels } from "./channels";import { taskWorkspace } from "./workspaces";import { acquireCargoTarget, hasCargoProject, releaseCargoTarget, sccacheEnv } from "./build-cache";import { parkedWaitBase } from "./waits-runner";
 import { getRunning, track } from "./runtime-state";
@@ -130,7 +130,7 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
       meta.session_cwd = cwd;
       meta.session_model = model;
     };
-    const runEnv = { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent, ...cargoEnv };
+    const runEnv = { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), ...taskMarkEnv(meta.id), NOOP_AGENT: agent, ...cargoEnv };
     const rb = claudeRules();
     const resumeAllowed = allowResume && canResumeSession(meta, { cli, host, cwd, model }, cfg);
     steeredResume = false;
@@ -215,7 +215,7 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
           checkpointAt: new Date(hardAt).toISOString(),
           hardAt: new Date(hardAt).toISOString(),
         };
-        const checkpointEnv = { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), NOOP_AGENT: agent, ...cargoEnv };
+        const checkpointEnv = { ...b.env, ...accountEnv(acct), ...taskTmpEnv(meta.id), ...taskMarkEnv(meta.id), NOOP_AGENT: agent, ...cargoEnv };
         const checkpointSession = capturedSessionId ?? (canResumeSession(meta, { cli, host, cwd, model }, cfg) ? meta.session_id : undefined);
         let checkpointOut: string;
         if (checkpointSession && supportsResume(cli) && cfg.clis?.session_resume !== false) {
@@ -385,13 +385,14 @@ export async function processTask(path: string, cfg: Cfg, host: string) {
   } else if (res.status === "waiting") { // parked: the slot is free until the wait is over
     // a refused move waits on nothing outside: it wakes on the short timer to try another way, whatever kind it named
     if (move) res = { ...res, wait_check: undefined };
-    const w = waitMeta(move ? { wait_kind: "ci" } : res);
-    const wakes = Number(meta.wakes ?? 0);
-    const waitBase = preWaitBase;
+    const waitBase = move ? undefined : preWaitBase;
+    const w = waitMeta(move ? { wait_kind: "ci" } : res, undefined, waitBase);
+    const check = w.resumes ? undefined : res.wait_check || undefined;
+    const wakes = wakesAfterRun(meta, res);
     const savedBody = body + runNote + `\n**Waiting on:** ${res.waiting_on ?? "?"} (${w.kind === "human" ? "wakes on the owner's answer or an event" : `check again ${w.wake_at}`})\n` + (move && "refused" in move ? `**Not moved:** ${move.refused}\n` : "");
     // the owner's approval covers the whole task: a wait for CI before the approved merge must not revoke it
     writeDoc(P("tasks", "waiting", `${meta.id}.md`), { ...done, gate_override: meta.gate_override, waiting_since: meta.waiting_since || now(), parked_at: now(), wake_at: w.wake_at, wait_kind: w.kind, wait_reason: waitReason(res), wakes: wakes ? String(wakes) : undefined,
-      waiting_on: res.waiting_on ?? "", wait_check: res.wait_check || undefined, wait_check_base: waitBase, wait_note: res.summary?.trim() || meta.wait_note,
+      waiting_on: res.waiting_on ?? "", wait_check: check, wait_check_base: check && waitBase, wait_note: res.summary?.trim() || meta.wait_note,
       session_body_len: done.session_id ? String(savedBody.length) : undefined }, savedBody);
     // a stage finished before the wait: bring it to the main chat like a result, once per new summary (a recheck with nothing new stays quiet)
     if (waitProgressIsNew(answers ? { ...meta, wait_note: undefined } : meta, res)) {
@@ -484,6 +485,15 @@ export function waitProgressIsNew(meta: Record<string, string | undefined>, res:
   const s = res.summary?.trim();
   if (!s || /^checkpoint saved/.test(res.waiting_on ?? "")) return false;
   return s !== (meta.wait_note ?? "").trim();
+}
+
+/** A run this long did real work; one that only looked and parked again is over in a few minutes. */
+const WORKED_MIN = 20;
+/** The wake-ups without progress a task parks with. A task that goes on because its time was over wakes by the clock every
+ *  time, so a run that worked and has something new to report starts the count over; otherwise long work would end as blocked. */
+export function wakesAfterRun(meta: Record<string, string | undefined>, res: Result, now = Date.now()): number {
+  const worked = waitReason(res) === "time" && now - Date.parse(meta.started ?? "") >= WORKED_MIN * 60_000 && waitProgressIsNew(meta, res);
+  return worked ? 0 : Number(meta.wakes ?? 0);
 }
 
 export function checkpointFallback(id: string, log: string, resumeAt = Date.now() + 5 * 60_000): Result {
@@ -699,7 +709,7 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
       writeDoc(P("tasks", "inbox", `${meta.id}.md`), { ...meta, gate_override: (kept?.meta ?? meta).gate_override, claimed_by: undefined, status: undefined,
         ...(free
           ? { killed_runs: String(kills), requeue_note: `The last run on ${host} was killed, most likely because the machine ran out of memory. Check for partial work, and build and test with fewer parallel jobs.` }
-          : { attempt: String(attempt + 1) }) },
+          : { attempt: String(attempt + 1), ...(tooling || blocked ? { failed_on: host, failed_at: now() } : {}) }) },
         free ? (kept?.body ?? body) : `${kept?.body ?? body}\n\n> Attempt ${attempt} failed: ${summary.slice(0, 300)}. Try a different approach.\n`);
       if (free) journal(host, `↻ ${meta.id} queued again: its run was killed, most likely for memory (${kills} of 3)`);
       else journal(host, `↻ ${meta.id} retry ${attempt + 1} (${blocked ? "network refused by the model API" : kind === "gateway" ? "model API outage" : cliFail ? "agent CLI unavailable" : tooling ? "tooling issue" : kind === "killed" ? "killed again" : "task failure"})`);
@@ -707,7 +717,7 @@ async function handleFailure(meta: Record<string, string>, body: string, summary
     });
     return;
   }
-  const ownerCares = meta.origin === "owner" || /^owner/.test(meta.source ?? "") || meta.priority === "urgent" || answersFollowUp(body);
+  const ownerCares = meta.origin === "owner" || /^owner/.test(meta.source ?? "") || meta.priority === "urgent" || answersFollowUp(body) || ownerAnswered(meta);
   if ((!ownerCares && !brief) || cfg.notify?.on_failure === false) return; // routine/internal work: journal only; architect reviews failures
   const reason = summary.split("\n")[0].replace(/\s+/g, " ").slice(0, 140);
   await notify(L(`Could not finish "${meta.title}": ${reason}. Tell me if you want a different approach.`, `没能完成「${meta.title}」：${reason}。我会在日报里跟进；需要换个做法可以直接告诉我。`), cfg,

@@ -38,6 +38,28 @@ import { isLegacySealed, seal, secretProblem, unseal } from "./secrets";
 import { type OAuthState, PENDING_TTL_MS, authorizeUrl, callbackPage, discover, freshTokens, oauthVar, pkceChallenge, randomToken, register, tokenRequest } from "./mcp-oauth";
 import { mcpServers } from "../../app/mcp-servers";
 
+/** The settings view with one save laid over it, until the primary reports it applied. */
+function withSettingsPatch(view: any, patch: any): any {
+  const deep = (a: any, b: any): any => {
+    const o = { ...a };
+    for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v;
+    return o;
+  };
+  const next = { ...view, current: deep(view.current ?? {}, patch) };
+  const gh = patch?.github;
+  if (gh && typeof gh === "object") {
+    const effective: any = { ...(next.effective?.github ?? {}) };
+    if (Array.isArray(gh.repos)) {
+      next.current.github.repos = effective.repos = [...new Set(
+        gh.repos.map((r: unknown) => String(r).trim().toLowerCase()).filter((r: string) => /^[\w.-]+\/[\w.-]+$/.test(r)),
+      )].slice(0, 40);
+    }
+    if (typeof gh.default_merge_method === "string") effective.default_merge_method = gh.default_merge_method;
+    next.effective = { ...next.effective, github: effective };
+  }
+  return next;
+}
+
 const b64 = (t: string) => b64enc(new TextEncoder().encode(t));
 async function cfMail(binding: SendEmail, from: string, to: string, subject: string, text: string, html?: string) {
   const raw = [`From: Noop <${from}>`, `To: ${to}`, `Subject: =?UTF-8?B?${b64(subject)}?=`,
@@ -1151,9 +1173,10 @@ export class Hub extends DurableObject<Env> {
   private async host2fa(c: AuthedCtx): Promise<Response> {
     const { req, url, p, m } = c;
     const host = req.headers.get("x-noop-host") ?? L("a host holding the machine key", "持有机器密钥的主机");
-    if (p === "/api/host/2fa" && m === "GET") { // also what `noop security` can't see from config.toml: the live allow-list
+    if (p === "/api/host/2fa" && m === "GET") { // also what `noop security` can't see from config.toml: live secrets/policy
       const t = this.totp(), allow = parsedAllow(this.env.HUB_ALLOW_IPS);
       return json({ bound: !!t, since: t?.bound ?? null, allow_ips: this.env.HUB_ALLOW_IPS?.trim() ? allow.nets.length : null,
+        owners: this.owners(), mail: !!this.mailer(),
         dpop: { mode: this.mode(), ...machineCounts(this.sql), warnings: this.dpopWarnings }, kek: !!this.env.SECRETS_KEK });
     }
     if (p === "/api/host/2fa/setup" && m === "POST") {
@@ -1261,13 +1284,19 @@ export class Hub extends DurableObject<Env> {
   }
 
   private async hostState(c: AuthedCtx): Promise<Response> {
-    const b = (await c.req.json().catch(() => null)) as { status?: unknown; settings?: unknown } | null;
+    const b = (await c.req.json().catch(() => null)) as { status?: unknown; settings?: unknown; inbox?: number } | null;
     if (!b || typeof b !== "object") return json({ error: "bad json" }, 400);
-    const { status, settings } = b;
+    const { status, settings, inbox } = b;
     // over budget the dashboard refreshes at most every 10 minutes
     const shed = this.level() === "shed" && Date.now() - (this.flushed.get("status_at") ?? 0) < 10 * 60_000;
     if (status && !shed) { this.flushed.set("status_at", Date.now()); this.set("status", status); this.mcp.onChanged(["noop://status"]); this.pushStatus(); }
-    if (settings) this.set("settings", settings);
+    if (settings) {
+      // The primary works through its inbox in order, so this snapshot can be older than a save still waiting there
+      // (`inbox`: the last item it handled). Lay those saves over it, or the owner's edits snap back until their turn.
+      const waiting = this.sql.exec("SELECT json FROM inbox WHERE seq > ? ORDER BY seq", Number(inbox) || this.acked)
+        .toArray().map((r) => JSON.parse(r.json as string));
+      this.set("settings", waiting.filter((it) => it.type === "settings").reduce((v, it) => withSettingsPatch(v, it.patch), settings));
+    }
     this.touchHost();
     // watchers: owner clients connected right now. With none, the primary skips live-activity-only refreshes.
     return json({ ok: true, watchers: this.ctx.getWebSockets("owner").length, level: this.level() });
@@ -1401,7 +1430,7 @@ export class Hub extends DurableObject<Env> {
       if (!validRepo(repo) || !Number.isInteger(number) || number <= 0 || !status)
         return json({ error: "repo, number and status required" }, 400);
       const opId = `override:${repo}#${number}:${Date.now()}`;
-      this.toInbox({ type: "pr_override", repo, number, status, reason: typeof b.reason === "string" ? b.reason.slice(0, 800) : "", dispatchFix: b.dispatchFix === true, opId });
+      this.toInbox({ type: "pr_override", repo, number, status, reason: typeof b.reason === "string" ? b.reason.slice(0, 4000) : "", dispatchFix: b.dispatchFix === true, opId });
       return json({ ok: true, queued: true, opId });
     }
     if (p === "/api/prs/action") {
@@ -1446,9 +1475,7 @@ export class Hub extends DurableObject<Env> {
     delete (patch as Record<string, unknown>).terminal; // only /api/term/enable (with 2FA) switches a shell on
     delete (patch as Record<string, unknown>).screen; // only /api/screen/enable (with 2FA) switches remote screen on
     this.toInbox({ type: "settings", patch });
-    const view = this.get("settings") ?? { current: {} };
-    const deep = (a: any, b: any): any => { const o = { ...a }; for (const [k, v] of Object.entries(b ?? {})) o[k] = v && typeof v === "object" && !Array.isArray(v) ? deep(o[k] ?? {}, v) : v; return o; };
-    view.current = deep(view.current ?? {}, patch);
+    const view = withSettingsPatch(this.get("settings") ?? {}, patch);
     this.set("settings", view);
     if (patch && typeof patch === "object" && "media_days" in patch) this.pruneMedia(true);
     return json(view);

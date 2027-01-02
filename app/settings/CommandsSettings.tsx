@@ -53,7 +53,7 @@ export function CommandEditor(props: { settings: Settings }) {
   const close = () => editing.set(undefined);
   const others = () => savedCommands(view()).filter((c) => c.name !== editing());
   const clean = () => name().trim().replace(/^\//, "").replace(/\s+/g, "-");
-  const ok = () => !!clean() && !!text().trim();
+  const ok = () => !!clean() && !!text().trim() && !props.settings.saving();
   const submit = async () => {
     const n = clean(), t = text().trim();
     if (!n) return note.set(L("Give the command a name", "给指令起个名字"));
@@ -62,13 +62,15 @@ export function CommandEditor(props: { settings: Settings }) {
     const list = savedCommands(view());
     const i = list.findIndex((c) => c.name === editing());
     const next = i < 0 ? [...list, { name: n, text: t }] : list.map((c, j) => (j === i ? { name: n, text: t } : c));
-    close();
-    await save({ commands: next });
+    const was = editing(), saved = await save({ commands: next });
+    if (editing() !== was || clean() !== n || text().trim() !== t) return;
+    if (saved) close(); else note.set(props.settings.error());
   };
   const remove = async () => {
     const n = editing();
-    close();
-    await save({ commands: savedCommands(view()).filter((c) => c.name !== n) });
+    const saved = await save({ commands: savedCommands(view()).filter((c) => c.name !== n) });
+    if (editing() !== n) return;
+    if (saved) close(); else note.set(props.settings.error());
   };
   return (
     <FormDialog

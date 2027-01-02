@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { filterPrs, isPrReadyToMerge, isStaleRc, prCounts, prExcerpt, sortPrs } from "../app/prs";
-import { P, writeDoc } from "../src/core";
+import { P, list, readDoc, writeDoc } from "../src/core";
 import {
   buildPrGraphqlQueries,
   detectBodyRisks,
@@ -469,5 +469,51 @@ describe("ownerMergePr, ownerOverridePr & dispatchPrAction", () => {
     expect(snap.items[0].id).toBe("longbridge/nsh#42");
     expect(snap.items[0].reviewStatus).toBe("approved");
     expect(getPrSnapshot().items.length).toBe(1);
+  });
+
+  test("a reason reaches the task whole; without one the task says so and names the card the commit was accepted on", async () => {
+    const head = "cafebabe12345678", repo = "longbridge/nsh", number = 88883, pr = `${repo}#${number}`, cfg = { github: { repos: [repo] } };
+    const card = P("decisions", "closed", "D-J9983.md"), other = P("decisions", "closed", "D-J9984.md");
+    const commit = { committedDate: "2026-12-31T08:00:00Z" };
+    const node = { number, state: "OPEN", commits: { nodes: [{ commit }] }, title: "Give back pictures", headRefOid: head, author: { login: "contrib" }, repository: { nameWithOwner: repo } };
+    const openTasks = (ref: string) => list(P("tasks", "inbox"), /^T-.*\.md$/).map((p) => ({ p, ...readDoc(p) })).filter((t) => t.meta.pr === ref);
+    setPrRunners({ gh: async (args) => ({ code: 0, err: "", out: args[1] === "graphql" ? JSON.stringify({ data: { r0: { pullRequests: { nodes: [node] } } } })
+      : args[1] === "view" ? JSON.stringify({ headRefOid: head, author: { login: "contrib" } }) : "" }) });
+    const answered = (p: string, id: string, by: string, about: string) => writeDoc(p, { id, question: "Take it?", answer: "A", answered_by: by, answered: "2026-12-31T09:57:07Z" }, `https://github.com/${about}`);
+    const approve = (sha: string) => writeFileSync(ledgerPath(repo, number), `# ${pr}\n\n## 2026-12-31 · T-0001 (reviewer) · head ${sha} · ✅ Approve · round 1\n- D-J9983 A, D-J9984 A\n- check: pass\n`);
+    const seen = async () => { await refreshPrSnapshot(cfg, { force: true }); return getPrSnapshot().items.find((x) => x.id === pr)?.ownerAccepted?.id; };
+    const press = (reason: string) => ownerOverridePr(cfg, { repo, number, status: "changes_requested", reason, dispatchFix: true });
+    try {
+      mkdirSync(P("reviews"), { recursive: true });
+      answered(other, "D-J9984", "owner(chat)", `${repo}/pull/${number}1`); // another PR's card
+      approve(head);
+      answered(card, "D-J9983", "judge", `${repo}/pull/${number}`);
+      expect(await seen()).toBeUndefined(); // the owner did not answer this one
+      answered(card, "D-J9983", "owner(chat)", `${repo}/pull/${number}`);
+      approve("0123456789");
+      expect(await seen()).toBeUndefined(); // that was another commit
+      approve(head);
+      commit.committedDate = "2026-12-31T10:00:00Z";
+      expect(await seen()).toBeUndefined(); // pushed after the answer, maybe because of it
+      commit.committedDate = "2026-12-31T08:00:00Z";
+      expect(await seen()).toBe("D-J9983");
+
+      await press("");
+      expect(getPrSnapshot().items.find((x) => x.id === pr)?.ownerAccepted).toBeUndefined();
+      let [task] = openTasks(pr);
+      expect(task.body).toContain("**No reason was written.**");
+      expect(task.body).toContain("accepted this same commit on D-J9983");
+      rmSync(task.p);
+
+      const why = `关窗后重开太慢，"88 ms" 不能接受。${"很长的说明，".repeat(300)}先别合并`;
+      await press(why);
+      [task] = openTasks(pr);
+      expect(task.body).toContain(why);
+      expect(task.body).not.toContain("No reason was written");
+      expect(readFileSync(ledgerPath(repo, number), "utf8")).toContain(why);
+    } finally {
+      for (const t of openTasks(pr)) rmSync(t.p, { force: true });
+      for (const p of [card, other, ledgerPath(repo, number)]) rmSync(p, { force: true });
+    }
   });
 });

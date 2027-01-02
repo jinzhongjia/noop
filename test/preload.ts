@@ -1,6 +1,6 @@
 // Runs before every test file: point the hub at a throwaway home/data dir so no test can touch a real ~/.noop or ~/.agent-hub.
 import { setDefaultTimeout } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -33,6 +33,13 @@ process.env.HUB_DATA = join(W, "data");
 process.env.HUB_SYNC = "local";
 // OpenCode keeps its sessions and logins under XDG_DATA_HOME: never read the developer's own in a test
 process.env.XDG_DATA_HOME = join(W, "xdg-data");
+// Test repos follow their own .gitignore only: an owner whose global one lists `build` had d6a7b00 refused, because
+// archiveWork rightly left out the ignored file its test expects back. An empty file, not /dev/null: Git for
+// Windows turns that into `nul` and refuses it ("cannot use nul as an exclude file").
+const noExcludes = join(W, "no-excludes");
+writeFileSync(noExcludes, "");
+const n = Number(process.env.GIT_CONFIG_COUNT) || 0;
+Object.assign(process.env, { GIT_CONFIG_COUNT: `${n + 1}`, [`GIT_CONFIG_KEY_${n}`]: "core.excludesFile", [`GIT_CONFIG_VALUE_${n}`]: noExcludes });
 
 // Core and sync refuse test imports unless this isolation setup ran first.
 (globalThis as any)[Symbol.for("noop.test.isolated")] = true;

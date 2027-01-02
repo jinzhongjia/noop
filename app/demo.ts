@@ -146,6 +146,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
           summary: "Android 14 + 16 实机/模拟器验证通过：侧边与顶部面板不再误移，底部 Sheet 行为与 main 一致。无 Public API 变更，无性能回退。",
           matchesHead: true,
         },
+        ownerAccepted: { id: "D-0018", at: iso(25) },
         ledgerPath: "reviews/longbridge__nsh#8625.md",
         latestReview: { author: "huacnlee", state: "APPROVED", body: "✅ LGTM: verified on Android 14 & 16 emulators, no API change.", at: iso(25) },
         unresolvedThreads: 0,
@@ -772,6 +773,7 @@ export function createDemoHub(opts: { now?: () => number; pace?: number } = {}) 
         const reason = String(b.reason ?? "").trim();
         demoPrs = sortPrs(demoPrs.map((x) => x.id !== prId ? x : {
           ...x,
+          ownerAccepted: undefined,
           reviewStatus: nextStatus,
           reviewSource: "owner",
           reviewStale: false,
