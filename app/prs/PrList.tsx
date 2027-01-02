@@ -1,11 +1,12 @@
 import { List, reduceMotion, Text, View, type InputRef, type Signal, type ViewStyle } from "nsh";
 import { L } from "../i18n";
 import {
-  isStaleRc, prCounts, shortRepoName, type PrFilter, type PrItem, type PrSnapshot,
+  isStaleRc, prCounts, prStarTasks, shortRepoName, type PrFilter, type PrItem, type PrSnapshot,
 } from "../prs";
 import {
   alpha, Button, colors, corner, duration, focusRing, Icon, IconButton, Indicator, isDark, SearchField, Segmented, Spinner, tints, touch,
 } from "../ui";
+import { starColor } from "../ui/star";
 
 export type PrsHubBridge = {
   prs: () => PrSnapshot;
@@ -14,6 +15,8 @@ export type PrsHubBridge = {
   onOpenTask: (id: string) => void;
   onOpenDocFile: (path: string) => void;
   onOpenMediaDoc: (path: string, name: string) => void;
+  /** The owner's starred tasks: a PR's star is its task's. Absent or not ready (an older hub): no star is offered. */
+  stars?: { ready: () => boolean; has: (id: string) => boolean; toggle: (t: { id: string; title: string; agent: string; state: string }) => Promise<void> };
   onOpenDecision: (id: string) => void;
   onOpenGithubSettings?: () => void;
   onToast?: (msg: string, tone?: "success" | "danger") => void;
@@ -181,6 +184,9 @@ export function PrList(props: {
             </If>
             <If when={isStaleRc(pr())}>
               <Icon name="clock" size={13} tint={colors.danger} />
+            </If>
+            <If when={prStarTasks(pr(), (id) => !!b.stars?.has(id)).on}>
+              <View testID={`pr-row-star-${pr().number}`}><Icon name="star-filled" size={12} tint={starColor()} /></View>
             </If>
           </View>
         </View>

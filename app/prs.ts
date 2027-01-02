@@ -158,6 +158,17 @@ export type PrFilter = "all" | "ready" | "conflicts" | "stale_rc" | "attention";
 
 export const STALE_RC_DAYS = 7;
 
+/** The tasks a press of the PR's star is about: those of its tasks that are starred, or else the one it is mainly for (the
+ *  task whose branch it is, then an open one, then the newest). The star itself is kept by the task, never by the PR. */
+export function prStarTasks(pr: PrItem, has: (id: string) => boolean): { on: boolean; tasks: PrLinkedTask[] } {
+  const all = [...new Map([...(pr.linkedTasks ?? []), ...(pr.activeTask ? [pr.activeTask] : [])].map((t) => [t.id, t])).values()];
+  const starred = all.filter((t) => has(t.id));
+  if (starred.length) return { on: true, tasks: starred };
+  const branch = pr.headRef?.match(/(?:^|[^A-Za-z0-9])(T-[A-Z]?\d{4,})(?![A-Za-z0-9])/)?.[1];
+  const main = all.find((t) => t.id === branch) ?? pr.activeTask ?? all[0];
+  return { on: false, tasks: main ? [main] : [] };
+}
+
 /** Ready to merge right now in the owner's workflow: Approved, open, non-draft, no merge conflict (does not wait for CI). */
 export function isPrReadyToMerge(pr: PrItem): boolean {
   return pr.reviewStatus === "approved" && !pr.isDraft && pr.mergeable !== "CONFLICTING";

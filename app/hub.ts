@@ -131,7 +131,11 @@ export type TaskInfo = {
   activity?: Activity;
   runs?: { ts: string; host: string; cli: string; status: string; summary: string }[];
   steps?: { day?: string; time?: string; host?: string; kind?: string; text: string }[];
+  /** The pull requests it worked on ("owner/repo#12"). */
+  prs?: string[];
 };
+/** A task the owner starred; `state` is missing when its file is gone. */
+export type StarredTask = { id: string; title: string; agent?: string; state?: string; updated?: string; starred_at: string };
 
 const ATTACHED = /\n*Attached images from the owner \(absolute paths[^\n]*\n((?:- [^\n]*(?:\n|$))+)/;
 
@@ -173,6 +177,8 @@ export function taskConversation(task: TaskInfo, events: HubEvent[]): HubEvent[]
 
 export type Status = {
   channels_revision?: string;
+  /** The owner's starred tasks, the newest star first; absent on an older hub. */
+  stars?: StarredTask[];
   tasks: Record<"proposed" | "inbox" | "active" | "blocked" | "failed" | "done", number>;
   active: TaskInfo[];
   recent?: TaskInfo[];

@@ -17,6 +17,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
   const query = signal("");
   const searchOpen = signal(false);
   const selectedId = signal<string | null>(props.selectedId ?? null);
+  effect(() => { if (props.selectedId) selectedId.set(props.selectedId); });
   const descExpanded = signal(false);
   const ciExpanded = signal(false);
   const roundsExpanded = signal(false);
@@ -376,6 +377,7 @@ export function PrsPage(props: { bridge: PrsHubBridge; wide: boolean; selectedId
                 onMerge={runMerge}
                 onEditTitleSubmit={submitEditTitle}
                 onOverrideSubmit={submitOverride}
+                stars={b.stars}
               />
             )}
           </Each>

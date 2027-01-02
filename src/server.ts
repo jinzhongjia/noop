@@ -25,8 +25,9 @@ import { type Cfg, type FallbackStep, AGENT_CLIS, DATA, FALLBACK_ROLES, HOME_DIR
 import { mediaResponse, ownerAttachments, sniffImage, uploadId, uploadProblem } from "../cloud/src/uploads";
 import { timingSafeEqual } from "node:crypto";
 import { readable, validPath } from "../cloud/src/files";
-import { channelDigest, channelsView, parseTaskBody, taskHistory, taskInfo } from "../cloud/src/tools";
+import { channelDigest, channelsView, parseTaskBody, taskHistory, taskInfo, taskPrs } from "../cloud/src/tools";
 import { channels, updateChannel } from "./channels";
+import { starredTasks, starTask, TASK_ID } from "./stars";
 import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
 import { localSecretList, localSecretPut } from "./secrets";
@@ -288,7 +289,7 @@ export function taskView(path: string, state: string, log: string[]) {
   const needs = state === "inbox" && m.parked && m.requires ? String(m.requires) : undefined;
   if (needs) state = "nohost";
   return { id: m.id, title: m.title, agent: m.agent, host: m.claimed_by, state, needs, waiting_on: m.waiting_on, wake_at: m.wake_at, started: m.started, created: m.created, cli: m.cli_used, model: m.model,
-    finished: m.finished, updated: m.finished ?? m.started ?? m.created, attempt: m.attempt, decision: m.decision, request, runs, steps };
+    finished: m.finished, updated: m.finished ?? m.started ?? m.created, attempt: m.attempt, decision: m.decision, request, runs, steps, prs: taskPrs(m, runs.at(-1)?.summary) };
 }
 
 type TaskView = ReturnType<typeof taskView>;
@@ -366,6 +367,8 @@ export function status() {
       return [...open, ...rest.filter((t) => !open.includes(t)).slice(0, 12)].sort((a, b) => (b.updated ?? "").localeCompare(a.updated ?? ""));
     })(),
     decisions: list(P("decisions", "open")).map((p) => { const m = readDoc(p).meta; return { id: m.id, kind: m.kind ?? "decision", question: m.question, held: !!m.held, task: m.task }; }),
+    /** The tasks the owner starred, however old: the snapshot's own lists only hold the newest finished ones. */
+    stars: starredTasks([...active, ...others]),
     channels_revision: Bun.hash(JSON.stringify(channels())).toString(36),
     hosts: hostViews(active, others.filter((t) => t.state === "done" || t.state === "failed"), cfg, beats),
   };
@@ -597,6 +600,11 @@ export const setCancelTask = (fn: (tid: string, done?: boolean) => Promise<strin
 /** The owner cancels a task (queued, waiting, blocked, proposed or running). */
 /** done: the owner finished it himself (merged by hand, …): it ends as done, not cancelled. */
 export const cancelTask = async (tid: string, done = false) => (cancelHook ? cancelHook(tid, done) : "not available");
+/** The owner stars a task or takes the star back: the dashboard shows it at once. */
+export async function starFromOwner(id: string, on: boolean) {
+  await locked(async () => { if (starTask(id, on)) await _commitPush(`${on ? "star" : "unstar"} ${id}`); });
+  pushStatus(true);
+}
 let opHook: ((op: any) => Promise<unknown>) | null = null;
 export const setApplyOp = (fn: (op: any) => Promise<unknown>) => { opHook = fn; };
 /** A write the cloud MCP server handed over (create/amend/cancel a task, remember, …): performed here, where the data lives. */
@@ -952,6 +960,12 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         const { id, done } = (await req.json().catch(() => ({}))) as { id?: string; done?: boolean };
         if (!id || !/^T-[\w]*\d{4}$/.test(id)) return json({ error: "id required" }, 400);
         return json({ ok: true, result: await cancelTask(id, done === true) });
+      }
+      if (url.pathname === "/api/tasks/star" && req.method === "POST") {
+        const { id, on } = (await req.json().catch(() => ({}))) as { id?: unknown; on?: unknown };
+        if (typeof id !== "string" || !TASK_ID.test(id) || typeof on !== "boolean") return json({ error: "id and on required" }, 400);
+        try { await starFromOwner(id, on); } catch (e) { return json({ error: `stars.json: ${e}` }, 500); }
+        return json({ ok: true });
       }
       if (url.pathname === "/api/channels" && req.method === "GET") return json(channelsView(taskStore()));
       if (url.pathname === "/api/channels/feed" && req.method === "GET") {

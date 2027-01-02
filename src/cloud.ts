@@ -13,7 +13,7 @@ import { checkSlack, slackStatus } from "./slack";
 import { discordStatus } from "./discord";
 import { refreshAllQuotas } from "./quota";
 import { refreshModelCatalogs } from "./models";
-import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setTerminalHost, setMirror, settingsView, status, cancelTask, requestHostLogin } from "./server";
+import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setTerminalHost, setMirror, starFromOwner, settingsView, status, cancelTask, requestHostLogin } from "./server";
 import { dispatchPrAction, getPrSnapshot, onPrsChanged, ownerEditPrTitle, ownerMergePr, ownerOverridePr, refreshPrSnapshot, shouldAutoRefreshPrs } from "./prs";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -200,6 +200,9 @@ export function startCloudBridge(cfg: Cfg) {
       await applyOp(it.op);
     } else if (it.type === "cancel" && typeof it.id === "string") {
       await cancelTask(it.id, it.done === true);
+    } else if (it.type === "star" && typeof it.id === "string") {
+      await starFromOwner(it.id, it.on === true).catch((e) => console.error(`star ${it.id}: ${e}`));
+      await pushStatus(true); // also when nothing changed: the app waits for the list to agree
     } else if (it.type === "channel" && typeof it.slug === "string") {
       await locked(async () => { if (typeof updateChannel(it.slug, it) !== "string") await _commitPush(`channel ${it.slug}`); });
     } else if (it.type === "login") {

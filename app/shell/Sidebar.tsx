@@ -6,7 +6,7 @@ import { alpha, Badge, Button, colors, Count, Icon, IconButton, Indicator, Input
 import { desktopChrome, EDGE_FADE, fadeBottom, fadeTop, sidebarInset } from "../ui/chrome";
 import logoDark from "../logo-dark.png";
 import logoLight from "../logo-light.png";
-import { answeredIds, isQueued, loadOf, needsLabel, waiting } from "../hub";
+import { answeredIds, isQueued, loadOf, needsLabel, waiting, type TaskInfo } from "../hub";
 import { prCounts } from "../prs";
 import type { Hub } from "../net/hub-client";
 import type { Channels } from "../state/channels";
@@ -14,9 +14,12 @@ import { CHANNELS_SHOWN } from "../state/channels";
 import type { Prefs } from "../state/prefs";
 import { KEYS } from "../state/prefs";
 import { UserMenu } from "./UserMenu";
-import { confirmEndTask, STATE_OF, since } from "../tasks/task-meta";
+import { starColor, starLabel } from "../ui/star";
+import { confirmEndTask, STATE_OF, since, toggleStar } from "../tasks/task-meta";
 
 const MONO = "monospace";
+/** Starred tasks the sidebar lists before "Show N more". */
+const STARS_SHOWN = 8;
 
 /** A section heading; pass `open` to make the section collapsible by clicking the heading. */
 function SideHeading(props: { title: string; count?: number | string; accent?: boolean; open?: Signal<boolean>; testID?: string }) {
@@ -123,6 +126,11 @@ export function Sidebar(props: {
   };
   const hiddenChannels = () => (channelsOpen() ? activeChannels().length - visibleChannels().length : 0);
   const waits = computed(() => { const done = props.answered?.() ?? answeredIds(props.hub.events()); return waiting(s()).filter((d) => !done.has(d.id)); });
+  const starItem = (t: Pick<TaskInfo, "id" | "title" | "agent" | "state">) => (props.hub.stars.ready()
+    ? <MenuRow testID={`side-star-${t.id}`} icon={props.hub.stars.has(t.id) ? "star-filled" : "star"} label={starLabel(props.hub.stars.has(t.id))} onSelect={() => void toggleStar(props.hub.stars, t)} /> : null);
+  // a long list stays out of the way of the sections below it
+  const starsOpen = signal(true), allStars = signal(false);
+  const shownStars = () => (!starsOpen() ? [] : allStars() ? props.hub.stars.list() : props.hub.stars.list().slice(0, STARS_SHOWN));
   // the sidebar's right-click menu: end a task that can't go on without opening it
   const endTask = async (id: string, done: boolean) => {
     const running = (s()?.active ?? []).some((a) => a.id === id);
@@ -218,10 +226,29 @@ export function Sidebar(props: {
             <SideEmpty text={L("Nothing to do. The team is on it.", "没有待办，团队在自己推进")} />
           </If>
 
+          <If when={props.hub.stars.list().length}>
+            <SideHeading testID="side-stars" open={starsOpen} title={L("Starred", "星标")} count={props.hub.stars.list().length} />
+            <Each of={shownStars()} key={(t) => t.id}>
+              {(t) => (
+                <SidebarRow onPress={() => props.onTask(t().id)} selected={props.task() === t().id} title={`${t().id} · ${STATE_OF()[t().state ?? ""]?.[0] ?? ""}`}
+                  menu={<MenuRow testID={`side-unstar-${t().id}`} icon="star-filled" label={starLabel(true)} onSelect={() => void toggleStar(props.hub.stars, { ...t(), agent: t().agent ?? "" })} />}>
+                  <TaskMark state={t().state} />
+                  <Text testID={`star-${t().id}`} style={rowText()}>{t().title}</Text>
+                  <Icon name="star-filled" size={12} tint={starColor()} />
+                </SidebarRow>
+              )}
+            </Each>
+            <If when={starsOpen() && !allStars() && props.hub.stars.list().length > STARS_SHOWN}>
+              <SidebarRow onPress={() => allStars.set(true)} title={L("Show all starred tasks", "显示全部星标任务")}>
+                <Text testID="stars-more" style={{ ...rowText(), fontSize: 13.5, color: colors.muted }}>{L(`Show ${props.hub.stars.list().length - STARS_SHOWN} more`, `还有 ${props.hub.stars.list().length - STARS_SHOWN} 个`)}</Text>
+              </SidebarRow>
+            </If>
+          </If>
+
           <SideHeading title={L("In progress", "进行中")} count={activeList().length || undefined} />
           <Each of={activeList()} key={(a) => a.id}>
             {(a) => (
-                              <SidebarRow onPress={() => props.onTask(a().id)} selected={props.task() === a().id} title={`${a().id} · ${a().agent}${a().host ? ` @ ${a().host}` : ""}`} menu={taskItems(a().id)}>
+                              <SidebarRow onPress={() => props.onTask(a().id)} selected={props.task() === a().id} title={`${a().id} · ${a().agent}${a().host ? ` @ ${a().host}` : ""}`} menu={<>{starItem(a())}{taskItems(a().id)}</>}>
                   <Indicator status="running" />
                   <Text style={rowText()}>{a().title}</Text>
                   <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>{since(a().started)}</Text>
@@ -236,7 +263,7 @@ export function Sidebar(props: {
             <SideHeading testID="side-queued" open={queuedOpen} title={L("Queued", "排队")} count={queued().length} />
             <Each of={queuedOpen() ? queued() : []} key={(a) => a.id}>
               {(a) => (
-                                <SidebarRow onPress={() => props.onTask(a().id)} selected={props.task() === a().id} title={`${a().id} · ${STATE_OF()[a().state ?? ""]?.[0] ?? ""}`} menu={taskItems(a().id)}>
+                                <SidebarRow onPress={() => props.onTask(a().id)} selected={props.task() === a().id} title={`${a().id} · ${STATE_OF()[a().state ?? ""]?.[0] ?? ""}`} menu={<>{starItem(a())}{taskItems(a().id)}</>}>
                   <TaskMark state={a().state} />
                   <Text style={{ ...rowText(), color: colors.muted }}>{a().title}</Text>
                   <Text style={{ maxWidth: "50%", minWidth: 0, flexShrink: 1, numberOfLines: 1, fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>{a().state === "waiting" ? L("Waiting on subtasks", "等子任务") : a().state === "parked" ? L("Waiting", "等待") : a().state === "nohost" ? L(`Waiting for ${needsLabel((a() as { needs?: string }).needs)}`, `等 ${needsLabel((a() as { needs?: string }).needs)}`) : L("Queued", "排队中")}</Text>
@@ -248,7 +275,7 @@ export function Sidebar(props: {
             <SideHeading testID="side-recent" open={recentOpen} title={L("Recent", "最近")} />
             <Each of={!recentOpen() ? [] : recent()} key={(a) => a.id}>
               {(a) => (
-                <SidebarRow onPress={() => props.onTask(a().id)} selected={props.task() === a().id} title={`${a().id} · ${STATE_OF()[a().state ?? ""]?.[0] ?? ""}`}>
+                <SidebarRow onPress={() => props.onTask(a().id)} selected={props.task() === a().id} title={`${a().id} · ${STATE_OF()[a().state ?? ""]?.[0] ?? ""}`} menu={props.hub.stars.ready() ? starItem(a())! : undefined}>
                   <TaskMark state={a().state} />
                   <Text style={{ ...rowText(), color: colors.muted }}>{a().title}</Text>
                   <Text style={{ fontSize: 12.5, color: colors.faint, fontVariant: ["tabular-nums"] }}>{since(a().updated)}</Text>

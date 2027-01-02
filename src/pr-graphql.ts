@@ -5,8 +5,8 @@ import type {
   PrCheck, PrItem, PrLedgerEntry, PrLinkedTask, PrMergeMethod, PrPrivateReport, PrReviewComment, PrReviewSource, PrReviewStatus, PrRiskFlags, PrStoryItem,
 } from "../app/prs";
 import { prExcerpt, STALE_RC_DAYS } from "../app/prs";
-import { parseTaskBody } from "../cloud/src/tools";
-import { type Cfg, P, list, readDoc, validOwnerRepo } from "./core";
+import { parseTaskBody, prLinks, taskPrs } from "../cloud/src/tools";
+import { type Cfg, P, fileId, list, readDoc, validOwnerRepo } from "./core";
 import { detectBodyRisks, ledgerPath, parseReviewLedger, shaMatches } from "./pr-ledger";
 
 const repoOk = (r: string) => validOwnerRepo(r);
@@ -202,85 +202,115 @@ type LocalPrLinks = {
   tasks: Map<string, PrLinkedTask[]>;
   reports: Map<string, PrPrivateReport[]>;
   decisions: Map<string, string>;
+  task?: (id: string) => PrLinkedTask | undefined;
 };
 
-/** Scan local tasks (open + recent completed/failed) & open decisions once per refresh so every PR carries
- *  its private Noop task conclusions, internal review reports, and execution story. */
-export function scanLocalPrLinks(): LocalPrLinks {
+let cachedLinks: { at: number; value: LocalPrLinks } | null = null;
+
+const PR_REF_RE = /\b([\w.-]+\/[\w.-]+)#(\d+)\b/g;
+/** The PRs a text names, as a link or as owner/repo#12. */
+const extractKeys = (text: string): string[] =>
+  [...new Set([...prLinks(text), ...[...text.matchAll(PR_REF_RE)].map((m) => `${m[1].toLowerCase()}#${m[2]}`)])];
+
+type IndexedTask = { stamp: string; item: PrLinkedTask; keys: string[]; reports: PrPrivateReport[] };
+/** Task files as last read, by path: there are thousands of finished ones and they hardly change, so each is read once. */
+const taskIndex = new Map<string, IndexedTask>();
+/** Finished tasks older than this are not searched for PRs; one that a PR itself names (its branch, its ledger) still is found. */
+const LINK_DAYS = 21;
+
+export function resetPrLinksCache() {
+  cachedLinks = null;
+  taskIndex.clear();
+}
+
+function indexTask(path: string, state: string, st = statSync(path)): IndexedTask {
+  const stamp = `${st.mtimeMs}:${st.size}`;
+  const known = taskIndex.get(path);
+  if (known?.stamp === stamp) return known;
+  const { meta, body } = readDoc(path);
+  const id = meta.id || fileId(path);
+  const parsed = parseTaskBody(meta.title ?? id, body);
+  const lastRun = parsed.runs.at(-1);
+  // Avoid false links when a task's text mentions another PR in passing: what the task was started for and what its runs
+  // reported come first, then the title and the last result, and only then the body.
+  let keys = taskPrs(meta, lastRun?.summary);
+  if (!meta.pr && !meta.prs) {
+    const title = String(meta.title ?? ""), repo = String(meta.repo ?? "").trim().toLowerCase();
+    let named = extractKeys(title);
+    if (!named.length && repoOk(repo)) named = [...title.matchAll(/(?:^|[\s(])#(\d+)\b/g)].map((m) => `${repo}#${m[1]}`);
+    keys = [...new Set([...keys, ...named])];
+  }
+  if (!keys.length && !meta.prs) keys = extractKeys(body.slice(0, 1800));
+  const summary = lastRun?.summary?.trim().slice(0, 400);
+  const item: PrLinkedTask = {
+    id,
+    title: meta.title ?? id,
+    state: state === "waiting" && (meta.wake_at || meta.wait_kind) ? "parked" : state,
+    agent: meta.agent ?? "lead",
+    updatedAt: meta.finished ?? meta.started ?? meta.created ?? lastRun?.ts,
+    ...(summary ? { summary } : {}),
+  };
+  // Private internal reports referenced in the task body or run summary
+  const reports: PrPrivateReport[] = [];
+  const subtitle = `${id} · ${meta.agent ?? "agent"}`;
+  if (keys.length) {
+    for (const m of body.matchAll(/\b(reports\/[\w./-]+\.m(?:arkdown|d))\b/gi)) reports.push({ path: m[1], name: basename(m[1]), kind: "file", subtitle });
+    for (const m of body.matchAll(/(\/media\/[\w.-]+\.m(?:arkdown|d))\b/gi)) reports.push({ path: m[1], name: basename(m[1]), kind: "media", subtitle });
+  }
+  const entry = { stamp, item, keys, reports };
+  taskIndex.set(path, entry);
+  return entry;
+}
+
+/** A task by its id, wherever it is. */
+function linkedTaskById(id: string): PrLinkedTask | undefined {
+  for (const state of ["active", "inbox", "waiting", "blocked", "done", "failed"]) {
+    const p = P("tasks", state, `${id}.md`);
+    try { if (existsSync(p)) return indexTask(p, state).item; } catch { /* moved meanwhile */ }
+  }
+}
+
+const TASK_RANK: Record<string, number> = { active: 0, inbox: 1, waiting: 2, parked: 2, blocked: 3 };
+/** Running and queued ones first, then the newest. */
+const byTaskOrder = (a: PrLinkedTask, b: PrLinkedTask) =>
+  (TASK_RANK[a.state] ?? 4) - (TASK_RANK[b.state] ?? 4) || (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+/** Tasks a PR shows. The whole snapshot goes through the cloud in one piece, so the list stays short. */
+const TASKS_PER_PR = 10;
+
+/** Scan local tasks (open, and finished in the last LINK_DAYS) & open decisions (cached 15s so switching repos stays instant). */
+export async function scanLocalPrLinks(): Promise<LocalPrLinks> {
+  if (cachedLinks && Date.now() - cachedLinks.at < 15_000) {
+    return cachedLinks.value;
+  }
   const tasks = new Map<string, PrLinkedTask[]>();
   const reports = new Map<string, PrPrivateReport[]>();
   const decisions = new Map<string, string>();
-  const PR_URL_RE = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/gi;
-  const PR_REF_RE = /\b([\w.-]+\/[\w.-]+)#(\d+)\b/g;
+  const there = new Set<string>();
+  let read = 0;
+  const since = Date.now() - LINK_DAYS * 86_400_000;
 
-  const extractKeys = (text: string): string[] => {
-    const out = new Set<string>();
-    for (const m of text.matchAll(PR_URL_RE)) out.add(`${m[1].toLowerCase()}#${m[2]}`);
-    for (const m of text.matchAll(PR_REF_RE)) out.add(`${m[1].toLowerCase()}#${m[2]}`);
-    return [...out];
-  };
-
-  const addReport = (key: string, r: PrPrivateReport) => {
-    const arr = reports.get(key) ?? [];
-    if (!arr.some((x) => x.path === r.path)) {
-      arr.push(r);
-      reports.set(key, arr);
-    }
-  };
-
-  // Open tasks: scan all; done/failed: scan the 120 newest files to stay fast and cheap.
-  const scanFolder = (state: string, limit?: number) => {
-    let paths = list(P("tasks", state), /^T-.*\.md$/);
-    if (limit && paths.length > limit) {
-      // newest by mtime, not the last names alphabetically (T-10000 sorts before T-9999)
-      paths = paths.map((p) => { let m = 0; try { m = statSync(p).mtimeMs; } catch {} return { p, m }; })
-        .sort((a, b) => b.m - a.m).slice(0, limit).map((x) => x.p);
-    }
-    for (const p of paths) {
-      const { meta, body } = readDoc(p);
-      const explicitPr = meta.pr ? String(meta.pr).toLowerCase() : "";
-      const keys = extractKeys(`${explicitPr}\n${meta.title ?? ""}\n${body.slice(0, 2500)}`);
-      if (!keys.length) continue;
-      const parsed = parseTaskBody(meta.title ?? meta.id, body);
-      const lastRun = parsed.runs.at(-1);
-      const summary = lastRun?.summary?.trim().slice(0, 400);
-      const taskItem: PrLinkedTask = {
-        id: meta.id,
-        title: meta.title ?? meta.id,
-        state: state === "waiting" && (meta.wake_at || meta.wait_kind) ? "parked" : state,
-        agent: meta.agent ?? "lead",
-        updatedAt: meta.finished ?? meta.started ?? meta.created ?? lastRun?.ts,
-        ...(summary ? { summary } : {}),
-      };
-      // Extract private internal reports referenced in the task body or run summary
-      const reportRefs: PrPrivateReport[] = [];
-      for (const m of body.matchAll(/\b(reports\/[\w./-]+\.m(?:arkdown|d))\b/gi)) {
-        reportRefs.push({ path: m[1], name: basename(m[1]), kind: "file", subtitle: `${meta.id} · ${meta.agent ?? "agent"}` });
-      }
-      for (const m of body.matchAll(/(\/media\/[\w.-]+\.m(?:arkdown|d))\b/gi)) {
-        reportRefs.push({ path: m[1], name: basename(m[1]), kind: "media", subtitle: `${meta.id} · ${meta.agent ?? "agent"}` });
-      }
-      for (const k of keys) {
-        const listForPr = tasks.get(k) ?? [];
-        if (!listForPr.some((x) => x.id === taskItem.id)) {
-          listForPr.push(taskItem);
-          tasks.set(k, listForPr);
-        }
-        for (const r of reportRefs) addReport(k, r);
+  for (const state of ["active", "inbox", "waiting", "blocked", "done", "failed"]) {
+    for (const p of list(P("tasks", state), /^T-.*\.md$/)) {
+      let t: IndexedTask;
+      try {
+        const st = statSync(p);
+        if ((state === "done" || state === "failed") && st.mtimeMs < since) continue;
+        // the first scan after a start reads thousands of files: let the daemon breathe in between
+        if (!taskIndex.has(p) && ++read % 100 === 0) await Bun.sleep(0);
+        t = indexTask(p, state, st);
+      } catch { continue; } // moved to another folder since it was listed
+      there.add(p);
+      for (const k of t.keys) {
+        const forPr = tasks.get(k) ?? [];
+        if (!forPr.some((x) => x.id === t.item.id)) tasks.set(k, [...forPr, t.item]);
+        const docs = reports.get(k) ?? [];
+        for (const r of t.reports) if (!docs.some((x) => x.path === r.path)) docs.push(r);
+        if (docs.length) reports.set(k, docs);
       }
     }
-  };
-
-  for (const s of ["active", "inbox", "waiting", "blocked"]) scanFolder(s);
-  scanFolder("done", 120);
-  scanFolder("failed", 40);
-
-  // Sort each PR's tasks: active/queued first, then newest updatedAt
-  const rank = (s: string) => (s === "active" ? 0 : s === "inbox" ? 1 : s === "waiting" || s === "parked" ? 2 : s === "blocked" ? 3 : 4);
-  for (const [k, arr] of tasks) {
-    arr.sort((a, b) => rank(a.state) - rank(b.state) || (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
-    tasks.set(k, arr.slice(0, 6));
   }
+  for (const p of taskIndex.keys()) if (!there.has(p)) taskIndex.delete(p);
+  for (const arr of tasks.values()) arr.sort(byTaskOrder);
 
   for (const p of list(P("decisions", "open"), /^D-.*\.md$/)) {
     const { meta, body } = readDoc(p);
@@ -288,7 +318,9 @@ export function scanLocalPrLinks(): LocalPrLinks {
       if (!decisions.has(k)) decisions.set(k, meta.id);
     }
   }
-  return { tasks, reports, decisions };
+  const value: LocalPrLinks = { tasks, reports, decisions, task: linkedTaskById };
+  cachedLinks = { at: Date.now(), value };
+  return value;
 }
 
 /** The newest of these cards that the owner answered about this PR with its current commit there. An answer from before the
@@ -311,7 +343,7 @@ export function normalizePrNode(
   opts: {
     ownerGithub: string;
     involvesMe: boolean;
-    links: { tasks: Map<string, PrLinkedTask[] | PrLinkedTask>; reports?: Map<string, PrPrivateReport[]>; decisions: Map<string, string> };
+    links: { tasks: Map<string, PrLinkedTask[] | PrLinkedTask>; reports?: Map<string, PrPrivateReport[]>; decisions: Map<string, string>; task?: LocalPrLinks["task"] };
     readLedger?: (repo: string, number: number) => string | null;
     nowMs?: number;
   },
@@ -377,11 +409,22 @@ export function normalizePrNode(
 
   // Linked tasks (active + completed)
   const rawTaskEntry = opts.links.tasks.get(id);
-  const linkedTasks: PrLinkedTask[] = Array.isArray(rawTaskEntry)
+  const named: PrLinkedTask[] = Array.isArray(rawTaskEntry)
     ? rawTaskEntry
     : rawTaskEntry
       ? [rawTaskEntry]
       : [];
+  // The task whose branch this is, from the moment the PR opens: agents push as the owner, to `agent/<task>-…`. Anyone
+  // else can name a branch the same, so only on the owner's PRs. And the tasks that reviewed it, from the ledger.
+  const own = !!opts.ownerGithub && author.toLowerCase() === opts.ownerGithub.toLowerCase();
+  const branchTask = own ? String(node.headRefName ?? "").match(/(?:^|[^A-Za-z0-9])(T-[A-Z]?\d{4,})(?![A-Za-z0-9])/)?.[1] : undefined;
+  const ownTask = branchTask ? named.find((t) => t.id === branchTask) ?? opts.links.task?.(branchTask) : undefined;
+  const reviewers = [...new Set(parsedLedger.rounds.map((r) => r.taskId).filter((t): t is string => !!t))]
+    .filter((t) => t !== branchTask && !named.some((x) => x.id === t)).map((t) => opts.links.task?.(t)).filter((t): t is PrLinkedTask => !!t);
+  const related = [...named.filter((t) => t !== ownTask), ...reviewers].sort(byTaskOrder);
+  // the PR's own task always has a place, however many reviews came after it
+  const linkedTasks = (ownTask ? [ownTask, ...related.slice(0, TASKS_PER_PR - 1)] : related.slice(0, TASKS_PER_PR)).sort(byTaskOrder)
+    .map((t, i) => (i > 2 && (t.summary?.length ?? 0) > 160 ? { ...t, summary: `${t.summary!.slice(0, 159)}…` } : t));
   const activeTask = linkedTasks.find((t) => ["active", "inbox", "waiting", "parked", "blocked"].includes(t.state));
 
   // Private internal reports: ledger file + reports referenced in ledger + reports referenced in tasks
